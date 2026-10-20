@@ -172,6 +172,13 @@ const soon = await fetch(`${ACCESS}/api/move`, {
 }).then((r) => r.json());
 ok(soon.error === 'soon' && soon.next > Date.now(), 'a second move the same day waits');
 
+// One address asking too often is held off for the rest of the minute, before
+// the function asks the den or a Solana node.
+const tries = [];
+for (let i = 0; i < 12; i++) tries.push(await fetch(`${ACCESS}/api/move`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' }));
+const held = tries.find((r) => r.status === 429);
+ok(held && held.headers.get('retry-after') === '60' && (await held.json()).error === 'busy', 'too many moves from one address in a minute: 429, busy, retry after 60 s');
+
 await b.close();
 rpc.close();
 jup.close();

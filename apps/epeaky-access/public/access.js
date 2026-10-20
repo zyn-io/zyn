@@ -22,6 +22,7 @@ const WHY = {
   pass: 'Open this from the den\'s page: press Get access with $EPEAKY there.',
   none: 'This wallet has no earlier buy here.',
   stale: 'The signature took too long. Try again.',
+  busy: 'Too many tries from this network. Wait a minute and try again.',
 };
 
 // The pass hash rides after "#"; kept for this tab, so a reload of the window keeps it.
@@ -131,7 +132,7 @@ async function buy(sol) {
   try {
     say('Preparing the buy…');
     const s = await fetch('/api/swap', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ sol, wallet: account.address }) }).then((r) => r.json());
-    if (!s.tx) throw new Error('Jupiter gave no buy right now. Try again in a moment.');
+    if (!s.tx) throw new Error(s.error === 'busy' ? WHY.busy : 'Jupiter gave no buy right now. Try again in a moment.');
     say('Confirm the buy in your wallet.');
     const transaction = Uint8Array.from(atob(s.tx), (c) => c.charCodeAt(0));
     const [sent] = await wallet.features['solana:signAndSendTransaction'].signAndSendTransaction({ account, chain: CHAIN, transaction });
@@ -165,7 +166,7 @@ async function claim(c) {
     }
     if (r.error !== 'missing') {
       // The den or this page's server failing keeps the buy, to check again.
-      const retry = r.error === 'den' || !WHY[r.error] || r.status >= 500;
+      const retry = r.error === 'den' || r.error === 'busy' || !WHY[r.error] || r.status >= 500;
       say(WHY[r.error] || 'The check did not finish. Press Check again.', 'bad');
       if (retry) offerAgain();
       else keep(null);

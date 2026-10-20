@@ -7,3 +7,9 @@ CREATE TABLE IF NOT EXISTS claims (
   moved_at INTEGER
 );
 CREATE INDEX IF NOT EXISTS claims_wallet ON claims (wallet, at);
+-- Requests per address per minute (lib/limit.mjs); swept as minutes end.
+CREATE TABLE IF NOT EXISTS hits (
+  k TEXT PRIMARY KEY,
+  n INTEGER NOT NULL,
+  until INTEGER NOT NULL
+);
