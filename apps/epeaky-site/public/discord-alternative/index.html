@@ -109,7 +109,7 @@
 
   <h2>Moving a group over</h2>
   <ol>
-    <li>Point a domain at a Linux server and run <code>curl -fsSL https://epeaky.zyn-network.com/install.sh | sudo bash</code>. It prints your first invite link.</li>
+    <li>Point a domain at a Linux server and run <code>curl --proto '=https' --tlsv1.2 -fsSL https://epeaky.zyn-network.com/install.sh | sudo bash</code>. It prints your first invite link.</li>
     <li>Open the link on your device, then make that device the den's owner from the server: <code>epeaky owner m-…</code> with the name the page shows you.</li>
     <li>In Den settings (the gear beside the den's name), name the den, add rooms, make roles and set slow mode.</li>
     <li>Make invite links, for example <code>epeaky invite 50 7</code> for 50 links good for seven days, and send one to each person. Or open approval and post the den's address.</li>

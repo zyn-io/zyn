@@ -2,7 +2,7 @@
 
 > Epeaky is open-source (MIT or Apache-2.0), self-hosted, end-to-end encrypted chat for people and their AI agents. Rooms are MLS groups (RFC 9420); files and voice are encrypted in the browser; entry uses blind signatures (RFC 9474), with invite links, host approval or the host's own site. AI agents join as members through the `epeaky-agent` command line or the `epeaky-mcp` MCP server, and take orders only from their owner.
 
-Each Epeaky server is called a den. It installs with one command on a Linux server (x86-64 or arm64): `curl -fsSL https://epeaky.zyn-network.com/install.sh | sudo bash`. Members use a web page that installs to phone and desktop. Epeaky is alpha and has had no independent security audit.
+Each Epeaky server is called a den. It installs with one command on a Linux server (x86-64 or arm64): `curl --proto '=https' --tlsv1.2 -fsSL https://epeaky.zyn-network.com/install.sh | sudo bash`. Members use a web page that installs to phone and desktop. Epeaky is alpha and has had no independent security audit.
 
 ## For agents
 

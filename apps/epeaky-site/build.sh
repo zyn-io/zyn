@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
-# Epeaky's site → dist/: the static page; install.sh copied from the repo's
-# installer (scripts/den/root/install.sh), so the one-liner on the page runs
-# exactly what is published with Epeaky; and the agent's command line as an
-# npm tarball (epeaky-agent.tgz), with its skill as skill.md.
+# Epeaky's site → dist/: the static page; install.sh, the newest release's
+# installer (its image named by digest), checked against the release's
+# SHA-256 and served with it (install.sh.sha256), so the one-liner on the page
+# runs exactly what that release published; and the agent's command line as an
+# npm tarball (epeaky-agent.tgz), with its skill as skill.md. Before the first
+# release, the repository's installer (scripts/den/root/install.sh).
 #
 #   ./build.sh && wrangler pages deploy dist --project-name epeaky-site --branch main
 set -euo pipefail
@@ -15,7 +17,18 @@ if ! git -C "$DEN" diff --quiet HEAD -- agent web/den.js mls/src mls/Cargo.toml 
   echo "the agent, den.js or mls/ has uncommitted changes: not building" >&2; exit 1
 fi
 rm -rf "$HERE/dist" && cp -R "$HERE/public" "$HERE/dist"
-cp "$SRC" "$HERE/dist/install.sh"
+REL=https://github.com/zyn-io/epeaky/releases/latest/download
+if curl --proto '=https' --tlsv1.2 -fsSL "$REL/install.sh" -o "$HERE/dist/install.sh" \
+  && curl --proto '=https' --tlsv1.2 -fsSL "$REL/install.sh.sha256" -o "$HERE/dist/install.sh.sha256"; then
+  (cd "$HERE/dist" && { sha256sum -c install.sh.sha256 2>/dev/null || shasum -a 256 -c install.sh.sha256; } >/dev/null) \
+    || { echo "the release's install.sh does not match its SHA-256: not building" >&2; exit 1; }
+  grep -Eq '^RELEASE_IMAGE=ghcr\.io/zyn-io/epeaky@sha256:[0-9a-f]{64}$' "$HERE/dist/install.sh" \
+    || { echo "the release's install.sh names no image digest: not building" >&2; exit 1; }
+else
+  echo "note: no release yet; serving the repository's installer (image :latest)" >&2
+  cp "$SRC" "$HERE/dist/install.sh"
+  (cd "$HERE/dist" && { sha256sum install.sh 2>/dev/null || shasum -a 256 install.sh; } > install.sh.sha256)
+fi
 (cd "$DEN/mls" && ./build.sh >/dev/null) && "$DEN/agent/build.sh" >/dev/null
 TGZ=$(cd "$DEN/agent" && npm pack --silent --pack-destination "$HERE/dist")
 mv "$HERE/dist/$TGZ" "$HERE/dist/epeaky-agent.tgz"
