@@ -427,6 +427,28 @@ ok(after.opened > before.opened + 50 && after.failed - before.failed < 5, `after
 seen.clear();
 for (let i = 0; i < 40 && seen.size < 2; i++) { seen.add(await colour()); await B.p.waitForTimeout(150); }
 ok(seen.size >= 2 && !seen.has('other'), `and B's picture still follows A's screen (${[...seen]})`);
+// B reloads mid-share (its page has no share key now) and comes back to voice:
+// it asks A for the share key, and the stage opens again.
+await B.p.reload({ waitUntil: 'networkidle' });
+ok(await inside(B.p), 'B is back in after a reload');
+await B.p.click('[data-room="general"]');
+await B.p.click('#voice-go');
+ok(await until(B.p, () => window.__den.voice?.pc?.connectionState === 'connected', null, 15000), 'B is back in voice');
+ok(await until(B.p, () => window.__den.voice.openedScreen > 5 && document.querySelector('#stage-video').videoWidth > 0, null, 15000), `B, back mid-share, gets A's share key and the stage opens (${await B.p.evaluate(() => JSON.stringify({ opened: window.__den.voice.openedScreen, failed: window.__den.voice.failedScreen }))})`);
+// B without A's share key, and nothing new in voice for A to send it again
+// for: B asks A for it, sealed to the room, and the stage opens.
+const asked = await B.p.evaluate(async ([a]) => {
+  const v = window.__den.voice;
+  window.__den.shareKeys?.clear();
+  v.sharePubs.clear();
+  v.worker.postMessage({ sharePubs: [] });
+  v.ch.trigger('screen', {});
+  v.ch.trigger('screen', { key: a });
+  const o0 = v.openedScreen;
+  for (let i = 0; i < 60 && !(v.sharePubs.has(a) && v.openedScreen > o0 + 5); i++) await new Promise((r) => setTimeout(r, 250));
+  return { has: v.sharePubs.has(a), opened: v.openedScreen - o0 };
+}, [A.me.key]);
+ok(asked.has && asked.opened > 5, `a viewer with no share key asks the presenter, and the stage opens (${JSON.stringify(asked)})`);
 await A.p.click('#voice-screen');
 ok(await until(B.p, () => document.querySelector('#stage').hidden, null, 5000), 'Stop sharing frees the stage');
 ok(await until(B.p, () => !document.querySelector('#voice-screen').disabled, null, 5000), 'and B may share again');

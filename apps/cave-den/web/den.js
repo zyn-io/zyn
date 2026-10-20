@@ -887,14 +887,17 @@ export class DenClient {
 
   /// A member's signing key for their screen share, as they sent it sealed in
   /// the room: `key` is MLS's own sender, so nobody can send one for another.
-  /// The newest a member sent stands.
+  /// The newest a member sent stands, in the den's order (not by their clock).
   learnShareKey(room, m) {
     if (typeof m.pub !== 'string' || !/^[0-9a-f]{64}$/.test(m.pub)) return;
     this.shareKeys ||= new Map();
     const id = `${room}|${m.key}`;
-    if ((this.shareKeys.get(id)?.at ?? -Infinity) > (m.at || 0)) return;
-    this.shareKeys.set(id, { pub: m.pub, at: m.at || 0 });
-    if (this.voice?.room === room) this.voice.learnShareKey(m.key, m.pub).catch(() => {});
+    const seq = Number.isFinite(m.seq) ? m.seq : 0;
+    if ((this.shareKeys.get(id)?.seq ?? -Infinity) > seq) return;
+    this.shareKeys.set(id, { pub: m.pub, seq });
+    // Also to voice still starting: a key sent while the microphone is asked for.
+    const v = [this.voice, this.joining].find((x) => x?.room === room);
+    v?.learnShareKey(m.key, m.pub).catch(() => {});
   }
 
   /// [member key, share key hex] for a room.
@@ -925,6 +928,7 @@ export class DenClient {
     if (m.t === 'pin' || m.t === 'pins' || m.t === 'unpin') { await this.applyPin(room, m, mine); return; }
     if (m.t === 'agent-rules') { if (!mine) await this.learnRules(room, m); return; }
     if (m.t === 'screen-sig') { if (!mine) this.learnShareKey(room, m); return; }
+    if (m.t === 'screen-sig-ask') { if (!mine && m.of === this.me.key && this.voice?.room === room) this.voice.soonAnnounce(); return; }
     const log = await this.log(room);
     const at = (id) => log.findIndex((x) => x.id === id);
     let shown = null;
@@ -1837,7 +1841,8 @@ export class DenClient {
   async joinVoice(room, onSlots, { mode = 'auto' } = {}) {
     if (!this.inRoom(room)) throw new Error('Enter the room first.');
     const voice = new Voice(this, room, onSlots);
-    await voice.start(mode);
+    this.joining = voice;
+    try { await voice.start(mode); } finally { if (this.joining === voice) this.joining = null; }
     this.voice = voice;
     return voice;
   }
@@ -2014,7 +2019,12 @@ export class Voice {
       // A new presenter: once their key is here, ask for a keyframe, so the
       // first picture is not one this device could not yet open.
       if (this.screen?.key !== was) {
-        this.refreshKey().then(() => { if (this.screen && this.screen.key !== this.client.den.key() && this.sharePubs.has(this.screen.key)) this.ch?.push('screen_key', {}); }).catch(() => {});
+        this.asks = 0;
+        this.refreshKey().then(() => {
+          if (!this.screen || this.screen.key === this.client.den.key()) return;
+          if (this.sharePubs.has(this.screen.key)) this.ch?.push('screen_key', {});
+          else this.askShare();
+        }).catch(() => {});
       }
       this.onSlots(this.people);
     });
@@ -2167,12 +2177,27 @@ export class Voice {
 
   /// Our share's public key, sealed to the room.
   announce() {
+    this.announced = Date.now();
     return this.client.send(this.room, { t: 'screen-sig', pub: this.sharePub });
   }
 
+  /// Again, for someone new in voice or a viewer who asks: at most every 2 s.
   soonAnnounce() {
+    if (!this.presenting || !this.sharePub) return;
     clearTimeout(this.announceSoon);
-    this.announceSoon = setTimeout(() => { if (this.presenting && this.sharePub) this.announce().catch(() => {}); }, 300);
+    const wait = Math.max(300, 2000 - (Date.now() - (this.announced || 0)));
+    this.announceSoon = setTimeout(() => { if (this.presenting && this.sharePub) this.announce().catch(() => {}); }, wait);
+  }
+
+  /// No share key for the presenter (this page was reloaded, or came after
+  /// they sent it): ask them for it, sealed to the room, every 3 s, 5 times.
+  askShare() {
+    const p = this.screen?.key;
+    clearTimeout(this.askAgain);
+    if (!p || p === this.client.den.key() || this.sharePubs.has(p) || this.asks >= 5) return;
+    this.asks = (this.asks || 0) + 1;
+    this.client.send(this.room, { t: 'screen-sig-ask', of: p }).catch(() => {});
+    this.askAgain = setTimeout(() => this.askShare(), 3000);
   }
 
   /// A member's share key, from their sealed message: the stage opens their
@@ -2316,6 +2341,7 @@ export class Voice {
     this.endCapture();
     clearInterval(this.offMembers);
     clearTimeout(this.dropOld);
+    clearTimeout(this.askAgain);
     try { await this.client.push(this.ch, 'leave', {}); } catch { /* gone */ }
     this.ch.leave();
     this.pc?.close();
