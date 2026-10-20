@@ -17,17 +17,23 @@ if ! git -C "$DEN" diff --quiet HEAD -- agent web/den.js mls/src mls/Cargo.toml 
   echo "the agent, den.js or mls/ has uncommitted changes: not building" >&2; exit 1
 fi
 rm -rf "$HERE/dist" && cp -R "$HERE/public" "$HERE/dist"
-REL=https://github.com/zyn-io/epeaky/releases/latest/download
-if curl --proto '=https' --tlsv1.2 -fsSL "$REL/install.sh" -o "$HERE/dist/install.sh" \
-  && curl --proto '=https' --tlsv1.2 -fsSL "$REL/install.sh.sha256" -o "$HERE/dist/install.sh.sha256"; then
+# The repository's installer only while GitHub answers that there is no
+# release at all; any other failure stops the build, so the pin never drops.
+has=$(curl --proto '=https' --tlsv1.2 -sS -o /dev/null -w '%{http_code}' https://api.github.com/repos/zyn-io/epeaky/releases/latest) || has=error
+if [ "$has" = 404 ]; then
+  echo "note: no release yet; serving the repository's installer (image :latest)" >&2
+  cp "$SRC" "$HERE/dist/install.sh"
+  (cd "$HERE/dist" && { sha256sum install.sh 2>/dev/null || shasum -a 256 install.sh; } > install.sh.sha256)
+else
+  [ "$has" = 200 ] || { echo "GitHub's releases did not answer ($has): not building" >&2; exit 1; }
+  REL=https://github.com/zyn-io/epeaky/releases/latest/download
+  curl --proto '=https' --tlsv1.2 -fsSL "$REL/install.sh" -o "$HERE/dist/install.sh" \
+    && curl --proto '=https' --tlsv1.2 -fsSL "$REL/install.sh.sha256" -o "$HERE/dist/install.sh.sha256" \
+    || { echo "the release's installer or its SHA-256 did not download: not building" >&2; exit 1; }
   (cd "$HERE/dist" && { sha256sum -c install.sh.sha256 2>/dev/null || shasum -a 256 -c install.sh.sha256; } >/dev/null) \
     || { echo "the release's install.sh does not match its SHA-256: not building" >&2; exit 1; }
   grep -Eq '^RELEASE_IMAGE=ghcr\.io/zyn-io/epeaky@sha256:[0-9a-f]{64}$' "$HERE/dist/install.sh" \
     || { echo "the release's install.sh names no image digest: not building" >&2; exit 1; }
-else
-  echo "note: no release yet; serving the repository's installer (image :latest)" >&2
-  cp "$SRC" "$HERE/dist/install.sh"
-  (cd "$HERE/dist" && { sha256sum install.sh 2>/dev/null || shasum -a 256 install.sh; } > install.sh.sha256)
 fi
 (cd "$DEN/mls" && ./build.sh >/dev/null) && "$DEN/agent/build.sh" >/dev/null
 TGZ=$(cd "$DEN/agent" && npm pack --silent --pack-destination "$HERE/dist")
