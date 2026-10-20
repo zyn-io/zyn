@@ -8,7 +8,8 @@ name: image
 on:
   push:
     branches: [main]
-    tags: ['v*']
+    # Releases are plain versions: no -rc, which `epeaky update` would install.
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
 permissions:
   contents: read
   packages: write
@@ -190,5 +191,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           IMAGE: ghcr.io/${{ github.repository }}@${{ needs.publish.outputs.digest }}
         run: |
-          gh release create "$GITHUB_REF_NAME" out/install.sh out/install.sh.sha256 --verify-tag --title "Epeaky $GITHUB_REF_NAME" \
+          # Latest (what installs and `epeaky update` take) only if no version
+          # tag is higher: a fix cut for an older version updates no den.
+          top=$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/v" --jq '.[].ref | ltrimstr("refs/tags/")' | grep -Ex 'v[0-9]+\.[0-9]+\.[0-9]+' | sort -V | tail -1)
+          latest=false; [ "$top" = "$GITHUB_REF_NAME" ] && latest=true
+          gh release create "$GITHUB_REF_NAME" out/install.sh out/install.sh.sha256 --verify-tag --latest="$latest" --title "Epeaky $GITHUB_REF_NAME" \
             --notes "Image: \`$IMAGE\`. Install: \`curl --proto '=https' --tlsv1.2 -fsSL https://epeaky.zyn-network.com/install.sh | sudo bash\`; update a den with \`epeaky update\`. Changes: DEVLOG.md."

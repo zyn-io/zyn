@@ -83,7 +83,10 @@ jobs:
           v=$(node -p 'require("./package.json").version')
           test "$(node -p 'const s=require("./server.json"); s.version + " " + s.packages[0].version')" = "$v $v"
           /tmp/mcp-publisher validate
-      - run: npm install -g npm@12.2.0 && npm publish --provenance --access public
+      # Already on npm (a re-run after the registry step failed): not again.
+      - run: |
+          if npm view "$(node -p 'require("./package.json").name')@$(node -p 'require("./package.json").version')" version >/dev/null 2>&1; then echo "on npm already"; exit 0; fi
+          npm install -g npm@12.2.0 && npm publish --provenance --access public
         working-directory: ${{ steps.pkg.outputs.dir }}
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
@@ -92,6 +95,8 @@ jobs:
         working-directory: ${{ steps.pkg.outputs.dir }}
         run: |
           v=$(node -p 'require("./package.json").version')
-          for i in $(seq 1 30); do npm view "$(node -p 'require("./package.json").name')@$v" version >/dev/null 2>&1 && break; sleep 10; done
+          n=$(node -p 'require("./package.json").name')
+          for i in $(seq 1 30); do npm view "$n@$v" version >/dev/null 2>&1 && break; sleep 10; done
+          npm view "$n@$v" version >/dev/null || { echo "npm does not serve $n@$v yet: run this job again" >&2; exit 1; }
           /tmp/mcp-publisher login github-oidc
           /tmp/mcp-publisher publish

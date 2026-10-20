@@ -166,7 +166,9 @@ else
 fi
 
 # ---- The host's command ---------------------------------------------------------------
-cat > /usr/local/bin/epeaky <<'CLI'
+# Written beside it, then moved into place: `epeaky update` runs this script
+# from inside the old command, and bash goes on reading that file after.
+cat > /usr/local/bin/epeaky.new <<'CLI'
 #!/usr/bin/env bash
 # Epeaky's host commands, against the den in /opt/epeaky.
 set -euo pipefail
@@ -212,7 +214,7 @@ HELP
   ;;
 esac
 CLI
-chmod 755 /usr/local/bin/epeaky
+chmod 755 /usr/local/bin/epeaky.new && mv -f /usr/local/bin/epeaky.new /usr/local/bin/epeaky
 
 # ---- Start ------------------------------------------------------------------------------
 cd "$DIR"
