@@ -337,6 +337,18 @@ it deletes). A device whose day ended without a new token is removed from its
 rooms by the members' own devices. Backups, if the host keeps any, should
 follow the same 30 days.
 
+## The release
+
+A den runs the image its installer names, and that image also serves the page
+that holds every member's keys. A release's installer (the one the site serves,
+and the one `epeaky update` runs) names the image by digest, and Caddy's: a
+moved tag or a pushed `latest` does not reach a den that runs it. Each
+release's image carries a build-provenance attestation from this repository's
+workflow (`gh attestation verify oci://ghcr.io/zyn-io/epeaky@sha256:… -R
+zyn-io/epeaky` names the commit), and the release lists the installer's
+SHA-256. What this rests on is the repository: whoever can push a tag here, or
+change a release, changes what new installs and updates run.
+
 ## Not covered
 
 - A malicious page. The den serves the page that holds the keys, so whoever
