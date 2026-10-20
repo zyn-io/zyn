@@ -43,6 +43,7 @@ test('an IPv6 address counts as its /64, however it is written', () => {
   assert.equal(address('203.0.113.7'), '203.0.113.7');
   assert.equal(address(null), 'none');
   assert.equal(address('not an address'), 'none');
+  assert.equal(address('1:2:3:4:5:6:7:8::9'), 'none', 'too many groups around a ::');
 });
 
 test('the claim limit covers a page waiting a full minute for its buy to land', () => {

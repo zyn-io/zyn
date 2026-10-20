@@ -14,7 +14,7 @@ export function address(ip) {
   const [head, tail = null] = ip.split('::');
   const a = head ? head.split(':') : [];
   const b = tail ? tail.split(':') : [];
-  const groups = tail === null ? a : [...a, ...Array(8 - a.length - b.length).fill('0'), ...b];
+  const groups = tail === null ? a : [...a, ...Array(Math.max(0, 8 - a.length - b.length)).fill('0'), ...b];
   if (groups.length !== 8 || groups.some((g) => g.length < 1 || g.length > 4)) return 'none';
   return `${groups.slice(0, 4).map((g) => parseInt(g, 16).toString(16)).join(':')}::/64`;
 }
