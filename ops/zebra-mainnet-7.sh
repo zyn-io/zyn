@@ -13,8 +13,10 @@
 # lightd retry while it is gone. The copy runs detached on the host, so a
 # dropped ssh does not stop it; run this script again to resume waiting.
 #
-#   ops/zebra-mainnet-7.sh
+#   ops/zebra-mainnet-7.sh          # asks before the stop and before the upgrade
+#   ops/zebra-mainnet-7.sh --yes    # both answered yes (no terminal needed)
 set -euo pipefail
+yes=${1:-}
 cd "$(dirname "$0")/.."
 host=root@95.111.240.24
 ssh_opts=(-o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=4)
@@ -23,8 +25,13 @@ bak=$state/v28.bak-6.4.2
 
 remote() { ssh "${ssh_opts[@]}" "$host" "$@"; }
 
-read -r -p "Stop mainnet Zebra and copy state/v28 to $bak? [y/N] " a
-[ "$a" = y ] || exit 1
+ask() {
+  if [ "$yes" = --yes ]; then echo "$1 [y/N] y (--yes)"; return 0; fi
+  [ -t 0 ] || { echo "!! no terminal to answer \"$1\"; run in a terminal or pass --yes" >&2; return 1; }
+  local a; read -r -p "$1 [y/N] " a; [ "$a" = y ]
+}
+
+ask "Stop mainnet Zebra and copy state/v28 to $bak?" || exit 1
 
 remote bash -s -- "$state" "$bak" <<'REMOTE'
 set -euo pipefail
@@ -62,8 +69,7 @@ for _ in $(seq 1 60); do
   sleep 10
 done
 
-read -r -p "Upgrade mainnet Zebra to 7.0.0 now (v28 -> v29, backup kept)? [y/N] " a
-[ "$a" = y ] || { echo "Stopped before the upgrade. Run ops/zebra-upgrade.sh contabo 7.0.0 when ready."; exit 0; }
+ask "Upgrade mainnet Zebra to 7.0.0 now (v28 -> v29, backup kept)?" || { echo "Stopped before the upgrade. Run ops/zebra-upgrade.sh contabo 7.0.0 when ready."; exit 0; }
 ops/zebra-upgrade.sh contabo 7.0.0
 cat <<EOF
 
