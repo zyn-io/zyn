@@ -1029,36 +1029,65 @@ fn load_pay_intakes(path: &std::path::Path, network: zcash_protocol::consensus::
     map.len()
 }
 
-/// Hand both destinations of a funded intake to the settler: into the queue it
-/// drains, and into the reveals file, in the format `zyn_exitReveal` uses and
-/// without duplicates. An error is a write that failed; the queue is still
-/// updated, and the reconciliation at the next start retries the file.
-fn lodge_reveals(i: &PayIntake, file: Option<&std::path::Path>) -> Result<(), String> {
-    let mut failed = None;
-    for l in [&i.payout, &i.refund] {
-        let reveal = l.reveal();
-        if let Ok(mut v) = NEW_REVEALS.lock() {
-            if !v.contains(&reveal) {
-                v.push(reveal);
+/// Hand the destinations of funded intakes to the settler: into the reveals
+/// file, in the format `zyn_exitReveal` uses, and into the queue the settler
+/// drains. The file is read once; only the lines it lacks are appended (in one
+/// pass, after a newline if the file lacks its last one) and only those are
+/// queued, since the settler loaded the file's own reveals when it started.
+/// With no file, everything is queued. Returns each intake whose write failed,
+/// with the error; the reconciliation at the next start retries those.
+fn lodge_many(intakes: &[PayIntake], file: Option<&std::path::Path>) -> Vec<([u8; 32], String)> {
+    let mut have: std::collections::HashSet<String> = file
+        .map(|p| std::fs::read_to_string(p).unwrap_or_default())
+        .map(|t| t.lines().map(|l| l.trim().to_string()).collect())
+        .unwrap_or_default();
+    let needs_newline = file
+        .and_then(|p| std::fs::read(p).ok())
+        .is_some_and(|b| b.last().is_some_and(|c| *c != b'\n'));
+    let mut out = file.and_then(|p| std::fs::OpenOptions::new().create(true).append(true).open(p).ok());
+    let mut failures = Vec::new();
+    let mut queue = Vec::new();
+    let mut first = true;
+    for i in intakes {
+        let mut failed = None;
+        for l in [&i.payout, &i.refund] {
+            let line = l.line();
+            if !have.insert(line.clone()) {
+                continue;
+            }
+            queue.push(l.reveal());
+            if file.is_none() {
+                continue;
+            }
+            use std::io::Write as _;
+            let wrote = match out.as_mut() {
+                Some(f) => {
+                    let lead = if first && needs_newline { "\n" } else { "" };
+                    first = false;
+                    write!(f, "{lead}{line}\n")
+                }
+                None => Err(std::io::Error::other("cannot open the reveals file")),
+            };
+            if let Err(e) = wrote {
+                failed = Some(e.to_string());
             }
         }
-        let Some(path) = file else { continue };
-        let line = l.line();
-        let known = std::fs::read_to_string(path).unwrap_or_default();
-        if known.lines().any(|k| k.trim() == line) {
-            continue;
-        }
-        use std::io::Write as _;
-        let wrote = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(path)
-            .and_then(|mut f| writeln!(f, "{line}"));
-        if let Err(e) = wrote {
-            failed = Some(e.to_string());
+        if let Some(e) = failed {
+            failures.push((objectvm::pay::intake_id(&i.terms), e));
         }
     }
-    failed.map_or(Ok(()), Err)
+    if let Ok(mut v) = NEW_REVEALS.lock() {
+        v.extend(queue);
+    }
+    failures
+}
+
+/// One intake's reveals, as [`lodge_many`] does for many.
+fn lodge_reveals(i: &PayIntake, file: Option<&std::path::Path>) -> Result<(), String> {
+    match lodge_many(std::slice::from_ref(i), file).pop() {
+        Some((_, e)) => Err(e),
+        None => Ok(()),
+    }
 }
 
 /// Lodge the reveals of an intake and say so loudly if the file write fails.
@@ -1071,32 +1100,44 @@ fn lodge_funded(id: &zyn_vm::spec::AccountId) {
     }
 }
 
-/// After a start: every intake the ledger shows as funded gets its reveals
-/// lodged. Funded means its id is a schedule, or an unpaid exit pays one of
-/// its two destinations (a fund that created no schedule, only a refund).
+/// After a start: the intakes the ledger shows as funded. Funded means its id
+/// is a schedule, or an unpaid exit pays one of its two destinations (a fund
+/// that created no schedule, only a refund). Cheap, and meant to run under the
+/// node lock; the lodging itself ([`lodge_many`]) is not.
+fn funded_intakes(
+    vm: &ObjectVm,
+    intakes: &std::collections::BTreeMap<zyn_vm::spec::AccountId, PayIntake>,
+) -> Vec<PayIntake> {
+    let owed: std::collections::HashSet<[u8; 32]> =
+        vm.exits.iter().filter(|e| e.paid_by.is_none()).map(|e| e.destination).collect();
+    intakes
+        .iter()
+        .filter(|(id, i)| {
+            vm.market.pay.schedules.contains_key(*id)
+                || owed.contains(&i.terms.ext.payout)
+                || owed.contains(&i.terms.ext.refund)
+        })
+        .map(|(_, i)| i.clone())
+        .collect()
+}
+
+/// Lodge the reveals of every funded intake and log any failure by intake id.
 /// Covers a crash between the credit and the lodge. Returns how many intakes
-/// were looked at as funded.
+/// were funded.
 fn reconcile_pay_reveals(
     vm: &ObjectVm,
     intakes: &std::collections::BTreeMap<zyn_vm::spec::AccountId, PayIntake>,
     file: Option<&std::path::Path>,
 ) -> usize {
-    let owed: std::collections::HashSet<[u8; 32]> =
-        vm.exits.iter().filter(|e| e.paid_by.is_none()).map(|e| e.destination).collect();
-    let mut funded = 0;
-    for (id, i) in intakes {
-        if !(vm.market.pay.schedules.contains_key(id)
-            || owed.contains(&i.terms.ext.payout)
-            || owed.contains(&i.terms.ext.refund))
-        {
-            continue;
-        }
-        funded += 1;
-        if let Err(e) = lodge_reveals(i, file) {
-            eprintln!("zyn-object-node: could not lodge the reveals for intake {}: {e}", hex(id));
-        }
+    let funded = funded_intakes(vm, intakes);
+    log_lodge_failures(lodge_many(&funded, file));
+    funded.len()
+}
+
+fn log_lodge_failures(failures: Vec<([u8; 32], String)>) {
+    for (id, e) in failures {
+        eprintln!("zyn-object-node: could not lodge the reveals for intake {}: {e}", hex(&id));
     }
-    funded
 }
 
 /// The terms and the two destinations a `zyn_payIntake` request describes.
@@ -4185,10 +4226,10 @@ fn main() {
             static PAY_RECONCILED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
             if exits.is_some() && !PAY_RECONCILED.swap(true, std::sync::atomic::Ordering::SeqCst) {
                 let all = pay_intakes().lock().unwrap().clone();
-                if let Ok(n) = node.lock() {
-                    let funded = reconcile_pay_reveals(n.state(), &all, REVEALS_PATH.get().map(|p| p.as_path()));
-                    eprintln!("zyn-object-node: {funded} funded scheduled payment(s) have their reveals lodged");
-                }
+                // Only the cheap selection under the node lock.
+                let funded = node.lock().map(|n| funded_intakes(n.state(), &all)).unwrap_or_default();
+                log_lodge_failures(lodge_many(&funded, REVEALS_PATH.get().map(|p| p.as_path())));
+                eprintln!("zyn-object-node: {} funded scheduled payment(s) have their reveals lodged", funded.len());
             }
             // ZEC exits ready to pay ride on the next anchor (§159).
             let mut waiting_exits = false;
@@ -5281,6 +5322,51 @@ mod market_door {
         // A reveals file that cannot be written is reported, not swallowed.
         let bad = std::path::Path::new("/nonexistent-dir/reveals");
         assert!(lodge_reveals(&funded, Some(bad)).is_err());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Reconciling many intakes with some reveals already filed appends only
+    /// the missing lines, once each, and queues only those.
+    #[test]
+    fn reconciliation_appends_only_the_missing_reveals_once() {
+        let keys = test_keys();
+        let mut vm = ObjectVm::genesis(212, objectvm::Limits { max_io: 8 });
+        let mut all = std::collections::BTreeMap::new();
+        for n in 0..6u8 {
+            let mut i = sample_intake(&keys, false);
+            i.terms.nonce = [0x80 + n; 32];
+            i.payout = Lodging { salt: [0x80 + n; 32], ..i.payout };
+            i.refund = Lodging { salt: [0x90 + n; 32], ..i.refund };
+            i.terms.ext.payout = zynzapd::settle::zcash_commitment(&i.payout.dest, &i.payout.salt);
+            i.terms.ext.refund = zynzapd::settle::zcash_commitment(&i.refund.dest, &i.refund.salt);
+            let id = objectvm::pay::intake_id(&i.terms);
+            vm.market.pay.schedules.insert(id, objectvm::pay::Schedule {
+                payer: [0; 32], payee: [0; 32], asset: [0x10; 32], amount: i.terms.amount, every: i.terms.every,
+                first_due: i.terms.first_due, index: 0, remaining: Some(4), pot: zyn_vm::Fixed::ZERO, reference: [0; 32],
+                state: objectvm::pay::ScheduleState::Active, ext: Some(i.terms.ext),
+            });
+            all.insert(id, i);
+        }
+        let list: Vec<&PayIntake> = all.values().collect();
+        let path = std::env::temp_dir().join(format!("zyn-reconcile-many-{}", std::process::id()));
+        // Two intakes already filed, and the file lacks its final newline.
+        let pre = format!("{}\n{}\n{}", list[0].payout.line(), list[0].refund.line(), list[1].payout.line());
+        std::fs::write(&path, &pre).unwrap();
+        assert_eq!(reconcile_pay_reveals(&vm, &all, Some(&path)), 6);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(text.lines().count(), 12, "{text}");
+        let mut seen = std::collections::HashSet::new();
+        assert!(text.lines().all(|l| seen.insert(l.to_string())), "no line twice");
+        assert!(text.starts_with(&pre) && list.iter().all(|i| text.lines().any(|l| l == i.refund.line())));
+        {
+            // Other tests share the queue, so look for these reveals, not a count.
+            let q = NEW_REVEALS.lock().unwrap();
+            let queued = |l: &Lodging| q.iter().filter(|r| **r == l.reveal()).count();
+            assert_eq!(queued(&list[0].payout) + queued(&list[0].refund) + queued(&list[1].payout), 0, "already filed: not queued");
+            assert_eq!(queued(&list[1].refund) + queued(&list[5].payout) + queued(&list[5].refund), 3, "missing: queued once");
+        }
+        assert_eq!(reconcile_pay_reveals(&vm, &all, Some(&path)), 6);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text, "a second start changes nothing");
         let _ = std::fs::remove_file(&path);
     }
 
