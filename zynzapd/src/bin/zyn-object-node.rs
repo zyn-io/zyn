@@ -4827,7 +4827,7 @@ mod pay_rpc_tests {
     fn schedule_json_omits_the_payer_and_shows_the_next_due() {
         let s = Schedule {
             payer: [0xA1; 32], payee: [0x5E; 32], asset: [0xB1; 32], amount: zyn_vm::Fixed(10), every: Every::Months(1),
-            first_due: 1_793_491_200, index: 1, remaining: Some(11), pot: zyn_vm::Fixed(20), reference: [1; 32], state: ScheduleState::Active,
+            first_due: 1_793_491_200, index: 1, remaining: Some(11), pot: zyn_vm::Fixed(20), reference: [1; 32], state: ScheduleState::Active, ext: None,
         };
         let v = pay_schedule_json(&[9; 32], &s);
         assert!(v.get("payer").is_none());

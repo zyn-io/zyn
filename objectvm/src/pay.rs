@@ -27,6 +27,15 @@ pub const MAX_PAY_CLOCK_STEP_SECS: u64 = 3600;
 /// good, so dust amounts would grow state for nothing. Refunds have no floor.
 pub const MIN_PAY_AMOUNT: Fixed = Fixed(1_000_000_000_000_000);
 
+/// The least one release of a lock or vesting grant may be: 0.01 ZEC, so the
+/// settler's network fee stays small against it.
+pub const MIN_EXIT_PAY: Fixed = Fixed(10_000_000_000_000_000);
+/// Any amount owed back below this goes to the ZYN pot instead of an exit,
+/// because the settler takes the network fee from the payout: 0.001 ZEC.
+pub const MIN_EXIT_REMAINDER: Fixed = Fixed(1_000_000_000_000_000);
+/// One zatoshi in `Fixed` (18 decimals against ZEC's 8).
+const ZATOSHI: i128 = 10_000_000_000;
+
 const DAY: u64 = 86_400;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -41,6 +50,26 @@ pub enum ScheduleState {
     Unfunded,
     Ended,
     Cancelled,
+}
+
+/// Who may stop a lock or vesting grant.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Stop {
+    Payer,
+    Nobody,
+}
+
+/// What makes a schedule pay out to a Zcash address through a vault exit
+/// instead of to a Zyn account. Both destinations are fixed at creation.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct ScheduleExt {
+    /// Where each release is paid out (a hash of the destination).
+    pub payout: Hash,
+    /// Where a stop or a leftover goes.
+    pub refund: Hash,
+    pub stop: Stop,
+    /// Its terms may be shown by id.
+    pub public: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -61,6 +90,8 @@ pub struct Schedule {
     /// The payee's own id for this subscription.
     pub reference: Hash,
     pub state: ScheduleState,
+    /// `None` for a schedule that pays a Zyn account.
+    pub ext: Option<ScheduleExt>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -123,6 +154,92 @@ pub fn cancel_source(schedule: &Hash) -> Hash {
 
 pub fn fee_of(amount: Fixed) -> Fixed {
     Fixed(amount.0.saturating_mul(PAY_FEE_BPS) / 10_000)
+}
+
+/// `fee_of`, rounded down to whole zatoshi, for a release that leaves as a
+/// vault exit.
+pub fn fee_of_exit(amount: Fixed) -> Fixed {
+    let f = fee_of(amount).0;
+    Fixed(f - f % ZATOSHI)
+}
+
+/// What a payer agrees to when they fund a lock or vesting grant.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct PayTerms {
+    pub payer: AccountId,
+    pub asset: Address,
+    /// Per release.
+    pub amount: Fixed,
+    pub every: Every,
+    pub first_due: u64,
+    pub periods: Option<u32>,
+    pub reference: Hash,
+    pub nonce: Hash,
+    pub ext: ScheduleExt,
+}
+
+fn encode_ext(e: &mut Encoder, x: &ScheduleExt) {
+    e.bytes(&x.payout).bytes(&x.refund).u8(match x.stop {
+        Stop::Payer => 0,
+        Stop::Nobody => 1,
+    });
+    e.u8(x.public as u8);
+}
+
+fn decode_ext(d: &mut zyn_vm::read::Decoder) -> Option<ScheduleExt> {
+    Some(ScheduleExt {
+        payout: d.hash().ok()?,
+        refund: d.hash().ok()?,
+        stop: match d.u8().ok()? {
+            0 => Stop::Payer,
+            1 => Stop::Nobody,
+            _ => return None,
+        },
+        public: match d.u8().ok()? {
+            0 => false,
+            1 => true,
+            _ => return None,
+        },
+    })
+}
+
+pub fn encode_terms(e: &mut Encoder, t: &PayTerms) {
+    e.bytes(&t.payer).bytes(&t.asset).fixed(t.amount);
+    encode_every(e, t.every);
+    e.u64(t.first_due);
+    match t.periods {
+        None => e.u8(0),
+        Some(n) => e.u8(1).u32(n),
+    };
+    e.bytes(&t.reference).bytes(&t.nonce);
+    encode_ext(e, &t.ext);
+}
+
+pub fn decode_terms(d: &mut zyn_vm::read::Decoder) -> Option<PayTerms> {
+    Some(PayTerms {
+        payer: d.account().ok()?,
+        asset: d.hash().ok()?,
+        amount: d.fixed().ok()?,
+        every: decode_every(d)?,
+        first_due: d.u64().ok()?,
+        periods: match d.u8().ok()? {
+            0 => None,
+            1 => Some(d.u32().ok()?),
+            _ => return None,
+        },
+        reference: d.hash().ok()?,
+        nonce: d.hash().ok()?,
+        ext: decode_ext(d)?,
+    })
+}
+
+/// The id of a funding intake: binds every term, so a deposit made for one
+/// set of terms cannot fund another.
+pub fn intake_id(t: &PayTerms) -> Hash {
+    let mut e = Encoder::new();
+    e.bytes(b"objectvm.pay.intake.v1");
+    encode_terms(&mut e, t);
+    e.leaf()
 }
 
 /// Days since 1970-01-01 → (year, month, day). Howard Hinnant's algorithm.
@@ -237,7 +354,15 @@ fn schedule_bytes(e: &mut Encoder, id: &Hash, s: &Schedule) {
         None => e.u8(0),
         Some(n) => e.u8(1).u32(n),
     };
-    e.fixed(s.pot).bytes(&s.reference).u8(state_byte(s.state));
+    match &s.ext {
+        // No extension: the bytes are what they were before it existed.
+        None => e.fixed(s.pot).bytes(&s.reference).u8(state_byte(s.state)),
+        Some(x) => {
+            e.fixed(s.pot).bytes(&s.reference).u8(state_byte(s.state) | 0x80);
+            encode_ext(e, x);
+            e
+        }
+    };
 }
 
 fn payment_bytes(e: &mut Encoder, id: &Hash, p: &PaymentRecord) {
@@ -296,7 +421,7 @@ pub(crate) fn decode(d: &mut zyn_vm::read::Decoder) -> Option<Pay> {
     let mut p = Pay { time: d.u64().ok()?, ..Pay::default() };
     for _ in 0..d.u32().ok()? {
         let id = d.hash().ok()?;
-        let s = Schedule {
+        let mut s = Schedule {
             payer: d.account().ok()?,
             payee: d.account().ok()?,
             asset: d.hash().ok()?,
@@ -311,8 +436,14 @@ pub(crate) fn decode(d: &mut zyn_vm::read::Decoder) -> Option<Pay> {
             },
             pot: d.fixed().ok()?,
             reference: d.hash().ok()?,
-            state: state_from(d.u8().ok()?)?,
+            state: ScheduleState::Active,
+            ext: None,
         };
+        let b = d.u8().ok()?;
+        s.state = state_from(b & 0x7f)?;
+        if b & 0x80 != 0 {
+            s.ext = Some(decode_ext(d)?);
+        }
         p.schedules.insert(id, s);
     }
     for _ in 0..d.u32().ok()? {
@@ -345,6 +476,33 @@ fn check_amount(amount: Fixed) -> Result<(), &'static str> {
 }
 
 impl ObjectVm {
+    /// Whether terms may become a lock or vesting grant. The first due date is
+    /// not checked against the clock: the money may arrive after the date.
+    pub fn check_terms(&self, t: &PayTerms) -> Result<(), &'static str> {
+        if t.amount.0 < MIN_EXIT_PAY.0 {
+            return Err("a release below the minimum");
+        }
+        if t.amount.0 % ZATOSHI != 0 {
+            return Err("a release must be whole zatoshi");
+        }
+        if matches!(t.every, Every::Days(0) | Every::Months(0)) {
+            return Err("a schedule needs a period above nothing");
+        }
+        if t.ext.public && matches!(t.periods, None | Some(0)) {
+            return Err("a lock or vesting grant needs a number of releases");
+        }
+        if t.ext.payout == [0; 32] || t.ext.refund == [0; 32] {
+            return Err("a destination is missing");
+        }
+        if t.ext.stop == Stop::Payer && t.payer == [0; 32] {
+            return Err("a stoppable grant needs a payer");
+        }
+        if self.market.is_derived(&t.asset) || self.market.items.contains_key(&t.asset) {
+            return Err("only deposited coins can be scheduled to Zcash");
+        }
+        Ok(())
+    }
+
     /// Schedules and payments wait for the operator's first pay clock post:
     /// until then the clock reads 0, so a first due date cannot be checked
     /// against the present, a payment would be stamped at time 0, and the
@@ -418,6 +576,7 @@ impl ObjectVm {
                 pot: Fixed(pot),
                 reference: *reference,
                 state: ScheduleState::Active,
+                ext: None,
             },
         );
         Ok(Receipt::Paid { id })
@@ -694,6 +853,158 @@ mod tests {
         assert_eq!(fee_of(Fixed(10_000)), Fixed(50));
         assert_eq!(fee_of(Fixed(199)), Fixed(0));
         assert_eq!(fee_of(Fixed(0)), Fixed(0));
+    }
+
+    const ID: Hash = [9; 32];
+
+    fn hex(b: &[u8]) -> String {
+        b.iter().map(|x| format!("{x:02x}")).collect()
+    }
+
+    fn plain() -> Schedule {
+        Schedule {
+            payer: [1; 32],
+            payee: [2; 32],
+            asset: [3; 32],
+            amount: Fixed(10_000_000_000_000_000),
+            every: Every::Months(1),
+            first_due: JAN31,
+            index: 2,
+            remaining: Some(10),
+            pot: Fixed(20_000_000_000_000_000),
+            reference: [4; 32],
+            state: ScheduleState::Active,
+            ext: None,
+        }
+    }
+
+    fn schedule_leaf(id: &Hash, s: &Schedule) -> Hash {
+        let mut x = Encoder::new();
+        x.bytes(b"objectvm.pay.schedule-leaf.v1");
+        schedule_bytes(&mut x, id, s);
+        x.leaf()
+    }
+
+    // The leaf of plain() under the schedule encoding before the extension existed.
+    const PLAIN_LEAF_HEX: &str = "9bddfd7e4a1fb7d89c9458ba6e20de71a2c00b64764f01dd5ba650bfa448245b";
+
+    const ZAT: i128 = 10_000_000_000;
+
+    fn ext() -> ScheduleExt {
+        ScheduleExt { payout: [5; 32], refund: [6; 32], stop: Stop::Payer, public: true }
+    }
+
+    fn terms() -> PayTerms {
+        PayTerms {
+            payer: [1; 32],
+            asset: [3; 32],
+            amount: MIN_EXIT_PAY,
+            every: Every::Days(30),
+            first_due: JAN31,
+            periods: Some(12),
+            reference: [4; 32],
+            nonce: [7; 32],
+            ext: ext(),
+        }
+    }
+
+    fn vm() -> ObjectVm {
+        use zyn_vm::spec::MicrochainVm;
+        ObjectVm::genesis(212, crate::Limits { max_io: 16 })
+    }
+
+    #[test]
+    fn a_schedule_without_ext_encodes_as_before() {
+        assert_eq!(hex(&schedule_leaf(&ID, &plain())), PLAIN_LEAF_HEX);
+    }
+
+    #[test]
+    fn ext_round_trips_through_encode_decode() {
+        let mut p = Pay { time: 5, ..Pay::default() };
+        p.schedules.insert(ID, plain());
+        p.schedules.insert([8; 32], Schedule { ext: Some(ext()), ..plain() });
+        p.schedules.insert([10; 32], Schedule { ext: Some(ScheduleExt { stop: Stop::Nobody, public: false, ..ext() }), ..plain() });
+        let mut e = Encoder::new();
+        encode(&mut e, &p);
+        let mut d = zyn_vm::read::Decoder::new(e.finish());
+        assert_eq!(decode(&mut d), Some(p.clone()));
+        // The extension changes the leaf.
+        assert_ne!(schedule_leaf(&ID, &p.schedules[&ID]), schedule_leaf(&ID, &p.schedules[&[8; 32]]));
+    }
+
+    #[test]
+    fn terms_round_trip() {
+        for t in [terms(), PayTerms { periods: None, ..terms() }] {
+            let mut e = Encoder::new();
+            encode_terms(&mut e, &t);
+            let mut d = zyn_vm::read::Decoder::new(e.finish());
+            assert_eq!(decode_terms(&mut d), Some(t));
+        }
+    }
+
+    #[test]
+    fn intake_id_binds_every_term() {
+        let t = terms();
+        let base = intake_id(&t);
+        assert_eq!(base, intake_id(&terms()));
+        let changed = [
+            PayTerms { payer: [9; 32], ..terms() },
+            PayTerms { asset: [9; 32], ..terms() },
+            PayTerms { amount: Fixed(MIN_EXIT_PAY.0 + ZAT), ..terms() },
+            PayTerms { every: Every::Days(31), ..terms() },
+            PayTerms { every: Every::Months(30), ..terms() },
+            PayTerms { first_due: JAN31 + 1, ..terms() },
+            PayTerms { periods: Some(13), ..terms() },
+            PayTerms { periods: None, ..terms() },
+            PayTerms { reference: [9; 32], ..terms() },
+            PayTerms { nonce: [9; 32], ..terms() },
+            PayTerms { ext: ScheduleExt { payout: [9; 32], ..ext() }, ..terms() },
+            PayTerms { ext: ScheduleExt { refund: [9; 32], ..ext() }, ..terms() },
+            PayTerms { ext: ScheduleExt { stop: Stop::Nobody, ..ext() }, ..terms() },
+            PayTerms { ext: ScheduleExt { public: false, ..ext() }, ..terms() },
+        ];
+        for (i, c) in changed.iter().enumerate() {
+            assert_ne!(intake_id(c), base, "case {i}");
+        }
+    }
+
+    #[test]
+    fn fee_of_exit_is_whole_zatoshi() {
+        assert_eq!(fee_of_exit(Fixed(10_000_000_000_000_000)).0, 50_000_000_000_000);
+        assert_eq!(fee_of_exit(Fixed(10_000_000_000_000_000 + 30_000_000_000)).0 % ZAT, 0);
+    }
+
+    #[test]
+    fn check_terms_accepts_good_terms() {
+        assert_eq!(vm().check_terms(&terms()), Ok(()));
+    }
+
+    #[test]
+    fn check_terms_refuses() {
+        let v = vm();
+        let cases: Vec<(PayTerms, &str)> = vec![
+            (PayTerms { amount: Fixed(MIN_EXIT_PAY.0 - ZAT), ..terms() }, "a release below the minimum"),
+            (PayTerms { amount: Fixed(MIN_EXIT_PAY.0 + 1), ..terms() }, "a release must be whole zatoshi"),
+            (PayTerms { every: Every::Days(0), ..terms() }, "a schedule needs a period above nothing"),
+            (PayTerms { every: Every::Months(0), ..terms() }, "a schedule needs a period above nothing"),
+            (PayTerms { periods: None, ..terms() }, "a lock or vesting grant needs a number of releases"),
+            (PayTerms { periods: Some(0), ..terms() }, "a lock or vesting grant needs a number of releases"),
+            (PayTerms { ext: ScheduleExt { payout: [0; 32], ..ext() }, ..terms() }, "a destination is missing"),
+            (PayTerms { ext: ScheduleExt { refund: [0; 32], ..ext() }, ..terms() }, "a destination is missing"),
+            (PayTerms { payer: [0; 32], ..terms() }, "a stoppable grant needs a payer"),
+        ];
+        for (t, msg) in cases {
+            assert_eq!(v.check_terms(&t), Err(msg), "{t:?}");
+        }
+        // Without public, an open-ended schedule is allowed; Nobody needs no payer.
+        let private = PayTerms { periods: None, ext: ScheduleExt { public: false, ..ext() }, ..terms() };
+        assert_eq!(v.check_terms(&private), Ok(()));
+        let nobody = PayTerms { payer: [0; 32], ext: ScheduleExt { stop: Stop::Nobody, ..ext() }, ..terms() };
+        assert_eq!(v.check_terms(&nobody), Ok(()));
+        // Items (and every other derived asset) are not deposited coins.
+        let mut v = vm();
+        v.market.items.insert([3; 32], crate::market::ItemInfo { collection: [1; 32], serial: 1 });
+        assert_eq!(v.check_terms(&terms()), Err("only deposited coins can be scheduled to Zcash"));
     }
 
     #[test]

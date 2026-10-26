@@ -214,6 +214,7 @@ fn pay_state_round_trips_and_counts_toward_conservation() {
             pot: whole(30),
             reference: [1; 32],
             state: ScheduleState::Active,
+            ext: None,
         },
     );
     c.vm.issued.insert(BOLD, whole(130));
