@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { loadLock, stateText, stop, canStop, scanLink } from '../src/view.js';
+import { loadLock, intakeStatus, stateText, stop, canStop, scanLink } from '../src/view.js';
 import { identityOf } from '../src/account.js';
 import { SCAN_URL } from '../src/config.js';
 
@@ -59,4 +59,19 @@ test('stop signs PayCancel for the account from the entropy', async () => {
   assert.deepEqual([...intent.slice(1, 33)], [...account]);
   assert.deepEqual([...intent.slice(-32)], [...Buffer.from(ID, 'hex')]);
   assert.deepEqual([...calls[0].identity.account], [...account]);
+});
+
+test('intakeStatus asks by intake and reads only the state', async () => {
+  const seen = [];
+  const rpc = (result) => async (url, method, fields) => { seen.push({ url, method, fields }); return result; };
+  assert.equal(await intakeStatus({ rpcUrl: '/rpc/testnet' }, ID, rpc({ state: 'returned', paid: false })), 'returned');
+  assert.deepEqual(seen[0], { url: '/rpc/testnet', method: 'zyn_payIntakeStatus', fields: { intake: ID } });
+  assert.equal(await intakeStatus({ rpcUrl: 'x' }, ID, rpc({ state: 'scheduled' })), 'scheduled');
+  assert.equal(await intakeStatus({ rpcUrl: 'x' }, ID, rpc({ state: 'waiting' })), 'waiting');
+  // Anything else, a node without the method, or a bad id: waiting.
+  assert.equal(await intakeStatus({ rpcUrl: 'x' }, ID, rpc({ state: 'odd' })), 'waiting');
+  assert.equal(await intakeStatus({ rpcUrl: 'x' }, ID, async () => { throw new Error('unknown method'); }), 'waiting');
+  const before = seen.length;
+  assert.equal(await intakeStatus({ rpcUrl: 'x' }, 'nothex', rpc({ state: 'returned' })), 'waiting');
+  assert.equal(seen.length, before, 'a bad id is not sent');
 });

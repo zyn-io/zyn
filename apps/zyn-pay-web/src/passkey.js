@@ -14,9 +14,18 @@ export function rpId(hostname) {
   return hostname === 'zyn-network.com' || hostname.endsWith('.zyn-network.com') ? 'zyn-network.com' : hostname;
 }
 
+/// Where a stop key may be saved: zyn-network.com and its subdomains, or a local build.
+/// A passkey saved under any other host is one the real pages can never read back.
+export function stopKeyHost(hostname) {
+  return hostname === 'zyn-network.com' || hostname.endsWith('.zyn-network.com') || hostname === 'localhost' || hostname === '127.0.0.1';
+}
+
+export const WRONG_HOST = 'Open this page at pay.zyn-network.com to save a stop key.';
+
 /// A passkey holding `entropy`. Saving again for the same entropy replaces it (same site, same user id).
 export async function saveEntropy(entropy, label, creds = navigator.credentials) {
   if (!(entropy instanceof Uint8Array) || entropy.length !== 32) throw new Error('There is no account to save.');
+  if (!stopKeyHost(location.hostname)) throw new Error(WRONG_HOST);
   try {
     await creds.create({
       publicKey: {

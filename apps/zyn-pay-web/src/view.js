@@ -18,6 +18,21 @@ export async function loadLock(config, id, rpc = ask) {
   return s && s.public === true ? s : null;
 }
 
+/// Where an intake stands when it has no public schedule: `waiting`, `scheduled`
+/// or `returned` (the payment did not set up the lock and goes back to the refund
+/// address). A node that does not answer reads as waiting.
+export async function intakeStatus(config, id, rpc = objectCall) {
+  if (!HEX32.test(id || '')) return 'waiting';
+  try {
+    const r = await rpc(config.rpcUrl, 'zyn_payIntakeStatus', { intake: id });
+    return ['waiting', 'scheduled', 'returned'].includes(r?.state) ? r.state : 'waiting';
+  } catch {
+    return 'waiting';
+  }
+}
+
+export const RETURNED = 'The payment did not set up this lock and was sent back to the refund address.';
+
 /// "Waiting for payment", "Active", "Finished" or "Stopped".
 export function stateText(s, waitingForPayment = false) {
   if (waitingForPayment || !s) return 'Waiting for payment';

@@ -1,8 +1,8 @@
 import QRCode from 'qrcode';
 import { networkConfig } from './config.js';
-import { steps, create, checkTerms } from './create.js';
+import { steps, create, checkTerms, stopKeyLabel } from './create.js';
 import { newEntropy, wordsOf } from './account.js';
-import { passkeys, saveEntropy } from './passkey.js';
+import { passkeys, saveEntropy, stopKeyHost, WRONG_HOST } from './passkey.js';
 
 const kind = document.body.dataset.kind;
 const $ = (id) => document.getElementById(id);
@@ -89,8 +89,16 @@ if ($('back')) {
 if ($('save-key')) {
   $('save-key').addEventListener('click', async () => {
     err.textContent = '';
+    // Only the real host can read a stop key back; elsewhere the words are the key.
+    if (!stopKeyHost(location.hostname)) {
+      err.textContent = WRONG_HOST;
+      $('key-passkey').hidden = true;
+      $('key-words').hidden = false;
+      showWords();
+      return;
+    }
     try {
-      await saveEntropy(entropy, 'Zyn stop key');
+      await saveEntropy(entropy, stopKeyLabel({ ...readForm(), entropy }));
       keySaved = true;
       $('save-key').disabled = true;
       $('key-saved').hidden = false;

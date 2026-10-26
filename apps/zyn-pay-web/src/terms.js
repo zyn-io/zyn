@@ -12,7 +12,8 @@ export function zatoshi(zecText) {
   return BigInt(m[1]) * ZAT + BigInt((m[2] || '').padEnd(8, '0'));
 }
 
-const zecText = (zat) => {
+/// `1.5 ZEC` for 150000000n zatoshi.
+export const zecText = (zat) => {
   const frac = (zat % ZAT).toString().padStart(8, '0').replace(/0+$/, '');
   return `${zat / ZAT}${frac ? `.${frac}` : ''} ZEC`;
 };

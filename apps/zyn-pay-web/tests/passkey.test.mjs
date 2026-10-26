@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { rpId, saveEntropy, entropyFromPasskey } from '../src/passkey.js';
+import { rpId, saveEntropy, entropyFromPasskey, stopKeyHost } from '../src/passkey.js';
 
 test('rpId binds subdomains to zyn-network.com and leaves localhost alone', () => {
   assert.equal(rpId('pay.zyn-network.com'), 'zyn-network.com');
@@ -42,4 +42,13 @@ test('entropyFromPasskey returns userHandle and refuses a wrong length', async (
   await assert.rejects(entropyFromPasskey(none));
   const cancel = { get: async () => { throw Object.assign(new Error('x'), { name: 'AbortError' }); } };
   await assert.rejects(entropyFromPasskey(cancel), (e) => e.quiet === true);
+});
+
+test('stop keys are saved only on zyn-network.com, its subdomains, or a local build', async () => {
+  for (const h of ['zyn-network.com', 'pay.zyn-network.com', 'localhost', '127.0.0.1']) assert.equal(stopKeyHost(h), true, h);
+  for (const h of ['evilzyn-network.com', 'zyn-network.com.evil.io', 'zyn-pay.pages.dev', 'example.com', '']) assert.equal(stopKeyHost(h), false, h);
+  globalThis.location = { hostname: 'zyn-pay.pages.dev' };
+  let called = false;
+  await assert.rejects(saveEntropy(new Uint8Array(32), 'x', { create: async () => { called = true; } }), /^Error: Open this page at pay\.zyn-network\.com to save a stop key\.$/);
+  assert.equal(called, false);
 });

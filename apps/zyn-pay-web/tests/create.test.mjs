@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { steps, create } from '../src/create.js';
+import { steps, create, stopKeyLabel } from '../src/create.js';
+import { identityOf } from '../src/account.js';
 
 const ID = 'ab'.repeat(32);
 const fakeIntake = (seen) => async (config, params) => {
@@ -40,4 +41,16 @@ test('a stoppable grant saves the key first and stops if that fails', async () =
   assert.equal(seen[0].params.stop, 'payer');
   assert.match(seen[0].params.payer, /^[0-9a-f]{64}$/);
   assert.equal(out.link, `view.html#${ID}`);
+});
+
+test('each stop key is saved under its own plain label', () => {
+  const entropy = new Uint8Array(32).fill(7);
+  const acct = [...identityOf(entropy).account].map((x) => x.toString(16).padStart(2, '0')).join('').slice(0, 6);
+  // 2026-10-26 09:00 UTC
+  const label = stopKeyLabel({ totalZec: '1.50', firstAt: 1793005200, entropy });
+  assert.equal(label, `Stop key · 1.5 ZEC vesting · 26 Oct 2026 · ${acct}`);
+  // Another grant, another label.
+  const other = stopKeyLabel({ totalZec: '2', firstAt: 1793005200 + 86400 * 31, entropy: new Uint8Array(32).fill(8) });
+  assert.match(other, /^Stop key · 2 ZEC vesting · 26 Nov 2026 · [0-9a-f]{6}$/);
+  assert.notEqual(other, label);
 });

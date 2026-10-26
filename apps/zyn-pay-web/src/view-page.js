@@ -1,5 +1,5 @@
 import { networkConfig } from './config.js';
-import { loadLock, stateText, canStop, scanLink, stop } from './view.js';
+import { loadLock, intakeStatus, stateText, canStop, scanLink, stop } from './view.js';
 import { releaseRows } from './terms.js';
 import { entropyFromPasskey, passkeys } from './passkey.js';
 import { entropyOfWords } from './account.js';
@@ -28,15 +28,24 @@ function show(s) {
   if (!canStop(s)) $('stop-panel').hidden = true;
 }
 
+const stopPolling = () => { if (timer) { clearInterval(timer); timer = null; } };
+
+/// Whether polling is over: the lock was found, or the payment was sent back.
 async function refresh() {
   try {
     const s = await loadLock(config, id);
     show(s);
-    if (s && timer) { clearInterval(timer); timer = null; }
-    return s;
+    if (s) { stopPolling(); return true; }
+    if ((await intakeStatus(config, id)) === 'returned') {
+      $('waiting').hidden = true;
+      $('returned').hidden = false;
+      stopPolling();
+      return true;
+    }
+    return false;
   } catch (e) {
     fail(e);
-    return null;
+    return false;
   }
 }
 

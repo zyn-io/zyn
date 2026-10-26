@@ -32,10 +32,13 @@ try {
   // the faked node: schedules by id, and every write it is sent
   const schedules = new Map();
   const frames = [];
+  let intakeState = 'waiting';
+  const statusAsks = [];
   await page.route('**/rpc/**', (r) => {
     const body = JSON.parse(r.request().postData());
     let result;
     if (body.method === 'zyn_paySchedules') result = String(body.ids).split(',').filter((i) => schedules.has(i)).map((i) => schedules.get(i));
+    else if (body.method === 'zyn_payIntakeStatus') { statusAsks.push(body.intake); result = { state: intakeState, ...(intakeState === 'returned' ? { paid: false } : {}) }; }
     else if (body.method === 'zyn_status') result = { chain: 212, epoch: 5 };
     else if (body.method === 'zyn_submitSigned') {
       frames.push(body);
@@ -84,12 +87,22 @@ try {
   await page.click('button[type=submit]');
   await page.click('#save-key');
   await page.waitForSelector('#key-saved:not([hidden])');
-  assert.equal((await cdp.send('WebAuthn.getCredentials', { authenticatorId })).credentials.length, 1);
+  const saved = (await cdp.send('WebAuthn.getCredentials', { authenticatorId })).credentials;
+  assert.equal(saved.length, 1);
+  // Saved under its own label: total, first release date, the hidden account's first 6 hex.
+  const hiddenHex = [...identityOf(new Uint8Array(Buffer.from(saved[0].userHandle, 'base64'))).account].map((x) => x.toString(16).padStart(2, '0')).join('');
+  if (saved[0].userName !== undefined) {
+    assert.match(saved[0].userName, /^Stop key · 0\.04 ZEC vesting · \d{1,2} (?:Jan 2030|Dec 2029) · [0-9a-f]{6}$/);
+    assert.ok(saved[0].userName.endsWith(hiddenHex.slice(0, 6)), saved[0].userName);
+  } else {
+    console.log('pages e2e: this Chrome does not report a passkey\'s user name; label checked in unit tests');
+  }
   assert.equal(await visible('#words-box'), false);
   await page.click('#show-words');
   assert.equal(await page.locator('#word-list li').count(), 24);
   await page.click('#go');
   await page.waitForSelector('#pay:not([hidden])');
+  assert.match(await page.textContent('#pay'), /Pay each lock in its own Zcash transaction\./);
   assert.equal(intakes.at(-1).stop, 'payer');
   assert.match(await page.textContent('#link'), new RegExp(`/view\\.html#${ID}$`));
   assert.deepEqual(await page.evaluate(() => [Object.keys(localStorage), Object.keys(sessionStorage)]), [[], []]);
@@ -103,10 +116,25 @@ try {
   await page.waitForSelector('#waiting:not([hidden])');
   assert.match(await page.textContent('#waiting'), /^Waiting for payment\. This page updates when the payment confirms\.$/);
   assert.equal(await visible('#found'), false);
+  assert.equal(statusAsks.at(-1), ID, 'an unknown schedule asks where the intake stands');
   schedules.set(ID, row);
   await page.clock.fastForward(31000);
   await page.waitForSelector('#found:not([hidden])');
   assert.equal(await visible('#waiting'), false);
+  assert.equal(await visible('#returned'), false);
+
+  // a payment that set up nothing: sent back, said so, and polling stops
+  schedules.delete(ID);
+  intakeState = 'returned';
+  await page.reload();
+  await page.waitForSelector('#returned:not([hidden])');
+  assert.equal(await page.textContent('#returned'), 'The payment did not set up this lock and was sent back to the refund address.');
+  assert.equal(await visible('#waiting'), false);
+  assert.equal(await visible('#found'), false);
+  const asked = statusAsks.length;
+  await page.clock.fastForward(95000);
+  assert.equal(statusAsks.length, asked, 'no more polling once it was sent back');
+  intakeState = 'waiting';
 
   // a schedule that is not public is never shown
   schedules.set(ID, { ...row, public: false });
