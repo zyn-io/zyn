@@ -729,8 +729,15 @@ fn route(ix: &Index, network: &str, path: &str) -> (u16, Value) {
                 let Some((s, x)) = ix.vm.market.pay.schedules.get(&id).and_then(|s| s.ext.filter(|x| x.public).map(|x| (s, x))) else {
                     return (404, json!({ "error": "no public lock on this ledger has that id" }));
                 };
+                // Comparing commitments is exact. Each is
+                // `zcash_commitment(address, salt)` and the node draws a fresh
+                // random salt for every destination, so a lock's payout and
+                // its refund differ even for one address, and no other lock or
+                // ordinary withdrawal shares either. A commitment is never the
+                // address, so serving `kind` and `paid_by` shows no address.
+                // The asset must match too, as defence in depth.
                 let exits: Vec<Value> = ix.vm.exits.iter().enumerate()
-                    .filter(|(_, e)| e.destination == x.payout || e.destination == x.refund)
+                    .filter(|(_, e)| e.asset == s.asset && (e.destination == x.payout || e.destination == x.refund))
                     .map(|(i, e)| json!({
                         "index": i,
                         "amount": e.amount.0.to_string(),
@@ -1113,6 +1120,8 @@ mod tests {
         ix.vm.market.pay.schedules.insert(id, lock_schedule(true, payout, refund));
         let exit = |destination, amount: i128, paid_by| objectvm::PendingExit { asset: [0x2E; 32], amount: zyn_vm::Fixed(amount), destination, since_epoch: 3, paid_by };
         ix.vm.exits.push(exit([0xAA; 32], 5, None)); // someone else's
+        // The lock's commitment but another asset: never listed.
+        ix.vm.exits.push(objectvm::PendingExit { asset: [0x99; 32], amount: zyn_vm::Fixed(7), destination: payout, since_epoch: 3, paid_by: None });
         ix.vm.exits.push(exit(payout, 30_000_000_000_000_000, Some([0xEE; 32])));
         ix.vm.exits.push(exit(payout, 30_000_000_000_000_000, None));
         ix.vm.exits.push(exit(refund, 60_000_000_000_000_000, None));
@@ -1126,9 +1135,9 @@ mod tests {
         assert_eq!(v["released"], "60000000000000000");
         assert_eq!((v["state"].clone(), v["stop"].clone()), (json!("active"), json!("payer")));
         assert_eq!(v["exits"], json!([
-            { "index": 1, "amount": "30000000000000000", "kind": "release", "paid_by": hex(&[0xEE; 32]) },
-            { "index": 2, "amount": "30000000000000000", "kind": "release", "paid_by": null },
-            { "index": 3, "amount": "60000000000000000", "kind": "refund", "paid_by": null },
+            { "index": 2, "amount": "30000000000000000", "kind": "release", "paid_by": hex(&[0xEE; 32]) },
+            { "index": 3, "amount": "30000000000000000", "kind": "release", "paid_by": null },
+            { "index": 4, "amount": "60000000000000000", "kind": "refund", "paid_by": null },
         ]));
         let text = v.to_string();
         for secret in [hex(&payout), hex(&refund), hex(&[0xB1; 32])] {
@@ -1173,5 +1182,30 @@ mod tests {
             external_ref: [0x55; 32],
         };
         assert_eq!(describe(&op, &[]), ("Pay funded", true, Value::Null));
+    }
+
+    /// The default lock pays and refunds to one address, but each destination
+    /// is committed with its own salt (as the node draws them), so the two
+    /// commitments differ and an exit is told apart by which one it names.
+    #[test]
+    fn lock_route_labels_refunds_when_payout_and_refund_share_an_address() {
+        use zynzapd::settle::{zcash_commitment, ZcashDestination};
+        let dir = std::env::temp_dir().join(format!("zynscan-lock-shared-{}", std::process::id()));
+        let mut ix = Index::new(212, 16, dir);
+        let address = ZcashDestination::Transparent(zcash_transparent::address::TransparentAddress::PublicKeyHash([7; 20]));
+        let payout = zcash_commitment(&address, &[0x01; 32]);
+        let refund = zcash_commitment(&address, &[0x02; 32]);
+        assert_ne!(payout, refund);
+        let id = [0x1D; 32];
+        ix.vm.market.pay.schedules.insert(id, lock_schedule(true, payout, refund));
+        let exit = |destination| objectvm::PendingExit { asset: [0x2E; 32], amount: zyn_vm::Fixed(30_000_000_000_000_000), destination, since_epoch: 3, paid_by: None };
+        ix.vm.exits.push(exit(payout));
+        ix.vm.exits.push(exit(refund));
+        // An ordinary withdrawal to the same address, with its own salt.
+        ix.vm.exits.push(exit(zcash_commitment(&address, &[0x03; 32])));
+        let (code, v) = route(&ix, "testnet", &format!("/api/lock/{}", hex(&id)));
+        assert_eq!(code, 200, "{v}");
+        let kinds: Vec<(Value, Value)> = v["exits"].as_array().unwrap().iter().map(|e| (e["index"].clone(), e["kind"].clone())).collect();
+        assert_eq!(kinds, vec![(json!(0), json!("release")), (json!(1), json!("refund"))]);
     }
 }

@@ -39,8 +39,11 @@ test('a lock page shows its public terms and links each paid release to Zcash', 
   const src = ['const isHex', 'const short', 'const hash', 'const num', 'const utc', 'const WAD', 'function wad']
     .map((s) => app.match(new RegExp(`${s.replace(/ /g, '\\s')}[\\s\\S]*?\\n(?=const |function |///|async )`))?.[0]).join('\n')
     + app.match(/function lockView\([\s\S]*?\n\}\n/)?.[0];
-  const esc = (v) => String(v ?? '');
-  const lockView = new Function('esc', 'network', `${src}; return lockView;`)(esc, 'mainnet');
+  const escSrc = app.match(/const esc = [^\n]*\n/)[0];
+  const lockView = new Function('network', `${escSrc}${src}; return lockView;`)('mainnet');
+  const hostile = lockView({ id: 'ab'.repeat(32), amount: '1', every: { days: 7 }, periods: null, released: '0', index: 0, state: '<img src=x>', stop: 'nobody', exits: [] });
+  assert.doesNotMatch(hostile, /<img/);
+  assert.match(hostile, /&lt;img src=x&gt;/);
   const txid = 'ee'.repeat(32);
   const html = lockView({
     id: 'ab'.repeat(32), asset: 'cd'.repeat(32), amount: '30000000000000000', every: { months: 1 },
