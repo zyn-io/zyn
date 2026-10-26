@@ -412,3 +412,78 @@ fn a_private_extended_schedule_cannot_be_topped_up() {
     let r = c.apply(Op::PayTopUp { payer: P, program: program::pay_manage(), schedule: ID, periods: 1, inputs: Vec::new(), change: Vec::new() });
     assert_eq!(refusal(r), "top up a scheduled ZEC payment by paying its address");
 }
+
+// A stop pays what is already due first (final review F6).
+
+fn stop(c: &mut Chain, payer: AccountId, t: &PayTerms) -> Receipt {
+    c.apply(Op::PayCancel { payer, program: program::pay_manage(), schedule: pay::intake_id(t) })
+}
+
+#[test]
+fn a_stop_pays_a_release_already_due_before_returning_the_rest() {
+    let mut c = Chain::new();
+    // Funded after its first date: the release is due, and the clock has not
+    // posted since, so it is still unpaid.
+    let mut t = terms(zec(500), 3);
+    t.first_due = START - 1;
+    fund(&mut c, &t, zec(1500), [7; 32]);
+    assert!(c.vm.exits.is_empty());
+    let (issued, pol) = (c.issued(), c.pol());
+    assert_eq!(refusal(stop(&mut c, Q, &t)), "not your schedule");
+    let r = stop(&mut c, P, &t);
+    assert!(!ObjectVm::rejected(&r), "{r:?}");
+    let fee = fee_of_exit(zec(500));
+    let net = Fixed(zec(500).0 - fee.0);
+    let got: Vec<(Hash, Fixed)> = c.vm.exits.iter().map(|e| (e.destination, e.amount)).collect();
+    assert_eq!(got, vec![(PAYOUT, net), (REFUND, zec(1000))]);
+    let s = sched(&c, &t).unwrap();
+    assert_eq!((s.state, s.pot, s.index), (ScheduleState::Cancelled, Fixed::ZERO, 1));
+    assert!(c.vm.market.pay.payments.contains_key(&pay::pay_payment_id(&pay::intake_id(&t), 0)));
+    assert_eq!(c.pol(), pol + fee.0);
+    assert_eq!(c.issued(), issued - net.0 - zec(1000).0);
+    assert_eq!(c.vm.conserved(), Ok(()));
+}
+
+#[test]
+fn a_stop_after_every_release_fell_due_pays_them_all_and_returns_nothing() {
+    let mut c = Chain::new();
+    let mut t = terms(zec(500), 2);
+    t.first_due = START - 2 * DAY;
+    fund(&mut c, &t, zec(1000), [7; 32]);
+    let r = stop(&mut c, P, &t);
+    assert!(!ObjectVm::rejected(&r), "{r:?}");
+    assert_eq!(c.vm.exits.len(), 2);
+    assert!(c.vm.exits.iter().all(|e| e.destination == PAYOUT));
+    let s = sched(&c, &t).unwrap();
+    assert_eq!((s.state, s.pot, s.index), (ScheduleState::Ended, Fixed::ZERO, 2));
+    assert_eq!(c.vm.conserved(), Ok(()));
+}
+
+#[test]
+fn a_stop_with_nothing_due_returns_the_whole_pot() {
+    let mut c = Chain::new();
+    let t = terms(zec(500), 2);
+    fund(&mut c, &t, zec(1000), [7; 32]);
+    let r = stop(&mut c, P, &t);
+    assert!(!ObjectVm::rejected(&r), "{r:?}");
+    let got: Vec<(Hash, Fixed)> = c.vm.exits.iter().map(|e| (e.destination, e.amount)).collect();
+    assert_eq!(got, vec![(REFUND, zec(1000))]);
+    assert_eq!(sched(&c, &t).unwrap().state, ScheduleState::Cancelled);
+}
+
+#[test]
+fn a_stop_refused_for_fee_headroom_writes_nothing() {
+    let mut c = Chain::new();
+    let mut t = terms(zec(500), 3);
+    t.first_due = START - 1;
+    fund(&mut c, &t, zec(1500), [7; 32]);
+    // A pot so full the release's fee cannot be added (state no ledger
+    // reaches, so conservation is not checked here).
+    c.vm.market.pol.insert(ZEC, Fixed(i128::MAX));
+    let before = watched(&c);
+    let s_before = sched(&c, &t);
+    let r = c.vm.apply(c.seq + 1, &Op::PayCancel { payer: P, program: program::pay_manage(), schedule: pay::intake_id(&t) });
+    assert_eq!(r.into_iter().next().unwrap(), Receipt::Refused("fee overflow"));
+    assert_eq!(watched(&c), before);
+    assert_eq!(sched(&c, &t), s_before);
+}

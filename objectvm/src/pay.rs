@@ -656,6 +656,36 @@ impl ObjectVm {
         if matches!(s.state, ScheduleState::Ended | ScheduleState::Cancelled) {
             return Err("that schedule has ended");
         }
+        // A stop of a lock or vesting grant first pays every release already
+        // due, as the clock would have: what has vested is the payee's, not
+        // the payer's to take back. Worked out, and the fee headroom checked,
+        // before the first write, as the clock does.
+        let mut due: Vec<u64> = Vec::new();
+        if s.ext.is_some() && s.state == ScheduleState::Active {
+            let time = self.market.pay.time;
+            let (mut k, mut left, mut pot) = (s.index, s.remaining, s.pot.0);
+            while left != Some(0) && due.len() < MAX_DUE_PER_TICK && pot >= s.amount.0 {
+                match due_at(s.first_due, s.every, k) {
+                    Some(d) if d <= time => due.push(d),
+                    _ => break,
+                }
+                k += 1;
+                left = left.map(|r| r - 1);
+                pot -= s.amount.0;
+            }
+            let fees = fee_of_exit(s.amount).0.checked_mul(due.len() as i128).ok_or("fee overflow")?;
+            let held = self.market.pol.get(&s.asset).map_or(0, |p| p.0);
+            held.checked_add(fees).ok_or("fee overflow")?;
+        }
+        // Nothing below may fail.
+        for when in due {
+            self.pay_one_period(schedule, when);
+        }
+        let s = self.market.pay.schedules[schedule];
+        // The releases just paid were its last: it ended, nothing to return.
+        if s.state == ScheduleState::Ended {
+            return Ok(Receipt::Paid { id: *schedule });
+        }
         match s.ext {
             Some(x) => self.pay_exit(s.asset, s.pot, x.refund),
             None => crate::market::Market::pay(&mut self.market, &cancel_source(schedule), 0, s.payer, s.asset, s.pot),
@@ -681,6 +711,10 @@ impl ObjectVm {
         }
         if self.deposits.contains(external_ref) {
             return Err("that deposit is already credited");
+        }
+        // Only a deposited coin has a vault behind it to pay a refund from.
+        if self.market.is_derived(&terms.asset) || self.market.items.contains_key(&terms.asset) {
+            return Err("only deposited coins can be scheduled to Zcash");
         }
         let held = self.issued.get(&terms.asset).map_or(0, |v| v.0);
         let credited = held.checked_add(gross.0).ok_or("supply overflow")?;
@@ -1148,6 +1182,42 @@ mod tests {
         let mut v = vm();
         v.market.items.insert([3; 32], crate::market::ItemInfo { collection: [1; 32], serial: 1 });
         assert_eq!(v.check_terms(&terms()), Err("only deposited coins can be scheduled to Zcash"));
+        // A pool's share token is derived, though no item has its address.
+        let (v, lp) = vm_with_lp();
+        assert_eq!(v.check_terms(&PayTerms { asset: lp, ..terms() }), Err("only deposited coins can be scheduled to Zcash"));
+    }
+
+    /// A vm with one pool, and that pool's share token.
+    fn vm_with_lp() -> (ObjectVm, Address) {
+        let mut v = vm();
+        let pool = [0x50; 32];
+        v.market.pools.insert(
+            pool,
+            crate::market::Pool { a: [1; 32], b: [2; 32], reserve_a: Fixed(1), reserve_b: Fixed(1), shares: Fixed(1), locked: Fixed(0), fee_bps: 30 },
+        );
+        let lp = crate::market::lp_asset(&pool);
+        assert!(v.market.is_derived(&lp) && !v.market.items.contains_key(&lp));
+        (v, lp)
+    }
+
+    /// A deposit of anything but a deposited coin is refused before any
+    /// write: it used to be credited as supply and then sent back.
+    #[test]
+    fn pay_fund_refuses_a_derived_asset_and_writes_nothing() {
+        for item in [false, true] {
+            let (mut v, lp) = vm_with_lp();
+            v.market.pay.time = JAN31;
+            let asset = if item {
+                v.market.items.insert([3; 32], crate::market::ItemInfo { collection: [1; 32], serial: 1 });
+                [3; 32]
+            } else {
+                lp
+            };
+            let t = PayTerms { asset, ..terms() };
+            let before = (v.deposits.clone(), v.issued.clone(), v.exits.clone(), v.market.pay.clone(), v.market.pol.clone());
+            assert_eq!(v.apply_pay_fund(&t, Fixed(MIN_EXIT_PAY.0 * 12), &[7; 32]), Err("only deposited coins can be scheduled to Zcash"));
+            assert_eq!((v.deposits.clone(), v.issued.clone(), v.exits.clone(), v.market.pay.clone(), v.market.pol.clone()), before);
+        }
     }
 
     #[test]
