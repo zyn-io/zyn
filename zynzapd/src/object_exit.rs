@@ -145,6 +145,66 @@ pub fn from_zatoshi(z: u64) -> Fixed {
     Fixed(z as i128 * ZAT)
 }
 
+/// A batch of exits with the network fee shared across them.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Shared {
+    /// What each exit in the batch receives, its share of the fee taken off.
+    pub pay: Vec<zyn_custody::payout::Payment>,
+    /// The ledger index of each, in the same order.
+    pub covers: Vec<u32>,
+    /// The fee learned for this batch: `pay` plus `fee` is what it burned.
+    pub fee: u64,
+    /// Exits too small to carry their share: left out, still owed.
+    pub waiting: Vec<u32>,
+}
+
+/// Shares a transaction's network fee equally across the exits it pays, as
+/// the BTC bridge does (§154.6), so what leaves the vault is what the ledger
+/// burned. Each exit carries `ceil(fee / n)` at most: every one carries
+/// `fee / n`, and the rounding remainder is one zatoshi more from each of the
+/// largest. An exit no larger than `ceil(fee / n)` cannot carry its share, so
+/// it waits for another round; the fee is learned again for the rest, until
+/// the batch is stable or empty. An empty batch pays nothing and is no error.
+///
+/// `fee_for` learns the fee of a batch at its full amounts (by building it).
+pub fn share_fee<E>(
+    mut pay: Vec<zyn_custody::payout::Payment>,
+    mut covers: Vec<u32>,
+    mut fee_for: impl FnMut(&[zyn_custody::payout::Payment]) -> Result<u64, E>,
+) -> Result<Shared, E> {
+    let mut waiting = Vec::new();
+    loop {
+        if pay.is_empty() {
+            return Ok(Shared { pay, covers, fee: 0, waiting });
+        }
+        let fee = fee_for(&pay)?;
+        let n = pay.len() as u64;
+        let share = fee.div_ceil(n);
+        let before = pay.len();
+        let mut i = 0;
+        while i < pay.len() {
+            if pay[i].zatoshi <= share {
+                pay.remove(i);
+                waiting.push(covers.remove(i));
+            } else {
+                i += 1;
+            }
+        }
+        if pay.len() != before {
+            continue;
+        }
+        // Everyone carries the floor; the remainder, one zatoshi each, comes
+        // from the largest (the earlier on a tie, so it is deterministic).
+        let (base, rest) = (fee / n, (fee % n) as usize);
+        let mut order: Vec<usize> = (0..pay.len()).collect();
+        order.sort_by(|a, b| pay[*b].zatoshi.cmp(&pay[*a].zatoshi).then(a.cmp(b)));
+        for (rank, i) in order.into_iter().enumerate() {
+            pay[i].zatoshi -= base + u64::from(rank < rest);
+        }
+        return Ok(Shared { pay, covers, fee, waiting });
+    }
+}
+
 
 // ---------------------------------------------------------------------------
 // Paying them.
@@ -395,7 +455,7 @@ impl ExitSettler {
             let Ok(version) = env.bundle_version_for(pool) else {
                 continue;
             };
-            let (mut pay, cov): (Vec<Payment>, Vec<u32>) =
+            let (pay, cov): (Vec<Payment>, Vec<u32>) =
                 if version.default_flags().cross_address_enabled() {
                     (
                         ready.iter().map(|r| Payment::new(r.to, r.zatoshi)).collect(),
@@ -416,26 +476,33 @@ impl ExitSettler {
                 .of(pool)
                 .lock()
                 .map_err(|_| "note store poisoned".to_string())?;
-            // Build once to learn the fee, then take it from the first payout
-            // so what leaves the vault equals what the ledger burned. Charging
+            // Build to learn the fee, then share it across the payouts, so
+            // what leaves the vault equals what the ledger burned. Charging
             // it to the vault instead would drift the balance below issuance,
-            // and the next solvency check would refuse.
-            let probe = match payout::build(
-                &store, &self.fvk, ovk.clone(), &pay, change_to, version, rand::rngs::OsRng,
-            ) {
-                Ok(p) => p,
+            // and the next solvency check would refuse. An exit too small to
+            // carry its share waits; the rest are paid.
+            let shared = match share_fee(pay, cov, |p| {
+                payout::build(&store, &self.fvk, ovk.clone(), p, change_to, version, rand::rngs::OsRng).map(|b| b.fee)
+            }) {
+                Ok(s) => s,
                 Err(payout::PayoutError::Notes(_)) => continue,
                 Err(e) => return Err(format!("cannot build payout: {e}")),
             };
-            if pay[0].zatoshi <= probe.fee {
-                return Err("the first exit cannot cover the network fee".into());
+            if !shared.waiting.is_empty() {
+                eprintln!(
+                    "zyn-object-node: {} exit(s) cannot carry their share of the network fee; they wait: {:?}",
+                    shared.waiting.len(),
+                    &shared.waiting[..shared.waiting.len().min(8)]
+                );
             }
-            pay[0].zatoshi -= probe.fee;
+            if shared.pay.is_empty() {
+                return Ok(());
+            }
             match payout::build(
-                &store, &self.fvk, ovk.clone(), &pay, change_to, version, rand::rngs::OsRng,
+                &store, &self.fvk, ovk.clone(), &shared.pay, change_to, version, rand::rngs::OsRng,
             ) {
                 Ok(p) => {
-                    attempt = Some((p, cov, version));
+                    attempt = Some((p, shared.covers, version));
                     break;
                 }
                 Err(payout::PayoutError::Notes(_)) => continue,
@@ -743,6 +810,118 @@ mod tests {
             pending(ZEC, 4, [0x02; 32]),
         ]);
         assert_eq!(owed(&vm, &ZEC), 7);
+    }
+}
+
+#[cfg(test)]
+mod fee_share_tests {
+    use super::*;
+    use zcash_transparent::address::TransparentAddress;
+    use zyn_custody::payout::Payment;
+
+    fn batch(amounts: &[u64]) -> (Vec<Payment>, Vec<u32>) {
+        amounts
+            .iter()
+            .enumerate()
+            .map(|(i, z)| (Payment::new(Destination::Transparent(TransparentAddress::PublicKeyHash([i as u8; 20])), *z), i as u32 + 10))
+            .unzip()
+    }
+
+    fn zats(s: &Shared) -> Vec<u64> {
+        s.pay.iter().map(|p| p.zatoshi).collect()
+    }
+
+    /// ZIP-317-shaped: 5,000 zat per output, change included.
+    fn zip317(p: &[Payment]) -> Result<u64, String> {
+        Ok(5_000 * (p.len() as u64 + 1))
+    }
+
+    /// §154.6 on Zcash: three exits share one fee, the odd zatoshi from the
+    /// largest, and nobody carries more than `ceil(fee / n)`.
+    #[test]
+    fn the_fee_is_split_across_three_exits() {
+        let (pay, cov) = batch(&[100_000, 300_000, 200_000]);
+        let s = share_fee(pay, cov, |_| Ok::<_, String>(10_000)).unwrap();
+        assert_eq!(s.fee, 10_000);
+        assert_eq!(zats(&s), vec![100_000 - 3_333, 300_000 - 3_334, 200_000 - 3_333]);
+        assert_eq!(s.covers, vec![10, 11, 12]);
+        assert!(s.waiting.is_empty());
+        // Destinations are untouched.
+        assert_eq!(s.pay[1].to, batch(&[0, 0]).0[1].to);
+    }
+
+    /// The stall of the old rule: the whole fee came out of the first exit,
+    /// and a first exit smaller than the fee stopped every exit behind it. Now
+    /// it waits and the others are paid, with the fee learned again for them.
+    #[test]
+    fn a_tiny_first_exit_waits_while_the_others_are_paid() {
+        let (pay, cov) = batch(&[3_000, 200_000, 300_000]);
+        let mut probes = Vec::new();
+        let s = share_fee(pay, cov, |p| {
+            probes.push(p.len());
+            zip317(p)
+        })
+        .unwrap();
+        assert_eq!(probes, vec![3, 2], "built again without the exit that waits");
+        assert_eq!(s.waiting, vec![10]);
+        assert_eq!(s.covers, vec![11, 12]);
+        assert_eq!(s.fee, 15_000);
+        assert_eq!(zats(&s), vec![200_000 - 7_500, 300_000 - 7_500]);
+    }
+
+    /// Dropping one raises everyone else's share; the loop keeps going until
+    /// the batch is stable, and an empty batch pays nothing without an error.
+    #[test]
+    fn a_batch_where_every_exit_is_too_small_pays_nothing() {
+        let (pay, cov) = batch(&[4_000, 6_000, 9_000]);
+        // n=3: 20,000 → share 6,667 drops 4,000 and 6,000; n=1: 10,000 drops 9,000.
+        let s = share_fee(pay, cov, zip317).unwrap();
+        assert!(s.pay.is_empty() && s.covers.is_empty());
+        assert_eq!(s.waiting, vec![10, 11, 12]);
+        // An exit exactly its share would leave nothing to send: it waits too.
+        let (pay, cov) = batch(&[5_000, 5_001]);
+        let s = share_fee(pay, cov, |p| Ok::<_, String>(if p.len() == 2 { 10_000 } else { 2_000 })).unwrap();
+        assert_eq!((zats(&s), s.waiting, s.covers), (vec![3_001], vec![10], vec![11]));
+    }
+
+    /// What leaves the vault is what the ledger burned: the payouts plus the
+    /// fee equal the exits taken, to the zatoshi, whatever the remainder.
+    #[test]
+    fn the_sum_paid_plus_the_fee_equals_the_exits_taken() {
+        let cases: &[(&[u64], u64)] = &[
+            (&[100_000, 100_000, 100_000], 10_000),
+            (&[123_457, 999_999, 100_001, 100_001], 25_003),
+            (&[1_000_000], 7),
+            (&[50_000, 60_000, 70_000, 80_000, 90_000, 100_000, 110_000], 40_000),
+            (&[2_000, 100_000, 3_000, 250_000], 20_001),
+        ];
+        for (amounts, fee) in cases {
+            let (pay, cov) = batch(amounts);
+            let s = share_fee(pay, cov, |_| Ok::<_, String>(*fee)).unwrap();
+            let taken: u64 = s.covers.iter().map(|c| amounts[(*c - 10) as usize]).sum();
+            let paid: u64 = s.pay.iter().map(|p| p.zatoshi).sum();
+            assert_eq!(paid + s.fee, taken, "{amounts:?} fee {fee}");
+            let share = fee.div_ceil(s.pay.len() as u64);
+            for (p, c) in s.pay.iter().zip(&s.covers) {
+                let gross = amounts[(*c - 10) as usize];
+                assert!(p.zatoshi > 0 && gross - p.zatoshi <= share, "{amounts:?}: {gross} → {}", p.zatoshi);
+            }
+            // Every exit is either paid or waiting, never both or neither.
+            let mut all: Vec<u32> = s.covers.iter().chain(&s.waiting).copied().collect();
+            all.sort();
+            assert_eq!(all, (10..10 + amounts.len() as u32).collect::<Vec<_>>());
+        }
+    }
+
+    /// A build that fails is the caller's to handle (no notes yet: another
+    /// pool), not a batch to shrink.
+    #[test]
+    fn a_failed_build_is_returned_as_is() {
+        let (pay, cov) = batch(&[100_000]);
+        assert_eq!(share_fee(pay, cov, |_| Err::<u64, _>("no notes")), Err("no notes"));
+        // Nothing to pay never builds.
+        let s = share_fee(Vec::new(), Vec::new(), |_| -> Result<u64, String> { panic!("built an empty batch") }).unwrap();
+        assert!(s.pay.is_empty() && s.waiting.is_empty());
     }
 }
 
