@@ -1,6 +1,6 @@
 # Scheduled ZEC: subscriptions, vesting and locks from any Zcash wallet
 
-Design, 26 Oct 2026. Status: agreed with the user in conversation; not built.
+Design, 26 Oct 2026. Status: agreed with the user in conversation; phase 1 (locks and vesting) built on branch zec-locks, testnet deploy pending.
 Builds on the Zyn Pay ledger and node (2026-10-23-zyn-scheduled-payments-design.md,
 live on testnet 212 since 24 Oct) and replaces that spec's merchant side.
 

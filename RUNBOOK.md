@@ -2839,6 +2839,38 @@ curl -s -X POST $RPC -d '{"method":"zyn_payPayments","ids":"<hex>"}'
   PAYEE=<64 hex> PHRASE_FILE=~/.zyn/test-wallets/bidder.phrase NAP_LOCAL=apps/nap-web/dist node apps/nap-connect/tests/pay.e2e.mjs
   ```
 
+## Scheduled ZEC: locks and vesting (26 Oct 2026, DECISIONS §189)
+
+Built on branch `zec-locks`; **not deployed**. Needs the Zyn Pay build (§188) on the node: the pay clock must have started (`ZYN_PAY=on`), because `PayFund` (op 75) and the intake both depend on it. Roll out with `ops/zyn-pay-rollout.sh testnet` (verifier first, §51.8).
+
+- **`zyn_payIntake`** (node RPC, open, no signature): makes one lock or vesting grant's deposit address. Fields, all strings:
+  - `amount`: one release, in zatoshi, at least 1,000,000 (0.01 ZEC).
+  - `every`: `d:N` for days or `m:N` for months.
+  - `first_due`: Unix seconds of the first release; it must not be past.
+  - `periods`: number of releases (a lock is one).
+  - `stop`: `nobody` or `payer`.
+  - `payer`: 32 hex bytes, the stopping account, or empty for none.
+  - `nonce`: 32 random hex bytes.
+  - `payout_address`, `refund_address`: Zcash transparent or unified addresses for the node's network.
+
+  The answer is `{intake, address, payout}`: the intake id, the deposit address (ZEC sent to it funds the schedule) and the payout commitment. It is refused before the pay clock starts, for a first release already past, for terms the ledger would refuse, and when the rate limit below is hit.
+
+```sh
+RPC=127.0.0.1:8499   # testnet, on Hetzner
+curl -s -X POST $RPC -d '{"method":"zyn_payIntake","amount":"10000000","every":"d:30","first_due":"<unix>","periods":"1","stop":"nobody","payer":"","nonce":"<64 hex>","payout_address":"<address>","refund_address":"<address>"}'
+```
+
+- **`chain-{chain}.pay-intakes`** (in the node's data dir): one intake per line, `<terms hex> <payout addr> <salt> <refund addr> <salt>`. The node writes it before it answers, and checks the write. It holds addresses and salts, so treat it as operator-private like the reveals file; do not copy it to a replica, ZynScan or a log. Intakes never expire.
+- **Reveals.** The node lodges an intake's two reveals into the settler's reveals file (`ZYN_ZEBRA_REVEALS`) when a `PayFund` for it is credited, not when the intake is made. **At start it reconciles:** for every intake whose schedule exists, or whose payout or refund commitment names an unpaid exit, it lodges the reveals that are missing. A failure is logged as `could not lodge the reveals for intake <id>`; look for it after a restart.
+- **Rate limit:** 30 new intakes a minute for the whole node ("too many scheduled payments are being set up; try again in a minute"), and at most 1,000,000 intakes held. Before mainnet, add per-client limits, proof of work or a fee (DECISIONS 189.13).
+- **ZynScan:** `/api/lock/<id>` and `#/lock/<id>` show a lock's public terms and its exits by id. No address.
+- **`apps/zyn-pay-web` deploy** (the user's): build with `npm ci && npm run build` in `apps/zyn-pay-web`, then `wrangler pages deploy dist --project-name zyn-pay --branch main`. The Pages project `zyn-pay` needs the secrets `ZYN_RPC_URL` and `ZYN_RELAY_KEY`, set as for nap-web (`npx wrangler pages secret put ZYN_RPC_URL --project-name zyn-pay`, and the same for `ZYN_RELAY_KEY`). Deploy at the domain root: the fonts are loaded from `/fonts/...`. The `pay.zyn-network.com` DNS and custom domain are the user's, in the Cloudflare dashboard. Passkeys use the relying party `zyn-network.com`, so they work on `pay.zyn-network.com` and any other `*.zyn-network.com` host. Run locally with `ZYN_RPC_URL=<gateway> npm run dev`; `npm test` and `npm run test:pages` are the checks.
+- **Live check (pending):** `apps/nap-connect/tests/zec-lock.e2e.mjs`, not yet written; it waits for the testnet rollout and the Pages deploy above. It will serve the built pages or use `PAY_WEB=https://pay.zyn-network.com`, pay a lock and a vesting grant through Nap Connect, and check the first release on Zcash, ZynScan and the stop with a virtual passkey. The wallet needs at least 0.3 shielded testnet ZEC.
+
+  ```sh
+  PHRASE_FILE=~/.zyn/test-wallets/<wallet>.phrase BENEFICIARY_PHRASE=<words file> NAP_LOCAL=apps/nap-web/dist node apps/nap-connect/tests/zec-lock.e2e.mjs
+  ```
+
 ## 5f-undecies. The bridge from the wallet (23 Sep 2026)
 
 **In:** Nap asks `zyn_depositAddress {account}`; if the answer says
