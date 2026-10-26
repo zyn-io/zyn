@@ -54,6 +54,8 @@ print_rollbacks() {
   echo "== rollback (per host; each restores the binary kept by this run and restarts its unit):"
   echo "   WARNING: once any pay op has landed (ops 69-74, the first pay clock post included),"
   echo "   the old binary cannot load the state (MARKET19); these work only before that."
+  echo "   After the first PayFund (op 75), a pre-§189 binary cannot load the state either (0x80 state byte):"
+  echo "   rolling back then means restoring a snapshot taken before that PayFund."
   printf '   %s\n' "${rollbacks[@]}"
 }
 trap 'rc=$?; if [ $rc -ne 0 ]; then echo "STOPPED (exit $rc)" >&2; print_rollbacks >&2; fi' EXIT
@@ -303,4 +305,7 @@ row with the clock's time (posted every ZYN_PAY_TICK_SECS, default 10).
 
 The replica must keep printing "chain 212 verified through epoch N", and
 ZynScan /api/summary must keep "agrees": true.
+
+Rollback after the first PayFund lands: the pre-§189 binary cannot load the
+state (0x80 state byte), so it means restoring a pre-PayFund snapshot.
 LIVE

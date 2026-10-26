@@ -2843,6 +2843,8 @@ curl -s -X POST $RPC -d '{"method":"zyn_payPayments","ids":"<hex>"}'
 
 Built on branch `zec-locks`; **not deployed**. Needs the Zyn Pay build (§188) on the node: the pay clock must have started (`ZYN_PAY=on`), because `PayFund` (op 75) and the intake both depend on it. Roll out with `ops/zyn-pay-rollout.sh testnet` (verifier first, §51.8).
 
+**Rollback:** once the first `PayFund` lands, a pre-§189 binary cannot load the state (an extended schedule sets bit `0x80` on its state byte), so a rollback means restoring a snapshot taken before the first `PayFund`, not just the old binary.
+
 - **`zyn_payIntake`** (node RPC, open, no signature): makes one lock or vesting grant's deposit address. Fields, all strings:
   - `amount`: one release, in zatoshi, at least 1,000,000 (0.01 ZEC).
   - `every`: `d:N` for days or `m:N` for months.
@@ -2851,15 +2853,17 @@ Built on branch `zec-locks`; **not deployed**. Needs the Zyn Pay build (§188) o
   - `stop`: `nobody` or `payer`.
   - `payer`: 32 hex bytes, the stopping account, or empty for none.
   - `nonce`: 32 random hex bytes.
-  - `payout_address`, `refund_address`: Zcash transparent or unified addresses for the node's network.
+  - `payout_address`: a shielded (unified) address for the node's network; a transparent one is refused ("use a shielded address for the beneficiary").
+  - `refund_address`: a transparent or unified address for the node's network.
 
-  The answer is `{intake, address, payout}`: the intake id, the deposit address (ZEC sent to it funds the schedule) and the payout commitment. It is refused before the pay clock starts, for a first release already past, for terms the ledger would refuse, and when the rate limit below is hit.
+  The answer is `{intake, address, payout}`: the intake id, the deposit address (ZEC sent to it funds the schedule) and the payout commitment. It is refused before the pay clock starts, while the pay clock is more than 120 s behind the node's wall clock ("scheduled payments are paused on this node"), for a first release already past, for terms the ledger would refuse, and when the rate limit below is hit.
 
 ```sh
 RPC=127.0.0.1:8499   # testnet, on Hetzner
 curl -s -X POST $RPC -d '{"method":"zyn_payIntake","amount":"10000000","every":"d:30","first_due":"<unix>","periods":"1","stop":"nobody","payer":"","nonce":"<64 hex>","payout_address":"<address>","refund_address":"<address>"}'
 ```
 
+- **`zyn_payIntakeStatus {intake}`** (node RPC, public): `{state: "waiting"}`, `{state: "scheduled"}`, or `{state: "returned", paid}` when a deposit set up no schedule and went back to the refund address (`paid` once that exit is settled). Never an address, commitment or amount; an unknown id reads as waiting. The lock page asks it while no schedule is shown.
 - **`chain-{chain}.pay-intakes`** (in the node's data dir): one intake per line, `<terms hex> <payout addr> <salt> <refund addr> <salt>`. The node writes it before it answers, and checks the write. It holds addresses and salts, so treat it as operator-private like the reveals file; do not copy it to a replica, ZynScan or a log. Intakes never expire.
 - **Reveals.** The node lodges an intake's two reveals into the settler's reveals file (`ZYN_ZEBRA_REVEALS`) when a `PayFund` for it is credited, not when the intake is made. **At start it reconciles:** for every intake whose schedule exists, or whose payout or refund commitment names an unpaid exit, it lodges the reveals that are missing. A failure is logged as `could not lodge the reveals for intake <id>`; look for it after a restart.
 - **Rate limit:** 30 new intakes a minute for the whole node ("too many scheduled payments are being set up; try again in a minute"), and at most 1,000,000 intakes held. Before mainnet, add per-client limits, proof of work or a fee (DECISIONS 189.13).
