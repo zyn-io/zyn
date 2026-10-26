@@ -204,6 +204,17 @@ fn pay_fund_round_trips_on_the_wire() {
     assert_eq!(ObjectVm::decode_intent(&mut d), Some(op));
 }
 
+// The wire bytes of fund_op(pay_fund()) as phase 1 shipped. A recorded
+// PayFund must replay, so they must never change.
+const PAY_FUND_WIRE_HEX: &str = "4b2a61e65def5983a1736ca167fa71bf2af0891232139cdac6a9339eeca1203815a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b10000000000000000002386f26fc10000000000001e000000006ae68100010000000c01010101010101010101010101010101010101010101010101010101010101010202020202020202020202020202020202020202020202020202020202020202030303030303030303030303030303030303030303030303030303030303030304040404040404040404040404040404040404040404040404040404040404040101000000000000000001aa535d3d0c00000505050505050505050505050505050505050505050505050505050505050505";
+
+#[test]
+fn pay_fund_wire_is_pinned() {
+    let wire = ObjectVm::encode_intent(&fund_op(program::pay_fund()));
+    let hex: String = wire.iter().map(|b| format!("{b:02x}")).collect();
+    assert_eq!(hex, PAY_FUND_WIRE_HEX);
+}
+
 #[test]
 fn pay_fund_is_operator_only() {
     let op = fund_op(program::pay_fund());

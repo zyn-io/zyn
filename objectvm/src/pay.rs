@@ -1102,6 +1102,15 @@ mod tests {
         }
     }
 
+    // intake_id(&terms()) as the first intake addresses were cut. The id names
+    // a deposit address, so it must never change.
+    const INTAKE_ID_HEX: &str = "018ea445ea04224792e13f7f58198207b2e3145e52daa2c9b14dd85d5fe7e2db";
+
+    #[test]
+    fn intake_id_is_pinned() {
+        assert_eq!(hex(&intake_id(&terms())), INTAKE_ID_HEX);
+    }
+
     #[test]
     fn fee_of_exit_is_whole_zatoshi() {
         assert_eq!(fee_of_exit(Fixed(10_000_000_000_000_000)).0, 50_000_000_000_000);
