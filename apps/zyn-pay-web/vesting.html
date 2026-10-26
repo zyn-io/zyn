@@ -1,2 +1,48 @@
 <!doctype html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Vesting</title></head><body><!-- placeholder: the page arrives in Tasks 8-9 --></body></html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Vesting</title><link rel="stylesheet" href="/styles.css"></head>
+<body data-kind="vesting">
+<header><a href="index.html">Zyn Pay</a><span class="pill">Testnet</span></header>
+<main>
+<h1>Vesting</h1>
+<form id="details">
+<label>Total (ZEC)<input type="text" id="amount" inputmode="decimal" required></label>
+<label>Number of releases<input type="number" id="releases" min="1" step="1" value="4" required></label>
+<label>Step<select id="step"><option value="d:1">Daily</option><option value="d:7">Weekly</option><option value="m:1" selected>Monthly</option></select></label>
+<label>First release date<input type="datetime-local" id="when" required></label>
+<label>Beneficiary shielded address<input type="text" id="payout" autocomplete="off" spellcheck="false" required></label>
+<label>Refund address<span class="row"><input type="text" id="refund" autocomplete="off" spellcheck="false" required><button type="button" class="i" data-tip="t-refund" aria-expanded="false" aria-label="About this">i</button></span><div class="bubble" id="t-refund" hidden>Where the ZEC goes if the schedule is stopped or ends with something left over. It cannot be changed later.</div></label>
+<div class="row"><label class="check"><input type="checkbox" id="stoppable"> Grantor can stop it</label><button type="button" class="i" data-tip="t-stop" aria-expanded="false" aria-label="About this">i</button></div>
+<div class="bubble" id="t-stop" hidden>If ticked, you can stop the schedule later with a key kept in a passkey. What is left returns to the refund address.</div>
+<div class="notes">
+<p>Zyn's threshold vault holds the ZEC until it is paid out.</p>
+<p>Zyn's operator sees who pays whom.</p>
+<p>0.5% of each release and the Zcash network fee come out of each payment.</p>
+<p>At least 0.01 ZEC per release.</p>
+<p>A remainder under 0.001 ZEC goes to Zyn's fee pot.</p>
+</div>
+<button class="primary" type="submit">Continue</button>
+</form>
+<section id="key" class="card" hidden>
+<div id="key-passkey" hidden>
+<button type="button" class="primary" id="save-key">Save the stop key</button>
+<p id="key-saved" hidden>Saved.</p>
+<button type="button" class="primary" id="go" disabled>Continue</button>
+<button type="button" class="quiet" id="show-words" hidden>Show the words</button>
+</div>
+<div id="key-words" hidden>
+<label class="check"><input type="checkbox" id="saved-words"> I saved these words</label>
+<button type="button" class="primary" id="go-words" disabled>Continue</button>
+</div>
+<div id="words-box" class="box" hidden><ol class="words" id="word-list"></ol></div>
+</section>
+<section id="pay" class="card" hidden>
+<canvas id="qr" width="200" height="200"></canvas>
+<a id="uri" class="mono"></a>
+<div class="box"><div class="mono" id="address"></div><button type="button" class="quiet" id="copy-address">Copy</button></div>
+<p>Pay this from any Zcash wallet. You can close this page.</p>
+<div class="box"><div class="mono" id="link"></div><button type="button" class="quiet" id="copy-link">Copy</button></div>
+</section>
+<p class="err" id="err" role="alert"></p>
+</main>
+<script type="module" src="/src/page.js"></script>
+</body></html>
