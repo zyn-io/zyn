@@ -287,6 +287,9 @@ pub struct ExitSettler {
     path: PathBuf,
     proving: Option<(BundleVersion, orchard::circuit::ProvingKey)>,
     warned: bool,
+    /// The waiting set last logged as unable to carry its fee share, so a
+    /// set that stays the same is said once, not every pass.
+    warned_waiting: Vec<u32>,
 }
 
 impl ExitSettler {
@@ -331,6 +334,7 @@ impl ExitSettler {
             path,
             proving: None,
             warned: false,
+            warned_waiting: Vec::new(),
         }
     }
 
@@ -488,15 +492,24 @@ impl ExitSettler {
                 Err(payout::PayoutError::Notes(_)) => continue,
                 Err(e) => return Err(format!("cannot build payout: {e}")),
             };
-            if !shared.waiting.is_empty() {
-                eprintln!(
-                    "zyn-object-node: {} exit(s) cannot carry their share of the network fee; they wait: {:?}",
-                    shared.waiting.len(),
-                    &shared.waiting[..shared.waiting.len().min(8)]
-                );
+            if shared.waiting.is_empty() {
+                self.warned_waiting.clear();
+            } else {
+                let mut set = shared.waiting.clone();
+                set.sort_unstable();
+                if set != self.warned_waiting {
+                    eprintln!(
+                        "zyn-object-node: {} exit(s) cannot carry their share of the network fee; they wait: {:?}",
+                        shared.waiting.len(),
+                        &shared.waiting[..shared.waiting.len().min(8)]
+                    );
+                    self.warned_waiting = set;
+                }
             }
             if shared.pay.is_empty() {
-                return Ok(());
+                // This pool's batch is empty after the shares; the next pool
+                // may still pay (as when its notes are missing).
+                continue;
             }
             match payout::build(
                 &store, &self.fvk, ovk.clone(), &shared.pay, change_to, version, rand::rngs::OsRng,

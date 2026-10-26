@@ -99,8 +99,8 @@ pub struct Built {
 }
 
 /// A ZEC exit ready to pay, offered to the next anchor so one transaction
-/// carries both (§159): the exits' payouts and the anchor's self-send share a
-/// fee, which the exits share as they would alone (§154.6).
+/// carries both (§159): the exit's payout and the anchor's self-send share a
+/// fee, which the exit pays as it would alone.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Rider {
     pub to: Destination,
@@ -112,9 +112,8 @@ pub struct Rider {
 /// Turns an anchor into a transaction. The real one proves and threshold-signs;
 /// a test's returns fixed bytes.
 pub trait Builder {
-    /// `riders`: exits to pay in the same transaction, the fee shared across
-    /// them; those the bundle cannot pay, or too small to carry their share
-    /// of the fee, are left out of `Built::carried`.
+    /// `riders`: exits to pay in the same transaction, the fee taken from the
+    /// first; those the bundle cannot pay are left out of `Built::carried`.
     fn build(&mut self, anchor: &Anchor, tip: u64, riders: &[Rider]) -> Result<Built, String>;
     /// The transaction is final: its spent notes are gone from the chain.
     fn settled(&mut self, pool: ValuePool, spent: &[u64]);
@@ -336,63 +335,42 @@ impl Builder for ZcashBuilder {
         let version = env.bundle_version_for(pool).map_err(|e| e.to_string())?;
         // Exits this bundle can pay: any address where the version allows
         // crossing pools, else transparent ones only (as the exit settler).
-        let mut riders: Vec<Rider> = riders
+        let riders: Vec<Rider> = riders
             .iter()
             .filter(|r| version.default_flags().cross_address_enabled() || matches!(r.to, Destination::Transparent(_)))
             .copied()
             .collect();
-        // With riders the fee comes out of the exits, shared as it would be
-        // if they went alone (§154.6); only a standalone anchor spends the
-        // vault's own money, and only from its fee reserve.
+        // With riders the fee comes out of the first exit, as it would if the
+        // exit went alone; only a standalone anchor spends the vault's own
+        // money, and only from its fee reserve.
+        if riders.is_empty() {
+            self.reserve()?;
+        }
         self.tree_matches_node(pool)?;
-        let build = |store: &zyn_custody::notes::NoteStore, payments: &[Payment]| {
-            match payout::build(store, &self.fvk, ovk.clone(), payments, to, version, rand::rngs::OsRng) {
-                Ok(p) => Ok(p),
-                Err(payout::PayoutError::Notes(_)) => {
-                    Err("waiting for a spendable Ironwood note (the last anchor's change is still confirming, or the vault needs a top-up)".to_string())
-                }
-                Err(e) => Err(format!("cannot build the anchor transaction: {}", e)),
-            }
-        };
-        let mut built = None;
-        if !riders.is_empty() {
+        let mut payments: Vec<Payment> = riders.iter().map(|r| Payment::new(r.to, r.zatoshi)).collect();
+        payments.push(payment);
+        let mut payout = {
             let store = self
                 .notes
                 .of(pool)
                 .lock()
                 .map_err(|_| "note store poisoned".to_string())?;
-            // Build to learn the fee, then share it across the exits, so what
-            // leaves the vault is what the ledger burned. An exit too small to
-            // carry its share is left out of `carried` and waits.
-            let shared = crate::object_exit::share_fee(
-                riders.iter().map(|r| Payment::new(r.to, r.zatoshi)).collect(),
-                riders.iter().map(|r| r.index).collect(),
-                |aboard| {
-                    let mut all = aboard.to_vec();
-                    all.push(payment);
-                    payout::build(&store, &self.fvk, ovk.clone(), &all, to, version, rand::rngs::OsRng).map(|b| b.fee)
-                },
-            )
-            .map_err(|e| format!("cannot build the anchor with its exits: {e}"))?;
-            riders.retain(|r| shared.covers.contains(&r.index));
             if !riders.is_empty() {
-                let mut payments = shared.pay;
-                payments.push(payment);
-                built = Some(build(&store, &payments)?);
+                // Build once to learn the fee, then take it from the first
+                // payout, so what leaves the vault is what the ledger burned.
+                let probe = payout::build(&store, &self.fvk, ovk.clone(), &payments, to, version, rand::rngs::OsRng)
+                    .map_err(|e| format!("cannot build the anchor with its exits: {e}"))?;
+                if payments[0].zatoshi <= probe.fee {
+                    return Err("the first exit cannot cover the network fee".into());
+                }
+                payments[0].zatoshi -= probe.fee;
             }
-        }
-        let mut payout = match built {
-            Some(p) => p,
-            None => {
-                // No exit aboard, or none could carry its share: the anchor
-                // goes alone, from the reserve, rather than wait on them.
-                self.reserve()?;
-                let store = self
-                    .notes
-                    .of(pool)
-                    .lock()
-                    .map_err(|_| "note store poisoned".to_string())?;
-                build(&store, &[payment])?
+            match payout::build(&store, &self.fvk, ovk.clone(), &payments, to, version, rand::rngs::OsRng) {
+                Ok(p) => p,
+                Err(payout::PayoutError::Notes(_)) => {
+                    return Err("waiting for a spendable Ironwood note (the last anchor's change is still confirming, or the vault needs a top-up)".into())
+                }
+                Err(e) => return Err(format!("cannot build the anchor transaction: {}", e)),
             }
         };
         let sighash = payout.sighash(&env).map_err(|e| e.to_string())?;
