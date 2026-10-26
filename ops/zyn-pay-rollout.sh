@@ -130,6 +130,16 @@ install_on() {
   local script=/root/.zyn-pay-install-$unit-$stamp.sh log rc i
   log=$script.log
   echo
+  # Re-runs are safe: a host already running this exact binary is left alone,
+  # without a restart. Restarting the replica would start its replay from
+  # genesis again (about an hour on testnet 212).
+  local want have
+  want=$(shasum -a 256 "$src" | cut -d' ' -f1)
+  have=$(ssh "${ssh_opts[@]}" "$host" "sha256sum $bin 2>/dev/null | cut -d' ' -f1; systemctl is-active --quiet $unit && echo active" || true)
+  if [ "$(head -1 <<<"$have")" = "$want" ] && grep -qx active <<<"$have"; then
+    echo "== $unit on $host already runs this build ($want); left as it is"
+    return 0
+  fi
   echo "!! do not interrupt while $unit is being replaced on $host. If you do, the host finishes the install or restores the old binary by itself; check with: ssh $host systemctl is-active $unit"
   scp "${ssh_opts[@]}" "$src" "$host:$bin.new" || { echo "scp to $host failed; nothing was touched" >&2; return 1; }
   install_script | ssh "${ssh_opts[@]}" "$host" "cat > $script" || { echo "could not place the install script on $host" >&2; return 1; }
@@ -199,20 +209,20 @@ REMOTE
 # gate_replica <target>: the replica replays from genesis; pass only when its
 # log, for this run of the unit, says it verified through at least <target>
 # (> 0), without DISAGREES, and the unit stays active. Bounded by wall-clock:
-# 600 s.
+# 3600 s: a restarted replica replays from genesis (about an hour on 212).
 # Wording from zynzapd/src/bin/zyn-object-replica.rs:
 #   "zyn-object-replica: chain {chain} verified through epoch {through}"
 #   "zyn-object-replica: DISAGREES at epoch {epoch}: ..."
 gate_replica() {
   local target=$1
   [[ $target =~ ^[0-9]+$ ]] && [ "$target" -gt 0 ] || { echo "bad anchored epoch '$target'" >&2; return 1; }
-  echo "== waiting for $replica_unit to verify through epoch $target (up to 10 min)"
+  echo "== waiting for $replica_unit to verify through epoch $target (up to 60 min)"
   ssh "${ssh_opts[@]}" "$contabo" bash -s -- "$replica_unit" "$target" <<'REMOTE'
 set -u
 unit=$1 target=$2
 id=$(systemctl show -p InvocationID --value "$unit")
 [ -n "$id" ] || { echo "no invocation id for $unit" >&2; exit 1; }
-end=$((SECONDS + 600))
+end=$((SECONDS + 3600))
 while [ $SECONDS -lt $end ]; do
   systemctl is-active --quiet "$unit" || { echo "$unit stopped being active" >&2; exit 1; }
   log=$(journalctl "_SYSTEMD_INVOCATION_ID=$id" --no-pager -o cat || true)
