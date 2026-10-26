@@ -673,6 +673,12 @@ impl ObjectVm {
                 left = left.map(|r| r - 1);
                 pot -= s.amount.0;
             }
+            // More may be due than one op pays, and the rest of the pot would
+            // then send due releases to the refund. The clock pays the
+            // backlog first; the stop goes through after it.
+            if due.len() >= MAX_DUE_PER_TICK {
+                return Err("too many releases are due; try again after the next pay clock");
+            }
             let fees = fee_of_exit(s.amount).0.checked_mul(due.len() as i128).ok_or("fee overflow")?;
             let held = self.market.pol.get(&s.asset).map_or(0, |p| p.0);
             held.checked_add(fees).ok_or("fee overflow")?;

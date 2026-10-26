@@ -487,3 +487,32 @@ fn a_stop_refused_for_fee_headroom_writes_nothing() {
     assert_eq!(watched(&c), before);
     assert_eq!(sched(&c, &t), s_before);
 }
+
+#[test]
+fn a_stop_with_more_releases_due_than_one_op_pays_is_refused_and_writes_nothing() {
+    let mut c = Chain::new();
+    // 310 daily releases, 300 of them due by the clock's time.
+    let mut t = terms(pay::MIN_EXIT_PAY, 310);
+    t.first_due = START - 299 * DAY;
+    fund(&mut c, &t, Fixed(pay::MIN_EXIT_PAY.0 * 310), [7; 32]);
+    let s_before = sched(&c, &t).unwrap();
+    assert_eq!((s_before.index, s_before.remaining), (0, Some(310)));
+    let before = watched(&c);
+    let payments = c.vm.market.pay.payments.len();
+    assert_eq!(refusal(stop(&mut c, P, &t)), "too many releases are due; try again after the next pay clock");
+    assert_eq!(watched(&c), before);
+    assert_eq!(sched(&c, &t), Some(s_before));
+    assert_eq!(c.vm.market.pay.payments.len(), payments);
+    // The clock pays the backlog (256, then 44); the stop then goes through
+    // and only the ten releases not yet due go back.
+    c.apply(Op::PayClock { program: program::pay_clock(), at: START + 1 });
+    c.apply(Op::PayClock { program: program::pay_clock(), at: START + 2 });
+    assert_eq!(sched(&c, &t).unwrap().index, 300);
+    let r = stop(&mut c, P, &t);
+    assert!(!ObjectVm::rejected(&r), "{r:?}");
+    assert_eq!(c.vm.exits.iter().filter(|e| e.destination == PAYOUT).count(), 300);
+    let back: Vec<Fixed> = c.vm.exits.iter().filter(|e| e.destination == REFUND).map(|e| e.amount).collect();
+    assert_eq!(back, vec![Fixed(pay::MIN_EXIT_PAY.0 * 10)]);
+    assert_eq!(sched(&c, &t).unwrap().state, ScheduleState::Cancelled);
+    assert_eq!(c.vm.conserved(), Ok(()));
+}
