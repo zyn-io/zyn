@@ -594,6 +594,9 @@ impl ObjectVm {
         if &s.payer != payer {
             return Err("not your schedule");
         }
+        if s.ext.is_some_and(|x| x.public) {
+            return Err("a lock or vesting grant cannot be topped up");
+        }
         if matches!(s.state, ScheduleState::Ended | ScheduleState::Cancelled) {
             return Err("that schedule has ended");
         }
@@ -637,13 +640,19 @@ impl ObjectVm {
 
     pub(crate) fn apply_pay_cancel(&mut self, payer: &AccountId, schedule: &Hash) -> Result<Receipt, &'static str> {
         let s = *self.market.pay.schedules.get(schedule).ok_or("no such schedule")?;
+        if s.ext.is_some_and(|x| x.stop == Stop::Nobody) {
+            return Err("this schedule cannot be stopped");
+        }
         if &s.payer != payer {
             return Err("not your schedule");
         }
         if matches!(s.state, ScheduleState::Ended | ScheduleState::Cancelled) {
             return Err("that schedule has ended");
         }
-        crate::market::Market::pay(&mut self.market, &cancel_source(schedule), 0, s.payer, s.asset, s.pot);
+        match s.ext {
+            Some(x) => self.pay_exit(s.asset, s.pot, x.refund),
+            None => crate::market::Market::pay(&mut self.market, &cancel_source(schedule), 0, s.payer, s.asset, s.pot),
+        }
         let m = self.market.pay.schedules.get_mut(schedule).expect("checked above");
         m.pot = Fixed::ZERO;
         m.state = ScheduleState::Cancelled;
@@ -698,7 +707,8 @@ impl ObjectVm {
         for (_, id) in &due {
             let s = &self.market.pay.schedules[id];
             let f = fees.entry(s.asset).or_insert(0);
-            *f = f.checked_add(fee_of(s.amount).0).ok_or("fee overflow")?;
+            let fee = if s.ext.is_some() { fee_of_exit(s.amount) } else { fee_of(s.amount) };
+            *f = f.checked_add(fee.0).ok_or("fee overflow")?;
         }
         for (asset, total) in &fees {
             let held = self.market.pol.get(asset).map_or(0, |p| p.0);
@@ -709,6 +719,24 @@ impl ObjectVm {
             self.pay_one_period(&id, when);
         }
         Ok(Receipt::Paid { id: [0u8; 32] })
+    }
+
+    /// Pays `amount` out of the vault to `destination`. Below
+    /// `MIN_EXIT_REMAINDER` the settler's network fee would eat it, so it goes
+    /// to the ZYN pot instead. Cannot fail: the value was already held by a
+    /// schedule's pot, so supply can fall by it.
+    pub(crate) fn pay_exit(&mut self, asset: Address, amount: Fixed, destination: Hash) {
+        if amount.0 <= 0 {
+            return;
+        }
+        if amount.0 < MIN_EXIT_REMAINDER.0 {
+            self.market.to_pol(asset, amount).expect("a remainder under a thousandth cannot overflow the pot");
+            return;
+        }
+        // Supply must fall with it, as for a withdrawal.
+        let supply = self.issued.get_mut(&asset).expect("a schedule's pot is issued supply");
+        supply.0 = supply.0.checked_sub(amount.0).expect("the pot was part of issued supply");
+        self.exits.push(crate::PendingExit { asset, amount, destination, since_epoch: self.epoch, paid_by: None });
     }
 
     /// Cannot fail: the caller has checked the fee headroom and the id comes
@@ -724,10 +752,13 @@ impl ObjectVm {
             return;
         }
         let payment = pay_payment_id(id, s.index);
-        let fee = fee_of(s.amount);
+        let fee = if s.ext.is_some() { fee_of_exit(s.amount) } else { fee_of(s.amount) };
         let net = Fixed(s.amount.0 - fee.0);
         self.market.to_pol(s.asset, fee).expect("fee headroom was checked");
-        crate::market::Market::pay(&mut self.market, &payment, 0, s.payee, s.asset, net);
+        match s.ext {
+            Some(x) => self.pay_exit(s.asset, net, x.payout),
+            None => crate::market::Market::pay(&mut self.market, &payment, 0, s.payee, s.asset, net),
+        }
         self.market.pay.payments.insert(
             payment,
             PaymentRecord { payer: s.payer, payee: s.payee, asset: s.asset, amount: s.amount, fee, refunded: Fixed::ZERO, refunds: 0, at: when, reference: s.reference },
@@ -742,8 +773,11 @@ impl ObjectVm {
                 let rest = m.pot;
                 m.pot = Fixed::ZERO;
                 m.state = ScheduleState::Ended;
-                let (payer, asset) = (m.payer, m.asset);
-                crate::market::Market::pay(&mut self.market, &cancel_source(id), 0, payer, asset, rest);
+                let (payer, asset, ext) = (m.payer, m.asset, m.ext);
+                match ext {
+                    Some(x) => self.pay_exit(asset, rest, x.refund),
+                    None => crate::market::Market::pay(&mut self.market, &cancel_source(id), 0, payer, asset, rest),
+                }
             }
         }
     }
@@ -1019,5 +1053,21 @@ mod tests {
         let n = [2u8; 32];
         assert_ne!(schedule_id(&a, &n), pay_once_id(&a, &n));
         assert_ne!(pay_payment_id(&schedule_id(&a, &n), 0), pay_payment_id(&schedule_id(&a, &n), 1));
+    }
+
+    #[test]
+    fn a_dust_remainder_goes_to_the_pot() {
+        let mut vm = vm();
+        let asset = [3; 32];
+        vm.issued.insert(asset, Fixed(9_000_000_000_000_000));
+        let dust = Fixed(MIN_EXIT_REMAINDER.0 - 1_000_000_000_000_000 / 10);
+        vm.pay_exit(asset, dust, [6; 32]);
+        assert!(vm.exits.is_empty());
+        assert_eq!(vm.market.pol.get(&asset), Some(&dust));
+        // Supply is untouched: the value stays on the ledger, in the pot.
+        assert_eq!(vm.issued[&asset], Fixed(9_000_000_000_000_000));
+        vm.pay_exit(asset, MIN_EXIT_REMAINDER, [6; 32]);
+        assert_eq!(vm.exits.len(), 1);
+        assert_eq!(vm.issued[&asset], Fixed(8_000_000_000_000_000));
     }
 }
