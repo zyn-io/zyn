@@ -661,10 +661,90 @@ impl ObjectVm {
         Ok(Receipt::Paid { id: *schedule })
     }
 
-    /// Fund a lock or vesting grant from a vault deposit (operator only).
-    /// Task 4 gives this its body.
-    pub(crate) fn apply_pay_fund(&mut self, _terms: &PayTerms, _gross: Fixed, _external_ref: &Hash) -> Result<Receipt, &'static str> {
-        Err("not yet")
+    /// Fund a lock or vesting grant from a vault deposit (operator only). The
+    /// deposit is always credited; whatever the terms cannot take goes back to
+    /// the refund destination as an exit, so a payment is never lost.
+    pub(crate) fn apply_pay_fund(&mut self, terms: &PayTerms, gross: Fixed, external_ref: &Hash) -> Result<Receipt, &'static str> {
+        if gross.0 <= 0 {
+            return Err("a deposit must be above nothing");
+        }
+        if *external_ref == [0u8; 32] {
+            return Err("a deposit names the transaction behind it");
+        }
+        if terms.ext.refund == [0u8; 32] {
+            return Err("a refund destination is missing");
+        }
+        if self.deposits.contains(external_ref) {
+            return Err("that deposit is already credited");
+        }
+        let held = self.issued.get(&terms.asset).map_or(0, |v| v.0);
+        let credited = held.checked_add(gross.0).ok_or("supply overflow")?;
+        let id = intake_id(terms);
+        let existing = self.market.pay.schedules.get(&id).copied();
+        // Worked out before the first write: how much the schedule takes.
+        let take = if self.check_terms(terms).is_err() || self.pay_clock_started().is_err() {
+            0
+        } else {
+            let whole = gross.0 / terms.amount.0;
+            match existing {
+                Some(s) if s.ext.is_some_and(|x| x.public) || matches!(s.state, ScheduleState::Ended | ScheduleState::Cancelled) => 0,
+                Some(s) => {
+                    // Phase 2's path: grow a schedule by whole periods, never
+                    // past what it still has to pay.
+                    let room = match s.remaining {
+                        Some(r) => (s.amount.0.saturating_mul(r as i128).saturating_sub(s.pot.0) / s.amount.0).max(0),
+                        None => whole,
+                    };
+                    whole.min(room)
+                }
+                None => match terms.periods {
+                    Some(p) => whole.min(p as i128),
+                    None => whole.min(u32::MAX as i128),
+                },
+            }
+        };
+        let add = terms.amount.0.checked_mul(take).ok_or("that schedule is too large")?;
+        let pot = match existing {
+            Some(s) if take > 0 => Some(s.pot.0.checked_add(add).ok_or("that schedule is too large")?),
+            _ => None,
+        };
+        // Nothing below may fail.
+        self.deposits.insert(*external_ref);
+        self.issued.insert(terms.asset, Fixed(credited));
+        if take > 0 {
+            match existing {
+                Some(_) => {
+                    let m = self.market.pay.schedules.get_mut(&id).expect("checked above");
+                    m.pot = Fixed(pot.expect("worked out with take"));
+                    if m.state == ScheduleState::Unfunded {
+                        m.state = ScheduleState::Active;
+                    }
+                }
+                None => {
+                    self.market.pay.schedules.insert(
+                        id,
+                        Schedule {
+                            payer: terms.payer,
+                            payee: [0u8; 32],
+                            asset: terms.asset,
+                            amount: terms.amount,
+                            every: terms.every,
+                            first_due: terms.first_due,
+                            index: 0,
+                            // A public grant ends after the releases it was
+                            // paid for: it can never be topped up.
+                            remaining: if terms.ext.public { terms.periods.map(|_| take as u32) } else { terms.periods },
+                            pot: Fixed(add),
+                            reference: terms.reference,
+                            state: ScheduleState::Active,
+                            ext: Some(terms.ext),
+                        },
+                    );
+                }
+            }
+        }
+        self.pay_exit(terms.asset, Fixed(gross.0 - add), terms.ext.refund);
+        Ok(Receipt::Paid { id })
     }
 
     /// The pay clock: pays every period due at or before `at`, oldest due

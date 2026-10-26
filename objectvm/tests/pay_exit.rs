@@ -219,11 +219,179 @@ fn pay_fund_with_the_wrong_program_is_refused() {
     assert_eq!(r.into_iter().next().unwrap(), Receipt::Refused("wrong program for a pay fund"));
 }
 
+// PayFund with a body (Task 4).
+
+fn terms(amount: Fixed, periods: u32) -> PayTerms {
+    PayTerms {
+        payer: P,
+        asset: ZEC,
+        amount,
+        every: Every::Days(1),
+        first_due: NOV1,
+        periods: Some(periods),
+        reference: [4; 32],
+        nonce: [2; 32],
+        ext: ScheduleExt { payout: PAYOUT, refund: REFUND, stop: Stop::Payer, public: true },
+    }
+}
+
+fn fund(c: &mut Chain, t: &PayTerms, gross: Fixed, txid: Hash) -> Receipt {
+    c.apply(Op::PayFund { program: program::pay_fund(), terms: *t, gross, external_ref: txid })
+}
+
+/// Everything a refused fund must leave alone.
+fn watched(c: &Chain) -> (std::collections::BTreeSet<Hash>, Vec<(Hash, i128)>, Vec<PendingExit>, usize, Vec<(Hash, i128)>, u64) {
+    (
+        c.vm.deposits.clone(),
+        c.vm.issued.iter().map(|(k, v)| (*k, v.0)).collect(),
+        c.vm.exits.clone(),
+        c.vm.market.pay.schedules.len(),
+        c.vm.market.pol.iter().map(|(k, v)| (*k, v.0)).collect(),
+        c.vm.market.pay.time,
+    )
+}
+
+fn sched(c: &Chain, t: &PayTerms) -> Option<Schedule> {
+    c.vm.market.pay.schedules.get(&pay::intake_id(t)).copied()
+}
+
 #[test]
-fn pay_fund_is_stubbed_until_it_has_a_body() {
+fn fund_creates_a_lock_from_a_deposit() {
+    let mut c = Chain::new();
+    let t = terms(zec(1000), 1);
+    let r = fund(&mut c, &t, zec(1000), [7; 32]);
+    assert_eq!(r, Receipt::Paid { id: pay::intake_id(&t) });
+    let s = sched(&c, &t).unwrap();
+    assert_eq!((s.pot, s.state, s.remaining, s.index), (zec(1000), ScheduleState::Active, Some(1), 0));
+    assert_eq!((s.payer, s.payee, s.ext), (P, [0; 32], Some(t.ext)));
+    assert_eq!(c.issued(), zec(1000).0);
+    assert!(c.vm.deposits.contains(&[7; 32]));
+    assert!(c.vm.exits.is_empty());
+}
+
+#[test]
+fn fund_takes_whole_releases_and_returns_the_rest() {
+    let mut c = Chain::new();
+    let t = terms(zec(500), 2);
+    fund(&mut c, &t, Fixed(1_234_500_000_000_000_000), [7; 32]);
+    assert_eq!(sched(&c, &t).unwrap().pot, zec(1000));
+    assert_eq!(c.vm.exits.len(), 1);
+    assert_eq!((c.vm.exits[0].destination, c.vm.exits[0].amount), (REFUND, Fixed(234_500_000_000_000_000)));
+    assert_eq!(c.issued(), zec(1000).0);
+}
+
+#[test]
+fn fund_after_first_due_pays_next_tick() {
+    let mut c = Chain::new();
+    let mut t = terms(zec(500), 2);
+    t.first_due = START - 1;
+    fund(&mut c, &t, zec(1000), [7; 32]);
+    assert_eq!(sched(&c, &t).unwrap().state, ScheduleState::Active);
+    assert!(c.vm.exits.is_empty());
+    c.clock_to(START + 1);
+    let s = sched(&c, &t).unwrap();
+    assert_eq!((s.index, s.pot), (1, zec(500)));
+    assert_eq!(c.vm.exits.len(), 1);
+    assert_eq!(c.vm.exits[0].destination, PAYOUT);
+}
+
+#[test]
+fn second_payment_to_a_public_schedule_is_returned() {
+    let mut c = Chain::new();
+    let t = terms(zec(500), 2);
+    fund(&mut c, &t, zec(1000), [7; 32]);
+    let issued = c.issued();
+    fund(&mut c, &t, zec(1000), [8; 32]);
+    assert_eq!(sched(&c, &t).unwrap().pot, zec(1000));
+    assert_eq!(c.vm.exits.len(), 1);
+    assert_eq!((c.vm.exits[0].destination, c.vm.exits[0].amount), (REFUND, zec(1000)));
+    assert_eq!(c.issued(), issued);
+    assert!(c.vm.deposits.contains(&[8; 32]));
+}
+
+#[test]
+fn fund_is_credited_once_per_txid() {
+    let mut c = Chain::new();
+    let t = terms(zec(500), 2);
+    fund(&mut c, &t, zec(1000), [7; 32]);
+    let before = watched(&c);
+    let r = fund(&mut c, &t, zec(1000), [7; 32]);
+    assert_eq!(refusal(r), "that deposit is already credited");
+    assert_eq!(watched(&c), before);
+}
+
+#[test]
+fn fund_below_one_release_is_returned() {
+    let mut c = Chain::new();
+    let t = terms(zec(500), 2);
+    fund(&mut c, &t, zec(300), [7; 32]);
+    assert!(sched(&c, &t).is_none());
+    assert_eq!(c.vm.exits.len(), 1);
+    assert_eq!((c.vm.exits[0].destination, c.vm.exits[0].amount), (REFUND, zec(300)));
+    assert_eq!(c.issued(), 0);
+}
+
+#[test]
+fn fund_with_bad_terms_is_returned_not_lost() {
+    let mut c = Chain::new();
+    let t = terms(zec(1), 2);
+    fund(&mut c, &t, zec(1000), [7; 32]);
+    assert!(sched(&c, &t).is_none());
+    assert_eq!(c.vm.exits.len(), 1);
+    assert_eq!((c.vm.exits[0].destination, c.vm.exits[0].amount), (REFUND, zec(1000)));
+}
+
+#[test]
+fn fund_before_the_clock_started_is_returned() {
     let mut vm = ObjectVm::genesis(212, Limits { max_io: 16 });
-    let r = vm.apply(1, &fund_op(program::pay_fund()));
-    assert_eq!(r.into_iter().next().unwrap(), Receipt::Refused("not yet"));
+    let t = terms(zec(500), 2);
+    let r = vm.apply(1, &Op::PayFund { program: program::pay_fund(), terms: t, gross: zec(1000), external_ref: [7; 32] });
+    assert!(!ObjectVm::rejected(&r[0]), "{r:?}");
+    assert_eq!(vm.conserved(), Ok(()));
+    assert!(vm.market.pay.schedules.is_empty());
+    assert_eq!((vm.exits.len(), vm.exits[0].destination, vm.exits[0].amount), (1, REFUND, zec(1000)));
+}
+
+#[test]
+fn a_partly_funded_grant_ends_after_what_was_paid() {
+    let mut c = Chain::new();
+    let t = terms(zec(500), 3);
+    fund(&mut c, &t, zec(1000), [7; 32]);
+    let s = sched(&c, &t).unwrap();
+    assert_eq!((s.remaining, s.pot), (Some(2), zec(1000)));
+    c.clock_to(NOV1 + DAY);
+    let s = sched(&c, &t).unwrap();
+    assert_eq!((s.state, s.pot), (ScheduleState::Ended, Fixed::ZERO));
+    assert_eq!(c.vm.exits.len(), 2);
+    assert!(c.vm.exits.iter().all(|e| e.destination == PAYOUT));
+}
+
+#[test]
+fn fund_refusals_write_nothing() {
+    let mut c = Chain::new();
+    let t = terms(zec(500), 2);
+    let before = watched(&c);
+    assert!(matches!(fund(&mut c, &t, Fixed::ZERO, [7; 32]), Receipt::Refused(_)));
+    assert!(matches!(fund(&mut c, &t, zec(1000), [0; 32]), Receipt::Refused(_)));
+    let mut no_refund = t;
+    no_refund.ext.refund = [0; 32];
+    assert!(matches!(fund(&mut c, &no_refund, zec(1000), [7; 32]), Receipt::Refused(_)));
+    assert_eq!(watched(&c), before);
+}
+
+#[test]
+fn fund_tops_up_an_existing_private_schedule_up_to_remaining() {
+    let mut c = Chain::new();
+    let mut t = terms(zec(500), 3);
+    t.ext.public = false;
+    fund(&mut c, &t, zec(500), [7; 32]);
+    assert_eq!(sched(&c, &t).unwrap().pot, zec(500));
+    fund(&mut c, &t, zec(3000), [8; 32]);
+    let s = sched(&c, &t).unwrap();
+    assert_eq!(s.pot, zec(1500));
+    assert_eq!(c.vm.exits.len(), 1);
+    assert_eq!((c.vm.exits[0].destination, c.vm.exits[0].amount), (REFUND, zec(2000)));
+    assert_eq!(c.issued(), zec(1500).0);
 }
 
 #[test]
