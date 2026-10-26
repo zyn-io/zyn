@@ -35,3 +35,7 @@ button.quiet { padding: 6px 10px; border: 1px solid var(--line); border-radius: 
 .words li::before { content: counter(w) ' '; color: var(--muted); }
 canvas { max-width: 100%; height: auto !important; justify-self: center; }
 [hidden] { display: none !important; }
+textarea { width: 100%; padding: 10px 12px; border: 1px solid var(--line); border-radius: 8px; background: #fffaf0; color: var(--ink); font: 13px Mono, monospace; }
+.rows { display: grid; grid-template-columns: auto 1fr; gap: 6px 16px; margin: 0; }
+.rows dt { color: var(--muted); font-size: 14px; }
+.rows dd { margin: 0; overflow-wrap: anywhere; }

@@ -1,0 +1,6 @@
+# No script, style or request leaves this site: the pages hold a passkey's
+# account secret in memory, so a stray include would be a leak.
+/*
+  X-Frame-Options: DENY
+  Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'
+  Referrer-Policy: no-referrer

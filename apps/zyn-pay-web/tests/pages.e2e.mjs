@@ -5,6 +5,7 @@ import { spawn, execSync } from 'node:child_process';
 import assert from 'node:assert/strict';
 import { fileURLToPath } from 'node:url';
 import { dirname } from 'node:path';
+import { identityOf } from '../src/account.js';
 
 const root = dirname(dirname(fileURLToPath(import.meta.url)));
 const require = createRequire('/Users/tobiasd/Downloads/zyn/apps/nap-connect/');
@@ -28,10 +29,20 @@ try {
   page.on('pageerror', (e) => errors.push(e.message));
   let intakes = [];
   await page.route('**/*', (r) => (r.request().url().startsWith(BASE) ? r.fallback() : r.abort()));
+  // the faked node: schedules by id, and every write it is sent
+  const schedules = new Map();
+  const frames = [];
   await page.route('**/rpc/**', (r) => {
     const body = JSON.parse(r.request().postData());
-    intakes.push(body);
-    r.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ jsonrpc: '2.0', id: body.id, result: { intake: ID, address: 'utest1fakepayaddress', payout: 'cd'.repeat(32) } }) });
+    let result;
+    if (body.method === 'zyn_paySchedules') result = String(body.ids).split(',').filter((i) => schedules.has(i)).map((i) => schedules.get(i));
+    else if (body.method === 'zyn_status') result = { chain: 212, epoch: 5 };
+    else if (body.method === 'zyn_submitSigned') {
+      frames.push(body);
+      for (const [k, v] of schedules) schedules.set(k, { ...v, state: 'cancelled', nextDue: null });
+      result = { receipts: '[Applied]' };
+    } else { intakes.push(body); result = { intake: ID, address: 'utest1fakepayaddress', payout: 'cd'.repeat(32) }; }
+    r.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ jsonrpc: '2.0', id: body.id, result }) });
   });
   const cdp = await ctx.newCDPSession(page);
   await cdp.send('WebAuthn.enable');
@@ -81,6 +92,60 @@ try {
   await page.waitForSelector('#pay:not([hidden])');
   assert.equal(intakes.at(-1).stop, 'payer');
   assert.match(await page.textContent('#link'), new RegExp(`/view\\.html#${ID}$`));
+  assert.deepEqual(await page.evaluate(() => [Object.keys(localStorage), Object.keys(sessionStorage)]), [[], []]);
+
+  // lock details: the public vesting grant by link, stopped with the saved passkey
+  const row = { id: ID, asset: 'aa', amount: '10000000000000000', every: { unit: 'days', count: 1 }, firstDue: 1900000000, nextDue: 1900000000, index: 0, remaining: 4, pot: '0', reference: '00', state: 'active', public: true, stop: 'payer', released: '0', exit: true };
+
+  // not found yet: waiting, and it polls every 30 s until the payment confirms
+  await page.clock.install();
+  await page.goto(`${BASE}/view.html#${ID}`);
+  await page.waitForSelector('#waiting:not([hidden])');
+  assert.match(await page.textContent('#waiting'), /^Waiting for payment\. This page updates when the payment confirms\.$/);
+  assert.equal(await visible('#found'), false);
+  schedules.set(ID, row);
+  await page.clock.fastForward(31000);
+  await page.waitForSelector('#found:not([hidden])');
+  assert.equal(await visible('#waiting'), false);
+
+  // a schedule that is not public is never shown
+  schedules.set(ID, { ...row, public: false });
+  await page.reload();
+  await page.waitForSelector('#waiting:not([hidden])');
+  assert.equal(await visible('#found'), false);
+  assert.ok(!(await page.textContent('body')).includes('0.01 ZEC'));
+
+  // found: terms, ZynScan link with the id in the fragment, custody sentence
+  schedules.set(ID, row);
+  await page.reload();
+  await page.waitForSelector('#found:not([hidden])');
+  const text = await page.textContent('#rows');
+  assert.match(text, /Amount0\.01 ZEC/);
+  assert.match(text, /Releases0 of 4/);
+  assert.match(text, /StateActive/);
+  assert.equal(await page.getAttribute('#scan', 'href'), `https://zynscan.pages.dev/?network=testnet#/lock/${ID}`);
+  assert.match(await page.textContent('#found'), /Zyn's threshold vault holds the ZEC until it is paid out\./);
+
+  // Stop vesting asks for confirmation, then signs with the passkey
+  assert.equal(await visible('#stop'), true);
+  await page.click('#stop');
+  assert.match(await page.textContent('#stop-panel'), /Unreleased ZEC goes to the refund address you gave\. This cannot be undone\./);
+  assert.equal(frames.length, 0);
+  await page.click('#stop-passkey');
+  await page.waitForFunction(() => document.querySelector('#rows')?.textContent.includes('Stopped'));
+  assert.equal(frames.length, 1);
+  assert.equal(frames[0].method, 'zyn_submitSigned');
+  const [cred] = (await cdp.send('WebAuthn.getCredentials', { authenticatorId })).credentials;
+  const account = [...identityOf(new Uint8Array(Buffer.from(cred.userHandle, 'base64'))).account].map((x) => x.toString(16).padStart(2, '0')).join('');
+  assert.ok(frames[0].frame.includes(account), 'the frame is signed for the passkey account');
+  assert.equal(await visible('#stop'), false);
+  assert.equal(await page.textContent('#err'), '');
+
+  // a grant nobody can stop has no Stop control
+  schedules.set(ID, { ...row, stop: 'nobody' });
+  await page.reload();
+  await page.waitForSelector('#found:not([hidden])');
+  assert.equal(await visible('#stop'), false);
   assert.deepEqual(await page.evaluate(() => [Object.keys(localStorage), Object.keys(sessionStorage)]), [[], []]);
 
   assert.deepEqual(errors, []);

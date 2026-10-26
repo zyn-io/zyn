@@ -6,3 +6,7 @@ export function networkConfig(name = 'testnet') {
   if (!found) throw new Error(`No network called ${name}`);
   return found;
 }
+
+/// ZynScan's host. Its links add `?network=testnet` to pick the chain and put a
+/// lock's id in the fragment (`#/lock/<id>`) so it stays out of server logs.
+export const SCAN_URL = 'https://zynscan.pages.dev';
