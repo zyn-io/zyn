@@ -252,6 +252,40 @@ async function payoutLink(d, sig) {
   return hash(d.payout);
 }
 
+/// A lock or vesting grant by id: its public terms and the releases it has
+/// made. The API never serves a payer or a destination, so neither shows.
+function lockView(l) {
+  const every = l.every?.months != null ? `every ${l.every.months === 1 ? 'month' : `${num(l.every.months)} months`}` : `every ${l.every?.days === 1 ? 'day' : `${num(l.every?.days)} days`}`;
+  const total = l.periods == null ? 'until stopped' : num(l.index + l.periods);
+  const txid = (t) => {
+    if (!t) return '<span class="dim">not yet</span>';
+    return network === 'mainnet'
+      ? `<a href="https://mainnet.zcashexplorer.app/transactions/${esc(t)}" rel="noreferrer" class="mono small">${short(t, 6)}</a>`
+      : hash(t);
+  };
+  const rows = (l.exits || []).map((e) => `<tr><td class="mono">#${num(e.index)}</td><td>${e.kind === 'refund' ? 'refund' : 'release'}</td><td class="mono">${wad(e.amount)} ZEC</td><td>${txid(e.paid_by)}</td></tr>`).join('');
+  return `
+    <nav class="crumbs"><a href="/" data-link>Home</a> / Lock</nav>
+    <section class="panel">
+      <h1>Lock</h1>
+      <dl class="facts">
+        <div class="wide"><dt>Lock</dt><dd>${hash(l.id)}</dd></div>
+        <div><dt>Amount per release</dt><dd class="mono">${wad(l.amount)} ZEC ${every}</dd></div>
+        <div><dt>First release</dt><dd>${utc(l.first_due)}</dd></div>
+        <div><dt>Releases</dt><dd class="mono">${total}</dd></div>
+        <div><dt>Released</dt><dd class="mono">${wad(l.released)} ZEC · ${num(l.index)} paid out</dd></div>
+        <div><dt>Can be stopped</dt><dd>${l.stop === 'payer' ? 'Yes, grantor' : 'No'}</dd></div>
+        <div><dt>State</dt><dd>${esc(l.state)}</dd></div>
+      </dl>
+      <h2>Releases paid</h2>
+      ${rows ? `<div class="scroll"><table><thead><tr><th>Exit</th><th>Kind</th><th>Amount</th><th>Zcash transaction</th></tr></thead><tbody>${rows}</tbody></table></div>` : '<p class="empty">No release has been made yet.</p>'}
+    </section>`;
+}
+
+async function lockPage(id) {
+  return lockView(await get(`/api/lock/${id}`));
+}
+
 async function assetsPage() {
   const { market, status: st } = await get('/api/market');
   const m = market || {};
@@ -343,6 +377,9 @@ function route() {
   if ((m = p.match(/^\/epoch\/(\d+)$/))) return () => epochPage(Number(m[1]));
   if ((m = p.match(/^\/tx\/(\d+)$/))) return () => txPage(Number(m[1]));
   if ((m = p.match(/^\/find\/([^/]+)$/))) return () => findPage(decodeURIComponent(m[1]));
+  if ((m = p.match(/^\/lock\/([0-9a-f]{64})$/))) return () => lockPage(m[1]);
+  // The id may sit in the fragment, where a link from elsewhere keeps it out of requests.
+  if ((m = location.hash.match(/^#\/lock\/([0-9a-f]{64})$/))) return () => lockPage(m[1]);
   if (p === '/assets') return assetsPage;
   return home;
 }
@@ -394,6 +431,7 @@ document.getElementById('search').addEventListener('submit', (e) => {
   search(document.getElementById('q').value);
 });
 window.addEventListener('popstate', render);
+window.addEventListener('hashchange', render);
 
 render();
 // Epochs seal every few seconds when busy: refresh the front page quietly.

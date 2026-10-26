@@ -34,3 +34,25 @@ test('a clock row shows the time it posted, in UTC', () => {
   assert.match(detail({ kind: 'Pay clock', detail: { at: 1793491200 } }), /2026-11-01 00:00:00 UTC/);
   assert.match(detail({ kind: 'Lending clock', detail: { at: 1793491200 } }), /2026-11-01 00:00:00 UTC/);
 });
+
+test('a lock page shows its public terms and links each paid release to Zcash', () => {
+  const src = ['const isHex', 'const short', 'const hash', 'const num', 'const utc', 'const WAD', 'function wad']
+    .map((s) => app.match(new RegExp(`${s.replace(/ /g, '\\s')}[\\s\\S]*?\\n(?=const |function |///|async )`))?.[0]).join('\n')
+    + app.match(/function lockView\([\s\S]*?\n\}\n/)?.[0];
+  const esc = (v) => String(v ?? '');
+  const lockView = new Function('esc', 'network', `${src}; return lockView;`)(esc, 'mainnet');
+  const txid = 'ee'.repeat(32);
+  const html = lockView({
+    id: 'ab'.repeat(32), asset: 'cd'.repeat(32), amount: '30000000000000000', every: { months: 1 },
+    first_due: 1793491200, periods: 4, released: '60000000000000000', index: 2, state: 'active', stop: 'payer',
+    exits: [{ index: 1, amount: '30000000000000000', kind: 'release', paid_by: txid }, { index: 3, amount: '60000000000000000', kind: 'refund', paid_by: null }],
+  });
+  for (const label of ['Lock', 'Amount per release', 'Releases', 'Released', 'Can be stopped', 'State', 'Releases paid']) assert.match(html, new RegExp(`>${label}<`));
+  assert.match(html, /Yes, grantor/);
+  assert.match(html, /every month/);
+  assert.match(html, /2026-11-01 00:00:00 UTC/);
+  assert.match(html, new RegExp(`href="https://mainnet\\.zcashexplorer\\.app/transactions/${txid}"`));
+  assert.match(html, /refund/);
+  assert.match(lockView({ id: 'ab'.repeat(32), amount: '1', every: { days: 7 }, periods: null, released: '0', index: 0, state: 'active', stop: 'nobody', exits: [] }), />No</);
+  assert.match(app, /\/api\/lock\/\$\{/);
+});
