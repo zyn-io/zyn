@@ -650,6 +650,12 @@ impl ObjectVm {
         Ok(Receipt::Paid { id: *schedule })
     }
 
+    /// Fund a lock or vesting grant from a vault deposit (operator only).
+    /// Task 4 gives this its body.
+    pub(crate) fn apply_pay_fund(&mut self, _terms: &PayTerms, _gross: Fixed, _external_ref: &Hash) -> Result<Receipt, &'static str> {
+        Err("not yet")
+    }
+
     /// The pay clock: pays every period due at or before `at`, oldest due
     /// first, at most `MAX_DUE_PER_TICK`; the rest at the next post.
     pub(crate) fn apply_pay_clock(&mut self, at: u64) -> Result<Receipt, &'static str> {

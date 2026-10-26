@@ -320,6 +320,7 @@ fn describe(op: &Op, receipts: &[Receipt]) -> (&'static str, bool, Value) {
         Op::PayRefund { .. } => ("Refund", false, Value::Null),
         // The operator's clock, public like the lending clock.
         Op::PayClock { at, .. } => ("Pay clock", true, json!({ "at": at })),
+        Op::PayFund { .. } => ("Pay funded", false, Value::Null),
         Op::Seal => ("Seal", true, Value::Null),
     }
 }

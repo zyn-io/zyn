@@ -288,6 +288,12 @@ pub fn pay_clock() -> ProgramId {
     named(b"pay-clock")
 }
 
+/// A lock or vesting grant funded from a vault deposit, posted by the
+/// operator.
+pub fn pay_fund() -> ProgramId {
+    named(b"pay-fund")
+}
+
 /// Make a bonding-curve token (DECISIONS §141).
 pub fn curve_create() -> ProgramId {
     named(b"curve-create")
@@ -373,6 +379,7 @@ pub fn is_named(id: &ProgramId) -> bool {
         pay_once(),
         pay_refund(),
         pay_clock(),
+        pay_fund(),
     ]
     .contains(id)
 }

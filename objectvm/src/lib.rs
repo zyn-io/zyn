@@ -815,6 +815,14 @@ pub enum Op {
         program: ProgramId,
         at: u64,
     },
+    /// Scheduled ZEC: the operator funds a lock or vesting grant from a vault
+    /// deposit it has seen. Operator only.
+    PayFund {
+        program: ProgramId,
+        terms: pay::PayTerms,
+        gross: Fixed,
+        external_ref: Hash,
+    },
     Seal,
 }
 
@@ -2614,6 +2622,11 @@ impl MicrochainVm for ObjectVm {
             } else {
                 self.apply_pay_clock(*at)
             }),
+            Op::PayFund { program, terms, gross, external_ref } => one(if *program != program::pay_fund() {
+                Err("wrong program for a pay fund")
+            } else {
+                self.apply_pay_fund(terms, *gross, external_ref)
+            }),
             Op::PayOnce { payer, program, payee, asset, amount, reference, nonce, inputs, change } => one(if *program != program::pay_once() {
                 Err("wrong program for a payment")
             } else {
@@ -2744,7 +2757,7 @@ impl MicrochainVm for ObjectVm {
             Op::LendInsure { donor, .. } => vec![*donor],
             Op::PayCreate { payer, .. } | Op::PayTopUp { payer, .. } | Op::PayCancel { payer, .. } | Op::PayOnce { payer, .. } => vec![*payer],
             Op::PayRefund { payee, .. } => vec![*payee],
-            // PayClock stays operator-only, like LendTime.
+            // PayClock and PayFund stay operator-only, like LendTime.
             // LendList, LendPrices, LendLimits, LendRules and LendTime stay
             // operator-only: no user signs them.
             _ => Vec::new(),
@@ -3416,6 +3429,11 @@ impl MicrochainVm for ObjectVm {
             }
             Op::PayClock { program, at } => {
                 e.u8(74).bytes(&program.0).u64(*at);
+            }
+            Op::PayFund { program, terms, gross, external_ref } => {
+                e.u8(75).bytes(&program.0);
+                pay::encode_terms(&mut e, terms);
+                e.fixed(*gross).bytes(external_ref);
             }
             Op::Seal => {
                 e.u8(0);
@@ -4129,6 +4147,12 @@ impl MicrochainVm for ObjectVm {
                 change: wire::read_outputs(d)?,
             }),
             74 => Some(Op::PayClock { program: ProgramId(d.hash().ok()?), at: d.u64().ok()? }),
+            75 => Some(Op::PayFund {
+                program: ProgramId(d.hash().ok()?),
+                terms: pay::decode_terms(d)?,
+                gross: d.fixed().ok()?,
+                external_ref: d.hash().ok()?,
+            }),
             _ => None,
         }
     }
