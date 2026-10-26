@@ -18,7 +18,9 @@
 /// answers 410, so leaving this pointed at it would have kept the wallet's
 /// testnet asking a chain that is gone. The route name is the wallet's word
 /// for "the testnet", and the testnet is 212.
-const ROUTES = { '': '', testnet: 'object' };
+///
+/// Testnet only: the pages are testnet pages, so mainnet has no route here.
+const ROUTES = { testnet: 'object' };
 
 // Who is asking, for the gateway's rate limit. Every request from here
 // reaches the gateway from a few Cloudflare addresses, so a limit keyed on
@@ -40,8 +42,9 @@ export async function onRequest({ request, env, params }) {
   if (!base) return json({ error: 'no chain endpoint configured' }, 503);
 
   const rest = Array.isArray(params.path) ? params.path.join('/') : (params.path || '');
+  // Own keys only: `ROUTES['constructor']` is not a chain.
+  if (!Object.hasOwn(ROUTES, rest)) return json({ error: 'no such chain' }, 404);
   const upstream = ROUTES[rest];
-  if (upstream === undefined) return json({ error: 'no such chain' }, 404);
 
   // JSON-RPC is POST. A GET here would be a browser following a link into the
   // chain, which is never what the wallet is doing.

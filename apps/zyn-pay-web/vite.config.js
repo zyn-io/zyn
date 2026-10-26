@@ -2,15 +2,15 @@ import { defineConfig } from 'vite';
 import { resolve } from 'node:path';
 
 // The pages call /rpc/testnet. On Cloudflare Pages functions/rpc/[[path]].js relays it;
-// locally ZYN_RPC_URL does the same: /rpc/testnet -> <url>/object, /rpc -> <url>
-// (the function's ROUTES table).
+// locally ZYN_RPC_URL does the same: /rpc/testnet -> <url>/object and nothing else
+// (the function's ROUTES table: testnet only).
 const upstream = process.env.ZYN_RPC_URL;
 const proxy = upstream
   ? {
-      '/rpc': {
+      '^/rpc/testnet$': {
         target: upstream.replace(/\/$/, ''),
         changeOrigin: true,
-        rewrite: (path) => (path.startsWith('/rpc/testnet') ? '/object' : '/'),
+        rewrite: () => '/object',
       },
     }
   : undefined;
