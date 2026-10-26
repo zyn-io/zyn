@@ -1,6 +1,6 @@
 import QRCode from 'qrcode';
 import { networkConfig } from './config.js';
-import { steps, create } from './create.js';
+import { steps, create, checkTerms } from './create.js';
 import { newEntropy, wordsOf } from './account.js';
 import { passkeys, saveEntropy } from './passkey.js';
 
@@ -44,7 +44,7 @@ async function finish() {
   try {
     const out = await create(kind, readForm(), { config, saveKey: async () => { if (!keySaved) throw new Error('Save the stop key first.'); } });
     $('details').hidden = true;
-    $('key').hidden = true;
+    if ($('key')) $('key').hidden = true;
     $('pay').hidden = false;
     $('uri').href = out.uri;
     $('uri').textContent = out.uri;
@@ -59,6 +59,7 @@ $('details').addEventListener('submit', (ev) => {
   ev.preventDefault();
   err.textContent = '';
   const stoppable = kind === 'vesting' && $('stoppable').checked;
+  try { checkTerms(kind, readForm()); } catch (e) { return fail(e); }
   const plan = steps(kind, { stoppable, passkeysAvailable: passkeys() });
   if (plan.length === 2) return finish();
   entropy = entropy || newEntropy();
@@ -68,12 +69,21 @@ $('details').addEventListener('submit', (ev) => {
   $('key-passkey').hidden = !withKey;
   $('key-words').hidden = withKey;
   if (!withKey) showWords();
+  err.textContent = '';
 });
 
 function showWords() {
   const ol = $('word-list');
   ol.replaceChildren(...wordsOf(entropy).split(' ').map((w) => Object.assign(document.createElement('li'), { textContent: w })));
   $('words-box').hidden = false;
+}
+
+if ($('back')) {
+  $('back').addEventListener('click', () => {
+    err.textContent = '';
+    $('key').hidden = true;
+    $('details').hidden = false;
+  });
 }
 
 if ($('save-key')) {

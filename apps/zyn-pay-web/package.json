@@ -6,7 +6,8 @@
   "scripts": {
     "dev": "vite",
     "build": "vite build",
-    "test": "node --test tests/"
+    "test": "node --test tests/*.test.mjs",
+    "test:pages": "node tests/pages.e2e.mjs"
   },
   "dependencies": {
     "@scure/bip39": "2.4.0",

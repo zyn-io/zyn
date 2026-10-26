@@ -11,6 +11,12 @@ export function steps(kind, { stoppable, passkeysAvailable } = {}) {
   return ['details', 'pay'];
 }
 
+/// Throws the plain-sentence error if the terms are not acceptable; run before any key is saved.
+export function checkTerms(kind, form) {
+  if (kind === 'lock') return lockParams(form);
+  return vestingParams({ ...form, payer: '0'.repeat(64) });
+}
+
 /// Build the terms, ask the node for an intake and return what the payer needs.
 /// A stoppable grant's key (`form.entropy`) is saved first; if that fails nothing is created.
 export async function create(kind, form, { saveKey = (e) => saveEntropy(e, 'Zyn stop key'), makeIntake = realMakeIntake, config } = {}) {
