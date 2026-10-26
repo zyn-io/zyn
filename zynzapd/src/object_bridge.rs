@@ -38,8 +38,12 @@
 //! that would individually have been fine. The vault is not short by one
 //! deposit; it is short, and nothing in this file can repair that.
 
+use std::collections::BTreeMap;
+
+use objectvm::pay::PayTerms;
 use objectvm::ObjectVm;
 use zyn_custody::watcher::{AssetId, WatcherAction};
+use zyn_vm::spec::AccountId;
 use zyn_vm::Fixed;
 
 use crate::object_ingress::{plan, solvent, Planned};
@@ -101,8 +105,9 @@ pub fn decide(
     zec: AssetId,
     actions: &[WatcherAction],
     vault: Fixed,
+    intakes: &BTreeMap<AccountId, PayTerms>,
 ) -> Pass {
-    let planned = plan(vm, seed, zec, actions);
+    let planned = plan(vm, seed, zec, actions, intakes);
 
     // The gate. `vault` is what the vault actually holds, unspent, across
     // every pool — the note stores' own figure, not the range sum the
@@ -170,7 +175,8 @@ pub fn decide(
 fn external_ref_of(op: &objectvm::Op) -> Option<[u8; 32]> {
     match op {
         objectvm::Op::Deposit { external_ref, .. }
-        | objectvm::Op::DepositWithFee { external_ref, .. } => Some(*external_ref),
+        | objectvm::Op::DepositWithFee { external_ref, .. }
+        | objectvm::Op::PayFund { external_ref, .. } => Some(*external_ref),
         _ => None,
     }
 }
@@ -222,7 +228,7 @@ mod tests {
             },
             credit(5, 0x11),
         ];
-        match decide(&vm, SEED, ZEC, &actions, Fixed::whole(5)) {
+        match decide(&vm, SEED, ZEC, &actions, Fixed::whole(5), &BTreeMap::new()) {
             Pass::Apply(d) => {
                 assert_eq!(d.len(), 1);
                 assert!(matches!(&d[0], Decided::Credit { txid, .. } if *txid == [0x11; 32]));
@@ -257,7 +263,7 @@ mod tests {
             },
             credit(1, 0x22),
         ];
-        match decide(&vm, SEED, ZEC, &actions, Fixed::whole(4)) {
+        match decide(&vm, SEED, ZEC, &actions, Fixed::whole(4), &BTreeMap::new()) {
             Pass::Insolvent {
                 observed, issued, ..
             } => {
@@ -293,7 +299,7 @@ mod tests {
             credit(1, 0x44),
         ];
         assert!(matches!(
-            decide(&vm, SEED, ZEC, &actions, Fixed::whole(1)),
+            decide(&vm, SEED, ZEC, &actions, Fixed::whole(1), &BTreeMap::new()),
             Pass::Insolvent { .. }
         ));
     }
@@ -331,7 +337,7 @@ mod tests {
             },
             credit(1, 0x77),
         ];
-        match decide(&vm, SEED, ZEC, &actions, Fixed::whole(11)) {
+        match decide(&vm, SEED, ZEC, &actions, Fixed::whole(11), &BTreeMap::new()) {
             Pass::Apply(d) => {
                 assert!(
                     d.iter().any(|x| matches!(x, Decided::Credit { .. })),
@@ -355,7 +361,7 @@ mod tests {
             credit(50, 0x88),
         ];
         assert!(matches!(
-            decide(&vm, SEED, ZEC, &actions, Fixed::whole(2)),
+            decide(&vm, SEED, ZEC, &actions, Fixed::whole(2), &BTreeMap::new()),
             Pass::Insolvent { .. }
         ));
     }
@@ -370,7 +376,7 @@ mod tests {
             observed: Fixed::whole(1),
         }];
         assert_eq!(
-            decide(&vm, SEED, ZEC, &actions, Fixed::whole(1_000)),
+            decide(&vm, SEED, ZEC, &actions, Fixed::whole(1_000), &BTreeMap::new()),
             Pass::Unverifiable { asset: [0xEE; 32] }
         );
     }
@@ -383,7 +389,7 @@ mod tests {
             observed: Fixed::whole(1_000),
         }];
         assert_eq!(
-            decide(&vm, SEED, ZEC, &actions, Fixed::whole(1_000)),
+            decide(&vm, SEED, ZEC, &actions, Fixed::whole(1_000), &BTreeMap::new()),
             Pass::Apply(Vec::new())
         );
     }
@@ -399,7 +405,7 @@ mod tests {
             },
             credit(5, 0x55),
         ];
-        match decide(&vm, SEED, ZEC, &actions, Fixed::whole(5)) {
+        match decide(&vm, SEED, ZEC, &actions, Fixed::whole(5), &BTreeMap::new()) {
             Pass::Apply(d) => {
                 assert!(matches!(&d[0], Decided::Owed { txid, .. } if *txid == [0x55; 32]));
             }
@@ -418,7 +424,7 @@ mod tests {
             },
             credit(7, 0x66),
         ];
-        let Pass::Apply(first) = decide(&vm, SEED, ZEC, &actions, Fixed::whole(7)) else {
+        let Pass::Apply(first) = decide(&vm, SEED, ZEC, &actions, Fixed::whole(7), &BTreeMap::new()) else {
             panic!("expected a credit")
         };
         let Decided::Credit { op, .. } = &first[0] else {
@@ -427,11 +433,43 @@ mod tests {
         vm.apply(2, op);
 
         // The same pass again, as a restart would produce it.
-        match decide(&vm, SEED, ZEC, &actions, Fixed::whole(7)) {
+        match decide(&vm, SEED, ZEC, &actions, Fixed::whole(7), &BTreeMap::new()) {
             Pass::Apply(d) => {
                 assert!(matches!(&d[0], Decided::AlreadyCredited { txid } if *txid == [0x66; 32]));
             }
             other => panic!("expected AlreadyCredited: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_deposit_to_an_intake_is_applied_as_a_pay_fund_for_its_txid() {
+        use objectvm::pay::{intake_id, Every, PayTerms, ScheduleExt, Stop};
+        let vm = ObjectVm::genesis(212, Limits { max_io: 8 });
+        let terms = PayTerms {
+            payer: [0; 32],
+            asset: ZEC,
+            amount: Fixed::whole(7),
+            every: Every::Days(30),
+            first_due: 1_793_491_200,
+            periods: Some(2),
+            reference: [0; 32],
+            nonce: [1; 32],
+            ext: ScheduleExt { payout: [2; 32], refund: [3; 32], stop: Stop::Nobody, public: true },
+        };
+        let id = intake_id(&terms);
+        let intakes = BTreeMap::from([(id, terms)]);
+        let actions = [WatcherAction::Credit {
+            account: id,
+            amount: Fixed::whole(14),
+            index: 0,
+            external_ref: [0x55; 32],
+            asset: None,
+        }];
+        match decide(&vm, SEED, ZEC, &actions, Fixed::whole(14), &intakes) {
+            Pass::Apply(d) => {
+                assert!(matches!(&d[0], Decided::Credit { op, txid } if *txid == [0x55; 32] && matches!(**op, Op::PayFund { .. })), "{d:?}");
+            }
+            other => panic!("expected Apply: {other:?}"),
         }
     }
 }

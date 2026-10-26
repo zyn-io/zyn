@@ -55,6 +55,9 @@
 use hkdf::Hkdf;
 use sha2::Sha256;
 
+use std::collections::BTreeMap;
+
+use objectvm::pay::PayTerms;
 use objectvm::{ingress, ObjectVm, Op};
 use zyn_custody::watcher::{AssetId, WatcherAction};
 use zyn_vm::note_enc::StaticSecret;
@@ -133,6 +136,7 @@ pub fn plan(
     seed: &[u8],
     zec: AssetId,
     actions: &[WatcherAction],
+    intakes: &BTreeMap<AccountId, PayTerms>,
 ) -> Vec<Planned> {
     actions
         .iter()
@@ -152,8 +156,33 @@ pub fn plan(
                 asset,
                 ..
             } => {
-                let asset = asset.unwrap_or(zec);
                 let txid = *external_ref;
+                // A deposit to a payment intake funds the lock or vesting
+                // grant it was made for. Checked first: an intake is no
+                // account, has no viewing key, and must not be owed to one.
+                if let Some(terms) = intakes.get(account) {
+                    return if vm.deposits.contains(&txid) {
+                        Planned::AlreadyCredited { txid }
+                    } else if amount.0 <= 0 {
+                        Planned::Rejected {
+                            txid,
+                            why: "the watcher reported a deposit of no value",
+                        }
+                    } else if asset.is_some_and(|a| a != terms.asset) {
+                        Planned::Rejected {
+                            txid,
+                            why: "a payment intake takes only the bridge's own coin",
+                        }
+                    } else {
+                        Planned::Submit(Box::new(Op::PayFund {
+                            program: zyn_vm::program::pay_fund(),
+                            terms: *terms,
+                            gross: *amount,
+                            external_ref: txid,
+                        }))
+                    };
+                }
+                let asset = asset.unwrap_or(zec);
                 match ingress::credit(
                     vm,
                     asset,
@@ -197,7 +226,7 @@ pub fn solvent(vm: &ObjectVm, asset: &AssetId, observed: Fixed) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use objectvm::{Limits, Receipt};
+    use objectvm::{Limits, Op, Receipt};
     use zyn_vm::note_enc::viewing_public;
     use zyn_vm::program;
     use zyn_vm::scan::{PublishedOutput, Scanner};
@@ -241,7 +270,7 @@ mod tests {
     #[test]
     fn a_confirmed_deposit_becomes_an_object_its_holder_can_find() {
         let mut vm = vm_with_alice_registered();
-        let planned = plan(&vm, SEED, ZEC, &[credit_of([0xDD; 32], 7)]);
+        let planned = plan(&vm, SEED, ZEC, &[credit_of([0xDD; 32], 7)], &BTreeMap::new());
 
         let Planned::Submit(op) = &planned[0] else {
             panic!("expected an intent, got {:?}", planned[0]);
@@ -272,9 +301,9 @@ mod tests {
     #[test]
     fn a_restarted_bridge_rebuilds_the_identical_intent() {
         let vm = vm_with_alice_registered();
-        let before = plan(&vm, SEED, ZEC, &[credit_of([0xDD; 32], 7)]);
+        let before = plan(&vm, SEED, ZEC, &[credit_of([0xDD; 32], 7)], &BTreeMap::new());
         // Same seed, same txid, a fresh process that remembers nothing.
-        let after = plan(&vm, SEED, ZEC, &[credit_of([0xDD; 32], 7)]);
+        let after = plan(&vm, SEED, ZEC, &[credit_of([0xDD; 32], 7)], &BTreeMap::new());
         assert_eq!(before, after, "a restart must not change the object");
     }
 
@@ -309,7 +338,7 @@ mod tests {
     #[test]
     fn a_deposit_for_an_unregistered_account_waits_rather_than_vanishing() {
         let vm = ObjectVm::genesis(212, Limits { max_io: 8 });
-        let planned = plan(&vm, SEED, ZEC, &[credit_of([0xDD; 32], 7)]);
+        let planned = plan(&vm, SEED, ZEC, &[credit_of([0xDD; 32], 7)], &BTreeMap::new());
         assert!(
             matches!(planned[0], Planned::AwaitingViewingKey { .. }),
             "got {:?}",
@@ -327,7 +356,7 @@ mod tests {
                 viewing: viewing_public(&alice_view()),
             },
         );
-        let planned = plan(&vm, SEED, ZEC, &[credit_of([0xDD; 32], 7)]);
+        let planned = plan(&vm, SEED, ZEC, &[credit_of([0xDD; 32], 7)], &BTreeMap::new());
         assert!(matches!(planned[0], Planned::Submit(_)), "got {:?}", planned[0]);
     }
 
@@ -336,11 +365,11 @@ mod tests {
     #[test]
     fn a_replayed_deposit_is_recognised_not_retried() {
         let mut vm = vm_with_alice_registered();
-        let planned = plan(&vm, SEED, ZEC, &[credit_of([0xDD; 32], 7)]);
+        let planned = plan(&vm, SEED, ZEC, &[credit_of([0xDD; 32], 7)], &BTreeMap::new());
         let Planned::Submit(op) = &planned[0] else { panic!() };
         vm.apply(2, op);
 
-        let again = plan(&vm, SEED, ZEC, &[credit_of([0xDD; 32], 7)]);
+        let again = plan(&vm, SEED, ZEC, &[credit_of([0xDD; 32], 7)], &BTreeMap::new());
         assert_eq!(again[0], Planned::AlreadyCredited { txid: [0xDD; 32] });
     }
 
@@ -359,6 +388,7 @@ mod tests {
                 },
                 credit_of([0xDD; 32], 7),
             ],
+            &BTreeMap::new(),
         );
         assert_eq!(
             planned[0],
@@ -374,7 +404,7 @@ mod tests {
     #[test]
     fn solvency_compares_what_the_vault_holds_against_what_was_issued() {
         let mut vm = vm_with_alice_registered();
-        let planned = plan(&vm, SEED, ZEC, &[credit_of([0xDD; 32], 7)]);
+        let planned = plan(&vm, SEED, ZEC, &[credit_of([0xDD; 32], 7)], &BTreeMap::new());
         let Planned::Submit(op) = &planned[0] else { panic!() };
         vm.apply(2, op);
 
@@ -391,7 +421,7 @@ mod tests {
     #[test]
     fn the_bridges_own_asset_is_named_by_configuration() {
         let vm = vm_with_alice_registered();
-        let planned = plan(&vm, SEED, ZEC, &[credit_of([0xDD; 32], 7)]);
+        let planned = plan(&vm, SEED, ZEC, &[credit_of([0xDD; 32], 7)], &BTreeMap::new());
         match &planned[0] {
             Planned::Submit(op) => match &**op {
                 Op::Deposit { asset, .. } => assert_eq!(*asset, ZEC),
@@ -409,6 +439,81 @@ mod tests {
         assert_eq!(EPHEMERAL_SALT, b"zyn.ingress.ephemeral.v1");
         assert_eq!(NONCE_INFO, b"nonce");
         assert_eq!(EPHEMERAL_INFO, b"ephemeral");
+    }
+
+    fn lock_terms() -> PayTerms {
+        PayTerms {
+            payer: [0; 32],
+            asset: ZEC,
+            amount: Fixed::whole(7),
+            every: objectvm::pay::Every::Days(30),
+            first_due: 1_793_491_200,
+            periods: Some(4),
+            reference: [0; 32],
+            nonce: [0x71; 32],
+            ext: objectvm::pay::ScheduleExt {
+                payout: [0x91; 32],
+                refund: [0x92; 32],
+                stop: objectvm::pay::Stop::Nobody,
+                public: true,
+            },
+        }
+    }
+
+    fn intake_credit(terms: &PayTerms, txid: [u8; 32], amount: i64) -> (BTreeMap<AccountId, PayTerms>, WatcherAction) {
+        let id = objectvm::pay::intake_id(terms);
+        let mut intakes = BTreeMap::new();
+        intakes.insert(id, *terms);
+        let a = WatcherAction::Credit {
+            account: id,
+            amount: Fixed::whole(amount),
+            index: 0,
+            external_ref: txid,
+            asset: None,
+        };
+        (intakes, a)
+    }
+
+    #[test]
+    fn a_deposit_to_an_intake_address_funds_its_schedule() {
+        let vm = vm_with_alice_registered();
+        let terms = lock_terms();
+        let (intakes, credit) = intake_credit(&terms, [0xDD; 32], 28);
+        let planned = plan(&vm, SEED, ZEC, &[credit], &intakes);
+        let Planned::Submit(op) = &planned[0] else {
+            panic!("expected an intent, got {:?}", planned[0]);
+        };
+        assert_eq!(
+            **op,
+            Op::PayFund {
+                program: program::pay_fund(),
+                terms,
+                gross: Fixed::whole(28),
+                external_ref: [0xDD; 32],
+            }
+        );
+    }
+
+    #[test]
+    fn an_intake_needs_no_viewing_key() {
+        // Nobody is registered: a normal credit would wait for a key.
+        let vm = ObjectVm::genesis(212, Limits { max_io: 8 });
+        let (intakes, credit) = intake_credit(&lock_terms(), [0xDD; 32], 28);
+        let planned = plan(&vm, SEED, ZEC, &[credit], &intakes);
+        assert!(matches!(planned[0], Planned::Submit(_)), "{:?}", planned[0]);
+    }
+
+    #[test]
+    fn an_intake_credit_seen_again_is_already_credited() {
+        let mut vm = vm_with_alice_registered();
+        vm.apply(2, &Op::PayClock { program: program::pay_clock(), at: 1_793_491_200 - 86_400 });
+        let terms = lock_terms();
+        let (intakes, credit) = intake_credit(&terms, [0xDD; 32], 28);
+        let Planned::Submit(op) = &plan(&vm, SEED, ZEC, &[credit.clone()], &intakes)[0] else { panic!() };
+        let receipts = vm.apply(3, op);
+        assert!(!ObjectVm::rejected(&receipts[0]), "{receipts:?}");
+        let again = plan(&vm, SEED, ZEC, &[credit], &intakes);
+        assert_eq!(again[0], Planned::AlreadyCredited { txid: [0xDD; 32] });
     }
 }
 
