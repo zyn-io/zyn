@@ -162,8 +162,8 @@ try {
 
   // 1. Subscribe: 2 BOLD a day, 3 times, 2 periods set aside.
   const sub = await act('subscribe', () => approve('subscribe', (t) =>
-    t.includes('Scheduled payment') && t.includes(PAYEE.slice(0, 8)) && /2 BOLD every day, 3 times, from \d+ \w+ \d{4}/.test(t)
-    && /Set aside now\s*4 BOLD \(2 payments\)/.test(t) && /Fee\s*0\.5%/.test(t) && /Cancel any time/.test(t)));
+    t.includes('Scheduled payment') && t.includes(PAYEE.slice(0, 8)) && /2 BOLD\.zy every day, 3 times, from \d+ \w+ \d{4}/.test(t)
+    && /Set aside now\s*4 BOLD\.zy \(2 payments\)/.test(t) && /Fee\s*0\.5%/.test(t) && /Cancel any time/.test(t)));
   ok(sub.ok && /^[0-9a-f]{64}$/.test(sub.result?.schedule || '') && sub.result.payment === null, `Subscribe returned a schedule id: ${sub.ok ? sub.result.schedule?.slice(0, 12) : sub.message}`);
   if (!sub.ok) { await finish(); }
   const sid = sub.result.schedule;
@@ -223,7 +223,7 @@ try {
 
   // 3. Top up one period: the card says what it adds; the pot is 2 periods again.
   const top = await act('topup', () => approve('top up', (t) =>
-    t.includes('Top up payment') && t.includes(PAYEE.slice(0, 8)) && /Adds\s*2 BOLD \(1 payment\)/.test(t) && /Funded until \(after\)\s*\d+ \w+ \d{4}/.test(t)));
+    t.includes('Top up payment') && t.includes(PAYEE.slice(0, 8)) && /Adds\s*2 BOLD\.zy \(1 payment\)/.test(t) && /Funded until \(after\)\s*\d+ \w+ \d{4}/.test(t)));
   ok(top.ok && top.result?.schedule === sid, `Top up returned the schedule: ${top.ok ? 'ok' : top.message}`);
   for (let i = 0, t0 = Date.now(); Date.now() - t0 < 180000; i++) {
     row = await readSchedules(false);

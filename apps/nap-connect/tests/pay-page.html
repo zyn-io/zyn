@@ -59,7 +59,8 @@ const on = (id, fn) => $(id).addEventListener('click', fn);
 on('connect', async () => {
   out.dataset.state = 'busy'; out.dataset.label = 'Connect';
   try {
-    entry = await connect(entry);
+    // Pay runs on testnet 212 only; ask Nap for it rather than its default.
+    entry = await connect(entry, { network: 'testnet' });
     window.__last = { label: 'Connect', ok: true, result: entry.session };
     out.textContent = JSON.stringify(window.__last, null, 2);
     out.dataset.state = 'ok';

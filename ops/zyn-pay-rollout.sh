@@ -291,23 +291,15 @@ cat <<'LIVE'
 
 Rolled out to testnet 212, with the pay clock on.
 
-Live check: it waits until a client can sign pay ops. Nothing can today; Nap
-gets them in Plan 2, or a test signer must exist first. Amounts below are in
-base units (1 BOLD.zy = 1000000000000000000).
+Live check: Nap signs pay ops. From the repo, with a funded testnet wallet's
+phrase file and another account as the payee:
 
-  1. Alice subscribes SHOP for 1000000000000000000 BOLD.zy daily, 2 periods
-     funded (pot 2000000000000000000).
-  2. The clock pays period 0 at first_due (the node posts the clock every
-     ZYN_PAY_TICK_SECS, default 10; ZynScan shows a "Pay clock" row with its
-     time).
-  3. On Hetzner, with the schedule id from step 1:
+  PAYEE=<payee account hex> PHRASE_FILE=<phrase file> \
+  NAP_LOCAL=apps/nap-web/dist node apps/nap-connect/tests/pay.e2e.mjs
 
-       RPC=127.0.0.1:8499
-       curl -s -X POST $RPC -d '{"method":"zyn_paySchedules","ids":"<schedule id hex>"}'
-
-     It must show index 1 and pot "1000000000000000000".
-  4. Alice cancels the schedule; the pot that comes back to her as a claim is
-     1000000000000000000.
+It subscribes, waits for the first payment, tops up, cancels, collects, and
+pays once; a failure cancels whatever it opened. ZynScan shows a "Pay clock"
+row with the clock's time (posted every ZYN_PAY_TICK_SECS, default 10).
 
 The replica must keep printing "chain 212 verified through epoch N", and
 ZynScan /api/summary must keep "agrees": true.
