@@ -884,14 +884,51 @@ static PENDING_ZAT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64:
 static NEW_REVEALS: Mutex<Vec<zynzapd::object_exit::Reveal>> = Mutex::new(Vec::new());
 static REVEALS_PATH: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
 
+/// One destination of an intake, held until a deposit funds it: the canonical
+/// address string, what it parses to, and the salt its commitment was made with.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Lodging {
+    address: String,
+    dest: zyn_custody::payout::Destination,
+    salt: [u8; 32],
+}
+
+impl Lodging {
+    fn reveal(&self) -> zynzapd::object_exit::Reveal {
+        zynzapd::object_exit::Reveal { address: self.dest, salt: self.salt }
+    }
+    /// The line `zyn_exitReveal` files: `<address> <salt hex>`.
+    fn line(&self) -> String {
+        format!("{} {}", self.address, hex(&self.salt))
+    }
+}
+
+/// A scheduled-ZEC intake: its terms and the two destinations to reveal to the
+/// settler once a deposit has funded it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PayIntake {
+    terms: objectvm::pay::PayTerms,
+    payout: Lodging,
+    refund: Lodging,
+}
+
 /// Scheduled-ZEC intakes handed out, by intake id: a deposit to one funds the
 /// lock or vesting grant its terms describe. Loaded at start from
-/// `chain-{chain}.pay-intakes` (one hex-encoded `PayTerms` per line), and the
-/// bridge pass reads it under its lock.
-static PAY_INTAKES: std::sync::OnceLock<Mutex<std::collections::BTreeMap<zyn_vm::spec::AccountId, objectvm::pay::PayTerms>>> =
+/// `chain-{chain}.pay-intakes`, one intake per line:
+/// `<terms hex> <payout address> <payout salt hex> <refund address> <refund salt hex>`.
+/// The bridge pass reads it under its lock.
+///
+/// Intakes never expire. An address handed out and forgotten would make a
+/// later deposit to it unattributable, and an unattributable deposit stops the
+/// vault scan. They are limited at the door instead ([`IntakeRate`], and a
+/// ceiling on how many the node holds).
+static PAY_INTAKES: std::sync::OnceLock<Mutex<std::collections::BTreeMap<zyn_vm::spec::AccountId, PayIntake>>> =
     std::sync::OnceLock::new();
 
-fn pay_intakes() -> &'static Mutex<std::collections::BTreeMap<zyn_vm::spec::AccountId, objectvm::pay::PayTerms>> {
+/// The most intakes the node holds in memory.
+const MAX_PAY_INTAKES: usize = 1_000_000;
+
+fn pay_intakes() -> &'static Mutex<std::collections::BTreeMap<zyn_vm::spec::AccountId, PayIntake>> {
     PAY_INTAKES.get_or_init(|| Mutex::new(std::collections::BTreeMap::new()))
 }
 
@@ -899,29 +936,178 @@ fn pay_intakes_path(dir: &str, chain: u32) -> std::path::PathBuf {
     std::path::Path::new(dir).join(format!("chain-{chain}.pay-intakes"))
 }
 
-/// Read the intakes file into the registry and return how many there were.
-fn load_pay_intakes(path: &std::path::Path) -> usize {
+/// A node-wide limit on new intakes: at most `max` in any `window` seconds.
+/// The clock is passed in, so the limit is testable.
+struct IntakeRate {
+    stamps: std::collections::VecDeque<u64>,
+}
+
+impl IntakeRate {
+    const MAX: usize = 30;
+    const WINDOW: u64 = 60;
+
+    const fn new() -> Self {
+        IntakeRate { stamps: std::collections::VecDeque::new() }
+    }
+
+    /// Record one intake at `now` if the limit allows it.
+    fn allow(&mut self, now: u64) -> bool {
+        while self.stamps.front().is_some_and(|t| now.saturating_sub(*t) >= Self::WINDOW) {
+            self.stamps.pop_front();
+        }
+        if self.stamps.len() >= Self::MAX {
+            return false;
+        }
+        self.stamps.push_back(now);
+        true
+    }
+}
+
+static INTAKE_RATE: Mutex<IntakeRate> = Mutex::new(IntakeRate::new());
+
+/// An address a caller gave, as one canonical string and its destination. The
+/// string is a re-encoding of what it parsed to, never the caller's own text:
+/// a unified address may carry unknown receivers up to the request size, and
+/// the settler's file must not grow by the caller's choice.
+fn canonical_destination(
+    address: &str,
+    network: zcash_protocol::consensus::Network,
+) -> Result<(String, zyn_custody::payout::Destination), String> {
+    let address = address.trim();
+    if address.len() > 256 {
+        return Err("that address is too long".to_string());
+    }
+    let dest = zynzapd::settle::parse_destination(address, network)
+        .ok_or_else(|| "not a transparent or unified address for this network".to_string())?;
+    let kind = match network {
+        zcash_protocol::consensus::Network::MainNetwork => zcash_protocol::consensus::NetworkType::Main,
+        zcash_protocol::consensus::Network::TestNetwork => zcash_protocol::consensus::NetworkType::Test,
+    };
+    Ok((zyn_custody::payout::encode_destination(&dest, kind), dest))
+}
+
+/// The store format of one intake.
+fn intake_line(i: &PayIntake) -> String {
+    let mut e = zyn_vm::commit::Encoder::new();
+    objectvm::pay::encode_terms(&mut e, &i.terms);
+    format!("{} {} {}", hex(&e.finish()), i.payout.line(), i.refund.line())
+}
+
+/// Read one store line back, or `None` if it does not decode.
+fn parse_intake_line(line: &str, network: zcash_protocol::consensus::Network) -> Option<PayIntake> {
+    let f: Vec<&str> = line.split_whitespace().collect();
+    if f.len() != 5 {
+        return None;
+    }
+    let bytes = unhex(f[0])?;
+    let terms = objectvm::pay::decode_terms(&mut zyn_vm::read::Decoder::new(&bytes))?;
+    let lodging = |address: &str, salt: &str| -> Option<Lodging> {
+        let (address, dest) = canonical_destination(address, network).ok()?;
+        let salt = <[u8; 32]>::try_from(unhex(salt)?).ok()?;
+        Some(Lodging { address, dest, salt })
+    };
+    Some(PayIntake { terms, payout: lodging(f[1], f[2])?, refund: lodging(f[3], f[4])? })
+}
+
+/// Read the intakes file into the registry and return how many there are.
+/// Lines that do not decode are counted and logged, not fatal.
+fn load_pay_intakes(path: &std::path::Path, network: zcash_protocol::consensus::Network) -> usize {
     let text = std::fs::read_to_string(path).unwrap_or_default();
     let mut map = pay_intakes().lock().unwrap();
-    for line in text.lines() {
-        let Some(bytes) = unhex(line.trim()) else { continue };
-        let mut d = zyn_vm::read::Decoder::new(&bytes);
-        if let Some(terms) = objectvm::pay::decode_terms(&mut d) {
-            map.insert(objectvm::pay::intake_id(&terms), terms);
+    let mut skipped = 0usize;
+    for line in text.lines().filter(|l| !l.trim().is_empty()) {
+        match parse_intake_line(line, network) {
+            Some(i) => {
+                map.insert(objectvm::pay::intake_id(&i.terms), i);
+            }
+            None => skipped += 1,
         }
+    }
+    if skipped > 0 {
+        eprintln!("zyn-object-node: {skipped} line(s) of {} could not be decoded and were skipped", path.display());
     }
     map.len()
 }
 
-/// The terms and the two reveal lines (`<address> <salt hex>`, as
-/// `zyn_exitReveal` files them) a `zyn_payIntake` request describes. Parses
-/// and commits; whether the terms may be funded, and when, is the caller's.
+/// Hand both destinations of a funded intake to the settler: into the queue it
+/// drains, and into the reveals file, in the format `zyn_exitReveal` uses and
+/// without duplicates. An error is a write that failed; the queue is still
+/// updated, and the reconciliation at the next start retries the file.
+fn lodge_reveals(i: &PayIntake, file: Option<&std::path::Path>) -> Result<(), String> {
+    let mut failed = None;
+    for l in [&i.payout, &i.refund] {
+        let reveal = l.reveal();
+        if let Ok(mut v) = NEW_REVEALS.lock() {
+            if !v.contains(&reveal) {
+                v.push(reveal);
+            }
+        }
+        let Some(path) = file else { continue };
+        let line = l.line();
+        let known = std::fs::read_to_string(path).unwrap_or_default();
+        if known.lines().any(|k| k.trim() == line) {
+            continue;
+        }
+        use std::io::Write as _;
+        let wrote = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .and_then(|mut f| writeln!(f, "{line}"));
+        if let Err(e) = wrote {
+            failed = Some(e.to_string());
+        }
+    }
+    failed.map_or(Ok(()), Err)
+}
+
+/// Lodge the reveals of an intake and say so loudly if the file write fails.
+fn lodge_funded(id: &zyn_vm::spec::AccountId) {
+    let intake = pay_intakes().lock().unwrap().get(id).cloned();
+    if let Some(i) = intake {
+        if let Err(e) = lodge_reveals(&i, REVEALS_PATH.get().map(|p| p.as_path())) {
+            eprintln!("zyn-object-node: could not lodge the reveals for intake {}: {e}", hex(id));
+        }
+    }
+}
+
+/// After a start: every intake the ledger shows as funded gets its reveals
+/// lodged. Funded means its id is a schedule, or an unpaid exit pays one of
+/// its two destinations (a fund that created no schedule, only a refund).
+/// Covers a crash between the credit and the lodge. Returns how many intakes
+/// were looked at as funded.
+fn reconcile_pay_reveals(
+    vm: &ObjectVm,
+    intakes: &std::collections::BTreeMap<zyn_vm::spec::AccountId, PayIntake>,
+    file: Option<&std::path::Path>,
+) -> usize {
+    let owed: std::collections::HashSet<[u8; 32]> =
+        vm.exits.iter().filter(|e| e.paid_by.is_none()).map(|e| e.destination).collect();
+    let mut funded = 0;
+    for (id, i) in intakes {
+        if !(vm.market.pay.schedules.contains_key(id)
+            || owed.contains(&i.terms.ext.payout)
+            || owed.contains(&i.terms.ext.refund))
+        {
+            continue;
+        }
+        funded += 1;
+        if let Err(e) = lodge_reveals(i, file) {
+            eprintln!("zyn-object-node: could not lodge the reveals for intake {}: {e}", hex(id));
+        }
+    }
+    funded
+}
+
+/// The terms and the two destinations a `zyn_payIntake` request describes.
+/// Parses and commits; whether the terms may be funded, and when, is the
+/// caller's.
 fn intake_terms(
     body: &str,
     zec: [u8; 32],
     network: zcash_protocol::consensus::Network,
     salts: [[u8; 32]; 2],
-) -> Result<(objectvm::pay::PayTerms, [String; 2]), String> {
+) -> Result<PayIntake, String> {
     use objectvm::pay::{Every, PayTerms, ScheduleExt, Stop};
     let num = |name: &str| -> Result<u64, String> {
         field(body, name)
@@ -959,14 +1145,13 @@ fn intake_terms(
         Some(_) => hash("payer")?,
     };
     let nonce = hash("nonce")?;
-    let mut commit = |name: &str, salt: &[u8; 32]| -> Result<([u8; 32], String), String> {
-        let address = field(body, name).unwrap_or_default();
-        let dest = zynzapd::settle::parse_destination(address.trim(), network)
-            .ok_or_else(|| format!("{name} is not a transparent or unified address for this network"))?;
-        Ok((zynzapd::settle::zcash_commitment(&dest, salt), format!("{} {}", address.trim(), hex(salt))))
+    let lodging = |name: &str, salt: &[u8; 32]| -> Result<Lodging, String> {
+        let (address, dest) = canonical_destination(&field(body, name).unwrap_or_default(), network)
+            .map_err(|e| if e.starts_with("not a") { format!("{name} is not a transparent or unified address for this network") } else { e })?;
+        Ok(Lodging { address, dest, salt: *salt })
     };
-    let (payout, payout_line) = commit("payout_address", &salts[0])?;
-    let (refund, refund_line) = commit("refund_address", &salts[1])?;
+    let payout = lodging("payout_address", &salts[0])?;
+    let refund = lodging("refund_address", &salts[1])?;
     let terms = PayTerms {
         payer,
         asset: zec,
@@ -976,9 +1161,14 @@ fn intake_terms(
         periods: Some(periods),
         reference: [0; 32],
         nonce,
-        ext: ScheduleExt { payout, refund, stop, public: true },
+        ext: ScheduleExt {
+            payout: zynzapd::settle::zcash_commitment(&payout.dest, &salts[0]),
+            refund: zynzapd::settle::zcash_commitment(&refund.dest, &salts[1]),
+            stop,
+            public: true,
+        },
     };
-    Ok((terms, [payout_line, refund_line]))
+    Ok(PayIntake { terms, payout, refund })
 }
 
 fn issued_path(dir: &str, chain: u32) -> std::path::PathBuf {
@@ -1989,10 +2179,11 @@ fn handle(
             for s in salts.iter_mut() {
                 rand::rngs::OsRng.fill_bytes(s);
             }
-            let (terms, lines) = match intake_terms(body, zec_asset(), consensus_network(keys.1), salts) {
+            let intake = match intake_terms(body, zec_asset(), consensus_network(keys.1), salts) {
                 Ok(t) => t,
                 Err(e) => return err(&e),
             };
+            let terms = intake.terms;
             {
                 let n = node.lock().unwrap();
                 let now = n.state().market.pay.time;
@@ -2008,40 +2199,28 @@ fn handle(
             }
             let id = objectvm::pay::intake_id(&terms);
             let mut known = pay_intakes().lock().unwrap();
-            if known.len() >= 200_000 {
-                return err("the deposit watch list is full; try again later");
+            if known.len() >= MAX_PAY_INTAKES {
+                return err("the node holds as many scheduled payments as it can");
             }
-            let mut e = zyn_vm::commit::Encoder::new();
-            objectvm::pay::encode_terms(&mut e, &terms);
-            let path = pay_intakes_path(dir, chain);
+            if !INTAKE_RATE.lock().unwrap().allow(now_secs()) {
+                return err("too many scheduled payments are being set up; try again in a minute");
+            }
+            // The file first, and checked: an address handed out that the node
+            // could not remember would take a deposit it cannot attribute.
             {
                 use std::io::Write as _;
-                let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) else {
-                    return err("cannot record the intake");
-                };
-                if writeln!(f, "{}", hex(&e.finish())).is_err() {
-                    return err("cannot record the intake");
+                let wrote = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(pay_intakes_path(dir, chain))
+                    .and_then(|mut f| writeln!(f, "{}", intake_line(&intake)));
+                if wrote.is_err() {
+                    return err("the node could not record that scheduled payment");
                 }
             }
-            for (line, salt) in lines.iter().zip(salts.iter()) {
-                let address = line.split(' ').next().unwrap_or_default();
-                let Some(dest) = zynzapd::settle::parse_destination(address, consensus_network(keys.1)) else {
-                    continue;
-                };
-                let reveal = zynzapd::object_exit::Reveal { address: dest, salt: *salt };
-                if let Ok(mut v) = NEW_REVEALS.lock() {
-                    if !v.contains(&reveal) {
-                        v.push(reveal);
-                    }
-                }
-                if let Some(rp) = REVEALS_PATH.get() {
-                    use std::io::Write as _;
-                    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(rp) {
-                        let _ = writeln!(f, "{line}");
-                    }
-                }
-            }
-            known.insert(id, terms);
+            // The settler hears of the destinations only once a deposit has
+            // funded the intake (see `lodge_funded`).
+            known.insert(id, intake);
             drop(known);
             remember_issued(&id);
             format!(
@@ -2464,7 +2643,19 @@ fn bridge_pass(
             return Ok(0);
         }
         {
-            let intakes = pay_intakes().lock().unwrap();
+            // Only the intakes these actions credit, not the whole registry.
+            let intakes: std::collections::BTreeMap<_, _> = {
+                let all = pay_intakes().lock().unwrap();
+                actions
+                    .iter()
+                    .filter_map(|a| match a {
+                        zyn_custody::watcher::WatcherAction::Credit { account, .. } => {
+                            all.get(account).map(|i| (*account, i.terms))
+                        }
+                        _ => None,
+                    })
+                    .collect()
+            };
             zynzapd::object_bridge::decide(vm, &bridge.seed, bridge.zec, &actions, vault, &intakes)
         }
     };
@@ -2514,6 +2705,10 @@ fn bridge_pass(
                 // intent: dropping a debt in that window is the loss this
                 // whole list exists to prevent.
                 bridge.pending.settle(&txid);
+                // A funded intake: its destinations go to the settler now.
+                if let Op::PayFund { terms, .. } = &*op {
+                    lodge_funded(&objectvm::pay::intake_id(terms));
+                }
                 credited += 1;
                 eprintln!("zyn-object-node: credited deposit {}", hex(&txid));
             }
@@ -3089,7 +3284,13 @@ fn build_anchoring(chain: u32, dir: &str) -> Option<Anchoring> {
     let given = load_issued(&addresses, &issued_path(dir, chain));
     eprintln!("zyn-object-node: {given} deposit address(es) handed out before, recognised whether or not their account has registered");
     let _ = ISSUED.set((addresses.clone(), issued_path(dir, chain)));
-    let intakes = load_pay_intakes(&pay_intakes_path(dir, chain));
+    let intakes = load_pay_intakes(
+        &pay_intakes_path(dir, chain),
+        match network {
+            Network::Mainnet => zcash_protocol::consensus::Network::MainNetwork,
+            _ => zcash_protocol::consensus::Network::TestNetwork,
+        },
+    );
     let ids: Vec<_> = pay_intakes().lock().unwrap().keys().copied().collect();
     for id in &ids {
         remember_issued(id);
@@ -3980,6 +4181,15 @@ fn main() {
                     floor.store(backing_zat(owed), std::sync::atomic::Ordering::SeqCst);
                 }
             }
+            // Once per start: reveals owed to funded scheduled payments.
+            static PAY_RECONCILED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if exits.is_some() && !PAY_RECONCILED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                let all = pay_intakes().lock().unwrap().clone();
+                if let Ok(n) = node.lock() {
+                    let funded = reconcile_pay_reveals(n.state(), &all, REVEALS_PATH.get().map(|p| p.as_path()));
+                    eprintln!("zyn-object-node: {funded} funded scheduled payment(s) have their reveals lodged");
+                }
+            }
             // ZEC exits ready to pay ride on the next anchor (§159).
             let mut waiting_exits = false;
             if let Some(ex) = exits.as_mut() {
@@ -4836,8 +5046,8 @@ mod market_door {
             let out = handle(body, &r.node, &r.journal, false, &r.pub_log, &r.dir, CHAIN, None, &r.sync, Some(&keys));
             serde_json::from_str(&out).expect("JSON")
         };
-        let payout = keys.0.address(11, keys.1);
-        let refund = keys.0.address(12, keys.1);
+        let payout = keys.0.address(21, keys.1);
+        let refund = keys.0.address(22, keys.1);
         let body = |amount: &str, first_due: u64| format!(
             "{{\"method\":\"zyn_payIntake\",\"amount\":\"{amount}\",\"every\":\"d:30\",\"first_due\":\"{first_due}\",\"periods\":\"4\",\"stop\":\"nobody\",\"payer\":\"\",\"nonce\":\"{}\",\"payout_address\":\"{payout}\",\"refund_address\":\"{refund}\"}}",
             hex(&[0x44; 32])
@@ -4870,12 +5080,20 @@ mod market_door {
         assert_eq!(v["result"]["address"].as_str().unwrap(), keys.0.deposit_address(&id, keys.1));
         // Remembered, so the bridge pass funds a deposit to it.
         assert!(pay_intakes().lock().unwrap().contains_key(&id));
-        // And both destinations are filed for the settler, without any exit waiting.
-        let filed = NEW_REVEALS.lock().unwrap().len();
-        assert!(filed >= 2, "{filed}");
-        // The intakes file holds the terms.
+        // Nothing is handed to the settler yet: no deposit has funded it.
+        let dest = zynzapd::settle::parse_destination(&payout, consensus_network(keys.1)).unwrap();
+        assert!(!NEW_REVEALS.lock().unwrap().iter().any(|r| r.address == dest), "reveals wait for the funding");
+        // The intakes file holds terms, then both destinations with their salts.
         let file = std::fs::read_to_string(pay_intakes_path(&r.dir, CHAIN)).unwrap();
         assert_eq!(file.lines().count(), 1);
+        let f: Vec<&str> = file.lines().next().unwrap().split(' ').collect();
+        assert_eq!((f.len(), f[1], f[3]), (5, payout.as_str(), refund.as_str()));
+        // Funded: the reveals reach the settler, and reproduce the commitments.
+        let intake = pay_intakes().lock().unwrap().get(&id).cloned().unwrap();
+        lodge_reveals(&intake, None).unwrap();
+        assert!(NEW_REVEALS.lock().unwrap().iter().any(|r| {
+            zynzapd::settle::zcash_commitment(&r.address, &r.salt) == intake.terms.ext.payout
+        }));
 
         // Without a vault there is nothing to deposit to.
         let out = handle(&body("2000000", 1_793_491_200), &r.node, &r.journal, false, &r.pub_log, &r.dir, CHAIN, None, &r.sync, None);
@@ -4896,7 +5114,8 @@ mod market_door {
             hex(&[0x44; 32])
         );
         let zec = [0x10; 32];
-        let (t, lines) = intake_terms(&body, zec, consensus_network(keys.1), [[1; 32], [2; 32]]).unwrap();
+        let PayIntake { terms: t, payout: pl, refund: rl } = intake_terms(&body, zec, consensus_network(keys.1), [[1; 32], [2; 32]]).unwrap();
+        let lines = [pl.line(), rl.line()];
         assert_eq!(t.asset, zec);
         assert_eq!(t.payer, [0xA1; 32]);
         assert_eq!(t.amount, Fixed::raw(2_000_000 * 10_000_000_000));
@@ -4914,6 +5133,155 @@ mod market_door {
         assert!(v.is_ok(), "check_terms, not the parser, refuses a missing payer");
         let e = intake_terms(&body.replace("m:1", "weekly"), zec, consensus_network(keys.1), [[1; 32], [2; 32]]).unwrap_err();
         assert!(e.contains("every"), "{e}");
+    }
+
+    fn test_keys() -> (zyn_custody::shielded::VaultKeys, zcash_protocol::consensus::NetworkType) {
+        (zyn_custody::shielded::VaultKeys::from_spending_key([7u8; 32]).unwrap(), zcash_protocol::consensus::NetworkType::Test)
+    }
+
+    fn sample_intake(keys: &(zyn_custody::shielded::VaultKeys, zcash_protocol::consensus::NetworkType), payer_stop: bool) -> PayIntake {
+        let payout = keys.0.address(11, keys.1);
+        let refund = keys.0.address(12, keys.1);
+        let body = format!(
+            "{{\"amount\":\"2000000\",\"every\":\"d:30\",\"first_due\":\"1793491200\",\"periods\":\"4\",\"stop\":\"{}\",\"payer\":\"{}\",\"nonce\":\"{}\",\"payout_address\":\"{payout}\",\"refund_address\":\"{refund}\"}}",
+            if payer_stop { "payer" } else { "nobody" },
+            if payer_stop { hex(&[0xA1; 32]) } else { String::new() },
+            hex(&[0x44; 32])
+        );
+        intake_terms(&body, [0x10; 32], consensus_network(keys.1), [[5; 32], [6; 32]]).unwrap()
+    }
+
+    /// An intake survives the store format: same id, same reveals.
+    #[test]
+    fn an_intake_line_round_trips_through_the_store() {
+        let keys = test_keys();
+        let net = consensus_network(keys.1);
+        for stop in [true, false] {
+            let i = sample_intake(&keys, stop);
+            let back = parse_intake_line(&intake_line(&i), net).expect("decodes");
+            assert_eq!(objectvm::pay::intake_id(&back.terms), objectvm::pay::intake_id(&i.terms));
+            assert_eq!(back, i);
+            assert_eq!(back.payout.reveal(), i.payout.reveal());
+            assert_eq!(back.refund.line(), i.refund.line());
+        }
+        assert!(parse_intake_line("zz", net).is_none());
+        assert!(parse_intake_line(&format!("{} a b c", intake_line(&sample_intake(&keys, true)).split(' ').next().unwrap()), net).is_none());
+        // Loading reads the file and counts what it skips.
+        let path = std::env::temp_dir().join(format!("zyn-intakes-{}", std::process::id()));
+        let i = sample_intake(&keys, true);
+        std::fs::write(&path, format!("{}\nnot a line\n", intake_line(&i))).unwrap();
+        load_pay_intakes(&path, net);
+        assert_eq!(pay_intakes().lock().unwrap().get(&objectvm::pay::intake_id(&i.terms)), Some(&i));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// What reaches the settler's file reproduces the commitments the terms
+    /// carry, once and only once.
+    #[test]
+    fn lodged_reveals_reproduce_both_commitments_without_duplicates() {
+        let keys = test_keys();
+        let i = sample_intake(&keys, false);
+        let path = std::env::temp_dir().join(format!("zyn-reveals-{}", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        lodge_reveals(&i, Some(&path)).unwrap();
+        lodge_reveals(&i, Some(&path)).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(text.lines().count(), 2, "{text}");
+        let revealed = zynzapd::object_exit::load_reveals(&path, consensus_network(keys.1)).unwrap();
+        let commitments: Vec<[u8; 32]> = revealed.iter().map(|r| zynzapd::settle::zcash_commitment(&r.address, &r.salt)).collect();
+        assert_eq!(commitments, vec![i.terms.ext.payout, i.terms.ext.refund]);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// A unified address padded with unknown receivers is stored as the
+    /// Orchard-only re-encoding, and one too long to be real is refused.
+    #[test]
+    fn a_padded_address_is_stored_canonically_or_refused() {
+        use zcash_address::unified::{Address as Ua, Encoding, Receiver};
+        let keys = test_keys();
+        let net = consensus_network(keys.1);
+        let plain = keys.0.address(11, keys.1);
+        let (_, parsed) = <Ua as Encoding>::decode(&plain).unwrap();
+        let orchard = <Ua as zcash_address::unified::Container>::items(&parsed);
+        let mut items = orchard.clone();
+        items.push(Receiver::Unknown { typecode: 0xC0, data: vec![0x5A; 60] });
+        let padded = Ua::try_from_items(items).unwrap().encode(&keys.1);
+        assert!(padded.len() > plain.len() && padded.len() <= 256, "{}", padded.len());
+        let (canon, dest) = canonical_destination(&padded, net).unwrap();
+        assert_eq!(canon, plain);
+        assert_eq!(Some(dest), zynzapd::settle::parse_destination(&plain, net));
+        // The commitment is over the destination, so it does not change.
+        assert_eq!(
+            zynzapd::settle::zcash_commitment(&dest, &[1; 32]),
+            zynzapd::settle::zcash_commitment(&zynzapd::settle::parse_destination(&padded, net).unwrap(), &[1; 32])
+        );
+        let mut items = orchard;
+        items.push(Receiver::Unknown { typecode: 0xC0, data: vec![0x5A; 600] });
+        let huge = Ua::try_from_items(items).unwrap().encode(&keys.1);
+        assert!(huge.len() > 256);
+        assert_eq!(canonical_destination(&huge, net).unwrap_err(), "that address is too long");
+    }
+
+    #[test]
+    fn new_intakes_are_limited_to_thirty_a_minute() {
+        let mut r = IntakeRate::new();
+        for _ in 0..30 {
+            assert!(r.allow(1_000));
+        }
+        assert!(!r.allow(1_000));
+        assert!(!r.allow(1_059));
+        assert!(r.allow(1_060), "the window rolls");
+    }
+
+    /// After a crash between credit and lodge, the next start lodges the
+    /// reveals of every funded intake, and only those.
+    #[test]
+    fn reconciliation_lodges_reveals_for_funded_intakes_only() {
+        let keys = test_keys();
+        let funded = sample_intake(&keys, false);
+        let refund_only = {
+            let mut i = sample_intake(&keys, true);
+            i.terms.nonce = [0x45; 32];
+            i.payout = Lodging { salt: [9; 32], ..i.payout };
+            i.refund = Lodging { salt: [10; 32], ..i.refund };
+            i.terms.ext.payout = zynzapd::settle::zcash_commitment(&i.payout.dest, &[9; 32]);
+            i.terms.ext.refund = zynzapd::settle::zcash_commitment(&i.refund.dest, &[10; 32]);
+            i
+        };
+        let idle = {
+            let mut i = sample_intake(&keys, true);
+            i.terms.nonce = [0x46; 32];
+            i.payout = Lodging { salt: [11; 32], ..i.payout };
+            i.terms.ext.payout = zynzapd::settle::zcash_commitment(&i.payout.dest, &[11; 32]);
+            i
+        };
+        let mut vm = ObjectVm::genesis(212, objectvm::Limits { max_io: 8 });
+        vm.market.pay.schedules.insert(objectvm::pay::intake_id(&funded.terms), objectvm::pay::Schedule {
+            payer: [0; 32], payee: [0; 32], asset: [0x10; 32], amount: funded.terms.amount, every: funded.terms.every,
+            first_due: funded.terms.first_due, index: 0, remaining: Some(4), pot: zyn_vm::Fixed::ZERO, reference: [0; 32],
+            state: objectvm::pay::ScheduleState::Active, ext: Some(funded.terms.ext),
+        });
+        vm.exits.push(objectvm::PendingExit {
+            asset: [0x10; 32], amount: zyn_vm::Fixed::whole(1), destination: refund_only.terms.ext.refund, since_epoch: 0, paid_by: None,
+        });
+        let all: std::collections::BTreeMap<_, _> = [&funded, &refund_only, &idle]
+            .into_iter()
+            .map(|i| (objectvm::pay::intake_id(&i.terms), i.clone()))
+            .collect();
+        let path = std::env::temp_dir().join(format!("zyn-reconcile-{}", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(reconcile_pay_reveals(&vm, &all, Some(&path)), 2);
+        let text = std::fs::read_to_string(&path).unwrap();
+        for l in [&funded.payout, &funded.refund, &refund_only.payout, &refund_only.refund] {
+            assert!(text.lines().any(|x| x == l.line()), "{text}");
+        }
+        assert!(!text.contains(&idle.payout.line()));
+        assert_eq!(reconcile_pay_reveals(&vm, &all, Some(&path)), 2);
+        assert_eq!(std::fs::read_to_string(&path).unwrap().lines().count(), 4, "a second start adds nothing");
+        // A reveals file that cannot be written is reported, not swallowed.
+        let bad = std::path::Path::new("/nonexistent-dir/reveals");
+        assert!(lodge_reveals(&funded, Some(bad)).is_err());
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

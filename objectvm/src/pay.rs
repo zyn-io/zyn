@@ -500,6 +500,11 @@ impl ObjectVm {
         if self.market.is_derived(&t.asset) || self.market.items.contains_key(&t.asset) {
             return Err("only deposited coins can be scheduled to Zcash");
         }
+        // The last release must have a date, or the grant could never finish.
+        let last = t.periods.unwrap_or(1).saturating_sub(1);
+        if due_at(t.first_due, t.every, last).is_none() {
+            return Err("that schedule runs past the calendar");
+        }
         Ok(())
     }
 
@@ -1134,6 +1139,18 @@ mod tests {
         let mut v = vm();
         v.market.items.insert([3; 32], crate::market::ItemInfo { collection: [1; 32], serial: 1 });
         assert_eq!(v.check_terms(&terms()), Err("only deposited coins can be scheduled to Zcash"));
+    }
+
+    #[test]
+    fn check_terms_refuses_a_schedule_that_runs_past_the_calendar() {
+        let v = vm();
+        let far = PayTerms { first_due: u64::MAX - 1_000, every: Every::Days(30), periods: Some(2), ..terms() };
+        assert_eq!(v.check_terms(&far), Err("that schedule runs past the calendar"));
+        let months = PayTerms { first_due: u64::MAX - 1_000, every: Every::Months(1), periods: Some(2), ..terms() };
+        assert_eq!(v.check_terms(&months), Err("that schedule runs past the calendar"));
+        // One release is just the first due date.
+        let one = PayTerms { first_due: 1_793_491_200, periods: Some(1), ..terms() };
+        assert_eq!(v.check_terms(&one), Ok(()));
     }
 
     #[test]

@@ -712,6 +712,22 @@ pub fn parse_destination(s: &str, network: Network) -> Option<Destination> {
     addr.map(Destination::Shielded)
 }
 
+/// The one canonical string for a destination on `network`: the transparent
+/// address, or an Orchard-only unified address. Parsing it again gives the
+/// same destination, so a commitment over the destination is unchanged,
+/// while anything the caller padded onto the original string is gone.
+pub fn encode_destination(d: &Destination, network: zcash_protocol::consensus::NetworkType) -> String {
+    match d {
+        Destination::Transparent(t) => crate::transparent::encode_transparent(t, network),
+        Destination::Shielded(a) => {
+            use zcash_address::unified::{Address as Ua, Encoding, Receiver};
+            Ua::try_from_items(vec![Receiver::Orchard(a.to_raw_address_bytes())])
+                .expect("an orchard receiver is a valid unified address")
+                .encode(&network)
+        }
+    }
+}
+
 /// Parse a transparent address (`t1…`/`t3…` on mainnet, `tm…`/`t2…` on
 /// testnet) for the given network.
 ///
