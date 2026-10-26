@@ -594,8 +594,10 @@ impl ObjectVm {
         if &s.payer != payer {
             return Err("not your schedule");
         }
-        if s.ext.is_some_and(|x| x.public) {
-            return Err("a lock or vesting grant cannot be topped up");
+        // Notes could fund it, and a stop would then pay them out of the vault
+        // without the bridge fee; extended schedules grow only by deposit.
+        if let Some(x) = s.ext {
+            return Err(if x.public { "a lock or vesting grant cannot be topped up" } else { "top up a scheduled ZEC payment by paying its address" });
         }
         if matches!(s.state, ScheduleState::Ended | ScheduleState::Cancelled) {
             return Err("that schedule has ended");
@@ -729,10 +731,17 @@ impl ObjectVm {
         if amount.0 <= 0 {
             return;
         }
-        if amount.0 < MIN_EXIT_REMAINDER.0 {
+        // A fraction of a zatoshi cannot be paid on Zcash and would stall the
+        // settler; it goes to the pot, and only whole zatoshi leave.
+        let whole = Fixed(amount.0 - amount.0 % ZATOSHI);
+        if whole.0 < MIN_EXIT_REMAINDER.0 {
             self.market.to_pol(asset, amount).expect("a remainder under a thousandth cannot overflow the pot");
             return;
         }
+        if whole.0 != amount.0 {
+            self.market.to_pol(asset, Fixed(amount.0 - whole.0)).expect("a fraction of a zatoshi cannot overflow the pot");
+        }
+        let amount = whole;
         // Supply must fall with it, as for a withdrawal.
         let supply = self.issued.get_mut(&asset).expect("a schedule's pot is issued supply");
         supply.0 = supply.0.checked_sub(amount.0).expect("the pot was part of issued supply");
@@ -1053,6 +1062,23 @@ mod tests {
         let n = [2u8; 32];
         assert_ne!(schedule_id(&a, &n), pay_once_id(&a, &n));
         assert_ne!(pay_payment_id(&schedule_id(&a, &n), 0), pay_payment_id(&schedule_id(&a, &n), 1));
+    }
+
+    #[test]
+    fn a_fraction_of_a_zatoshi_goes_to_the_pot() {
+        let mut vm = vm();
+        let asset = [3; 32];
+        vm.issued.insert(asset, Fixed(9_000_000_000_000_000));
+        let whole = 2_000_000_000_000_000;
+        vm.pay_exit(asset, Fixed(whole + 7), [6; 32]);
+        assert_eq!(vm.exits.len(), 1);
+        assert_eq!(vm.exits[0].amount, Fixed(whole));
+        assert_eq!(vm.market.pol.get(&asset), Some(&Fixed(7)));
+        assert_eq!(vm.issued[&asset], Fixed(9_000_000_000_000_000 - whole));
+        // Whole part under the minimum: all of it goes to the pot.
+        vm.pay_exit(asset, Fixed(MIN_EXIT_REMAINDER.0 - ZATOSHI + 3), [6; 32]);
+        assert_eq!(vm.exits.len(), 1);
+        assert_eq!(vm.market.pol.get(&asset), Some(&Fixed(7 + MIN_EXIT_REMAINDER.0 - ZATOSHI + 3)));
     }
 
     #[test]

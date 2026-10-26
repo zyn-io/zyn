@@ -1,8 +1,9 @@
-//! Scheduled ZEC: a schedule with an extension pays vault exits to its fixed
-//! destinations instead of paying a Zyn account. These seed extended
-//! schedules straight into ledger state; `PayFund` is tested on its own.
+//! Scheduled ZEC: `PayFund` on the wire, and a schedule with an extension
+//! paying vault exits to its fixed destinations instead of a Zyn account. The
+//! exit tests seed extended schedules straight into ledger state, because
+//! `PayFund` has no body yet.
 
-use objectvm::pay::{self, fee_of_exit, Every, Schedule, ScheduleExt, ScheduleState, Stop};
+use objectvm::pay::{self, fee_of_exit, Every, PayTerms, Schedule, ScheduleExt, ScheduleState, Stop};
 use objectvm::{Limits, ObjectVm, Op, PendingExit, Receipt};
 use zyn_vm::commit::Hash;
 use zyn_vm::spec::{AccountId, MicrochainVm};
@@ -171,4 +172,64 @@ fn a_public_schedule_cannot_be_topped_up() {
     c.seed(P, zec(500), 4, zec(1000), Stop::Payer, true);
     let r = c.apply(Op::PayTopUp { payer: P, program: program::pay_manage(), schedule: ID, periods: 1, inputs: Vec::new(), change: Vec::new() });
     assert_eq!(refusal(r), "a lock or vesting grant cannot be topped up");
+}
+
+// PayFund on the wire (Task 2).
+
+fn fund_op(program: zyn_vm::program::ProgramId) -> Op {
+    Op::PayFund {
+        program,
+        terms: PayTerms {
+            payer: [0xA1; 32],
+            asset: [0xB1; 32],
+            amount: Fixed(10_000_000_000_000_000),
+            every: Every::Days(30),
+            first_due: 1_793_491_200,
+            periods: Some(12),
+            reference: [1; 32],
+            nonce: [2; 32],
+            ext: ScheduleExt { payout: [3; 32], refund: [4; 32], stop: Stop::Nobody, public: true },
+        },
+        gross: Fixed(120_000_000_000_000_000),
+        external_ref: [5; 32],
+    }
+}
+
+#[test]
+fn pay_fund_round_trips_on_the_wire() {
+    let op = fund_op(program::pay_fund());
+    let wire = ObjectVm::encode_intent(&op);
+    assert_eq!(wire[0], 75);
+    let mut d = zyn_vm::read::Decoder::new(&wire);
+    assert_eq!(ObjectVm::decode_intent(&mut d), Some(op));
+}
+
+#[test]
+fn pay_fund_is_operator_only() {
+    let op = fund_op(program::pay_fund());
+    let clock = Op::PayClock { program: program::pay_clock(), at: 1 };
+    assert!(ObjectVm::intent_authorities(&clock).is_empty());
+    assert!(ObjectVm::intent_authorities(&op).is_empty());
+}
+
+#[test]
+fn pay_fund_with_the_wrong_program_is_refused() {
+    let mut vm = ObjectVm::genesis(212, Limits { max_io: 16 });
+    let r = vm.apply(1, &fund_op(program::pay_clock()));
+    assert_eq!(r.into_iter().next().unwrap(), Receipt::Refused("wrong program for a pay fund"));
+}
+
+#[test]
+fn pay_fund_is_stubbed_until_it_has_a_body() {
+    let mut vm = ObjectVm::genesis(212, Limits { max_io: 16 });
+    let r = vm.apply(1, &fund_op(program::pay_fund()));
+    assert_eq!(r.into_iter().next().unwrap(), Receipt::Refused("not yet"));
+}
+
+#[test]
+fn a_private_extended_schedule_cannot_be_topped_up() {
+    let mut c = Chain::new();
+    c.seed(P, zec(500), 4, zec(1000), Stop::Payer, false);
+    let r = c.apply(Op::PayTopUp { payer: P, program: program::pay_manage(), schedule: ID, periods: 1, inputs: Vec::new(), change: Vec::new() });
+    assert_eq!(refusal(r), "top up a scheduled ZEC payment by paying its address");
 }
