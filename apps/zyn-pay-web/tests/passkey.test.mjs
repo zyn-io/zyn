@@ -1,0 +1,45 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { rpId, saveEntropy, entropyFromPasskey } from '../src/passkey.js';
+
+test('rpId binds subdomains to zyn-network.com and leaves localhost alone', () => {
+  assert.equal(rpId('pay.zyn-network.com'), 'zyn-network.com');
+  assert.equal(rpId('zyn-network.com'), 'zyn-network.com');
+  assert.equal(rpId('localhost'), 'localhost');
+  assert.equal(rpId('evilzyn-network.com'), 'evilzyn-network.com');
+});
+
+test('saveEntropy puts the entropy in user.id with the right rp', async () => {
+  globalThis.location = { hostname: 'pay.zyn-network.com' };
+  let seen;
+  const entropy = new Uint8Array(32).fill(7);
+  await saveEntropy(entropy, 'Vesting grant', { create: async (o) => { seen = o; } });
+  const pk = seen.publicKey;
+  assert.deepEqual(pk.rp, { id: 'zyn-network.com', name: 'Zyn' });
+  assert.deepEqual(pk.user.id, entropy);
+  assert.equal(pk.user.name, 'Vesting grant');
+  assert.equal(pk.authenticatorSelection.residentKey, 'required');
+  assert.equal(pk.authenticatorSelection.userVerification, 'required');
+  await assert.rejects(saveEntropy(new Uint8Array(5), 'x', { create: async () => {} }));
+});
+
+test('saveEntropy says a cancel quietly', async () => {
+  globalThis.location = { hostname: 'localhost' };
+  const cancel = { create: async () => { throw Object.assign(new Error('x'), { name: 'NotAllowedError' }); } };
+  await assert.rejects(saveEntropy(new Uint8Array(32), 'x', cancel), (e) => e.quiet === true);
+});
+
+test('entropyFromPasskey returns userHandle and refuses a wrong length', async () => {
+  globalThis.location = { hostname: 'pay.zyn-network.com' };
+  let seen;
+  const handle = new Uint8Array(32).fill(9);
+  const ok = { get: async (o) => { seen = o; return { response: { userHandle: handle.buffer } }; } };
+  assert.deepEqual(await entropyFromPasskey(ok), handle);
+  assert.equal(seen.publicKey.rpId, 'zyn-network.com');
+  const short = { get: async () => ({ response: { userHandle: new Uint8Array(16).buffer } }) };
+  await assert.rejects(entropyFromPasskey(short), /holds no/);
+  const none = { get: async () => ({ response: {} }) };
+  await assert.rejects(entropyFromPasskey(none));
+  const cancel = { get: async () => { throw Object.assign(new Error('x'), { name: 'AbortError' }); } };
+  await assert.rejects(entropyFromPasskey(cancel), (e) => e.quiet === true);
+});
