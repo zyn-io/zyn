@@ -1274,13 +1274,36 @@ fn canonical_destination(
     if address.len() > 256 {
         return Err("that address is too long".to_string());
     }
-    let dest = zynzapd::settle::parse_destination(address, network)
-        .ok_or_else(|| "not a transparent or unified address for this network".to_string())?;
+    let Some(dest) = zynzapd::settle::parse_destination(address, network) else {
+        if shielded_without_orchard(address, network) {
+            return Err(NO_ORCHARD.to_string());
+        }
+        return Err("not a transparent or unified address for this network".to_string());
+    };
     let kind = match network {
         zcash_protocol::consensus::Network::MainNetwork => zcash_protocol::consensus::NetworkType::Main,
         zcash_protocol::consensus::Network::TestNetwork => zcash_protocol::consensus::NetworkType::Test,
     };
     Ok((zyn_custody::payout::encode_destination(&dest, kind), dest))
+}
+
+/// Why a shielded address the vault cannot pay is refused.
+const NO_ORCHARD: &str = "use a unified address with an Orchard receiver";
+
+/// Whether `address` is a shielded address for `network` that the vault
+/// cannot pay: a Sapling address, or a unified address with no Orchard
+/// receiver (audit, 27 Oct 2026). Said plainly rather than as "not an
+/// address", since the holder's wallet gave it to them as one.
+fn shielded_without_orchard(address: &str, network: zcash_protocol::consensus::Network) -> bool {
+    use zcash_protocol::PoolType;
+    let ours = match network {
+        zcash_protocol::consensus::Network::MainNetwork => ["zs1", "u1"],
+        zcash_protocol::consensus::Network::TestNetwork => ["ztestsapling1", "utest1"],
+    };
+    ours.iter().any(|p| address.starts_with(p))
+        && zcash_address::ZcashAddress::try_from_encoded(address).is_ok_and(|a| {
+            a.can_receive_as(PoolType::SAPLING) && !a.can_receive_as(PoolType::ORCHARD)
+        })
 }
 
 /// The store format of one intake.
@@ -6294,6 +6317,30 @@ mod market_door {
         }
         assert_eq!(exits_to(&other, &[3; 32]), vec![0]);
         assert_eq!(exits_to(&other, &[8; 32]).len(), 300);
+    }
+
+    /// A Sapling address, or a unified address with no Orchard receiver, is
+    /// refused with what to use instead (audit N13).
+    #[test]
+    fn a_shielded_address_without_orchard_says_what_to_use() {
+        use zcash_address::unified::{Address as Ua, Encoding, Receiver};
+        use zcash_address::ToAddress as _;
+        use zcash_protocol::consensus::{Network, NetworkType};
+        let net = Network::TestNetwork;
+        let sapling = zcash_address::ZcashAddress::from_sapling(NetworkType::Test, [7; 43]).encode();
+        assert!(sapling.starts_with("ztestsapling1"), "{sapling}");
+        assert_eq!(canonical_destination(&sapling, net).unwrap_err(), "use a unified address with an Orchard receiver");
+        let ua = Ua::try_from_items(vec![Receiver::Sapling([7; 43]), Receiver::P2pkh([1; 20])]).unwrap().encode(&NetworkType::Test);
+        assert_eq!(canonical_destination(&ua, net).unwrap_err(), "use a unified address with an Orchard receiver");
+        // Through the door's parser too, for the payout and the refund.
+        let keys = test_keys();
+        let ok = keys.0.address(11, keys.1);
+        let body = intake_body(&sapling, &ok, "nobody", "", 0x49, 1_793_491_200, 2, 2_000_000);
+        assert_eq!(intake_terms(&body, ZEC, net, [[1; 32], [2; 32]]).unwrap_err(), "use a unified address with an Orchard receiver");
+        // A mainnet Sapling address on testnet, or nonsense, is not an address here.
+        let main = zcash_address::ZcashAddress::from_sapling(NetworkType::Main, [7; 43]).encode();
+        assert_eq!(canonical_destination(&main, net).unwrap_err(), "not a transparent or unified address for this network");
+        assert_eq!(canonical_destination("nonsense", net).unwrap_err(), "not a transparent or unified address for this network");
     }
 
     /// Caps at the door (audit N0): releases, the step between them and the
