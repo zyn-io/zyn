@@ -910,18 +910,24 @@ struct PayIntake {
     terms: objectvm::pay::PayTerms,
     payout: Lodging,
     refund: Lodging,
+    /// When the node handed it out, in unix seconds; an unfunded intake
+    /// leaves memory [`INTAKE_EXPIRY_SECS`] later.
+    created: u64,
 }
 
 /// Scheduled-ZEC intakes handed out, by intake id: a deposit to one funds the
 /// lock or vesting grant its terms describe. Loaded at start from
 /// `chain-{chain}.pay-intakes`, one intake per line:
-/// `<terms hex> <payout address> <payout salt hex> <refund address> <refund salt hex>`.
-/// The bridge pass reads it under its lock.
+/// `<terms hex> <payout address> <payout salt hex> <refund address> <refund salt hex> <created>`
+/// (lines written before `<created>` existed have five fields). The bridge
+/// pass reads it under its lock.
 ///
-/// Intakes never expire. An address handed out and forgotten would make a
-/// later deposit to it unattributable, and an unattributable deposit stops the
-/// vault scan. They are limited at the door instead ([`IntakeRate`], and a
-/// ceiling on how many the node holds).
+/// An intake with no deposit after [`INTAKE_EXPIRY_SECS`] leaves memory for
+/// `chain-{chain}.pay-intakes.archive` (audit, 27 Oct 2026). Its id stays in
+/// the deposit-accounts register, so a late deposit is still attributed: the
+/// node finds the line in the archive, makes the intake live again and funds
+/// it as usual. New intakes are limited at the door ([`IntakeRate`], and a
+/// ceiling on how many are live).
 static PAY_INTAKES: std::sync::OnceLock<Mutex<std::collections::BTreeMap<zyn_vm::spec::AccountId, PayIntake>>> =
     std::sync::OnceLock::new();
 
@@ -934,6 +940,182 @@ fn pay_intakes() -> &'static Mutex<std::collections::BTreeMap<zyn_vm::spec::Acco
 
 fn pay_intakes_path(dir: &str, chain: u32) -> std::path::PathBuf {
     std::path::Path::new(dir).join(format!("chain-{chain}.pay-intakes"))
+}
+
+fn pay_archive_path(dir: &str, chain: u32) -> std::path::PathBuf {
+    std::path::Path::new(dir).join(format!("chain-{chain}.pay-intakes.archive"))
+}
+
+/// How long an intake with no deposit stays live: 14 days.
+const INTAKE_EXPIRY_SECS: u64 = 14 * 86_400;
+
+/// How often the node looks for expired intakes, and how often at most it
+/// rewrites the intakes file without the archived ones.
+const INTAKE_EXPIRY_EVERY_SECS: u64 = 3_600;
+const INTAKE_COMPACT_EVERY_SECS: u64 = 86_400;
+
+/// Where the intake files are and how to read them, set once at start.
+struct PayFiles {
+    live: std::path::PathBuf,
+    archive: std::path::PathBuf,
+    network: zcash_protocol::consensus::Network,
+}
+
+static PAY_FILES: std::sync::OnceLock<PayFiles> = std::sync::OnceLock::new();
+
+/// Ids in the archive that are not live: what a deposit to an id the live
+/// map lacks is checked against before the archive is read.
+static PAY_ARCHIVED: std::sync::OnceLock<Mutex<std::collections::HashSet<zyn_vm::spec::AccountId>>> =
+    std::sync::OnceLock::new();
+
+fn pay_archived() -> &'static Mutex<std::collections::HashSet<zyn_vm::spec::AccountId>> {
+    PAY_ARCHIVED.get_or_init(|| Mutex::new(std::collections::HashSet::new()))
+}
+
+/// The ids in an archive file: only the terms are decoded.
+fn archived_ids(path: &std::path::Path) -> std::collections::HashSet<zyn_vm::spec::AccountId> {
+    let text = std::fs::read_to_string(path).unwrap_or_default();
+    text.lines()
+        .filter_map(|l| l.split_whitespace().next())
+        .filter_map(unhex)
+        .filter_map(|b| objectvm::pay::decode_terms(&mut zyn_vm::read::Decoder::new(&b)))
+        .map(|t| objectvm::pay::intake_id(&t))
+        .collect()
+}
+
+/// Whether an intake was funded: a schedule under its id, or an exit (paid
+/// or not) to either of its destinations.
+fn intake_was_funded(vm: &ObjectVm, id: &zyn_vm::spec::AccountId, i: &PayIntake, exit_to: &impl Fn(&[u8; 32]) -> bool) -> bool {
+    vm.market.pay.schedules.contains_key(id) || exit_to(&i.terms.ext.payout) || exit_to(&i.terms.ext.refund)
+}
+
+/// Move the intakes created more than [`INTAKE_EXPIRY_SECS`] before `now`
+/// with no deposit from `live` to the archive file: appended whole and
+/// synced first, removed from memory only once that worked. Returns the ids
+/// moved. Meant to run under the node lock, then the intakes lock.
+fn expire_intakes(
+    vm: &ObjectVm,
+    live: &mut std::collections::BTreeMap<zyn_vm::spec::AccountId, PayIntake>,
+    archived: &mut std::collections::HashSet<zyn_vm::spec::AccountId>,
+    archive: &std::path::Path,
+    network: zcash_protocol::consensus::Network,
+    now: u64,
+) -> Result<Vec<zyn_vm::spec::AccountId>, String> {
+    let old: Vec<zyn_vm::spec::AccountId> = live
+        .iter()
+        .filter(|(_, i)| i.created.saturating_add(INTAKE_EXPIRY_SECS) <= now)
+        .map(|(id, _)| *id)
+        .collect();
+    if old.is_empty() {
+        return Ok(Vec::new());
+    }
+    let exit_to: std::collections::HashSet<[u8; 32]> = vm.exits.iter().map(|e| e.destination).collect();
+    let gone: Vec<zyn_vm::spec::AccountId> = old
+        .into_iter()
+        .filter(|id| !intake_was_funded(vm, id, &live[id], &|c| exit_to.contains(c)))
+        .collect();
+    if gone.is_empty() {
+        return Ok(gone);
+    }
+    let body: String = gone.iter().map(|id| format!("{}\n", intake_line(&live[id]))).collect();
+    append_whole_lines(archive, &body, |l| parse_intake_line(l, network).is_some())
+        .map_err(|e| format!("could not archive {} expired intake(s): {e}", gone.len()))?;
+    for id in &gone {
+        live.remove(id);
+        archived.insert(*id);
+    }
+    Ok(gone)
+}
+
+/// Rewrite the intakes file with the live intakes only: a temporary file,
+/// synced, renamed over it, and the directory synced. Run under the intakes
+/// lock, so no new line is appended meanwhile.
+fn compact_intakes(
+    live: &std::collections::BTreeMap<zyn_vm::spec::AccountId, PayIntake>,
+    path: &std::path::Path,
+) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let tmp = zynzapd::object_exit::temp_beside(path);
+    let mut f = std::fs::File::create(&tmp)?;
+    let body: String = live.values().map(|i| format!("{}\n", intake_line(i))).collect();
+    f.write_all(body.as_bytes())?;
+    f.sync_all()?;
+    std::fs::rename(&tmp, path)?;
+    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+        std::fs::File::open(dir)?.sync_all()?;
+    }
+    Ok(())
+}
+
+/// An archived intake made live again, for a deposit that reached it late:
+/// read from the archive, appended to the intakes file whole and synced,
+/// and back in `live` with a fresh `created`. `None` if the archive lacks it
+/// or the write fails (the deposit is then owed to the id and replays later).
+fn restore_intake(
+    id: &zyn_vm::spec::AccountId,
+    live: &mut std::collections::BTreeMap<zyn_vm::spec::AccountId, PayIntake>,
+    archived: &mut std::collections::HashSet<zyn_vm::spec::AccountId>,
+    files: &PayFiles,
+    now: u64,
+) -> Option<PayIntake> {
+    let text = std::fs::read_to_string(&files.archive).ok()?;
+    let mut i = text
+        .lines()
+        .filter_map(|l| parse_intake_line(l, files.network))
+        .find(|i| objectvm::pay::intake_id(&i.terms) == *id)?;
+    i.created = now;
+    if let Err(e) = append_whole_lines(&files.live, &format!("{}\n", intake_line(&i)), |l| parse_intake_line(l, files.network).is_some()) {
+        eprintln!("zyn-object-node: could not restore archived intake {}: {e}", hex(id));
+        return None;
+    }
+    eprintln!("zyn-object-node: a deposit reached archived intake {}; it is live again", hex(id));
+    archived.remove(id);
+    live.insert(*id, i.clone());
+    Some(i)
+}
+
+/// The live intake under `id`, or the archived one made live again.
+fn live_or_restored(
+    id: &zyn_vm::spec::AccountId,
+    live: &mut std::collections::BTreeMap<zyn_vm::spec::AccountId, PayIntake>,
+) -> Option<PayIntake> {
+    if let Some(i) = live.get(id) {
+        return Some(i.clone());
+    }
+    let files = PAY_FILES.get()?;
+    let mut archived = pay_archived().lock().unwrap();
+    if !archived.contains(id) {
+        return None;
+    }
+    restore_intake(id, live, &mut archived, files, now_secs())
+}
+
+/// One expiry pass over the registry: under the node lock, then the intakes
+/// lock. Compacts the intakes file at most once a day after archiving.
+fn expire_pay_intakes(node: &Arc<Mutex<Node<ObjectVm>>>) {
+    static LAST_COMPACT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let Some(files) = PAY_FILES.get() else {
+        return;
+    };
+    let Ok(n) = node.lock() else {
+        return;
+    };
+    let mut live = pay_intakes().lock().unwrap();
+    let mut archived = pay_archived().lock().unwrap();
+    match expire_intakes(n.state(), &mut live, &mut archived, &files.archive, files.network, now_secs()) {
+        Ok(gone) if gone.is_empty() => {}
+        Ok(gone) => {
+            eprintln!("zyn-object-node: {} unfunded intake(s) older than 14 days archived; {} live", gone.len(), live.len());
+            let now = now_secs();
+            if now.saturating_sub(LAST_COMPACT.load(std::sync::atomic::Ordering::SeqCst)) >= INTAKE_COMPACT_EVERY_SECS {
+                match compact_intakes(&live, &files.live) {
+                    Ok(()) => LAST_COMPACT.store(now, std::sync::atomic::Ordering::SeqCst),
+                    Err(e) => eprintln!("zyn-object-node: could not compact {}: {e}", files.live.display()),
+                }
+            }
+        }
+        Err(e) => eprintln!("zyn-object-node: {e}"),
+    }
 }
 
 /// A node-wide limit on new intakes: at most `max` in any `window` seconds.
@@ -990,15 +1172,18 @@ fn canonical_destination(
 fn intake_line(i: &PayIntake) -> String {
     let mut e = zyn_vm::commit::Encoder::new();
     objectvm::pay::encode_terms(&mut e, &i.terms);
-    format!("{} {} {}", hex(&e.finish()), i.payout.line(), i.refund.line())
+    format!("{} {} {} {}", hex(&e.finish()), i.payout.line(), i.refund.line(), i.created)
 }
 
-/// Read one store line back, or `None` if it does not decode.
+/// Read one store line back, or `None` if it does not decode. A line from
+/// before `<created>` existed reads as created at 0; the loader dates it.
 fn parse_intake_line(line: &str, network: zcash_protocol::consensus::Network) -> Option<PayIntake> {
     let f: Vec<&str> = line.split_whitespace().collect();
-    if f.len() != 5 {
-        return None;
-    }
+    let created = match f.len() {
+        5 => 0,
+        6 => f[5].parse::<u64>().ok()?,
+        _ => return None,
+    };
     let bytes = unhex(f[0])?;
     let terms = objectvm::pay::decode_terms(&mut zyn_vm::read::Decoder::new(&bytes))?;
     let lodging = |address: &str, salt: &str| -> Option<Lodging> {
@@ -1006,7 +1191,7 @@ fn parse_intake_line(line: &str, network: zcash_protocol::consensus::Network) ->
         let salt = <[u8; 32]>::try_from(unhex(salt)?).ok()?;
         Some(Lodging { address, dest, salt })
     };
-    Some(PayIntake { terms, payout: lodging(f[1], f[2])?, refund: lodging(f[3], f[4])? })
+    Some(PayIntake { terms, payout: lodging(f[1], f[2])?, refund: lodging(f[3], f[4])?, created })
 }
 
 /// Read the intakes file into the registry and return how many there are.
@@ -1027,7 +1212,12 @@ fn load_pay_intakes(path: &std::path::Path, network: zcash_protocol::consensus::
             continue;
         }
         match parse_intake_line(line, network) {
-            Some(i) => {
+            Some(mut i) => {
+                // A line from before `<created>`: dated now, so it gets its
+                // full 14 days from this start.
+                if i.created == 0 {
+                    i.created = now_secs();
+                }
                 map.insert(objectvm::pay::intake_id(&i.terms), i);
             }
             None if torn && n + 1 == count => {
@@ -1156,7 +1346,9 @@ fn lodge_reveals(i: &PayIntake, file: Option<&std::path::Path>) -> Result<(), St
 
 /// Lodge the reveals of an intake and say so loudly if the file write fails.
 fn lodge_funded(id: &zyn_vm::spec::AccountId) {
-    let intake = pay_intakes().lock().unwrap().get(id).cloned();
+    // Restored from the archive if it expired between the decision and the
+    // credit: a funded intake's reveals must reach the settler.
+    let intake = live_or_restored(id, &mut pay_intakes().lock().unwrap());
     if let Some(i) = intake {
         if let Err(e) = lodge_reveals(&i, REVEALS_PATH.get().map(|p| p.as_path())) {
             eprintln!("zyn-object-node: could not lodge the reveals for intake {}: {e}", hex(id));
@@ -1187,7 +1379,9 @@ fn funded_intakes(
 
 /// Lodge the reveals of every funded intake and log any failure by intake id.
 /// Covers a crash between the credit and the lodge. Returns how many intakes
-/// were funded.
+/// were funded. The node does the same in two steps, so the lodging runs
+/// after the locks are released.
+#[cfg(test)]
 fn reconcile_pay_reveals(
     vm: &ObjectVm,
     intakes: &std::collections::BTreeMap<zyn_vm::spec::AccountId, PayIntake>,
@@ -1378,7 +1572,7 @@ fn intake_terms(
             public: true,
         },
     };
-    Ok(PayIntake { terms, payout, refund })
+    Ok(PayIntake { terms, payout, refund, created: 0 })
 }
 
 fn issued_path(dir: &str, chain: u32) -> std::path::PathBuf {
@@ -2412,6 +2606,7 @@ fn handle(
                 Ok(t) => t,
                 Err(e) => return err(&e),
             };
+            let intake = PayIntake { created: now_secs(), ..intake };
             let terms = intake.terms;
             if let Err(why) = intake_horizon(&terms, now_secs()) {
                 return err(why);
@@ -2870,7 +3065,8 @@ fn bridge_pass(
         // (a repaired intakes file brings its deposit back to PayFund).
         {
             let known = pay_intakes().lock().unwrap();
-            actions.extend(bridge.pending.replayable_with(vm, |a| known.contains_key(a)));
+            let archived = pay_archived().lock().unwrap();
+            actions.extend(bridge.pending.replayable_with(vm, |a| known.contains_key(a) || archived.contains(a)));
         }
         if actions.is_empty() {
             // Nothing to credit, but the watcher still moved. Writing the
@@ -2884,14 +3080,15 @@ fn bridge_pass(
             return Ok(0);
         }
         {
-            // Only the intakes these actions credit, not the whole registry.
+            // Only the intakes these actions credit, not the whole registry;
+            // an archived one a deposit reached is made live again.
             let intakes: std::collections::BTreeMap<_, _> = {
-                let all = pay_intakes().lock().unwrap();
+                let mut all = pay_intakes().lock().unwrap();
                 actions
                     .iter()
                     .filter_map(|a| match a {
                         zyn_custody::watcher::WatcherAction::Credit { account, .. } => {
-                            all.get(account).map(|i| (*account, i.terms))
+                            live_or_restored(account, &mut all).map(|i| (*account, i.terms))
                         }
                         _ => None,
                     })
@@ -3542,6 +3739,18 @@ fn build_anchoring(chain: u32, dir: &str) -> Option<Anchoring> {
             pay_intakes().lock().unwrap().len()
         }
     };
+    let pay_network = match network {
+        Network::Mainnet => zcash_protocol::consensus::Network::MainNetwork,
+        _ => zcash_protocol::consensus::Network::TestNetwork,
+    };
+    let _ = PAY_FILES.set(PayFiles { live: pay_intakes_path(dir, chain), archive: pay_archive_path(dir, chain), network: pay_network });
+    {
+        let live = pay_intakes().lock().unwrap();
+        let mut archived = archived_ids(&pay_archive_path(dir, chain));
+        archived.retain(|id| !live.contains_key(id));
+        eprintln!("zyn-object-node: {} archived intake(s) recognised", archived.len());
+        *pay_archived().lock().unwrap() = archived;
+    }
     let ids: Vec<_> = pay_intakes().lock().unwrap().keys().copied().collect();
     for id in &ids {
         if let Err(e) = remember_issued(id) {
@@ -4436,10 +4645,21 @@ fn main() {
             }
             // Once per start: reveals owed to funded scheduled payments.
             static PAY_RECONCILED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            // Unfunded intakes older than 14 days go to the archive: at the
+            // first pass after a start, then hourly.
+            static PAY_EXPIRED_AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            if now_secs().saturating_sub(PAY_EXPIRED_AT.load(std::sync::atomic::Ordering::SeqCst)) >= INTAKE_EXPIRY_EVERY_SECS {
+                PAY_EXPIRED_AT.store(now_secs(), std::sync::atomic::Ordering::SeqCst);
+                expire_pay_intakes(&node);
+            }
             if exits.is_some() && !PAY_RECONCILED.swap(true, std::sync::atomic::Ordering::SeqCst) {
-                let all = pay_intakes().lock().unwrap().clone();
-                // Only the cheap selection under the node lock.
-                let funded = node.lock().map(|n| funded_intakes(n.state(), &all)).unwrap_or_default();
+                // Only the cheap selection under the locks (node, then
+                // intakes), cloning the funded intakes alone; the lodging
+                // after both are released.
+                let funded = node
+                    .lock()
+                    .map(|n| funded_intakes(n.state(), &pay_intakes().lock().unwrap()))
+                    .unwrap_or_default();
                 log_lodge_failures(lodge_many(&funded, REVEALS_PATH.get().map(|p| p.as_path())));
                 eprintln!("zyn-object-node: {} funded scheduled payment(s) have their reveals lodged", funded.len());
             }
@@ -5352,7 +5572,8 @@ mod market_door {
         let file = std::fs::read_to_string(pay_intakes_path(&r.dir, CHAIN)).unwrap();
         assert_eq!(file.lines().count(), 1);
         let f: Vec<&str> = file.lines().next().unwrap().split(' ').collect();
-        assert_eq!((f.len(), f[1], f[3]), (5, payout.as_str(), refund.as_str()));
+        assert_eq!((f.len(), f[1], f[3]), (6, payout.as_str(), refund.as_str()));
+        assert!(f[5].parse::<u64>().unwrap() >= t0, "dated when handed out");
         // Funded: the reveals reach the settler, and reproduce the commitments.
         let intake = pay_intakes().lock().unwrap().get(&id).cloned().unwrap();
         lodge_reveals(&intake, None).unwrap();
@@ -5379,7 +5600,7 @@ mod market_door {
             hex(&[0x44; 32])
         );
         let zec = [0x10; 32];
-        let PayIntake { terms: t, payout: pl, refund: rl } = intake_terms(&body, zec, consensus_network(keys.1), [[1; 32], [2; 32]]).unwrap();
+        let PayIntake { terms: t, payout: pl, refund: rl, .. } = intake_terms(&body, zec, consensus_network(keys.1), [[1; 32], [2; 32]]).unwrap();
         let lines = [pl.line(), rl.line()];
         assert_eq!(t.asset, zec);
         assert_eq!(t.payer, [0xA1; 32]);
@@ -5621,6 +5842,82 @@ mod market_door {
         assert_eq!(std::fs::read_to_string(&only).unwrap(), format!("{}\n", line(2)));
     }
 
+    /// Unfunded intakes older than 14 days move to the archive (audit N7):
+    /// the line is appended there and the intake leaves the live map; a
+    /// funded one and a young one stay. A late deposit to an archived intake
+    /// restores it and still funds it. The ceiling counts live intakes.
+    #[test]
+    fn expired_intakes_move_to_the_archive_and_a_late_deposit_still_funds() {
+        use zyn_custody::watcher::WatcherAction;
+        use zynzapd::object_bridge::{decide, Decided, Pass};
+        let keys = test_keys();
+        let net = consensus_network(keys.1);
+        let dir = std::env::temp_dir().join(format!("zyn-expiry-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let files = PayFiles { live: dir.join("chain-212.pay-intakes"), archive: dir.join("chain-212.pay-intakes.archive"), network: net };
+        let now = 1_800_000_000;
+        let make = |nonce: u8, created: u64| {
+            let mut i = intake_terms(
+                &intake_body(&keys.0.address(70, keys.1), T_ADDR, "nobody", "", nonce, 1_793_491_200, 2, 2_000_000),
+                ZEC,
+                net,
+                [[nonce; 32], [nonce ^ 0x80; 32]],
+            )
+            .unwrap();
+            i.created = created;
+            i
+        };
+        let stale = make(0x91, now - INTAKE_EXPIRY_SECS);
+        let funded = make(0x92, now - INTAKE_EXPIRY_SECS - 1);
+        let refunded = make(0x93, now - 2 * INTAKE_EXPIRY_SECS);
+        let young = make(0x94, now - INTAKE_EXPIRY_SECS + 1);
+        let mut vm = ObjectVm::genesis(CHAIN, objectvm::Limits { max_io: 8 });
+        vm.market.pay.schedules.insert(objectvm::pay::intake_id(&funded.terms), objectvm::pay::Schedule {
+            payer: [0; 32], payee: [0; 32], asset: ZEC, amount: funded.terms.amount, every: funded.terms.every,
+            first_due: funded.terms.first_due, index: 0, remaining: Some(2), pot: Fixed::ZERO, reference: [0; 32],
+            state: objectvm::pay::ScheduleState::Active, ext: Some(funded.terms.ext),
+        });
+        // A refund already paid still marks the intake as funded.
+        vm.exits.push(objectvm::PendingExit { asset: ZEC, amount: Fixed::whole(1), destination: refunded.terms.ext.refund, since_epoch: 0, paid_by: Some([1; 32]) });
+        let mut live: std::collections::BTreeMap<_, _> =
+            [&stale, &funded, &refunded, &young].into_iter().map(|i| (objectvm::pay::intake_id(&i.terms), i.clone())).collect();
+        let mut archived = std::collections::HashSet::new();
+        let sid = objectvm::pay::intake_id(&stale.terms);
+
+        let gone = expire_intakes(&vm, &mut live, &mut archived, &files.archive, net, now).unwrap();
+        assert_eq!(gone, vec![sid]);
+        assert_eq!(live.len(), 3, "the ceiling counts these three");
+        assert!(archived.contains(&sid) && !live.contains_key(&sid));
+        let text = std::fs::read_to_string(&files.archive).unwrap();
+        assert_eq!(text, format!("{}\n", intake_line(&stale)), "the same line format");
+        assert_eq!(archived_ids(&files.archive), archived);
+        // A second pass moves nothing more.
+        assert!(expire_intakes(&vm, &mut live, &mut archived, &files.archive, net, now).unwrap().is_empty());
+        // Compacting leaves only the live lines.
+        compact_intakes(&live, &files.live).unwrap();
+        let kept = std::fs::read_to_string(&files.live).unwrap();
+        assert_eq!(kept.lines().count(), 3);
+        assert!(!kept.contains(&intake_line(&stale)));
+
+        // A late deposit: the archive has it, it is live again (in memory
+        // and in the intakes file), and the bridge funds it.
+        let back = restore_intake(&sid, &mut live, &mut archived, &files, now + 5).expect("restored");
+        assert_eq!(back.terms, stale.terms);
+        assert_eq!(back.created, now + 5);
+        assert!(live.contains_key(&sid) && !archived.contains(&sid));
+        assert!(std::fs::read_to_string(&files.live).unwrap().lines().any(|l| parse_intake_line(l, net).is_some_and(|i| i.terms == stale.terms)));
+        let gross = Fixed::raw(4_000_000 * 10_000_000_000);
+        let credit = [WatcherAction::Credit { account: sid, amount: gross, index: 0, external_ref: [0x76; 32], asset: None }];
+        let intakes = std::collections::BTreeMap::from([(sid, back.terms)]);
+        match decide(&vm, b"a bridge seed", ZEC, &credit, gross, &intakes) {
+            Pass::Apply(d) => assert!(matches!(&d[..], [Decided::Credit { op, .. }] if matches!(**op, Op::PayFund { .. })), "{d:?}"),
+            other => panic!("{other:?}"),
+        }
+        // An id the archive lacks stays unknown.
+        assert!(restore_intake(&[0x55; 32], &mut live, &mut archived, &files, now).is_none());
+    }
+
     /// A stop on an extended schedule waits while the pay clock is more than
     /// two minutes behind the wall clock (audit N1): the releases that fell
     /// due meanwhile are the beneficiary's.
@@ -5784,7 +6081,7 @@ mod market_door {
         // Loading: a line that does not decode is an error (the bridge stays
         // off), and the lines that decode are still loaded.
         let path = std::env::temp_dir().join(format!("zyn-intakes-{}", std::process::id()));
-        let i = sample_intake(&keys, true);
+        let i = PayIntake { created: 1_793_000_000, ..sample_intake(&keys, true) };
         std::fs::write(&path, format!("{}\nnot a line\n", intake_line(&i))).unwrap();
         assert!(load_pay_intakes(&path, net).unwrap_err().contains("line 2"));
         assert_eq!(pay_intakes().lock().unwrap().get(&objectvm::pay::intake_id(&i.terms)), Some(&i));
@@ -5793,6 +6090,12 @@ mod market_door {
         let line = intake_line(&i);
         std::fs::write(&path, format!("{line}\n{}", &line[..line.len() / 2])).unwrap();
         assert!(load_pay_intakes(&path, net).is_ok());
+        // A five-field line from before `<created>` is dated at load.
+        let old = intake_line(&PayIntake { created: 0, ..i.clone() });
+        let old = old.rsplit_once(' ').unwrap().0;
+        std::fs::write(&path, format!("{old}\n")).unwrap();
+        assert!(load_pay_intakes(&path, net).is_ok());
+        assert!(pay_intakes().lock().unwrap()[&objectvm::pay::intake_id(&i.terms)].created >= 1_793_000_000);
         let _ = std::fs::remove_file(&path);
     }
 
