@@ -4,28 +4,38 @@
 <header><a href="index.html">Zyn Pay</a><span class="pill">Testnet</span></header>
 <main>
 <h1>Lock</h1>
-<form id="details">
+<form id="details" novalidate>
 <label>Amount (ZEC)<input type="text" id="amount" inputmode="decimal" required></label>
-<label>Unlock date<input type="datetime-local" id="when" required></label>
-<label>Beneficiary shielded address<input type="text" id="payout" autocomplete="off" spellcheck="false" required></label>
+<label>Unlock date (UTC)<input type="datetime-local" id="when" required></label>
+<label>Beneficiary unified address<span class="row"><input type="text" id="payout" autocomplete="off" spellcheck="false" required><button type="button" class="i" data-tip="t-payout" aria-expanded="false" aria-label="About this">i</button></span><div class="bubble" id="t-payout" hidden>A unified address with an Orchard receiver. Releases arrive as shielded ZEC.</div></label>
 <label>Refund address<span class="row"><input type="text" id="refund" autocomplete="off" spellcheck="false" required><button type="button" class="i" data-tip="t-refund" aria-expanded="false" aria-label="About this">i</button></span><div class="bubble" id="t-refund" hidden>Where the ZEC goes if the schedule is stopped or ends with something left over. It cannot be changed later.</div></label>
+<dl id="schedule" class="rows" hidden></dl>
 <div class="notes">
+<p>No one can stop a lock. The ZEC cannot come back before the unlock date.</p>
 <p>Zyn's threshold vault holds the ZEC until it is paid out.</p>
 <p>Zyn's operator sees who pays whom.</p>
 <p>0.5% of each release and the Zcash network fee come out of each payment.</p>
 <p>At least 0.01 ZEC per release.</p>
-<p>A remainder under 0.001 ZEC goes to Zyn's fee pot.</p>
+<p>A remainder under 0.001 ZEC goes to the team treasury.</p>
 </div>
 <button class="primary" type="submit">Continue</button>
 </form>
 
 <section id="pay" class="card" hidden>
+<div class="row label">Lock link<button type="button" class="i" data-tip="t-link" aria-expanded="false" aria-label="About this">i</button></div>
+<div class="bubble" id="t-link" hidden>This lock's page: its terms and its state. Zyn Pay keeps no list of locks, so this link is the way back to it.</div>
+<div class="box"><div class="mono" id="link"></div><button type="button" class="quiet" id="copy-link">Copy link</button></div>
+<label class="check"><input type="checkbox" id="link-saved"> I saved the link</label>
+<div id="pay-now" class="card" hidden>
+<div class="row exact"><span id="pay-exact"></span><button type="button" class="quiet" id="copy-amount">Copy</button></div>
+<div class="notes"><p>Send exactly this amount in one transaction. If you send less, all of it is sent back to the refund address (the beneficiary, unless you changed it) at once; anything over the amount is sent back there too.</p></div>
+<dl id="summary" class="rows"></dl>
 <canvas id="qr" width="200" height="200"></canvas>
 <a id="uri" class="mono"></a>
 <div class="box"><div class="mono" id="address"></div><button type="button" class="quiet" id="copy-address">Copy</button></div>
 <p>Pay this from any Zcash wallet. You can close this page.</p>
 <p>Pay each lock in its own Zcash transaction.</p>
-<div class="box"><div class="mono" id="link"></div><button type="button" class="quiet" id="copy-link">Copy</button></div>
+</div>
 </section>
 <p class="err" id="err" role="alert"></p>
 </main>

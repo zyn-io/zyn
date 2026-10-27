@@ -39,3 +39,8 @@ textarea { width: 100%; padding: 10px 12px; border: 1px solid var(--line); borde
 .rows { display: grid; grid-template-columns: auto 1fr; gap: 6px 16px; margin: 0; }
 .rows dt { color: var(--muted); font-size: 14px; }
 .rows dd { margin: 0; overflow-wrap: anywhere; }
+.label { font-size: 14px; }
+.exact { justify-content: space-between; }
+#pay-exact { font: 600 20px Bricolage, sans-serif; }
+.list { margin: 0; padding: 0; list-style: none; display: grid; gap: 8px; }
+.list a { font-family: Mono, monospace; font-size: 13px; overflow-wrap: anywhere; word-break: break-all; color: var(--ink); }

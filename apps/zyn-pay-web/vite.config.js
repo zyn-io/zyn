@@ -15,9 +15,23 @@ const proxy = upstream
     }
   : undefined;
 
-// Nap's modules are imported by relative path (../../nap-web/src/...), so Vite and
-// `node --test` resolve them the same way; no alias.
+// Nap's modules are imported by relative path (../../nap-web/src/...). The
+// packages they import by name resolve as if imported from here: from this
+// app's node_modules, pinned in its own lockfile, never from
+// apps/nap-web/node_modules. So `npm ci` here is a whole build.
+// tests/resolve.mjs does the same for `node --test`.
+const napSrc = resolve(__dirname, '../nap-web/src');
+const napDepsFromHere = {
+  name: 'nap-deps-from-here',
+  enforce: 'pre',
+  resolveId(source, importer, options) {
+    if (!importer?.startsWith(napSrc) || !/^[@a-z]/i.test(source)) return null;
+    return this.resolve(source, resolve(__dirname, 'index.html'), { ...options, skipSelf: true });
+  },
+};
+
 export default defineConfig({
+  plugins: [napDepsFromHere],
   server: { fs: { allow: ['..'] }, proxy },
   preview: { proxy },
   build: {
