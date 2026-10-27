@@ -609,7 +609,9 @@ fn issued_json(vm: &ObjectVm) -> String {
 }
 
 /// One Zyn Pay schedule as `zyn_paySchedules` serves it. Never the payer.
-fn pay_schedule_json(id: &[u8; 32], s: &objectvm::pay::Schedule) -> serde_json::Value {
+/// `planned`: for a public lock or grant, the releases its terms name (the
+/// intake's `periods`), when this node holds the intake.
+fn pay_schedule_json(id: &[u8; 32], s: &objectvm::pay::Schedule, planned: Option<u32>) -> serde_json::Value {
     use objectvm::pay::{due_at, Every, ScheduleState};
     let (unit, count) = match s.every {
         Every::Days(n) => ("days", n),
@@ -651,6 +653,16 @@ fn pay_schedule_json(id: &[u8; 32], s: &objectvm::pay::Schedule) -> serde_json::
     if s.ext.is_some() {
         if let Some(o) = row.as_object_mut() {
             o.remove("payee");
+        }
+    }
+    // A public lock or grant also names its payer (the hidden account that
+    // may stop it, zero for none) and how many releases its terms plan, so
+    // a page can say "funded n of planned". `planned` is null when this node
+    // does not hold the intake. Never for a private schedule.
+    if s.ext.is_some_and(|x| x.public) {
+        if let Some(o) = row.as_object_mut() {
+            o.insert("payer".into(), serde_json::json!(hex(&s.payer)));
+            o.insert("planned".into(), serde_json::json!(planned));
         }
     }
     row
@@ -2220,6 +2232,8 @@ fn handle(
             };
             let n = node.lock().unwrap();
             let pay = &n.state().market.pay;
+            // After the node lock, as the bridge pass takes them.
+            let intakes = pay_intakes().lock().unwrap();
             let mut rows = Vec::new();
             for id in list.split(',').filter(|s| !s.is_empty()).take(256) {
                 let Some(key) = unhex(id).and_then(|b| <[u8; 32]>::try_from(b).ok()) else {
@@ -2227,7 +2241,8 @@ fn handle(
                 };
                 if method == "zyn_paySchedules" {
                     if let Some(s) = pay.schedules.get(&key) {
-                        rows.push(pay_schedule_json(&key, s));
+                        let planned = intakes.get(&key).and_then(|i| i.terms.periods);
+                        rows.push(pay_schedule_json(&key, s, planned));
                     }
                 } else if let Some(r) = pay.payments.get(&key) {
                     rows.push(pay_payment_json(&key, r));
@@ -6465,6 +6480,7 @@ mod market_door {
             .unwrap();
             i.terms.ext.public = public;
             r.operator(Op::PayFund { program: zyn_vm::program::pay_fund(), terms: i.terms, gross: Fixed::raw(4_000_000 * 10_000_000_000), external_ref: [nonce; 32] });
+            pay_intakes().lock().unwrap().insert(intake_id(&i.terms), i.clone());
             intake_id(&i.terms)
         };
         let call = |payer: &str| r.call(&format!("{{\"method\":\"zyn_payByPayer\",\"payer\":\"{payer}\"}}"));
@@ -6490,6 +6506,15 @@ mod market_door {
         }
         let v = r.call("{\"method\":\"zyn_payByPayer\"}");
         assert_eq!(v["error"]["message"], "payer must be 64 hex characters");
+        // zyn_paySchedules names the payer and the planned releases of a
+        // public grant (round 2, F3), and neither for a private one.
+        let v = r.call(&format!("{{\"method\":\"zyn_paySchedules\",\"ids\":\"{},{}\"}}", hex(&late), hex(&private)));
+        let rows = v["result"].as_array().unwrap();
+        assert_eq!(rows.len(), 2, "{v}");
+        let row = |id: &[u8; 32]| rows.iter().find(|x| x["id"] == hex(id)).unwrap().clone();
+        assert_eq!(row(&late)["payer"], hex(&alice));
+        assert_eq!(row(&late)["planned"], 2);
+        assert!(row(&private).get("payer").is_none() && row(&private).get("planned").is_none());
     }
 
     /// `zyn_exitReveal` files the canonical address (round 2, F2): a padded
@@ -7094,7 +7119,7 @@ mod pay_rpc_tests {
             payer: [0xA1; 32], payee: [0x5E; 32], asset: [0xB1; 32], amount: zyn_vm::Fixed(10), every: Every::Months(1),
             first_due: 1_793_491_200, index: 1, remaining: Some(11), pot: zyn_vm::Fixed(20), reference: [1; 32], state: ScheduleState::Active, ext: None,
         };
-        let v = pay_schedule_json(&[9; 32], &s);
+        let v = pay_schedule_json(&[9; 32], &s, None);
         assert!(v.get("payer").is_none());
         assert_eq!(v["state"], "active");
         assert_eq!(v["every"]["unit"], "months");
@@ -7102,28 +7127,40 @@ mod pay_rpc_tests {
     }
 
     #[test]
-    fn schedule_json_for_a_lock_hides_payer_payee_and_destinations() {
+    fn schedule_json_for_a_lock_hides_payee_and_destinations_and_names_its_payer() {
         use objectvm::pay::{ScheduleExt, Stop};
         let s = Schedule {
             payer: [0xA1; 32], payee: [0x5E; 32], asset: [0xB1; 32], amount: zyn_vm::Fixed(10), every: Every::Days(30),
             first_due: 1_793_491_200, index: 3, remaining: Some(9), pot: zyn_vm::Fixed(0), reference: [1; 32], state: ScheduleState::Active,
             ext: Some(ScheduleExt { payout: [0x91; 32], refund: [0x92; 32], stop: Stop::Nobody, public: true }),
         };
-        let v = pay_schedule_json(&[9; 32], &s);
+        let v = pay_schedule_json(&[9; 32], &s, Some(12));
         let text = v.to_string();
-        for key in ["payer", "payee", "payout", "refund"] {
+        for key in ["payee", "payout", "refund"] {
             assert!(v.get(key).is_none(), "{key} in {text}");
         }
-        for hidden in [[0xA1u8; 32], [0x5E; 32], [0x91; 32], [0x92; 32]] {
+        for hidden in [[0x5E; 32], [0x91; 32], [0x92; 32]] {
             assert!(!text.contains(&hex(&hidden)), "{text}");
         }
+        // A public lock or grant names its payer and its planned releases
+        // (round 2, F3); unknown planned is null.
+        assert_eq!(v["payer"], hex(&[0xA1; 32]));
+        assert_eq!(v["planned"], 12);
+        assert!(pay_schedule_json(&[9; 32], &s, None)["planned"].is_null());
+        assert!(pay_schedule_json(&[9; 32], &s, None).get("planned").is_some());
+        // A private one names neither.
+        let private = Schedule { ext: Some(ScheduleExt { public: false, ..s.ext.unwrap() }), ..s };
+        let hidden = pay_schedule_json(&[9; 32], &private, Some(12));
+        assert!(hidden.get("payer").is_none() && hidden.get("planned").is_none(), "{hidden}");
+        assert!(!hidden.to_string().contains(&hex(&[0xA1; 32])));
         assert_eq!(v["public"], true);
         assert_eq!(v["stop"], "nobody");
         assert_eq!(v["released"], "30");
         assert_eq!(v["exit"], true);
         // A plain schedule still names its payee, and has no stop.
         let plain = Schedule { ext: None, ..s };
-        let v = pay_schedule_json(&[9; 32], &plain);
+        let v = pay_schedule_json(&[9; 32], &plain, None);
+        assert!(v.get("payer").is_none() && v.get("planned").is_none());
         assert_eq!(v["payee"], hex(&[0x5E; 32]));
         assert_eq!(v["exit"], false);
         assert_eq!(v["public"], false);
