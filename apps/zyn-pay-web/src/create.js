@@ -1,4 +1,5 @@
-import { lockParams, vestingParams, zatoshi, zecText } from './terms.js';
+import { lockParams, vestingParams, zatoshi, zecText, scheduleRows } from './terms.js';
+import { viewLink } from './link.js';
 import { makeIntake as realMakeIntake, paymentUri } from './intake.js';
 import { identityOf } from './account.js';
 import { saveEntropy } from './passkey.js';
@@ -44,5 +45,32 @@ export async function create(kind, form, { saveKey = (e) => saveEntropy(e, stopK
   }
   const { intake, address } = await makeIntake(config, params);
   const total = BigInt(params.amount) * BigInt(params.periods);
-  return { uri: paymentUri(address, total), address, link: `view.html#${intake}` };
+  const link = kind === 'lock' ? viewLink(intake) : viewLink(intake, { planned: params.periods, payer: params.payer });
+  return { uri: paymentUri(address, total), address, link, total };
+}
+
+/// `1.5` for 150000000n zatoshi: what to type into a wallet.
+export const exactZec = (zat) => zecText(zat).replace(/ ZEC$/, '');
+
+const shortAddress = (a) => (a.length > 20 ? `${a.slice(0, 10)}…${a.slice(-6)}` : a);
+
+/// What the pay step repeats next to the QR: the amount, the beneficiary, the
+/// unlock date or release schedule, and who can stop it. Terms already checked.
+export function paySummary(kind, form) {
+  if (kind === 'lock') {
+    return [
+      ['Amount', zecText(zatoshi(form.amountZec))],
+      ['Beneficiary', shortAddress(form.payout)],
+      ...scheduleRows({ unlockAt: form.unlockAt }),
+      ['Can be stopped', 'No one'],
+    ];
+  }
+  const total = zatoshi(form.totalZec);
+  return [
+    ['Amount', zecText(total)],
+    ['Beneficiary', shortAddress(form.payout)],
+    ['Per release', zecText(total / BigInt(Number(form.releases)))],
+    ...scheduleRows({ firstAt: form.firstAt, step: form.step, releases: form.releases }),
+    ['Can be stopped', form.stoppable ? 'You, with the stop key' : 'No one'],
+  ];
 }

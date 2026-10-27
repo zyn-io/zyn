@@ -1,6 +1,6 @@
 import QRCode from 'qrcode';
 import { networkConfig } from './config.js';
-import { steps, create, checkTerms, stopKeyLabel } from './create.js';
+import { steps, create, checkTerms, stopKeyLabel, paySummary, exactZec } from './create.js';
 import { utcInput, scheduleRows } from './terms.js';
 import { newEntropy, wordsOf } from './account.js';
 import { passkeys, saveEntropy, stopKeyHost, WRONG_HOST } from './passkey.js';
@@ -54,24 +54,55 @@ $('details').addEventListener('input', showSchedule);
 $('details').addEventListener('change', showSchedule);
 showSchedule();
 
+// Before paying, say who can stop a grant (a lock's sentence is fixed in the page).
+if (kind === 'vesting') {
+  const stopNote = () => {
+    $('stop-note').textContent = $('stoppable').checked
+      ? 'You can stop it with the stop key; unreleased ZEC goes to your refund address.'
+      : 'No one can stop this grant.';
+  };
+  $('stoppable').addEventListener('change', stopNote);
+  stopNote();
+}
+
+// One create at a time: a second click while the node answers does nothing.
+let busy = false;
+const goButtons = () => [document.querySelector('#details button[type=submit]'), $('go'), $('go-words')].filter(Boolean);
+let exact = '';
+
 async function finish() {
+  if (busy) return;
+  busy = true;
+  const was = goButtons().map((b) => b.disabled);
+  goButtons().forEach((b) => { b.disabled = true; });
   err.textContent = '';
   try {
-    const out = await create(kind, readForm(), { config, saveKey: async () => { if (!keySaved) throw new Error('Save the stop key first.'); } });
+    const form = readForm();
+    const out = await create(kind, form, { config, saveKey: async () => { if (!keySaved) throw new Error('Save the stop key first.'); } });
     $('details').hidden = true;
     if ($('key')) $('key').hidden = true;
     $('pay').hidden = false;
+    // The link comes first; the way to pay shows once it is saved.
+    $('link').textContent = new URL(out.link, location.href).href;
+    exact = exactZec(out.total);
+    $('pay-exact').textContent = `Pay exactly ${exact} ZEC`;
+    $('summary').replaceChildren(...rowsOf(paySummary(kind, form)));
     $('uri').href = out.uri;
     $('uri').textContent = out.uri;
     $('address').textContent = out.address;
-    $('link').textContent = new URL(out.link, location.href).href;
     QRCode.toCanvas($('qr'), out.uri, { width: 200, margin: 1, color: { dark: '#1f2428', light: '#f8f2e4' } });
     $('pay').scrollIntoView();
-  } catch (e) { fail(e); }
+  } catch (e) {
+    fail(e);
+  } finally {
+    busy = false;
+    goButtons().forEach((b, i) => { b.disabled = was[i]; });
+  }
 }
 
 $('details').addEventListener('submit', (ev) => {
   ev.preventDefault();
+  if (busy) return;
   err.textContent = '';
   const stoppable = kind === 'vesting' && $('stoppable').checked;
   try { checkTerms(kind, readForm()); } catch (e) { return fail(e); }
@@ -144,8 +175,17 @@ if ($('save-key')) {
   $('go-words').addEventListener('click', finish);
 }
 
-const copy = (btn, id) => btn.addEventListener('click', async () => {
-  try { await navigator.clipboard.writeText($(id).textContent); btn.textContent = 'Copied'; setTimeout(() => { btn.textContent = 'Copy'; }, 1500); } catch { /* no clipboard */ }
+const copy = (btn, text, done) => btn.addEventListener('click', async () => {
+  const label = btn.textContent;
+  try {
+    await navigator.clipboard.writeText(text());
+    btn.textContent = 'Copied';
+    setTimeout(() => { btn.textContent = label; }, 1500);
+    done?.();
+  } catch { /* no clipboard */ }
 });
-copy($('copy-address'), 'address');
-copy($('copy-link'), 'link');
+const showPayNow = () => { $('pay-now').hidden = !$('link-saved').checked; };
+$('link-saved').addEventListener('change', showPayNow);
+copy($('copy-link'), () => $('link').textContent, () => { $('link-saved').checked = true; showPayNow(); });
+copy($('copy-amount'), () => exact);
+copy($('copy-address'), () => $('address').textContent);

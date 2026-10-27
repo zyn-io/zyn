@@ -47,8 +47,11 @@ try {
       for (const [k, v] of schedules) schedules.set(k, { ...v, state: 'cancelled', nextDue: null });
       result = { receipts: '[Applied]' };
     } else { intakes.push(body); result = { intake: ID, address: 'utest1fakepayaddress', payout: 'cd'.repeat(32) }; }
-    r.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ jsonrpc: '2.0', id: body.id, result }) });
+    // An intake answers slowly, as a real node can: long enough for a second click.
+    const answer = () => r.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ jsonrpc: '2.0', id: body.id, result }) });
+    if (body.method === 'zyn_payIntake') setTimeout(answer, 300); else answer();
   });
+  await ctx.grantPermissions(['clipboard-read', 'clipboard-write'], { origin: BASE });
   const cdp = await ctx.newCDPSession(page);
   await cdp.send('WebAuthn.enable');
   // One virtual authenticator at a time: `backup` sets the Backup Eligible flag (a synced password manager).
@@ -65,10 +68,23 @@ try {
   assert.equal(await page.inputValue('#refund'), ADDR);
   assert.match(await page.textContent('label:has(#when)'), /^Unlock date \(UTC\)/);
   assert.equal(await page.textContent('#schedule'), 'Unlocks2030-01-01 10:00 UTC');
-  await page.click('button[type=submit]');
+  assert.match(await page.textContent('label:has(#payout)'), /^Beneficiary unified address/);
+  assert.match(await page.textContent('#details .notes'), /No one can stop a lock\. The ZEC cannot come back before the unlock date\./);
+  // A double click on Continue makes one intake.
+  await page.dblclick('button[type=submit]');
   await page.waitForSelector('#pay:not([hidden])');
-  assert.match(await page.getAttribute('#uri', 'href'), /^zcash:utest1fakepayaddress\?amount=1\.5$/);
+  // The lock link comes first; the QR, address and amount wait until it is saved.
+  assert.match(await page.textContent('#pay'), /^\s*Lock link/);
   assert.match(await page.textContent('#link'), new RegExp(`/view\\.html#${ID}$`));
+  for (const sel of ['#qr', '#address', '#pay-exact', '#uri', 'text=You can close this page.']) assert.equal(await visible(sel), false, sel);
+  await page.check('#link-saved');
+  for (const sel of ['#qr', '#address', '#pay-exact', '#uri', 'text=You can close this page.']) assert.equal(await visible(sel), true, sel);
+  assert.equal(await page.textContent('#pay-exact'), 'Pay exactly 1.5 ZEC');
+  assert.match(await page.textContent('#pay-now .notes'), /^Send exactly this amount in one transaction\. A different amount is sent back to the refund address \(the beneficiary, unless you changed it\) at once\.$/);
+  assert.equal(await page.textContent('#summary'), 'Amount1.5 ZECBeneficiaryutest1beneficiaryUnlocks2030-01-01 10:00 UTCCan be stoppedNo one');
+  await page.click('#copy-amount');
+  assert.equal(await page.evaluate(() => navigator.clipboard.readText()), '1.5');
+  assert.match(await page.getAttribute('#uri', 'href'), /^zcash:utest1fakepayaddress\?amount=1\.5$/);
   assert.ok(await page.evaluate(() => { const c = document.getElementById('qr'); const d = c.getContext('2d').getImageData(0, 0, c.width, c.height).data; return d.some((v, i) => i % 4 === 0 && v < 100); }), 'QR drawn');
   assert.equal(await visible('#details'), false);
   assert.equal(intakes.length, 1);
@@ -83,6 +99,10 @@ try {
   assert.equal(await page.textContent('#schedule'), 'Releases4, monthlyFirst release2030-01-31 10:00 UTCSecond release2030-02-28 10:00 UTCLast release (end)2030-04-30 10:00 UTC');
   await page.click('button[type=submit]');
   assert.equal(await page.textContent('#err'), 'Add your refund address.');
+  assert.equal(await page.textContent('#stop-note'), 'No one can stop this grant.');
+  await page.check('#stoppable');
+  assert.equal(await page.textContent('#stop-note'), 'You can stop it with the stop key; unreleased ZEC goes to your refund address.');
+  await page.uncheck('#stoppable');
   assert.equal(await visible('#pay'), false);
   assert.equal(intakes.length, 1);
 
@@ -158,12 +178,25 @@ try {
   assert.equal(await visible('#words-box'), false);
   await page.click('#show-words');
   assert.equal(await page.locator('#word-list li').count(), 24);
-  await page.click('#go');
+  const before = intakes.length;
+  await page.dblclick('#go');
   await page.waitForSelector('#pay:not([hidden])');
+  assert.equal(intakes.length, before + 1, 'one intake for a double click');
   assert.match(await page.textContent('#pay'), /Pay each lock in its own Zcash transaction\./);
   assert.equal(intakes.at(-1).stop, 'payer');
   assert.equal(intakes.at(-1).refund_address, MINE);
-  assert.match(await page.textContent('#link'), new RegExp(`/view\\.html#${ID}$`));
+  // The grant link names its 4 releases and the stop key's first 8 hex. Copy link counts as saved.
+  assert.match(await page.textContent('#pay'), /^\s*Grant link/);
+  const grantLink = new RegExp(`/view\\.html#${ID}&n=4&payer=${hiddenHex.slice(0, 8)}$`);
+  assert.match(await page.textContent('#link'), grantLink);
+  assert.equal(await visible('#qr'), false);
+  await page.click('#copy-link');
+  assert.match(await page.evaluate(() => navigator.clipboard.readText()), grantLink);
+  assert.equal(await page.isChecked('#link-saved'), true);
+  assert.equal(await visible('#qr'), true);
+  assert.equal(await page.textContent('#pay-exact'), 'Pay exactly 0.04 ZEC');
+  assert.match(await page.textContent('#pay-now .notes'), /^Send exactly this amount in one transaction\. A different amount is sent back to the refund address at once\.$/);
+  assert.match(await page.textContent('#summary'), /Per release0\.01 ZEC.*Can be stoppedYou, with the stop key$/);
   assert.deepEqual(await page.evaluate(() => [Object.keys(localStorage), Object.keys(sessionStorage)]), [[], []]);
 
   // lock details: the public vesting grant by link, stopped with the saved passkey

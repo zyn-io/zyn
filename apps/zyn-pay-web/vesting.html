@@ -9,12 +9,13 @@
 <label>Number of releases<input type="number" id="releases" min="1" step="1" value="4" required></label>
 <label>Step<select id="step"><option value="d:1">Daily</option><option value="d:7">Weekly</option><option value="m:1" selected>Monthly</option></select></label>
 <label>First release date (UTC)<input type="datetime-local" id="when" required></label>
-<label>Beneficiary shielded address<input type="text" id="payout" autocomplete="off" spellcheck="false" required></label>
+<label>Beneficiary unified address<span class="row"><input type="text" id="payout" autocomplete="off" spellcheck="false" required><button type="button" class="i" data-tip="t-payout" aria-expanded="false" aria-label="About this">i</button></span><div class="bubble" id="t-payout" hidden>A unified address with an Orchard receiver. Releases arrive as shielded ZEC.</div></label>
 <label>Your refund address<span class="row"><input type="text" id="refund" autocomplete="off" spellcheck="false" required><button type="button" class="i" data-tip="t-refund" aria-expanded="false" aria-label="About this">i</button></span><div class="bubble" id="t-refund" hidden>Where the ZEC goes if the schedule is stopped or ends with something left over. It cannot be changed later.</div></label>
 <div class="row"><label class="check"><input type="checkbox" id="stoppable"> Grantor can stop it</label><button type="button" class="i" data-tip="t-stop" aria-expanded="false" aria-label="About this">i</button></div>
 <div class="bubble" id="t-stop" hidden>If ticked, you can stop the schedule later with a key kept in a passkey. What is left returns to the refund address.</div>
 <dl id="schedule" class="rows" hidden></dl>
 <div class="notes">
+<p id="stop-note">No one can stop this grant.</p>
 <p>Zyn's threshold vault holds the ZEC until it is paid out.</p>
 <p>Zyn's operator sees who pays whom.</p>
 <p>0.5% of each release and the Zcash network fee come out of each payment.</p>
@@ -43,12 +44,20 @@
 <div id="words-box" class="box" hidden><ol class="words" id="word-list"></ol></div>
 </section>
 <section id="pay" class="card" hidden>
+<div class="row label">Grant link<button type="button" class="i" data-tip="t-link" aria-expanded="false" aria-label="About this">i</button></div>
+<div class="bubble" id="t-link" hidden>This grant's page: its terms, its state and, if you can stop it, Stop. Zyn Pay keeps no list of grants; a stoppable grant can also be found with its stop key.</div>
+<div class="box"><div class="mono" id="link"></div><button type="button" class="quiet" id="copy-link">Copy link</button></div>
+<label class="check"><input type="checkbox" id="link-saved"> I saved the link</label>
+<div id="pay-now" class="card" hidden>
+<div class="row exact"><span id="pay-exact"></span><button type="button" class="quiet" id="copy-amount">Copy</button></div>
+<div class="notes"><p>Send exactly this amount in one transaction. A different amount is sent back to the refund address at once.</p></div>
+<dl id="summary" class="rows"></dl>
 <canvas id="qr" width="200" height="200"></canvas>
 <a id="uri" class="mono"></a>
 <div class="box"><div class="mono" id="address"></div><button type="button" class="quiet" id="copy-address">Copy</button></div>
 <p>Pay this from any Zcash wallet. You can close this page.</p>
 <p>Pay each lock in its own Zcash transaction.</p>
-<div class="box"><div class="mono" id="link"></div><button type="button" class="quiet" id="copy-link">Copy</button></div>
+</div>
 </section>
 <p class="err" id="err" role="alert"></p>
 </main>

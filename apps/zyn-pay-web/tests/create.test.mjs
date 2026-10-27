@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { steps, create, stopKeyLabel } from '../src/create.js';
+import { steps, create, stopKeyLabel, paySummary, exactZec } from '../src/create.js';
 import { identityOf } from '../src/account.js';
 
 const ID = 'ab'.repeat(32);
@@ -28,6 +28,8 @@ test('a vesting grant pays the whole total', async () => {
   const out = await create('vesting', { totalZec: '1', releases: 4, step: 'm:1', firstAt: 1900000000, stoppable: false, payout: 'u1b', refund: 'u1r' }, { makeIntake: fakeIntake(seen) });
   assert.match(out.uri, /amount=1$/);
   assert.equal(seen[0].params.stop, 'nobody');
+  assert.equal(out.link, `view.html#${ID}&n=4`);
+  assert.equal(out.total, 100000000n);
 });
 
 test('a stoppable grant saves the key first and stops if that fails', async () => {
@@ -40,7 +42,8 @@ test('a stoppable grant saves the key first and stops if that fails', async () =
   assert.equal(saved, 1);
   assert.equal(seen[0].params.stop, 'payer');
   assert.match(seen[0].params.payer, /^[0-9a-f]{64}$/);
-  assert.equal(out.link, `view.html#${ID}`);
+  // The grant link carries its 4 releases and the stop key's first 8 hex.
+  assert.equal(out.link, `view.html#${ID}&n=4&payer=${seen[0].params.payer.slice(0, 8)}`);
 });
 
 test('each stop key is saved under its own plain label', () => {
@@ -53,4 +56,34 @@ test('each stop key is saved under its own plain label', () => {
   const other = stopKeyLabel({ totalZec: '2', firstAt: 1793005200 + 86400 * 31, entropy: new Uint8Array(32).fill(8) });
   assert.match(other, /^Stop key · 2 ZEC vesting · 26 Nov 2026 · [0-9a-f]{6}$/);
   assert.notEqual(other, label);
+});
+
+test('exactZec is the amount to type into a wallet', () => {
+  assert.equal(exactZec(150000000n), '1.5');
+  assert.equal(exactZec(100000000n), '1');
+  assert.equal(exactZec(1234567n), '0.01234567');
+});
+
+const BEN = 'utest1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqzzzzzz';
+
+test('paySummary: amount, beneficiary short form, the date or schedule, who can stop', () => {
+  const t = Date.UTC(2030, 0, 1, 10) / 1000;
+  assert.deepEqual(paySummary('lock', { amountZec: '1.5', unlockAt: t, payout: BEN }), [
+    ['Amount', '1.5 ZEC'],
+    ['Beneficiary', 'utest1qqqq…zzzzzz'],
+    ['Unlocks', '2030-01-01 10:00 UTC'],
+    ['Can be stopped', 'No one'],
+  ]);
+  const grant = { totalZec: '0.04', releases: '4', step: 'm:1', firstAt: Date.UTC(2030, 0, 31, 10) / 1000, payout: BEN, stoppable: true };
+  assert.deepEqual(paySummary('vesting', grant), [
+    ['Amount', '0.04 ZEC'],
+    ['Beneficiary', 'utest1qqqq…zzzzzz'],
+    ['Per release', '0.01 ZEC'],
+    ['Releases', '4, monthly'],
+    ['First release', '2030-01-31 10:00 UTC'],
+    ['Second release', '2030-02-28 10:00 UTC'],
+    ['Last release (end)', '2030-04-30 10:00 UTC'],
+    ['Can be stopped', 'You, with the stop key'],
+  ]);
+  assert.deepEqual(paySummary('vesting', { ...grant, stoppable: false }).at(-1), ['Can be stopped', 'No one']);
 });
