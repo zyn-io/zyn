@@ -3272,6 +3272,16 @@ fn bridge_pass(
                 // On the ledger already, so the debt (if any) is discharged.
                 bridge.pending.settle(&txid);
             }
+            zynzapd::object_bridge::Decided::Held { account, amount, txid, why } => {
+                if !bridge.pending.owes(&txid) {
+                    eprintln!(
+                        "zyn-object-node: deposit {} to intake {} is held as owed: {why}",
+                        hex(&txid),
+                        hex(&account)
+                    );
+                }
+                bridge.pending.owe(account, amount, txid, from);
+            }
             zynzapd::object_bridge::Decided::Rejected { txid, why } => {
                 eprintln!(
                     "zyn-object-node: refused deposit {}: {why}",
@@ -3410,6 +3420,15 @@ fn lend_rules_v2_once(
     }
 }
 
+/// Why a PayFund is not sequenced, if it is one whose terms name another
+/// asset than the vault's ZEC.
+fn pay_fund_asset(op: &Op, zec: &[u8; 32]) -> Option<&'static str> {
+    match op {
+        Op::PayFund { terms, .. } if terms.asset != *zec => Some("a scheduled payment is funded only in ZEC"),
+        _ => None,
+    }
+}
+
 fn apply_operator(
     op: &Op,
     node: &Arc<Mutex<Node<ObjectVm>>>,
@@ -3446,6 +3465,14 @@ fn apply_authorized(
         if let Some(why) = halted() {
             eprintln!("zyn-object-node: refused an intent while halted ({why})");
             return vec![objectvm::Receipt::Refused("the node has stopped taking intents while the operator fixes a fault; nothing was applied")];
+        }
+        // The ledger cannot tell ZEC from any other deposited coin, so the
+        // node is the guard: a PayFund issues its asset against the vault's
+        // ZEC, and none for another asset is ever sequenced, whichever door
+        // it came in by (audit, 27 Oct 2026).
+        if let Some(why) = pay_fund_asset(authorized.intent(), &zec_asset()) {
+            eprintln!("zyn-object-node: refused a PayFund: {why}");
+            return vec![objectvm::Receipt::Refused(why)];
         }
         let op = authorized.intent().clone();
         let encoded = zyn_vm::verify::encode_authorized::<ObjectVm>(&authorized);
@@ -5742,6 +5769,8 @@ mod market_door {
     /// account's signed stop makes the refund payable.
     #[test]
     fn the_money_path_from_intake_to_a_payable_exit() {
+        // A PayFund is sequenced only in the node's ZEC.
+        let zec = zec_asset();
         use objectvm::pay::{fee_of_exit, intake_id};
         use zyn_custody::watcher::WatcherAction;
         use zynzapd::object_exit::{load_reveals, payable_from, Payable};
@@ -5760,10 +5789,10 @@ mod market_door {
             let op = {
                 let n = r.node.lock().unwrap();
                 let vm = n.state();
-                let vault = Fixed::raw(vm.issued.get(&ZEC).map_or(0, |v| v.0) + gross_zat * ZAT);
+                let vault = Fixed::raw(vm.issued.get(&zec).map_or(0, |v| v.0) + gross_zat * ZAT);
                 let actions = [WatcherAction::Credit { account: id, amount: Fixed::raw(gross_zat * ZAT), index: 0, external_ref: [txid; 32], asset: None }];
                 let intakes = std::collections::BTreeMap::from([(id, *terms)]);
-                match zynzapd::object_bridge::decide(vm, b"a bridge seed", ZEC, &actions, vault, &intakes) {
+                match zynzapd::object_bridge::decide(vm, b"a bridge seed", zec, &actions, vault, &intakes) {
                     zynzapd::object_bridge::Pass::Apply(d) => match &d[..] {
                         [zynzapd::object_bridge::Decided::Credit { op, txid: t }] if *t == [txid; 32] => (**op).clone(),
                         other => panic!("expected one credit: {other:?}"),
@@ -5778,7 +5807,7 @@ mod market_door {
         // 1. A lock: terms from a request, through the store line and back.
         let payout = keys.0.address(41, keys.1);
         let refund = keys.0.address(42, keys.1);
-        let made = intake_terms(&intake_body(&payout, &refund, "nobody", "", 0x61, first_due, 4, 2_000_000), ZEC, net, [[0x51; 32], [0x52; 32]]).unwrap();
+        let made = intake_terms(&intake_body(&payout, &refund, "nobody", "", 0x61, first_due, 4, 2_000_000), zec, net, [[0x51; 32], [0x52; 32]]).unwrap();
         let lock = parse_intake_line(&intake_line(&made), net).expect("the store line decodes");
         assert_eq!(lock, made);
         let id = intake_id(&lock.terms);
@@ -5796,7 +5825,7 @@ mod market_door {
         let net_zat = ((amount.0 - fee_of_exit(amount).0) / ZAT) as u64;
         assert_eq!(net_zat, 2_000_000 - 10_000);
         let exits = r.node.lock().unwrap().state().exits.clone();
-        let (ready, blocked) = payable_from(&exits, &ZEC, &reveals);
+        let (ready, blocked) = payable_from(&exits, &zec, &reveals);
         assert!(blocked.is_empty(), "{blocked:?}");
         let to_payout = zynzapd::settle::parse_destination(&payout, net).unwrap();
         assert_eq!(ready, vec![Payable { index: 0, zatoshi: net_zat, to: to_payout }]);
@@ -5808,7 +5837,7 @@ mod market_door {
         let refund2 = keys.0.address(44, keys.1);
         let grant = intake_terms(
             &intake_body(&payout2, &refund2, "payer", &hex(&payer), 0x62, first_due + 86_400, 4, 2_000_000),
-            ZEC,
+            zec,
             net,
             [[0x53; 32], [0x54; 32]],
         )
@@ -5822,7 +5851,7 @@ mod market_door {
         assert!(v["error"].is_null(), "{v}");
         assert!(!v["result"]["receipts"].as_str().unwrap().contains("Refused"), "{v}");
         let exits = r.node.lock().unwrap().state().exits.clone();
-        let (ready, _) = payable_from(&exits, &ZEC, &reveals);
+        let (ready, _) = payable_from(&exits, &zec, &reveals);
         let to_refund = zynzapd::settle::parse_destination(&refund2, net).unwrap();
         assert_eq!(ready, vec![Payable { index: 0, zatoshi: net_zat, to: to_payout }, Payable { index: 1, zatoshi: 8_000_000, to: to_refund }]);
         assert_eq!(r.node.lock().unwrap().state().conserved(), Ok(()));
@@ -5833,6 +5862,8 @@ mod market_door {
     /// carries an address, a commitment or an amount.
     #[test]
     fn intake_status_says_waiting_scheduled_or_returned() {
+        // A PayFund is sequenced only in the node's ZEC.
+        let zec = zec_asset();
         use objectvm::pay::intake_id;
         let r = rig("intakestatus");
         let keys = test_keys();
@@ -5843,7 +5874,7 @@ mod market_door {
         let make = |nonce: u8| {
             let i = intake_terms(
                 &intake_body(&keys.0.address(45, keys.1), &keys.0.address(46, keys.1), "nobody", "", nonce, first_due, 2, 2_000_000),
-                ZEC,
+                zec,
                 net,
                 [[nonce; 32], [nonce ^ 0xFF; 32]],
             )
@@ -6082,6 +6113,35 @@ mod market_door {
         set_pay_services_for_test(true, true);
         let v = call();
         assert!(v["error"].is_null(), "{v}");
+    }
+
+    /// A PayFund whose terms name another asset than the node's ZEC is never
+    /// sequenced, by any door (audit N9): refused before the journal, with
+    /// no schedule, no supply and no exit.
+    #[test]
+    fn a_pay_fund_in_another_asset_is_never_sequenced() {
+        let r = rig("payfundasset");
+        let keys = test_keys();
+        r.operator(Op::PayClock { program: zyn_vm::program::pay_clock(), at: 1_793_491_200 - 600 });
+        let other = intake_terms(
+            &intake_body(&keys.0.address(82, keys.1), T_ADDR, "nobody", "", 0x48, 1_793_491_200, 2, 2_000_000),
+            [0x10; 32],
+            consensus_network(keys.1),
+            [[0x57; 32], [0x58; 32]],
+        )
+        .unwrap();
+        assert_ne!(other.terms.asset, zec_asset());
+        let fund = Op::PayFund { program: zyn_vm::program::pay_fund(), terms: other.terms, gross: Fixed::raw(4_000_000 * 10_000_000_000), external_ref: [0x77; 32] };
+        let seq = r.node.lock().unwrap().state().seq;
+        let receipts = apply_operator(&fund, &r.node, &r.journal, &r.pub_log, &r.dir, CHAIN);
+        assert_eq!(receipts, vec![objectvm::Receipt::Refused("a scheduled payment is funded only in ZEC")]);
+        let n = r.node.lock().unwrap();
+        assert_eq!(n.state().seq, seq, "nothing sequenced");
+        assert!(n.state().market.pay.schedules.is_empty());
+        assert!(n.state().issued.get(&[0x10; 32]).is_none() && n.state().exits.is_empty());
+        assert_eq!(pay_fund_asset(&fund, &zec_asset()), Some("a scheduled payment is funded only in ZEC"));
+        let zec_terms = objectvm::pay::PayTerms { asset: zec_asset(), ..other.terms };
+        assert_eq!(pay_fund_asset(&Op::PayFund { program: zyn_vm::program::pay_fund(), terms: zec_terms, gross: Fixed::raw(1), external_ref: [1; 32] }, &zec_asset()), None);
     }
 
     /// Caps at the door (audit N0): releases, the step between them and the

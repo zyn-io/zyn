@@ -92,6 +92,13 @@ pub enum Decided {
         txid: [u8; 32],
         why: &'static str,
     },
+    /// Cannot be credited as things stand; kept as a debt, with why.
+    Held {
+        account: zyn_vm::spec::AccountId,
+        amount: Fixed,
+        txid: [u8; 32],
+        why: &'static str,
+    },
 }
 
 /// Decide one pass: check the backing, then say what to apply.
@@ -161,6 +168,7 @@ pub fn decide(
                 }),
                 Planned::AlreadyCredited { txid } => Some(Decided::AlreadyCredited { txid }),
                 Planned::Rejected { txid, why } => Some(Decided::Rejected { txid, why }),
+                Planned::Held { account, amount, txid, why } => Some(Decided::Held { account, amount, txid, why }),
                 // Attestations were the gate above and carry nothing to apply.
                 Planned::Attestation { .. } => None,
             })

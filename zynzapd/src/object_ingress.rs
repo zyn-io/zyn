@@ -120,6 +120,15 @@ pub enum Planned {
     /// A deposit the watcher reported with a non-positive amount. A chain
     /// view that produces one is wrong, and crediting it would mint.
     Rejected { txid: [u8; 32], why: &'static str },
+    /// A deposit that cannot be credited as things stand, kept as a debt to
+    /// `account` rather than dropped: a deposit to a payment intake whose
+    /// terms name another asset than the coin that arrived.
+    Held {
+        account: AccountId,
+        amount: Fixed,
+        txid: [u8; 32],
+        why: &'static str,
+    },
 }
 
 /// Turn what the watcher saw into what the ledger should be told.
@@ -168,10 +177,16 @@ pub fn plan(
                             txid,
                             why: "the watcher reported a deposit of no value",
                         }
-                    } else if asset.is_some_and(|a| a != terms.asset) {
-                        Planned::Rejected {
+                    } else if asset.unwrap_or(zec) != terms.asset {
+                        // The coin that arrived is not the one the terms
+                        // name (an asset id changed under the intake): no
+                        // PayFund, which would issue an asset the vault does
+                        // not back. Held as a debt, not dropped.
+                        Planned::Held {
+                            account: *account,
+                            amount: *amount,
                             txid,
-                            why: "a payment intake takes only the bridge's own coin",
+                            why: "a payment intake takes only the coin its terms name",
                         }
                     } else {
                         Planned::Submit(Box::new(Op::PayFund {
@@ -515,6 +530,29 @@ mod tests {
         let again = plan(&vm, SEED, ZEC, &[credit], &intakes);
         assert_eq!(again[0], Planned::AlreadyCredited { txid: [0xDD; 32] });
     }
+
+    /// The coin that arrived must be the one the terms name, whether the
+    /// watcher names it or reports the bridge's own coin (`None`, read as
+    /// `zec`). Otherwise no PayFund: the deposit is held as a debt to the
+    /// intake, not dropped (audit N9).
+    #[test]
+    fn an_intake_takes_only_the_coin_its_terms_name() {
+        const OTHER: AssetId = [0x7b; 32];
+        let vm = ObjectVm::genesis(212, Limits { max_io: 8 });
+        let terms = lock_terms();
+        let (intakes, credit) = intake_credit(&terms, [0xDE; 32], 28);
+        let id = objectvm::pay::intake_id(&terms);
+        let held = |p: &Planned| matches!(p, Planned::Held { account, txid, .. } if *account == id && *txid == [0xDE; 32]);
+        // The bridge's coin is not the terms' asset any more.
+        assert!(held(&plan(&vm, SEED, OTHER, &[credit.clone()], &intakes)[0]));
+        // The watcher names another asset.
+        let WatcherAction::Credit { account, amount, index, external_ref, .. } = credit else { unreachable!() };
+        let named = WatcherAction::Credit { account, amount, index, external_ref, asset: Some(OTHER) };
+        assert!(held(&plan(&vm, SEED, ZEC, &[named], &intakes)[0]));
+        // The terms' own coin, named or not, funds it.
+        let named = WatcherAction::Credit { account, amount, index, external_ref, asset: Some(ZEC) };
+        assert!(matches!(plan(&vm, SEED, ZEC, &[named], &intakes)[0], Planned::Submit(_)));
+    }
 }
 
 /// Deposits the vault holds and the ledger has not credited.
@@ -632,6 +670,11 @@ pub mod pending {
                 txid,
                 height,
             });
+        }
+
+        /// Whether a debt for this deposit is already recorded.
+        pub fn owes(&self, txid: &[u8; 32]) -> bool {
+            self.debts.contains_key(txid)
         }
 
         /// Forget a debt, once the ledger has actually taken it.
