@@ -4,11 +4,12 @@
 <header><a href="index.html">Zyn Pay</a><span class="pill">Testnet</span></header>
 <main>
 <h1>Lock</h1>
-<form id="details">
+<form id="details" novalidate>
 <label>Amount (ZEC)<input type="text" id="amount" inputmode="decimal" required></label>
-<label>Unlock date<input type="datetime-local" id="when" required></label>
+<label>Unlock date (UTC)<input type="datetime-local" id="when" required></label>
 <label>Beneficiary shielded address<input type="text" id="payout" autocomplete="off" spellcheck="false" required></label>
 <label>Refund address<span class="row"><input type="text" id="refund" autocomplete="off" spellcheck="false" required><button type="button" class="i" data-tip="t-refund" aria-expanded="false" aria-label="About this">i</button></span><div class="bubble" id="t-refund" hidden>Where the ZEC goes if the schedule is stopped or ends with something left over. It cannot be changed later.</div></label>
+<dl id="schedule" class="rows" hidden></dl>
 <div class="notes">
 <p>Zyn's threshold vault holds the ZEC until it is paid out.</p>
 <p>Zyn's operator sees who pays whom.</p>

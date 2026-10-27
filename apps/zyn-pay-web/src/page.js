@@ -1,6 +1,7 @@
 import QRCode from 'qrcode';
 import { networkConfig } from './config.js';
 import { steps, create, checkTerms, stopKeyLabel } from './create.js';
+import { utcInput, scheduleRows } from './terms.js';
 import { newEntropy, wordsOf } from './account.js';
 import { passkeys, saveEntropy, stopKeyHost, WRONG_HOST } from './passkey.js';
 
@@ -19,25 +20,39 @@ document.querySelectorAll('.i').forEach((b) => {
 
 const err = $('err');
 const fail = (e) => { if (!e?.quiet || e.message) err.textContent = e?.message || String(e); };
-const unixOf = (v) => {
-  const t = new Date(v).getTime();
-  return Number.isFinite(t) ? Math.floor(t / 1000) : 0;
-};
-
-// the refund address follows the beneficiary until it is edited
+// A lock's refund address follows the beneficiary until it is edited. A
+// grant's is the grantor's own: it starts empty.
 const payout = $('payout'), refund = $('refund');
-let refundEdited = false;
-refund.addEventListener('input', () => { refundEdited = true; });
-payout.addEventListener('input', () => { if (!refundEdited) refund.value = payout.value; });
+if (kind === 'lock') {
+  let refundEdited = false;
+  refund.addEventListener('input', () => { refundEdited = true; });
+  payout.addEventListener('input', () => { if (!refundEdited) refund.value = payout.value; });
+}
 
 let entropy = null;
 let keySaved = false;
 
 function readForm() {
   const g = (id) => $(id).value.trim();
-  if (kind === 'lock') return { amountZec: g('amount'), unlockAt: unixOf($('when').value), payout: g('payout'), refund: g('refund') };
-  return { totalZec: g('amount'), releases: g('releases'), step: g('step'), firstAt: unixOf($('when').value), stoppable: $('stoppable').checked, entropy, payout: g('payout'), refund: g('refund') };
+  if (kind === 'lock') return { amountZec: g('amount'), unlockAt: utcInput($('when').value), payout: g('payout'), refund: g('refund') };
+  return { totalZec: g('amount'), releases: g('releases'), step: g('step'), firstAt: utcInput($('when').value), stoppable: $('stoppable').checked, entropy, payout: g('payout'), refund: g('refund') };
 }
+
+const rowsOf = (rows) => rows.flatMap(([k, v]) => [
+  Object.assign(document.createElement('dt'), { textContent: k }),
+  Object.assign(document.createElement('dd'), { textContent: v }),
+]);
+
+// The release dates in UTC, shown before Continue as the form is filled in.
+function showSchedule() {
+  const f = readForm();
+  const rows = scheduleRows(kind === 'lock' ? { unlockAt: f.unlockAt } : { firstAt: f.firstAt, step: f.step, releases: f.releases });
+  $('schedule').replaceChildren(...rowsOf(rows));
+  $('schedule').hidden = rows.length === 0;
+}
+$('details').addEventListener('input', showSchedule);
+$('details').addEventListener('change', showSchedule);
+showSchedule();
 
 async function finish() {
   err.textContent = '';

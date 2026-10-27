@@ -4,15 +4,16 @@
 <header><a href="index.html">Zyn Pay</a><span class="pill">Testnet</span></header>
 <main>
 <h1>Vesting</h1>
-<form id="details">
+<form id="details" novalidate>
 <label>Total (ZEC)<input type="text" id="amount" inputmode="decimal" required></label>
 <label>Number of releases<input type="number" id="releases" min="1" step="1" value="4" required></label>
 <label>Step<select id="step"><option value="d:1">Daily</option><option value="d:7">Weekly</option><option value="m:1" selected>Monthly</option></select></label>
-<label>First release date<input type="datetime-local" id="when" required></label>
+<label>First release date (UTC)<input type="datetime-local" id="when" required></label>
 <label>Beneficiary shielded address<input type="text" id="payout" autocomplete="off" spellcheck="false" required></label>
-<label>Refund address<span class="row"><input type="text" id="refund" autocomplete="off" spellcheck="false" required><button type="button" class="i" data-tip="t-refund" aria-expanded="false" aria-label="About this">i</button></span><div class="bubble" id="t-refund" hidden>Where the ZEC goes if the schedule is stopped or ends with something left over. It cannot be changed later.</div></label>
+<label>Your refund address<span class="row"><input type="text" id="refund" autocomplete="off" spellcheck="false" required><button type="button" class="i" data-tip="t-refund" aria-expanded="false" aria-label="About this">i</button></span><div class="bubble" id="t-refund" hidden>Where the ZEC goes if the schedule is stopped or ends with something left over. It cannot be changed later.</div></label>
 <div class="row"><label class="check"><input type="checkbox" id="stoppable"> Grantor can stop it</label><button type="button" class="i" data-tip="t-stop" aria-expanded="false" aria-label="About this">i</button></div>
 <div class="bubble" id="t-stop" hidden>If ticked, you can stop the schedule later with a key kept in a passkey. What is left returns to the refund address.</div>
+<dl id="schedule" class="rows" hidden></dl>
 <div class="notes">
 <p>Zyn's threshold vault holds the ZEC until it is paid out.</p>
 <p>Zyn's operator sees who pays whom.</p>

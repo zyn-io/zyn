@@ -28,10 +28,77 @@ const secs = (t) => {
   return String(n);
 };
 
+const DAY = 86400;
+
+/// `2027-01-31 10:00 UTC`.
+export const when = (t) => new Date(t * 1000).toISOString().slice(0, 16).replace('T', ' ') + ' UTC';
+
+/// A `datetime-local` value (`2027-03-01T10:00`) read as UTC, in seconds; 0 if it is not one.
+export function utcInput(v) {
+  const m = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2}))?$/.exec(String(v));
+  if (!m) return 0;
+  const [y, mo, d, h, mi, sec] = m.slice(1).map((x) => Number(x || 0));
+  const t = Date.UTC(y, mo - 1, d, h, mi, sec);
+  const back = new Date(t);
+  if (back.getUTCMonth() !== mo - 1 || back.getUTCDate() !== d || h > 23 || mi > 59 || sec > 59) return 0;
+  return t / 1000;
+}
+
+/// `d:7` or the node's `{ unit: 'days', count: 7 }` as [unit letter, count].
+function stepOf(step) {
+  if (typeof step === 'object' && step) return [step.unit === 'months' ? 'm' : 'd', Number(step.count)];
+  const [u, n] = String(step).split(':');
+  return [u, Number(n)];
+}
+
+/// When release `k` (from 0) is due, as the ledger works it out (objectvm pay.rs
+/// `due_at`): days add k x N x 86400 s; months move the first date's UTC day
+/// k x N months on, clamped to that month's length, at the same time of day.
+export function dueAt(firstDue, step, k) {
+  const [u, n] = stepOf(step);
+  if (u === 'd') return firstDue + n * k * DAY;
+  const tod = firstDue % DAY;
+  const start = new Date((firstDue - tod) * 1000);
+  const months = start.getUTCMonth() + n * k;
+  const y = start.getUTCFullYear() + Math.floor(months / 12);
+  const m = ((months % 12) + 12) % 12;
+  const len = new Date(Date.UTC(y, m + 1, 0)).getUTCDate();
+  return Date.UTC(y, m, Math.min(start.getUTCDate(), len)) / 1000 + tod;
+}
+
+const STEP_NAMES = { 'd:1': 'daily', 'd:7': 'weekly', 'm:1': 'monthly' };
+
+/// `monthly`, or `every 3 days` for a step no menu item names.
+export function stepText(step) {
+  const [u, n] = stepOf(step);
+  return STEP_NAMES[`${u}:${n}`] || `every ${n} ${u === 'm' ? 'months' : 'days'}`;
+}
+
+/// The release dates, in UTC, as rows: a lock's unlock date, or a grant's
+/// count, first, second and last (the end). Nothing until the date and count are set.
+export function scheduleRows({ unlockAt, firstAt, step, releases }) {
+  if (unlockAt !== undefined) return unlockAt > 0 ? [['Unlocks', when(unlockAt)]] : [];
+  const n = Number(releases);
+  if (!(firstAt > 0) || !Number.isSafeInteger(n) || n < 1 || !STEPS.test(step)) return [];
+  if (n === 1) return [['Release', when(firstAt)]];
+  return [
+    ['Releases', `${n}, ${stepText(step)}`],
+    ['First release', when(firstAt)],
+    ...(n > 2 ? [['Second release', when(dueAt(firstAt, step, 1))]] : []),
+    ['Last release (end)', when(dueAt(firstAt, step, n - 1))],
+  ];
+}
+
+function checkAddresses(payout, refund, refundMissing) {
+  if (!String(payout || '').trim()) throw new Error('Add the beneficiary address.');
+  if (!String(refund || '').trim()) throw new Error(refundMissing);
+}
+
 /// One release, on one day, that nobody can stop.
 export function lockParams({ amountZec, unlockAt, payout, refund }) {
   const amount = zatoshi(amountZec);
   checkRelease(amount);
+  checkAddresses(payout, refund, 'Add the refund address.');
   return { amount: String(amount), every: 'd:1', first_due: secs(unlockAt), periods: '1', stop: 'nobody', payer: '', payout_address: payout, refund_address: refund };
 }
 
@@ -44,11 +111,11 @@ export function vestingParams({ totalZec, releases, step, firstAt, stoppable, pa
   if (total % BigInt(n) !== 0n) throw new Error('Pick a total that splits evenly into releases');
   const amount = total / BigInt(n);
   checkRelease(amount);
+  checkAddresses(payout, refund, 'Add your refund address.');
   if (stoppable && !HEX32.test(payer || '')) throw new Error('A stoppable grant needs the payer account.');
   return { amount: String(amount), every: step, first_due: secs(firstAt), periods: String(n), stop: stoppable ? 'payer' : 'nobody', payer: stoppable ? payer : '', payout_address: payout, refund_address: refund };
 }
 
-const when = (t) => new Date(t * 1000).toISOString().slice(0, 16).replace('T', ' ') + ' UTC';
 const STATES = { active: 'Active', unfunded: 'Waiting for payment', ended: 'Complete', cancelled: 'Stopped' };
 
 /// The lock page's rows from a public `zyn_paySchedules` row. Never an address or id.

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { lockParams, vestingParams, zatoshi, releaseRows, MIN_RELEASE_ZAT } from '../src/terms.js';
+import { lockParams, vestingParams, zatoshi, releaseRows, MIN_RELEASE_ZAT, dueAt, utcInput, scheduleRows } from '../src/terms.js';
 
 const A = 'u1payout', R = 'u1refund';
 const PAYER = 'ab'.repeat(32);
@@ -57,4 +57,59 @@ test('releaseRows never mentions an address', () => {
   const done = releaseRows({ ...s, state: 'ended', nextDue: null, remaining: 0, index: 12, stop: 'nobody', released: '120000000000000000' }, 1);
   assert.equal(done[2][1], 'None');
   assert.equal(done[4][1], 'No one');
+});
+
+const utc = (y, m, d, h = 0, min = 0) => Date.UTC(y, m - 1, d, h, min) / 1000;
+const day = (t) => new Date(t * 1000).toISOString().slice(0, 16);
+
+test('dueAt follows the ledger: same UTC day each month, clamped to the month end, same time of day', () => {
+  const jan31 = utc(2027, 1, 31, 10, 30);
+  assert.deepEqual([0, 1, 2, 3].map((k) => day(dueAt(jan31, 'm:1', k))), ['2027-01-31T10:30', '2027-02-28T10:30', '2027-03-31T10:30', '2027-04-30T10:30']);
+  assert.equal(day(dueAt(utc(2028, 1, 31, 10, 30), 'm:1', 1)), '2028-02-29T10:30');
+  // The clamp is per period, from the first date's day, not carried forward.
+  assert.equal(day(dueAt(jan31, 'm:1', 4)), '2027-05-31T10:30');
+  assert.equal(day(dueAt(jan31, 'm:2', 1)), '2027-03-31T10:30');
+  assert.equal(day(dueAt(utc(2027, 11, 30), 'm:3', 1)), '2028-02-29T00:00');
+  assert.equal(day(dueAt(jan31, 'm:12', 1)), '2028-01-31T10:30');
+  // Days add exactly N x 86400 s.
+  const t = utc(2027, 3, 27, 23, 59);
+  for (const [step, n] of [['d:1', 1], ['d:7', 7], ['d:30', 30]]) {
+    for (const k of [0, 1, 5, 100]) assert.equal(dueAt(t, step, k), t + n * k * 86400, `${step} ${k}`);
+  }
+  // The steps the view page gets from the node, too.
+  assert.equal(dueAt(jan31, { unit: 'months', count: 1 }, 1), dueAt(jan31, 'm:1', 1));
+  assert.equal(dueAt(t, { unit: 'days', count: 7 }, 2), t + 14 * 86400);
+});
+
+test('utcInput reads a datetime-local value as UTC', () => {
+  assert.equal(utcInput('2027-03-01T00:00'), utc(2027, 3, 1));
+  assert.equal(utcInput('2030-01-01T10:00'), utc(2030, 1, 1, 10));
+  for (const bad of ['', 'x', '2027-13-01T00:00']) assert.equal(utcInput(bad), 0, bad);
+});
+
+test('scheduleRows shows the release dates in UTC: count, first, second, last', () => {
+  assert.deepEqual(scheduleRows({ firstAt: utc(2027, 1, 31, 10), step: 'm:1', releases: 4 }), [
+    ['Releases', '4, monthly'],
+    ['First release', '2027-01-31 10:00 UTC'],
+    ['Second release', '2027-02-28 10:00 UTC'],
+    ['Last release (end)', '2027-04-30 10:00 UTC'],
+  ]);
+  assert.deepEqual(scheduleRows({ firstAt: utc(2027, 1, 1), step: 'd:7', releases: 2 }), [
+    ['Releases', '2, weekly'],
+    ['First release', '2027-01-01 00:00 UTC'],
+    ['Last release (end)', '2027-01-08 00:00 UTC'],
+  ]);
+  assert.deepEqual(scheduleRows({ firstAt: utc(2027, 1, 1), step: 'd:3', releases: 1 }), [['Release', '2027-01-01 00:00 UTC']]);
+  assert.deepEqual(scheduleRows({ unlockAt: utc(2030, 1, 1, 10) }), [['Unlocks', '2030-01-01 10:00 UTC']]);
+  assert.deepEqual(scheduleRows({ firstAt: 0, step: 'm:1', releases: 4 }), []);
+  assert.deepEqual(scheduleRows({ firstAt: utc(2027, 1, 1), step: 'm:1', releases: 'x' }), []);
+});
+
+test('vesting needs the grantor\'s own refund address; a lock needs one too', () => {
+  const v = { totalZec: '1', releases: 4, step: 'm:1', firstAt: 1800000000, stoppable: false, payout: A };
+  assert.throws(() => vestingParams({ ...v, refund: '' }), /^Error: Add your refund address\.$/);
+  assert.throws(() => vestingParams({ ...v, refund: '  ' }), /^Error: Add your refund address\.$/);
+  assert.throws(() => vestingParams({ ...v, payout: '', refund: R }), /^Error: Add the beneficiary address\.$/);
+  assert.throws(() => lockParams({ amountZec: '1', unlockAt: 1800000000, payout: A, refund: '' }), /^Error: Add the refund address\.$/);
+  assert.throws(() => lockParams({ amountZec: '1', unlockAt: 1800000000, payout: '', refund: R }), /^Error: Add the beneficiary address\.$/);
 });
