@@ -254,6 +254,18 @@ pub enum Batch<B> {
     BudgetSpent,
 }
 
+/// After a build error that is not about notes, for a batch of the first `n`
+/// queued exits: the next batch size, halved; or, for one exit, that exit
+/// set aside with its error and the full size again.
+fn refuse_or_halve(queue: &mut Vec<(Payment, u32)>, n: usize, e: payout::PayoutError, refused: &mut Vec<(u32, String)>) -> usize {
+    if n > 1 {
+        return n / 2;
+    }
+    let (_, index) = queue.remove(0);
+    refused.push((index, e.to_string()));
+    MAX_EXITS_PER_TX
+}
+
 /// A build that failed, or one that was not made for want of budget.
 enum Probe {
     Payout(payout::PayoutError),
@@ -277,10 +289,17 @@ enum Probe {
 /// Exits no larger than [`ZIP317_MARGINAL_FEE`] are set aside before any
 /// build, and every build counts against `budget`; when it runs out the pool
 /// answers [`Batch::BudgetSpent`].
+///
+/// A build error that is not about notes halves the batch as a shortage
+/// does; one that a single exit still causes is that exit's, which is set
+/// aside for this pass into `refused`, with the error, and the batch is
+/// filled again from the rest (final review m5). One exit the builder
+/// cannot take no longer stops every pass.
 pub fn price_batch<B>(
     pay: Vec<Payment>,
     covers: Vec<u32>,
     budget: &mut usize,
+    refused: &mut Vec<(u32, String)>,
     mut build_once: impl FnMut(&[Payment]) -> Result<B, payout::PayoutError>,
     fee_of: impl Fn(&B) -> u64,
 ) -> Result<Batch<B>, payout::PayoutError> {
@@ -308,7 +327,10 @@ pub fn price_batch<B>(
                 cap = n / 2;
                 continue 'size;
             }
-            Err(Probe::Payout(e)) => return Err(e),
+            Err(Probe::Payout(e)) => {
+                cap = refuse_or_halve(&mut queue, n, e, refused);
+                continue 'size;
+            }
             Err(Probe::Spent) => return Ok(Batch::BudgetSpent),
         };
         // Too small for their share: out of the queue, and the batch is
@@ -328,7 +350,10 @@ pub fn price_batch<B>(
                     cap = n / 2;
                     continue 'size;
                 }
-                Err(Probe::Payout(e)) => return Err(e),
+                Err(Probe::Payout(e)) => {
+                    cap = refuse_or_halve(&mut queue, n, e, refused);
+                    continue 'size;
+                }
                 Err(Probe::Spent) => return Ok(Batch::BudgetSpent),
             };
             let fee = fee_of(&built);
@@ -442,6 +467,8 @@ pub struct ExitSettler {
     warned_fee: Vec<u32>,
     /// A pass ran out of builds; said once until a payout goes out.
     warned_budget: bool,
+    /// Exits last set aside for a build error, logged once.
+    warned_refused: Vec<u32>,
 }
 
 impl ExitSettler {
@@ -490,6 +517,7 @@ impl ExitSettler {
             unsaved: false,
             warned_fee: Vec::new(),
             warned_budget: false,
+            warned_refused: Vec::new(),
         }
     }
 
@@ -651,6 +679,7 @@ impl ExitSettler {
         // silently dropped from an Orchard attempt.
         let mut attempt = None;
         let mut budget = MAX_BUILDS_PER_PASS;
+        let mut refused = Vec::new();
         for pool in [ValuePool::Ironwood, ValuePool::Orchard] {
             let Ok(version) = env.bundle_version_for(pool) else {
                 continue;
@@ -686,6 +715,7 @@ impl ExitSettler {
                     pay,
                     cov,
                     &mut budget,
+                    &mut refused,
                     |p| payout::build(&store, &self.fvk, ovk.clone(), p, change_to, version, rand::rngs::OsRng),
                     |b| b.fee,
                 )
@@ -727,6 +757,14 @@ impl ExitSettler {
             self.note_waiting(&shared);
             attempt = Some((built, shared.covers, version));
             break;
+        }
+        // Exits the builder would not take, said once per set.
+        let set: Vec<u32> = refused.iter().map(|(i, _)| *i).collect();
+        if !set.is_empty() && set != self.warned_refused {
+            for (index, why) in &refused {
+                eprintln!("zyn-object-node: exit {index} cannot be built into a payout ({why}); set aside this pass");
+            }
+            self.warned_refused = set;
         }
         let Some((mut built, covers, version)) = attempt else {
             eprintln!(
@@ -1286,7 +1324,7 @@ mod batch_tests {
     fn a_batch_carries_at_most_fifty_exits() {
         let (pay, cov) = batch(&[100_000; 120]);
         let mut sizes = Vec::new();
-        let b = price_batch(pay, cov, &mut 16, |p| { sizes.push(p.len()); Ok::<u64, PayoutError>(10_000) }, |f| *f).unwrap();
+        let b = price_batch(pay, cov, &mut 16, &mut Vec::new(), |p| { sizes.push(p.len()); Ok::<u64, PayoutError>(10_000) }, |f| *f).unwrap();
         let Batch::Ready { built, shared } = b else { panic!("{b:?}") };
         assert_eq!(built, 10_000);
         assert_eq!(shared.covers, (0..50).collect::<Vec<u32>>());
@@ -1301,7 +1339,7 @@ mod batch_tests {
         amounts.extend([100_000; 10]);
         let (pay, cov) = batch(&amounts);
         let zip317 = |p: &[Payment]| Ok::<u64, PayoutError>(5_000 * (p.len() as u64 + 1));
-        let b = price_batch(pay, cov, &mut 16, zip317, |f| *f).unwrap();
+        let b = price_batch(pay, cov, &mut 16, &mut Vec::new(), zip317, |f| *f).unwrap();
         let Batch::Ready { shared, .. } = b else { panic!("{b:?}") };
         assert_eq!(shared.covers, (60..70).collect::<Vec<u32>>());
         assert_eq!(shared.fee, 55_000);
@@ -1319,7 +1357,7 @@ mod batch_tests {
         let (pay, cov) = batch(&amounts);
         let mut builds = 0usize;
         let mut budget = MAX_BUILDS_PER_PASS;
-        let b = price_batch(pay, cov, &mut budget, |p| {
+        let b = price_batch(pay, cov, &mut budget, &mut Vec::new(), |p| {
             builds += 1;
             Ok::<u64, PayoutError>(5_000 * (p.len() as u64 + 1))
         }, |f| *f)
@@ -1337,7 +1375,7 @@ mod batch_tests {
         let (pay, cov) = batch(&[100_000; 50]);
         let mut builds = 0u64;
         let mut budget = MAX_BUILDS_PER_PASS;
-        let b = price_batch(pay, cov, &mut budget, |_| {
+        let b = price_batch(pay, cov, &mut budget, &mut Vec::new(), |_| {
             builds += 1;
             Ok::<u64, PayoutError>(1_000 * builds)
         }, |f| *f)
@@ -1353,7 +1391,7 @@ mod batch_tests {
     fn a_pool_short_of_notes_pays_a_smaller_prefix() {
         let (pay, cov) = batch(&[100_000; 50]);
         let held = 1_500_000;
-        let b = price_batch(pay, cov, &mut 16, |p| {
+        let b = price_batch(pay, cov, &mut 16, &mut Vec::new(), |p| {
             let owed: u64 = p.iter().map(|x| x.zatoshi).sum();
             if owed + 10_000 > held { Err(short()) } else { Ok(10_000) }
         }, |f| *f)
@@ -1362,11 +1400,42 @@ mod batch_tests {
         assert_eq!(shared.covers, (0..12).collect::<Vec<u32>>(), "50, 25, then 12");
         // Not even one fits: nothing from this pool.
         let (pay, cov) = batch(&[100_000; 3]);
-        let b = price_batch(pay, cov, &mut 16, |_| Err::<u64, _>(short()), |f| *f).unwrap();
+        let b = price_batch(pay, cov, &mut 16, &mut Vec::new(), |_| Err::<u64, _>(short()), |f| *f).unwrap();
         assert!(matches!(b, Batch::Nothing { shared: None, fee_unsettled: false }), "{b:?}");
-        // Any other build error is returned as is.
+        // A build error every exit causes: each is set aside, nothing is
+        // paid, and the pass is not an error.
         let (pay, cov) = batch(&[100_000; 3]);
-        assert!(price_batch(pay, cov, &mut 16, |_| Err::<u64, _>(PayoutError::Build("no".into())), |f| *f).is_err());
+        let mut refused = Vec::new();
+        let b = price_batch(pay, cov, &mut 16, &mut refused, |_| Err::<u64, _>(PayoutError::Build("no".into())), |f| *f).unwrap();
+        assert!(matches!(b, Batch::Nothing { .. }), "{b:?}");
+        assert_eq!(refused.iter().map(|r| r.0).collect::<Vec<u32>>(), vec![0, 1, 2]);
+    }
+
+    /// One exit the builder will not take (final review m5): set aside for
+    /// the pass with its error, and the rest are paid; one further back, the
+    /// exits before it are paid this pass.
+    #[test]
+    fn an_exit_the_builder_refuses_is_set_aside_and_the_rest_paid() {
+        let refuse = |bad: u8| move |p: &[Payment]| {
+            if p.iter().any(|x| x.to == Destination::Transparent(zcash_transparent::address::TransparentAddress::PublicKeyHash([bad; 20]))) {
+                Err(PayoutError::Build("this output".into()))
+            } else {
+                Ok::<u64, PayoutError>(10_000)
+            }
+        };
+        let (pay, cov) = batch(&[100_000; 20]);
+        let mut refused = Vec::new();
+        let mut budget = MAX_BUILDS_PER_PASS;
+        let b = price_batch(pay, cov, &mut budget, &mut refused, refuse(0), |f| *f).unwrap();
+        let Batch::Ready { shared, .. } = b else { panic!("{b:?}") };
+        assert_eq!(shared.covers, (1..20).collect::<Vec<u32>>());
+        assert_eq!(refused, vec![(0, "orchard refused to build: this output".to_string())]);
+        assert!(budget > 0);
+        let (pay, cov) = batch(&[100_000; 20]);
+        let mut refused = Vec::new();
+        let b = price_batch(pay, cov, &mut 16, &mut refused, refuse(7), |f| *f).unwrap();
+        let Batch::Ready { shared, .. } = b else { panic!("{b:?}") };
+        assert_eq!(shared.covers, (0..5).collect::<Vec<u32>>(), "20, 10, then the 5 before it");
     }
 
     /// The final build is at the reduced amounts. When it costs more than
@@ -1376,7 +1445,7 @@ mod batch_tests {
     fn the_fee_is_shared_again_when_the_final_build_costs_more() {
         let (pay, cov) = batch(&[100_000, 100_000]);
         // Above 190,000 owed this builder charges 10,000; at or below, 15,000.
-        let b = price_batch(pay, cov, &mut 16, |p| {
+        let b = price_batch(pay, cov, &mut 16, &mut Vec::new(), |p| {
             let owed: u64 = p.iter().map(|x| x.zatoshi).sum();
             Ok::<u64, PayoutError>(if owed > 190_000 { 10_000 } else { 15_000 })
         }, |f| *f)
@@ -1395,7 +1464,7 @@ mod batch_tests {
         let notes = [195_000, 100_000];
         let (pay, cov) = batch(&[100_000, 100_000]);
         assert_eq!(build_from(&notes, &pay).unwrap(), 15_000);
-        let b = price_batch(pay, cov, &mut 16, |p| build_from(&notes, p), |f| *f).unwrap();
+        let b = price_batch(pay, cov, &mut 16, &mut Vec::new(), |p| build_from(&notes, p), |f| *f).unwrap();
         let Batch::Ready { built, shared } = b else { panic!("{b:?}") };
         assert_eq!((built, shared.fee), (10_000, 15_000));
         assert_eq!(shared.pay.iter().map(|p| p.zatoshi).collect::<Vec<_>>(), vec![92_500, 92_500]);
@@ -1408,7 +1477,7 @@ mod batch_tests {
     fn a_flipping_fee_still_pays_and_a_rising_one_pays_nothing() {
         let (pay, cov) = batch(&[100_000; 4]);
         let mut calls = 0u64;
-        let b = price_batch(pay, cov, &mut 16, |_| {
+        let b = price_batch(pay, cov, &mut 16, &mut Vec::new(), |_| {
             calls += 1;
             Ok::<u64, PayoutError>(if calls % 2 == 1 { 10_000 } else { 20_000 })
         }, |f| *f)
@@ -1416,7 +1485,7 @@ mod batch_tests {
         assert!(matches!(b, Batch::Ready { .. }), "{b:?}");
         let (pay, cov) = batch(&[100_000; 4]);
         let mut calls = 0u64;
-        let b = price_batch(pay, cov, &mut 16, |_| {
+        let b = price_batch(pay, cov, &mut 16, &mut Vec::new(), |_| {
             calls += 1;
             Ok::<u64, PayoutError>(1_000 * calls)
         }, |f| *f)
