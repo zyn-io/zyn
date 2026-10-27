@@ -50,7 +50,9 @@ try {
   });
   const cdp = await ctx.newCDPSession(page);
   await cdp.send('WebAuthn.enable');
-  const { authenticatorId } = await cdp.send('WebAuthn.addVirtualAuthenticator', { options: { protocol: 'ctap2', transport: 'internal', hasResidentKey: true, hasUserVerification: true, isUserVerified: true, automaticPresenceSimulation: true } });
+  // One virtual authenticator at a time: `backup` sets the Backup Eligible flag (a synced password manager).
+  const addAuthenticator = async ({ backup = true, verified = true } = {}) => (await cdp.send('WebAuthn.addVirtualAuthenticator', { options: { protocol: 'ctap2', transport: 'internal', hasResidentKey: true, hasUserVerification: true, isUserVerified: verified, automaticPresenceSimulation: true, defaultBackupEligibility: backup, defaultBackupState: backup } })).authenticatorId;
+  let authenticatorId = await addAuthenticator({ verified: false });
   const fill = async (o) => { for (const [k, v] of Object.entries(o)) await page.fill('#' + k, v); };
   const visible = (sel) => page.isVisible(sel);
 
@@ -76,8 +78,43 @@ try {
   assert.equal((await cdp.send('WebAuthn.getCredentials', { authenticatorId })).credentials.length, 0);
   assert.equal(intakes.length, 1);
 
-  // stoppable vesting: key step, back keeps the form, passkey saved, then pay
+  // a passkey save that fails offers the words instead
   await fill({ amount: '0.04' });
+  await page.click('button[type=submit]');
+  assert.equal(await visible('#words-instead'), false);
+  await page.click('#save-key');
+  await page.waitForSelector('#words-instead:not([hidden])');
+  assert.equal(await visible('#key-saved'), false);
+  assert.equal(await page.isDisabled('#go'), true);
+  await page.click('#words-instead');
+  assert.equal(await visible('#key-words'), true);
+  assert.equal(await page.locator('#word-list li').count(), 24);
+  assert.equal(await page.isDisabled('#go-words'), true);
+  await cdp.send('WebAuthn.removeVirtualAuthenticator', { authenticatorId });
+
+  // a passkey that does not sync (no Backup Eligible flag): the words are required too
+  authenticatorId = await addAuthenticator({ backup: false });
+  await page.goto(`${BASE}/vesting.html`);
+  await fill({ amount: '0.04', releases: '4', when: '2030-01-01T10:00', payout: ADDR });
+  await page.check('#stoppable');
+  await page.click('button[type=submit]');
+  await page.click('#save-key');
+  await page.waitForSelector('#key-local:not([hidden])');
+  assert.equal(await page.textContent('#key-local p'), 'This passkey stays on this device only. Write down the words too.');
+  assert.equal(await visible('#words-box'), true);
+  assert.equal(await page.locator('#word-list li').count(), 24);
+  assert.equal(await page.isDisabled('#go'), true);
+  await page.check('#wrote-words');
+  assert.equal(await page.isDisabled('#go'), false);
+  await page.uncheck('#wrote-words');
+  assert.equal(await page.isDisabled('#go'), true);
+  await cdp.send('WebAuthn.removeVirtualAuthenticator', { authenticatorId });
+
+  // stoppable vesting: key step, back keeps the form, passkey saved, then pay
+  authenticatorId = await addAuthenticator();
+  await page.goto(`${BASE}/vesting.html`);
+  await fill({ amount: '0.04', releases: '4', when: '2030-01-01T10:00', payout: ADDR });
+  await page.check('#stoppable');
   await page.click('button[type=submit]');
   assert.equal(await visible('#key'), true);
   assert.equal(await page.isDisabled('#go'), true);
@@ -88,6 +125,7 @@ try {
   await page.click('button[type=submit]');
   await page.click('#save-key');
   await page.waitForSelector('#key-saved:not([hidden])');
+  assert.equal(await visible('#key-local'), false, 'a synced passkey needs no words');
   const saved = (await cdp.send('WebAuthn.getCredentials', { authenticatorId })).credentials;
   assert.equal(saved.length, 1);
   // Saved under its own label: total, first release date, the hidden account's first 6 hex.

@@ -22,12 +22,26 @@ export const stopKeyHost = (hostname) => HOSTS.has(hostname);
 
 export const WRONG_HOST = 'Open this page at pay.zyn-network.com to save a stop key.';
 
+/// Whether a new passkey can be backed up (synced) by its password manager:
+/// the Backup Eligible flag (0x08) of its authenticator data. No credential,
+/// no authenticator data, or a short one reads as not.
+export function backupEligible(credential) {
+  try {
+    const data = new Uint8Array(credential.response.getAuthenticatorData());
+    return data.length >= 37 && (data[32] & 0x08) !== 0;
+  } catch {
+    return false;
+  }
+}
+
 /// A passkey holding `entropy`. Saving again for the same entropy replaces it (same site, same user id).
+/// `synced` is false for a passkey that stays on this device only: then the words are needed too.
 export async function saveEntropy(entropy, label, creds = navigator.credentials) {
   if (!(entropy instanceof Uint8Array) || entropy.length !== 32) throw new Error('There is no account to save.');
   if (!stopKeyHost(location.hostname)) throw new Error(WRONG_HOST);
+  let credential;
   try {
-    await creds.create({
+    credential = await creds.create({
       publicKey: {
         rp: { id: rpId(location.hostname), name: 'Zyn' },
         user: { id: entropy, name: label, displayName: label },
@@ -41,6 +55,7 @@ export async function saveEntropy(entropy, label, creds = navigator.credentials)
     if (cancelled(e)) throw quiet('Not saved.');
     throw e;
   }
+  return { synced: backupEligible(credential) };
 }
 
 /// The 32 bytes in the passkey the holder picks.

@@ -27,8 +27,13 @@
 <div id="key-passkey" hidden>
 <button type="button" class="primary" id="save-key">Save the stop key</button>
 <p id="key-saved" hidden>Saved.</p>
+<div id="key-local" hidden>
+<p>This passkey stays on this device only. Write down the words too.</p>
+<label class="check"><input type="checkbox" id="wrote-words"> I wrote down the words</label>
+</div>
 <button type="button" class="primary" id="go" disabled>Continue</button>
 <button type="button" class="quiet" id="show-words" hidden>Show the words</button>
+<button type="button" class="quiet" id="words-instead" hidden>Use the words instead</button>
 </div>
 <div id="key-words" hidden>
 <label class="check"><input type="checkbox" id="saved-words"> I saved these words</label>

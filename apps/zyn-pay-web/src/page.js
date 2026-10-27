@@ -86,26 +86,43 @@ if ($('back')) {
   });
 }
 
+// The words path: the 24 words, confirmed written down, are the stop key.
+function useWords() {
+  $('key-passkey').hidden = true;
+  $('key-words').hidden = false;
+  showWords();
+}
+
 if ($('save-key')) {
   $('save-key').addEventListener('click', async () => {
     err.textContent = '';
     // Only the real host can read a stop key back; elsewhere the words are the key.
     if (!stopKeyHost(location.hostname)) {
       err.textContent = WRONG_HOST;
-      $('key-passkey').hidden = true;
-      $('key-words').hidden = false;
-      showWords();
+      useWords();
       return;
     }
     try {
-      await saveEntropy(entropy, stopKeyLabel({ ...readForm(), entropy }));
-      keySaved = true;
+      const { synced } = await saveEntropy(entropy, stopKeyLabel({ ...readForm(), entropy }));
       $('save-key').disabled = true;
       $('key-saved').hidden = false;
-      $('go').disabled = false;
-      $('show-words').hidden = false;
-    } catch (e) { fail(e); }
+      $('words-instead').hidden = true;
+      if (synced) {
+        keySaved = true;
+        $('go').disabled = false;
+        $('show-words').hidden = false;
+      } else {
+        // A passkey that does not sync is one device's copy: the words are needed too.
+        $('key-local').hidden = false;
+        showWords();
+      }
+    } catch (e) {
+      fail(e);
+      $('words-instead').hidden = false;
+    }
   });
+  $('wrote-words').addEventListener('change', () => { keySaved = $('wrote-words').checked; $('go').disabled = !keySaved; });
+  $('words-instead').addEventListener('click', () => { err.textContent = ''; useWords(); });
   $('show-words').addEventListener('click', () => { showWords(); $('show-words').hidden = true; });
   $('saved-words').addEventListener('change', () => { keySaved = $('saved-words').checked; $('go-words').disabled = !keySaved; });
   $('go').addEventListener('click', finish);

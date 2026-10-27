@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { rpId, saveEntropy, entropyFromPasskey, stopKeyHost } from '../src/passkey.js';
+import { rpId, saveEntropy, entropyFromPasskey, stopKeyHost, backupEligible } from '../src/passkey.js';
 
 test('rpId is the pay host itself, so no other Zyn site can read a stop key', () => {
   assert.equal(rpId('pay.zyn-network.com'), 'pay.zyn-network.com');
@@ -54,4 +54,29 @@ test('stop keys are saved only on pay.zyn-network.com or a local build', async (
   let called = false;
   await assert.rejects(saveEntropy(new Uint8Array(32), 'x', { create: async () => { called = true; } }), /^Error: Open this page at pay\.zyn-network\.com to save a stop key\.$/);
   assert.equal(called, false);
+});
+
+// authenticatorData: 32 bytes of rp id hash, one flags byte, a 4-byte counter.
+const authData = (flags) => { const b = new Uint8Array(37); b[32] = flags; return b.buffer; };
+const cred = (flags) => ({ response: { getAuthenticatorData: () => authData(flags) } });
+
+test('backupEligible reads the BE flag (0x08) of the authenticator data', () => {
+  assert.equal(backupEligible(cred(0x08 | 0x01 | 0x04)), true); // BE, UP, UV
+  assert.equal(backupEligible(cred(0x08 | 0x10 | 0x45)), true); // BE and BS, AT
+  assert.equal(backupEligible(cred(0x10 | 0x45)), false); // BS alone is not BE
+  assert.equal(backupEligible(cred(0x45)), false); // a security key: no BE
+  assert.equal(backupEligible(null), false);
+  assert.equal(backupEligible(undefined), false);
+  assert.equal(backupEligible({ response: {} }), false); // no getAuthenticatorData
+  assert.equal(backupEligible({ response: { getAuthenticatorData: () => new Uint8Array(10).buffer } }), false); // too short
+  assert.equal(backupEligible({ response: { getAuthenticatorData: () => { throw new Error('x'); } } }), false);
+});
+
+test('saveEntropy says whether the passkey syncs; null or no BE means device only', async () => {
+  globalThis.location = { hostname: 'localhost' };
+  const e = new Uint8Array(32).fill(3);
+  assert.deepEqual(await saveEntropy(e, 'x', { create: async () => cred(0x4d) }), { synced: true });
+  assert.deepEqual(await saveEntropy(e, 'x', { create: async () => cred(0x45) }), { synced: false });
+  assert.deepEqual(await saveEntropy(e, 'x', { create: async () => null }), { synced: false });
+  assert.deepEqual(await saveEntropy(e, 'x', { create: async () => ({ response: {} }) }), { synced: false });
 });
