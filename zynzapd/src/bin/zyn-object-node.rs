@@ -1591,6 +1591,77 @@ fn exits_to(vm: &ObjectVm, destination: &[u8; 32]) -> Vec<u32> {
     return look(&mut EXIT_INDEX.lock().unwrap_or_else(|e| e.into_inner()));
 }
 
+/// Public extended schedules (locks and vesting grants) by payer, for
+/// `zyn_payByPayer`, newest first: the ledger keeps no creation time, so
+/// "newest" is the latest first release, then the id. Schedules are never
+/// removed, so the index is current while the schedule count matches; a
+/// PayFund the node applies adds its schedule here directly, and any other
+/// change in the count rebuilds the index on the next call.
+#[derive(Default)]
+struct PayerIndex {
+    seen: usize,
+    by_payer: std::collections::BTreeMap<[u8; 32], std::collections::BTreeSet<(std::cmp::Reverse<u64>, std::cmp::Reverse<[u8; 32]>)>>,
+}
+
+impl PayerIndex {
+    const fn new() -> Self {
+        PayerIndex { seen: 0, by_payer: std::collections::BTreeMap::new() }
+    }
+
+    fn add(&mut self, id: &[u8; 32], s: &objectvm::pay::Schedule) {
+        if s.ext.is_some_and(|x| x.public) {
+            self.by_payer.entry(s.payer).or_default().insert((std::cmp::Reverse(s.first_due), std::cmp::Reverse(*id)));
+        }
+    }
+
+    fn catch_up(&mut self, pay: &objectvm::pay::Pay) {
+        if pay.schedules.len() != self.seen {
+            *self = PayerIndex::new();
+            for (id, s) in &pay.schedules {
+                self.add(id, s);
+            }
+            self.seen = pay.schedules.len();
+        }
+    }
+
+    /// A PayFund just applied: its schedule, if it made one, is the only
+    /// new one.
+    fn note(&mut self, pay: &objectvm::pay::Pay, op: &Op) {
+        let Op::PayFund { terms, .. } = op else {
+            return;
+        };
+        let id = objectvm::pay::intake_id(terms);
+        if pay.schedules.len() == self.seen + 1 {
+            if let Some(s) = pay.schedules.get(&id) {
+                self.add(&id, s);
+                self.seen += 1;
+            }
+        }
+    }
+
+    fn of(&self, payer: &[u8; 32], max: usize) -> Vec<[u8; 32]> {
+        self.by_payer.get(payer).map_or_else(Vec::new, |set| set.iter().take(max).map(|(_, id)| id.0).collect())
+    }
+}
+
+#[cfg(not(test))]
+static PAYER_INDEX: Mutex<PayerIndex> = Mutex::new(PayerIndex::new());
+
+#[cfg(test)]
+thread_local! {
+    static PAYER_INDEX_TEST: std::cell::RefCell<PayerIndex> = const { std::cell::RefCell::new(PayerIndex::new()) };
+}
+
+fn with_payer_index<R>(f: impl FnOnce(&mut PayerIndex) -> R) -> R {
+    #[cfg(test)]
+    return PAYER_INDEX_TEST.with(|ix| f(&mut ix.borrow_mut()));
+    #[cfg(not(test))]
+    return f(&mut PAYER_INDEX.lock().unwrap_or_else(|e| e.into_inner()));
+}
+
+/// The most ids `zyn_payByPayer` returns.
+const PAY_BY_PAYER_MAX: usize = 100;
+
 /// Where an intake stands, as `zyn_payIntakeStatus` says it: never an
 /// address, a commitment or an amount.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -2120,6 +2191,29 @@ fn handle(
         // payment id derives from it or from the payer's nonce, so only the
         // payer and the payee it was handed to can ask. The payer is never
         // in the answer.
+        // The public locks and vesting grants a payer (a hidden account)
+        // made, by id, newest first: what lets the holder of a stop key find
+        // their grants again. Open: public schedules are public by id
+        // already, and a private one is never listed.
+        "zyn_payByPayer" => {
+            let Some(payer) = field(body, "payer")
+                .map(|p| p.trim().to_string())
+                .filter(|p| p.len() == 64)
+                .and_then(|p| unhex(&p))
+                .and_then(|b| <[u8; 32]>::try_from(b).ok())
+            else {
+                return err("payer must be 64 hex characters");
+            };
+            let ids = {
+                let n = node.lock().unwrap();
+                with_payer_index(|ix| {
+                    ix.catch_up(&n.state().market.pay);
+                    ix.of(&payer, PAY_BY_PAYER_MAX)
+                })
+            };
+            let ids: Vec<String> = ids.iter().map(|id| hex(id)).collect();
+            format!("{{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}}", serde_json::json!({ "ids": ids }))
+        }
         "zyn_paySchedules" | "zyn_payPayments" => {
             let Some(list) = field(body, "ids") else {
                 return err("no ids");
@@ -2949,7 +3043,7 @@ fn unknown_method(method: &str) -> String {
     };
     format!(
         "this chain is an object ledger and does not serve {named}. It serves \
-         zyn_status, zyn_published, zyn_submitSigned, zyn_anchors, zyn_offers, zyn_market, zyn_tickets, zyn_saleDraw, zyn_bridged, zyn_waiting, zyn_bridgeReveal, zyn_lendMarkets, zyn_lendPositions, zyn_paySchedules, zyn_payPayments, zyn_payIntake, zyn_payIntakeStatus, zyn_claims, zyn_depositAddress, zyn_resolveAddress, zyn_viewingKey, zyn_items, zyn_dao, zyn_memberPass, zyn_exitCommitment and zyn_exitReveal"
+         zyn_status, zyn_published, zyn_submitSigned, zyn_anchors, zyn_offers, zyn_market, zyn_tickets, zyn_saleDraw, zyn_bridged, zyn_waiting, zyn_bridgeReveal, zyn_lendMarkets, zyn_lendPositions, zyn_paySchedules, zyn_payPayments, zyn_payByPayer, zyn_payIntake, zyn_payIntakeStatus, zyn_claims, zyn_depositAddress, zyn_resolveAddress, zyn_viewingKey, zyn_items, zyn_dao, zyn_memberPass, zyn_exitCommitment and zyn_exitReveal"
     )
 }
 
@@ -3601,6 +3695,7 @@ fn apply_authorized(
         let encoded = zyn_vm::verify::encode_authorized::<ObjectVm>(&authorized);
         let mut n = node.lock().unwrap();
         let step = n.submit(authorized, now_secs());
+        with_payer_index(|ix| ix.note(&n.state().market.pay, &op));
         
         // Write the intent down before anything derived from it is served.
         // A chain nobody can replay is a chain nobody can check, and the
@@ -6341,6 +6436,55 @@ mod market_door {
         let main = zcash_address::ZcashAddress::from_sapling(NetworkType::Main, [7; 43]).encode();
         assert_eq!(canonical_destination(&main, net).unwrap_err(), "not a transparent or unified address for this network");
         assert_eq!(canonical_destination("nonsense", net).unwrap_err(), "not a transparent or unified address for this network");
+    }
+
+    /// `zyn_payByPayer` (audit N14): a payer's public extended schedules,
+    /// newest first; private ones and other payers' are absent; bad hex is
+    /// an error.
+    #[test]
+    fn pay_by_payer_lists_a_payers_public_grants_only() {
+        use objectvm::pay::intake_id;
+        let r = rig("paybypayer");
+        let keys = test_keys();
+        let net = consensus_network(keys.1);
+        let t0: u64 = 1_793_491_200;
+        r.operator(Op::PayClock { program: zyn_vm::program::pay_clock(), at: t0 - 600 });
+        let (alice, bob) = ([0xA7; 32], [0xB7; 32]);
+        let fund = |payer: [u8; 32], nonce: u8, first_due: u64, public: bool| {
+            let mut i = intake_terms(
+                &intake_body(&keys.0.address(90, keys.1), T_ADDR, "payer", &hex(&payer), nonce, first_due, 2, 2_000_000),
+                zec_asset(),
+                net,
+                [[nonce; 32], [nonce ^ 0x80; 32]],
+            )
+            .unwrap();
+            i.terms.ext.public = public;
+            r.operator(Op::PayFund { program: zyn_vm::program::pay_fund(), terms: i.terms, gross: Fixed::raw(4_000_000 * 10_000_000_000), external_ref: [nonce; 32] });
+            intake_id(&i.terms)
+        };
+        let call = |payer: &str| r.call(&format!("{{\"method\":\"zyn_payByPayer\",\"payer\":\"{payer}\"}}"));
+        let ids = |v: serde_json::Value| -> Vec<String> {
+            v["result"]["ids"].as_array().unwrap().iter().map(|x| x.as_str().unwrap().to_string()).collect()
+        };
+        // Asked before any schedule exists: the index starts empty.
+        assert!(ids(call(&hex(&alice))).is_empty());
+        let early = fund(alice, 0xC1, t0 + 86_400, true);
+        let late = fund(alice, 0xC2, t0 + 10 * 86_400, true);
+        let private = fund(alice, 0xC3, t0 + 20 * 86_400, false);
+        let other = fund(bob, 0xC4, t0 + 86_400, true);
+        assert!(r.node.lock().unwrap().state().market.pay.schedules.contains_key(&private));
+        assert_eq!(ids(call(&hex(&alice))), vec![hex(&late), hex(&early)]);
+        assert_eq!(ids(call(&hex(&bob))), vec![hex(&other)]);
+        assert!(ids(call(&hex(&[0xC0; 32]))).is_empty());
+        // Built from scratch, it says the same.
+        let mut fresh = PayerIndex::new();
+        fresh.catch_up(&r.node.lock().unwrap().state().market.pay);
+        assert_eq!(fresh.of(&alice, 100), vec![late, early]);
+        for bad in ["abcd", &"zz".repeat(32), &"ab".repeat(33)] {
+            assert_eq!(call(bad)["error"]["message"], "payer must be 64 hex characters");
+        }
+        let v = r.call("{\"method\":\"zyn_payByPayer\"}");
+        assert_eq!(v["error"]["message"], "payer must be 64 hex characters");
     }
 
     /// Caps at the door (audit N0): releases, the step between them and the
