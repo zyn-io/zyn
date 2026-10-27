@@ -358,21 +358,21 @@ pub struct InFlight {
     pub txid: String,
     /// Ledger indices this transaction paid.
     pub covers: Vec<u32>,
+    /// The transaction's expiry height, for a payment this settler built.
+    /// `None` for one that rode on an anchor, and for records written before
+    /// this was kept: those are followed until they confirm, as before.
+    pub expiry: Option<u64>,
 }
 
-/// `<txid> <index>,<index>,…` per line.
+/// `<txid> <index>,<index>,… [<expiry height>]` per line.
 fn encode_inflight(v: &[InFlight]) -> String {
     v.iter()
         .map(|f| {
-            format!(
-                "{} {}\n",
-                f.txid,
-                f.covers
-                    .iter()
-                    .map(|i| i.to_string())
-                    .collect::<Vec<_>>()
-                    .join(",")
-            )
+            let covers = f.covers.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(",");
+            match f.expiry {
+                Some(e) => format!("{} {covers} {e}\n", f.txid),
+                None => format!("{} {covers}\n", f.txid),
+            }
         })
         .collect()
 }
@@ -388,7 +388,11 @@ fn decode_inflight(s: &str) -> Vec<InFlight> {
                 .filter(|x| !x.is_empty())
                 .map(|x| x.parse().ok())
                 .collect::<Option<Vec<u32>>>()?;
-            Some(InFlight { txid, covers })
+            let expiry = match f.next() {
+                Some(e) => Some(e.parse().ok()?),
+                None => None,
+            };
+            Some(InFlight { txid, covers, expiry })
         })
         .collect()
 }
@@ -500,7 +504,7 @@ impl ExitSettler {
     /// every pass until it lands.
     pub fn carried(&mut self, txid: String, covers: Vec<u32>) -> Result<(), String> {
         eprintln!("zyn-object-node: exit payment {txid} rides on the anchor, {} exit(s)", covers.len());
-        self.inflight.push(InFlight { txid, covers });
+        self.inflight.push(InFlight { txid, covers, expiry: None });
         self.persist()
     }
 
@@ -587,13 +591,17 @@ impl ExitSettler {
     /// a restart in between never leaves an exit owed that Zcash has paid.
     fn follow_up(&mut self, exits: &[objectvm::PendingExit]) -> Result<Vec<objectvm::Op>, String> {
         let zebra = &self.zebra;
-        let (keep, out) = follow(&self.inflight, exits, self.confirmations, |txid| {
+        // The tip, only to tell a payment that expired unmined; without it
+        // nothing is dropped for expiry this pass.
+        let tip = if self.inflight.iter().any(|f| f.expiry.is_some()) { zebra.block_count().ok() } else { None };
+        let (keep, out) = follow(&self.inflight, exits, self.confirmations, tip, |txid| {
             zebra.confirmations(txid).map_err(|e| e.to_string())
         })?;
         if keep.len() != self.inflight.len() {
             self.inflight = keep;
-            // Only entries the ledger has recorded were dropped, so a file
-            // left behind is a superset: logged, and the settlements still go.
+            // Only entries the ledger has recorded, or that expired unmined,
+            // were dropped, so a file left behind is a superset that the next
+            // start drops again: logged, and the settlements still go.
             if let Err(e) = self.persist() {
                 eprintln!("zyn-object-node: {e}");
             }
@@ -740,7 +748,8 @@ impl ExitSettler {
             .extract(sighash, &env, rand::rngs::OsRng)
             .map_err(|e| e.to_string())?;
         let zebra = &self.zebra;
-        let txid = record_then_send(&mut self.inflight, &self.path, sealed.txid_hex(), covers.clone(), || {
+        let entry = InFlight { txid: sealed.txid_hex(), covers: covers.clone(), expiry: Some(u64::from(u32::from(env.expiry))) };
+        let txid = record_then_send(&mut self.inflight, &self.path, entry, || {
             zebra.send_raw_transaction(&sealed.hex())
         })?;
         eprintln!(
@@ -789,11 +798,11 @@ pub fn save_inflight(path: &Path, inflight: &[InFlight]) -> Result<(), String> {
 pub fn record_then_send(
     inflight: &mut Vec<InFlight>,
     path: &Path,
-    txid: String,
-    covers: Vec<u32>,
+    entry: InFlight,
     send: impl FnOnce() -> Result<String, zyn_custody::zebra::RpcError>,
 ) -> Result<String, String> {
-    inflight.push(InFlight { txid: txid.clone(), covers });
+    let txid = entry.txid.clone();
+    inflight.push(entry);
     if let Err(e) = save_inflight(path, inflight) {
         inflight.pop();
         return Err(format!("{e}; the payment was not broadcast"));
@@ -819,19 +828,38 @@ pub fn record_then_send(
 }
 
 /// The payments still to follow, and the settlements to record: a payment
-/// leaves only once the ledger shows every exit it covers as paid, and a
-/// buried one offers its open exits' settlements on every pass until then.
+/// leaves once the ledger shows every exit it covers as paid, and a buried
+/// one offers its open exits' settlements on every pass until then.
+///
+/// A payment Zcash does not know, whose expiry height is more than
+/// `confirmations` blocks under `tip`, can never be mined: it leaves too,
+/// and its exits are payable again (audit, 27 Oct 2026). Without that, a
+/// broadcast whose fate was unknown held every later exit forever. A record
+/// with no expiry (an anchor's, or an older file's) is followed as before.
 pub fn follow(
     inflight: &[InFlight],
     exits: &[objectvm::PendingExit],
     confirmations: u64,
+    tip: Option<u64>,
     depth_of: impl Fn(&str) -> Result<Option<u64>, String>,
 ) -> Result<(Vec<InFlight>, Vec<objectvm::Op>), String> {
     let recorded = |i: &u32| exits.get(*i as usize).is_some_and(|e| e.paid_by.is_some());
-    let keep: Vec<InFlight> = inflight.iter().filter(|f| !f.covers.iter().all(recorded)).cloned().collect();
+    let mut keep = Vec::new();
     let mut out = Vec::new();
-    for f in &keep {
-        match depth_of(&f.txid)? {
+    for f in inflight.iter().filter(|f| !f.covers.iter().all(recorded)) {
+        let depth = depth_of(&f.txid)?;
+        let expired = f.expiry.zip(tip).is_some_and(|(e, t)| t > e.saturating_add(confirmations));
+        if depth.is_none() && expired {
+            eprintln!(
+                "zyn-object-node: exit payment {} expired at height {} without being mined; its {} exit(s) are payable again",
+                f.txid,
+                f.expiry.unwrap_or(0),
+                f.covers.len()
+            );
+            continue;
+        }
+        keep.push(f.clone());
+        match depth {
             Some(depth) if depth >= confirmations => {
                 let Some(txid) = unhex32(&f.txid) else {
                     return Err(format!("broadcast txid {} is not 32 hex bytes", f.txid));
@@ -1393,13 +1421,18 @@ mod inflight_tests {
             InFlight {
                 txid: "ab".repeat(32),
                 covers: vec![0, 3, 7],
+                expiry: Some(3_500_040),
             },
             InFlight {
                 txid: "cd".repeat(32),
                 covers: vec![11],
+                expiry: None,
             },
         ];
         assert_eq!(decode_inflight(&encode_inflight(&v)), v);
+        // A record written before the expiry was kept still loads, with none.
+        assert_eq!(decode_inflight(&format!("{} 1,2\n", "ab".repeat(32))), vec![InFlight { txid: "ab".repeat(32), covers: vec![1, 2], expiry: None }]);
+        assert!(decode_inflight(&format!("{} 1,2 soon\n", "ab".repeat(32))).is_empty(), "a bad expiry is not guessed");
     }
 
     /// A truncated or corrupt line is dropped rather than guessed: a half-read
@@ -1424,7 +1457,7 @@ mod inflight_tests {
     fn the_in_flight_file_round_trips_after_the_rename() {
         let path = scratch("rename");
         std::fs::write(&path, "old contents\n").unwrap();
-        let v = vec![InFlight { txid: "ab".repeat(32), covers: vec![0, 3] }, InFlight { txid: "cd".repeat(32), covers: vec![5] }];
+        let v = vec![InFlight { txid: "ab".repeat(32), covers: vec![0, 3], expiry: None }, InFlight { txid: "cd".repeat(32), covers: vec![5], expiry: None }];
         save_inflight(&path, &v).unwrap();
         assert_eq!(decode_inflight(&std::fs::read_to_string(&path).unwrap()), v);
         assert!(!temp_beside(&path).exists());
@@ -1447,9 +1480,9 @@ mod inflight_tests {
     #[test]
     fn a_failed_save_means_no_broadcast() {
         let path = std::env::temp_dir().join(format!("zyn-no-such-dir-{}", std::process::id())).join("x").join("inflight");
-        let mut inflight = vec![InFlight { txid: "ab".repeat(32), covers: vec![1] }];
+        let mut inflight = vec![InFlight { txid: "ab".repeat(32), covers: vec![1], expiry: None }];
         let mut sent = false;
-        let r = record_then_send(&mut inflight, &path, "cd".repeat(32), vec![2], || {
+        let r = record_then_send(&mut inflight, &path, InFlight { txid: "cd".repeat(32), covers: vec![2], expiry: None }, || {
             sent = true;
             Ok("cd".repeat(32))
         });
@@ -1465,16 +1498,16 @@ mod inflight_tests {
         let path = scratch("send");
         let tx = "cd".repeat(32);
         let mut inflight = Vec::new();
-        let r = record_then_send(&mut inflight, &path, tx.clone(), vec![2], || {
+        let r = record_then_send(&mut inflight, &path, InFlight { txid: tx.clone(), covers: vec![2], expiry: Some(500) }, || {
             // On disk already when the broadcast happens.
             assert_eq!(decode_inflight(&std::fs::read_to_string(&path).unwrap()).len(), 1);
             Ok(tx.clone())
         });
         assert_eq!(r.unwrap(), tx);
-        assert_eq!(inflight, vec![InFlight { txid: tx.clone(), covers: vec![2] }]);
+        assert_eq!(inflight, vec![InFlight { txid: tx.clone(), covers: vec![2], expiry: Some(500) }]);
 
         let mut inflight = Vec::new();
-        let r = record_then_send(&mut inflight, &path, tx.clone(), vec![2], || {
+        let r = record_then_send(&mut inflight, &path, InFlight { txid: tx.clone(), covers: vec![2], expiry: Some(500) }, || {
             Err(zyn_custody::zebra::RpcError::Io(std::io::Error::other("timed out")))
         });
         assert!(r.is_err());
@@ -1482,7 +1515,7 @@ mod inflight_tests {
         assert_eq!(decode_inflight(&std::fs::read_to_string(&path).unwrap()).len(), 1);
 
         let mut inflight = Vec::new();
-        let r = record_then_send(&mut inflight, &path, tx.clone(), vec![2], || {
+        let r = record_then_send(&mut inflight, &path, InFlight { txid: tx.clone(), covers: vec![2], expiry: Some(500) }, || {
             Err(zyn_custody::zebra::RpcError::Node("bad-txns".into()))
         });
         assert!(r.unwrap_err().contains("refused"));
@@ -1514,25 +1547,52 @@ mod inflight_tests {
     #[test]
     fn a_confirmed_payment_is_followed_until_the_ledger_records_it() {
         let tx = "ab".repeat(32);
-        let flight = vec![InFlight { txid: tx.clone(), covers: vec![0] }];
+        let flight = vec![InFlight { txid: tx.clone(), covers: vec![0], expiry: None }];
         let owed = vec![objectvm::PendingExit { asset: [0x7a; 32], amount: from_zatoshi(3), destination: [1; 32], since_epoch: 1, paid_by: None }];
         let deep = |_: &str| Ok(Some(10));
 
         // Shallow: kept, nothing to record.
-        let (keep, ops) = follow(&flight, &owed, 3, |_: &str| Ok(Some(1))).unwrap();
+        let (keep, ops) = follow(&flight, &owed, 3, None, |_: &str| Ok(Some(1))).unwrap();
         assert_eq!((keep.len(), ops.len()), (1, 0));
         // Buried: the settlement is offered, and the payment is still kept —
         // the ledger has not recorded it yet.
-        let (keep, ops) = follow(&flight, &owed, 3, deep).unwrap();
+        let (keep, ops) = follow(&flight, &owed, 3, None, deep).unwrap();
         assert_eq!(keep, flight, "kept until recorded, so nothing pays the exit again");
         assert_eq!(ops, vec![settled(0, [0xAB; 32])]);
         // Offered again on a later pass (a failed pass or a restart in between).
-        assert_eq!(follow(&flight, &owed, 3, deep).unwrap().1.len(), 1);
+        assert_eq!(follow(&flight, &owed, 3, None, deep).unwrap().1.len(), 1);
         // Recorded: it leaves, and nothing more is offered.
         let mut paid = owed.clone();
         paid[0].paid_by = Some([0xAB; 32]);
-        let (keep, ops) = follow(&flight, &paid, 3, deep).unwrap();
+        let (keep, ops) = follow(&flight, &paid, 3, None, deep).unwrap();
         assert!(keep.is_empty() && ops.is_empty());
+    }
+
+    /// A payment Zcash does not know whose expiry is more than the
+    /// confirmation depth under the tip can never be mined: it leaves, and
+    /// its exits are payable again. One that was mined is followed to its
+    /// confirmations whatever the tip; one not yet past expiry plus depth,
+    /// and one with no expiry, wait as before.
+    #[test]
+    fn a_payment_that_expired_unmined_is_dropped() {
+        let tx = "ab".repeat(32);
+        let flight = vec![InFlight { txid: tx.clone(), covers: vec![0], expiry: Some(1_000) }];
+        let owed = vec![objectvm::PendingExit { asset: [0x7a; 32], amount: from_zatoshi(3), destination: [1; 32], since_epoch: 1, paid_by: None }];
+        let unknown = |_: &str| Ok(None);
+        // Expired and unmined: dropped, nothing settled.
+        let (keep, ops) = follow(&flight, &owed, 3, Some(1_004), unknown).unwrap();
+        assert!(keep.is_empty() && ops.is_empty());
+        // Not yet past expiry plus the depth, or the tip unknown: kept.
+        assert_eq!(follow(&flight, &owed, 3, Some(1_003), unknown).unwrap().0, flight);
+        assert_eq!(follow(&flight, &owed, 3, None, unknown).unwrap().0, flight);
+        // Mined: kept and followed to its confirmations, long past expiry.
+        let (keep, ops) = follow(&flight, &owed, 3, Some(9_999), |_: &str| Ok(Some(1))).unwrap();
+        assert_eq!((keep, ops.len()), (flight.clone(), 0));
+        let (keep, ops) = follow(&flight, &owed, 3, Some(9_999), |_: &str| Ok(Some(3))).unwrap();
+        assert_eq!((keep, ops), (flight.clone(), vec![settled(0, [0xAB; 32])]));
+        // No expiry (an anchor's payment, or an older record): never dropped.
+        let old = vec![InFlight { expiry: None, ..flight[0].clone() }];
+        assert_eq!(follow(&old, &owed, 3, Some(9_999), unknown).unwrap().0, old);
     }
 }
 
