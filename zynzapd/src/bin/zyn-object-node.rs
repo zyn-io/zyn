@@ -993,10 +993,9 @@ fn expire_intakes(
     if old.is_empty() {
         return Ok(Vec::new());
     }
-    let exit_to: std::collections::HashSet<[u8; 32]> = vm.exits.iter().map(|e| e.destination).collect();
     let gone: Vec<zyn_vm::spec::AccountId> = old
         .into_iter()
-        .filter(|id| !intake_was_funded(vm, id, &live[id], &|c| exit_to.contains(c)))
+        .filter(|id| !intake_was_funded(vm, id, &live[id], &|c| !exits_to(vm, c).is_empty()))
         .collect();
     if gone.is_empty() {
         return Ok(gone);
@@ -1479,6 +1478,60 @@ fn log_lodge_failures(failures: Vec<([u8; 32], String)>) {
     }
 }
 
+/// The ledger's exits by destination commitment, kept beside the node and
+/// extended with the exits added since the last look (audit, 27 Oct 2026):
+/// a status call or a reveal check reads it instead of scanning every exit
+/// under the node lock. `exits` only grows; a shorter list, or a last
+/// scanned exit that no longer matches, means another ledger, and the index
+/// is rebuilt.
+#[derive(Default)]
+struct ExitIndex {
+    scanned: usize,
+    last: Option<([u8; 32], i128)>,
+    by_destination: std::collections::BTreeMap<[u8; 32], Vec<u32>>,
+}
+
+impl ExitIndex {
+    fn catch_up(&mut self, exits: &[objectvm::PendingExit]) {
+        let same = exits.len() >= self.scanned
+            && match (self.scanned.checked_sub(1).and_then(|i| exits.get(i)), self.last) {
+                (Some(e), Some((d, a))) => e.destination == d && e.amount.0 == a,
+                (None, None) => true,
+                _ => false,
+            };
+        if !same {
+            *self = ExitIndex::default();
+        }
+        for (i, e) in exits.iter().enumerate().skip(self.scanned) {
+            self.by_destination.entry(e.destination).or_default().push(i as u32);
+        }
+        self.scanned = exits.len();
+        self.last = exits.last().map(|e| (e.destination, e.amount.0));
+    }
+}
+
+#[cfg(not(test))]
+static EXIT_INDEX: Mutex<ExitIndex> = Mutex::new(ExitIndex { scanned: 0, last: None, by_destination: std::collections::BTreeMap::new() });
+
+#[cfg(test)]
+thread_local! {
+    /// Per test thread: tests run many ledgers side by side.
+    static EXIT_INDEX_TEST: std::cell::RefCell<ExitIndex> = std::cell::RefCell::new(ExitIndex::default());
+}
+
+/// The indices of the exits to `destination`, in ledger order. Call it with
+/// the node lock held, so `vm` is the ledger's current state.
+fn exits_to(vm: &ObjectVm, destination: &[u8; 32]) -> Vec<u32> {
+    let look = |ix: &mut ExitIndex| {
+        ix.catch_up(&vm.exits);
+        ix.by_destination.get(destination).cloned().unwrap_or_default()
+    };
+    #[cfg(test)]
+    return EXIT_INDEX_TEST.with(|ix| look(&mut ix.borrow_mut()));
+    #[cfg(not(test))]
+    return look(&mut EXIT_INDEX.lock().unwrap_or_else(|e| e.into_inner()));
+}
+
 /// Where an intake stands, as `zyn_payIntakeStatus` says it: never an
 /// address, a commitment or an amount.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1503,11 +1556,11 @@ fn intake_status(vm: &ObjectVm, id: &zyn_vm::spec::AccountId, intake: Option<&Pa
     let Some(i) = intake else {
         return IntakeStatus::Waiting;
     };
-    let mut back = vm.exits.iter().filter(|e| e.destination == i.terms.ext.refund).peekable();
-    if back.peek().is_none() {
+    let back = exits_to(vm, &i.terms.ext.refund);
+    if back.is_empty() {
         return IntakeStatus::Waiting;
     }
-    IntakeStatus::Returned { paid: back.all(|e| e.paid_by.is_some()) }
+    IntakeStatus::Returned { paid: back.iter().all(|x| vm.exits[*x as usize].paid_by.is_some()) }
 }
 
 /// How far the pay clock may fall behind the wall clock before the node stops
@@ -2628,7 +2681,7 @@ fn handle(
             // must reproduce the commitment the holder already signed.
             let waiting = {
                 let n = node.lock().unwrap();
-                n.state().exits.iter().any(|e| e.paid_by.is_none() && e.destination == commitment)
+                exits_to(n.state(), &commitment).iter().any(|i| n.state().exits[*i as usize].paid_by.is_none())
             };
             if !waiting {
                 return err("no unpaid exit names that address and salt");
@@ -6142,6 +6195,36 @@ mod market_door {
         assert_eq!(pay_fund_asset(&fund, &zec_asset()), Some("a scheduled payment is funded only in ZEC"));
         let zec_terms = objectvm::pay::PayTerms { asset: zec_asset(), ..other.terms };
         assert_eq!(pay_fund_asset(&Op::PayFund { program: zyn_vm::program::pay_fund(), terms: zec_terms, gross: Fixed::raw(1), external_ref: [1; 32] }, &zec_asset()), None);
+    }
+
+    /// The exit index answers what a full scan answers, as exits are added
+    /// (audit N11), and starts again for another ledger.
+    #[test]
+    fn the_exit_index_matches_a_full_scan() {
+        let exit = |d: u8, paid: bool| objectvm::PendingExit {
+            asset: ZEC, amount: Fixed::whole(1), destination: [d; 32], since_epoch: 0, paid_by: paid.then_some([9; 32]),
+        };
+        let mut vm = ObjectVm::genesis(CHAIN, objectvm::Limits { max_io: 8 });
+        let scan = |vm: &ObjectVm, d: u8| -> Vec<u32> {
+            vm.exits.iter().enumerate().filter(|(_, e)| e.destination == [d; 32]).map(|(i, _)| i as u32).collect()
+        };
+        for round in 0..5u8 {
+            for k in 0..40u8 {
+                vm.exits.push(exit(k % 7, (k + round) % 3 == 0));
+            }
+            for d in 0..9u8 {
+                assert_eq!(exits_to(&vm, &[d; 32]), scan(&vm, d), "round {round} destination {d}");
+            }
+        }
+        // Another ledger, shorter or with a different last exit: rebuilt.
+        let mut other = ObjectVm::genesis(CHAIN, objectvm::Limits { max_io: 8 });
+        other.exits.push(exit(3, false));
+        assert_eq!(exits_to(&other, &[3; 32]), vec![0]);
+        for _ in 0..300 {
+            other.exits.push(exit(8, false));
+        }
+        assert_eq!(exits_to(&other, &[3; 32]), vec![0]);
+        assert_eq!(exits_to(&other, &[8; 32]).len(), 300);
     }
 
     /// Caps at the door (audit N0): releases, the step between them and the
