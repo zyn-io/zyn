@@ -2,6 +2,7 @@
 // name. Node would look for them in apps/nap-web/node_modules; this sends
 // those lookups here instead, so the tests use this app's pinned copies, as
 // the build does (vite.config.js `napDepsFromHere`).
+// module.registerHooks needs Node 22.15+ or 23.5+ (package.json `engines`).
 import { registerHooks } from 'node:module';
 
 const here = new URL('../package.json', import.meta.url).href;
