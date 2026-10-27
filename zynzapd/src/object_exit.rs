@@ -683,6 +683,15 @@ impl ExitSettler {
     }
 }
 
+/// The temporary name a file is written under before it is renamed over
+/// `path`: the whole name plus `.tmp`. `with_extension("tmp")` mapped
+/// `chain-212.exits-inflight`, `chain-212.object-state` and
+/// `chain-212.published` all to `chain-212.tmp`, so two writers could rename
+/// one file's contents over the other.
+pub fn temp_beside(path: &Path) -> PathBuf {
+    PathBuf::from(format!("{}.tmp", path.display()))
+}
+
 /// Write the in-flight list to `path` atomically: a temporary file, synced,
 /// renamed over the old one, and the directory synced. `fs::write` truncated
 /// first, so a crash or a full disk could leave the file without the payment
@@ -690,7 +699,7 @@ impl ExitSettler {
 pub fn save_inflight(path: &Path, inflight: &[InFlight]) -> Result<(), String> {
     use std::io::Write as _;
     let fail = |e: std::io::Error| format!("could not save the exits in flight to {}: {e}", path.display());
-    let tmp = path.with_extension("tmp");
+    let tmp = temp_beside(path);
     let mut f = std::fs::File::create(&tmp).map_err(fail)?;
     f.write_all(encode_inflight(inflight).as_bytes()).map_err(fail)?;
     f.sync_all().map_err(fail)?;
@@ -1273,9 +1282,19 @@ mod inflight_tests {
         let v = vec![InFlight { txid: "ab".repeat(32), covers: vec![0, 3] }, InFlight { txid: "cd".repeat(32), covers: vec![5] }];
         save_inflight(&path, &v).unwrap();
         assert_eq!(decode_inflight(&std::fs::read_to_string(&path).unwrap()), v);
-        assert!(!path.with_extension("tmp").exists());
+        assert!(!temp_beside(&path).exists());
         save_inflight(&path, &[]).unwrap();
         assert!(decode_inflight(&std::fs::read_to_string(&path).unwrap()).is_empty());
+    }
+
+    /// Every chain file in one directory gets its own temporary name.
+    #[test]
+    fn two_targets_in_one_dir_get_distinct_temp_paths() {
+        let dir = Path::new("/data");
+        let names = ["chain-212.exits-inflight", "chain-212.object-state", "chain-212.published"];
+        let tmps: std::collections::BTreeSet<PathBuf> = names.iter().map(|n| temp_beside(&dir.join(n))).collect();
+        assert_eq!(tmps.len(), 3);
+        assert_eq!(temp_beside(&dir.join(names[0])), dir.join("chain-212.exits-inflight.tmp"));
     }
 
     /// A record that cannot be saved means no broadcast: the send is never

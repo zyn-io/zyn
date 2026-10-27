@@ -150,7 +150,7 @@ fn check_books(vm: &ObjectVm) {
 /// runs on, so a crash leaves either the old state or the new one.
 fn save(dir: &str, chain: u32, vm: &ObjectVm) {
     let path = state_path(dir, chain);
-    let tmp = path.with_extension("tmp");
+    let tmp = zynzapd::object_exit::temp_beside(&path);
     // Synced before the rename, so a crash cannot leave the new name on
     // contents that never reached the disk.
     let wrote = (|| -> std::io::Result<()> {
@@ -248,7 +248,7 @@ fn save_published(dir: &str, chain: u32, p: &Published) {
         out.push_str(&format!("n {}\n", n));
     }
     let path = published_path(dir, chain);
-    let tmp = path.with_extension("tmp");
+    let tmp = zynzapd::object_exit::temp_beside(&path);
     if std::fs::write(&tmp, out)
         .and_then(|_| std::fs::rename(&tmp, &path))
         .is_err()
