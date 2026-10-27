@@ -508,15 +508,20 @@ impl ExitSettler {
         !self.inflight.is_empty()
     }
 
-    /// An anchor transaction paid these exits: follow it as this settler's
-    /// own payment, so the ledger records them once Zcash buries it.
-    /// The anchor is already broadcast, so a failed save cannot stop it: the
-    /// entry is kept in memory, the error returned, and the save retried on
-    /// every pass until it lands.
-    pub fn carried(&mut self, txid: String, covers: Vec<u32>) -> Result<(), String> {
+    /// An anchor transaction is about to pay these exits: follow it as this
+    /// settler's own payment, so the ledger records them once Zcash buries
+    /// it. Called before the anchor is broadcast (final review I-2), and an
+    /// error stops the broadcast: the entry is taken back out, so memory and
+    /// disk say the same. With its expiry, a record whose anchor was never
+    /// sent is dropped once it can no longer land.
+    pub fn carried(&mut self, txid: &str, covers: &[u32], expiry: u64) -> Result<(), String> {
+        self.inflight.push(InFlight { txid: txid.to_string(), covers: covers.to_vec(), expiry: Some(expiry) });
+        if let Err(e) = self.persist() {
+            self.inflight.pop();
+            return Err(e);
+        }
         eprintln!("zyn-object-node: exit payment {txid} rides on the anchor, {} exit(s)", covers.len());
-        self.inflight.push(InFlight { txid, covers, expiry: None });
-        self.persist()
+        Ok(())
     }
 
     /// Anchor transactions that can no longer land: exits one carried are

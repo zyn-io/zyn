@@ -5055,13 +5055,16 @@ fn main() {
                 // while an exit payment is confirming.
                 settler.hold_sends(ex.paying());
             }
-            let polled = settler.poll_once(&node, now_secs());
+            // The exits an anchor carries are recorded by the exit settler
+            // before the anchor is broadcast; a record that fails sends no
+            // anchor.
+            let polled = settler.poll_once_recording(&node, now_secs(), &mut |txid, covers, expiry| match exits.as_mut() {
+                Some(ex) => ex.carried(txid, covers, expiry),
+                None => Err("exit payments are off, so no exit can ride".to_string()),
+            });
             if let Some(ex) = exits.as_mut() {
-                if let Some((txid, covers)) = settler.take_carried() {
-                    if let Err(e) = ex.carried(txid, covers) {
-                        eprintln!("zyn-object-node: {e}; kept in memory and saved again next pass");
-                    }
-                }
+                // Recorded already, above.
+                let _ = settler.take_carried();
                 let dropped = settler.take_dropped();
                 if !dropped.is_empty() {
                     ex.dropped(&dropped);
