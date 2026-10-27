@@ -650,9 +650,18 @@ pub mod pending {
         /// the live path are the same code — a retry that went down a
         /// different road would be a road nothing tests.
         pub fn replayable(&self, vm: &ObjectVm) -> Vec<WatcherAction> {
+            self.replayable_with(vm, |_| false)
+        }
+
+        /// [`replayable`], plus every debt whose account `is_intake` names:
+        /// a deposit to a payment intake the node did not know when it
+        /// arrived (its line was lost or unreadable) is funded through
+        /// `PayFund` once the intake is known again. An intake id has no
+        /// viewing key, so without this it would wait for good.
+        pub fn replayable_with(&self, vm: &ObjectVm, is_intake: impl Fn(&AccountId) -> bool) -> Vec<WatcherAction> {
             self.debts()
                 .into_iter()
-                .filter(|d| vm.viewing.contains_key(&d.account))
+                .filter(|d| vm.viewing.contains_key(&d.account) || is_intake(&d.account))
                 .map(|d| WatcherAction::Credit {
                     account: d.account,
                     amount: d.amount,

@@ -1010,24 +1010,41 @@ fn parse_intake_line(line: &str, network: zcash_protocol::consensus::Network) ->
 }
 
 /// Read the intakes file into the registry and return how many there are.
-/// Lines that do not decode are counted and logged, not fatal.
-fn load_pay_intakes(path: &std::path::Path, network: zcash_protocol::consensus::Network) -> usize {
+/// A final line with no newline that does not decode is a write that never
+/// finished (the node writes each line whole and answers only after it is
+/// synced), so it is skipped with a warning. Any other line that does not
+/// decode is an error: the caller keeps the bridge off, because a deposit to
+/// that intake would be owed to an id nobody can credit (audit, 27 Oct 2026).
+/// The lines that do decode are loaded either way.
+fn load_pay_intakes(path: &std::path::Path, network: zcash_protocol::consensus::Network) -> Result<usize, String> {
     let text = std::fs::read_to_string(path).unwrap_or_default();
+    let torn = !text.is_empty() && !text.ends_with('\n');
+    let count = text.lines().count();
     let mut map = pay_intakes().lock().unwrap();
-    let mut skipped = 0usize;
-    for line in text.lines().filter(|l| !l.trim().is_empty()) {
+    let mut bad = Vec::new();
+    for (n, line) in text.lines().enumerate() {
+        if line.trim().is_empty() {
+            continue;
+        }
         match parse_intake_line(line, network) {
             Some(i) => {
                 map.insert(objectvm::pay::intake_id(&i.terms), i);
             }
-            None => skipped += 1,
+            None if torn && n + 1 == count => {
+                eprintln!("zyn-object-node: {} ends in an unfinished line {}; skipped", path.display(), n + 1);
+            }
+            None => bad.push(n + 1),
         }
     }
-    if skipped > 0 {
-        eprintln!("zyn-object-node: {skipped} line(s) of {} could not be decoded and were skipped", path.display());
+    if !bad.is_empty() {
+        return Err(format!("{} has {} line(s) that do not decode, first line {}", path.display(), bad.len(), bad[0]));
     }
-    map.len()
+    Ok(map.len())
 }
+
+/// Set when the intakes file had a line that does not decode: the bridge
+/// stays off until the operator repairs it and restarts.
+static PAY_INTAKES_UNREADABLE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// One writer at a time on the reveals file, across the bridge pass, the
 /// start-up reconciliation and `zyn_exitReveal` (audit, 27 Oct 2026): each
@@ -1382,21 +1399,21 @@ fn load_issued(register: &AddressRegister, path: &std::path::Path) -> usize {
     n
 }
 
-/// Remember that `account` was given an address, once.
-fn remember_issued(account: &zyn_vm::spec::AccountId) {
+/// Remember that `account` was given an address, once: the line is appended
+/// whole and synced before this returns. The scanner recognises the address
+/// from now on even if the write fails; the error says the file lacks it.
+fn remember_issued(account: &zyn_vm::spec::AccountId) -> Result<(), String> {
     let Some((register, path)) = ISSUED.get() else {
-        return;
+        return Ok(());
     };
     let index = *zyn_custody::shielded::deposit_index(account).as_bytes();
     let mut map = register.lock().unwrap();
     if map.get(&index) == Some(account) {
-        return;
+        return Ok(());
     }
     map.insert(index, *account);
-    use std::io::Write as _;
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
-        let _ = writeln!(f, "{}", hex(account));
-    }
+    append_whole_lines(path, &format!("{}\n", hex(account)), |l| l.trim().len() == 64 && unhex(l.trim()).is_some())
+        .map_err(|e| format!("could not record deposit account {}: {e}", hex(account)))
 }
 
 /// The zatoshi the vault holds for others: issued ZEC.zy, exits owed, and
@@ -2267,7 +2284,9 @@ fn handle(
                 let n = node.lock().unwrap();
                 n.state().viewing.contains_key(&account)
             };
-            remember_issued(&account);
+            if let Err(e) = remember_issued(&account) {
+                eprintln!("zyn-object-node: {e}");
+            }
             format!(
                 "{{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{{\"address\":\"{}\",\"registered\":{},\"note\":\"{}\"}}}}",
                 keys.0.deposit_address(&account, keys.1),
@@ -2418,24 +2437,21 @@ fn handle(
             if !INTAKE_RATE.lock().unwrap().allow(now_secs()) {
                 return err("too many scheduled payments are being set up; try again in a minute");
             }
-            // The file first, and checked: an address handed out that the node
-            // could not remember would take a deposit it cannot attribute.
-            {
-                use std::io::Write as _;
-                let wrote = std::fs::OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(pay_intakes_path(dir, chain))
-                    .and_then(|mut f| writeln!(f, "{}", intake_line(&intake)));
-                if wrote.is_err() {
-                    return err("the node could not record that scheduled payment");
-                }
+            // The file first, whole and synced: an address handed out that the
+            // node could not remember would take a deposit it cannot attribute.
+            let network = consensus_network(keys.1);
+            let line = format!("{}\n", intake_line(&intake));
+            if append_whole_lines(&pay_intakes_path(dir, chain), &line, |l| parse_intake_line(l, network).is_some()).is_err() {
+                return err("the node could not record that scheduled payment");
             }
             // The settler hears of the destinations only once a deposit has
             // funded the intake (see `lodge_funded`).
             known.insert(id, intake);
             drop(known);
-            remember_issued(&id);
+            if let Err(e) = remember_issued(&id) {
+                eprintln!("zyn-object-node: {e}");
+                return err("the node could not record that scheduled payment");
+            }
             format!(
                 "{{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{{\"intake\":\"{}\",\"address\":\"{}\",\"payout\":\"{}\"}}}}",
                 hex(&id),
@@ -2643,6 +2659,10 @@ fn build_bridge(
     >,
 ) -> Option<Bridge> {
     let seed_hex = std::env::var("ZYN_BRIDGE_SEED").ok().filter(|s| !s.is_empty())?;
+    if PAY_INTAKES_UNREADABLE.load(std::sync::atomic::Ordering::SeqCst) {
+        eprintln!("zyn-object-node: the scheduled-payment intakes file has a line that does not decode — the bridge stays off");
+        return None;
+    }
     let Some(seed) = unhex(&seed_hex) else {
         eprintln!("zyn-object-node: ZYN_BRIDGE_SEED is not hex — the bridge stays off");
         return None;
@@ -2846,7 +2866,12 @@ fn bridge_pass(
         };
         let vm = n.state();
         refresh_deposit_addresses(&bridge.addresses, vm);
-        actions.extend(bridge.pending.replayable(vm));
+        // Debts owed to an intake id replay too, once the intake is known
+        // (a repaired intakes file brings its deposit back to PayFund).
+        {
+            let known = pay_intakes().lock().unwrap();
+            actions.extend(bridge.pending.replayable_with(vm, |a| known.contains_key(a)));
+        }
         if actions.is_empty() {
             // Nothing to credit, but the watcher still moved. Writing the
             // cursor down here is what stops a restart from rescanning every
@@ -3500,16 +3525,28 @@ fn build_anchoring(chain: u32, dir: &str) -> Option<Anchoring> {
     let given = load_issued(&addresses, &issued_path(dir, chain));
     eprintln!("zyn-object-node: {given} deposit address(es) handed out before, recognised whether or not their account has registered");
     let _ = ISSUED.set((addresses.clone(), issued_path(dir, chain)));
-    let intakes = load_pay_intakes(
+    let intakes = match load_pay_intakes(
         &pay_intakes_path(dir, chain),
         match network {
             Network::Mainnet => zcash_protocol::consensus::Network::MainNetwork,
             _ => zcash_protocol::consensus::Network::TestNetwork,
         },
-    );
+    ) {
+        Ok(n) => n,
+        Err(e) => {
+            eprintln!(
+                "zyn-object-node: {e}. The deposit bridge stays OFF so no deposit to that intake \
+                 is credited to an id nobody can fund; repair the line and restart"
+            );
+            PAY_INTAKES_UNREADABLE.store(true, std::sync::atomic::Ordering::SeqCst);
+            pay_intakes().lock().unwrap().len()
+        }
+    };
     let ids: Vec<_> = pay_intakes().lock().unwrap().keys().copied().collect();
     for id in &ids {
-        remember_issued(id);
+        if let Err(e) = remember_issued(id) {
+            eprintln!("zyn-object-node: {e}");
+        }
     }
     eprintln!("zyn-object-node: {intakes} scheduled-payment intake(s) loaded, each address recognised");
     // How many blocks one scan step covers before the trees are written down.
@@ -5742,13 +5779,59 @@ mod market_door {
         }
         assert!(parse_intake_line("zz", net).is_none());
         assert!(parse_intake_line(&format!("{} a b c", intake_line(&sample_intake(&keys, true)).split(' ').next().unwrap()), net).is_none());
-        // Loading reads the file and counts what it skips.
+        // Loading: a line that does not decode is an error (the bridge stays
+        // off), and the lines that decode are still loaded.
         let path = std::env::temp_dir().join(format!("zyn-intakes-{}", std::process::id()));
         let i = sample_intake(&keys, true);
         std::fs::write(&path, format!("{}\nnot a line\n", intake_line(&i))).unwrap();
-        load_pay_intakes(&path, net);
+        assert!(load_pay_intakes(&path, net).unwrap_err().contains("line 2"));
         assert_eq!(pay_intakes().lock().unwrap().get(&objectvm::pay::intake_id(&i.terms)), Some(&i));
+        // A final line cut off before its newline was never acknowledged:
+        // skipped, and the rest loads.
+        let line = intake_line(&i);
+        std::fs::write(&path, format!("{line}\n{}", &line[..line.len() / 2])).unwrap();
+        assert!(load_pay_intakes(&path, net).is_ok());
         let _ = std::fs::remove_file(&path);
+    }
+
+    /// A deposit to an intake the node did not know (its line lost) is owed
+    /// to the intake id; once the intake is known again, the debt replays
+    /// through PayFund (audit N3).
+    #[test]
+    fn a_debt_to_an_intake_replays_once_the_intake_is_known() {
+        use zyn_custody::watcher::WatcherAction;
+        use zynzapd::object_bridge::{decide, Decided, Pass};
+        let keys = test_keys();
+        let i = sample_intake(&keys, false);
+        let id = objectvm::pay::intake_id(&i.terms);
+        let vm = ObjectVm::genesis(CHAIN, objectvm::Limits { max_io: 8 });
+        let gross = Fixed::raw(4_000_000 * 10_000_000_000);
+        let credit = [WatcherAction::Credit { account: id, amount: gross, index: 0, external_ref: [0x75; 32], asset: None }];
+        // Not known: owed to the id, as an unregistered account would be.
+        let mut pending = zynzapd::object_ingress::pending::Pending::default();
+        match decide(&vm, b"a bridge seed", ZEC, &credit, gross, &Default::default()) {
+            Pass::Apply(d) => match &d[..] {
+                [Decided::Owed { account, amount, txid }] => pending.owe(*account, *amount, *txid, 100),
+                other => panic!("{other:?}"),
+            },
+            other => panic!("{other:?}"),
+        }
+        assert!(pending.replayable(&vm).is_empty(), "an intake id has no viewing key");
+        assert!(pending.replayable_with(&vm, |_| false).is_empty());
+        // Known again: replayed, and the bridge funds it.
+        let replay = pending.replayable_with(&vm, |a| *a == id);
+        assert_eq!(replay.len(), 1);
+        let intakes = std::collections::BTreeMap::from([(id, i.terms)]);
+        match decide(&vm, b"a bridge seed", ZEC, &replay, gross, &intakes) {
+            Pass::Apply(d) => match &d[..] {
+                [Decided::Credit { op, txid }] => {
+                    assert_eq!(*txid, [0x75; 32]);
+                    assert!(matches!(**op, Op::PayFund { gross: g, .. } if g == gross), "{op:?}");
+                }
+                other => panic!("{other:?}"),
+            },
+            other => panic!("{other:?}"),
+        }
     }
 
     /// What reaches the settler's file reproduces the commitments the terms
