@@ -225,6 +225,21 @@ pub const MAX_BUILDS_PER_PASS: usize = 16;
 /// than the fee the shares were taken for.
 const FEE_ROUNDS: usize = 3;
 
+/// The exits offered to an anchor: bounded as a payout batch is (audit, 27
+/// Oct 2026). Exits no larger than [`ZIP317_MARGINAL_FEE`] wait, and at most
+/// [`MAX_EXITS_PER_TX`] ride, in ledger index order, so a backlog can neither
+/// make an anchor too large to relay nor load its whole fee onto one rider.
+/// Who pays the anchor's fee is the anchor's rule (DECISIONS 189.16).
+pub fn rider_set(exits: &[objectvm::PendingExit], asset: &Hash, reveals: &[Reveal]) -> Vec<crate::anchor::Rider> {
+    payable_from(exits, asset, reveals)
+        .0
+        .into_iter()
+        .filter(|r| r.zatoshi > ZIP317_MARGINAL_FEE)
+        .take(MAX_EXITS_PER_TX)
+        .map(|r| crate::anchor::Rider { to: r.to, zatoshi: r.zatoshi, index: r.index })
+        .collect()
+}
+
 /// What one pool can do with a batch.
 #[derive(Debug)]
 pub enum Batch<B> {
@@ -485,11 +500,7 @@ impl ExitSettler {
         if !self.inflight.is_empty() {
             return Vec::new();
         }
-        payable_from(exits, &self.asset, &self.reveals)
-            .0
-            .into_iter()
-            .map(|r| crate::anchor::Rider { to: r.to, zatoshi: r.zatoshi, index: r.index })
-            .collect()
+        rider_set(exits, &self.asset, &self.reveals)
     }
 
     /// Whether a payment of this settler's is still confirming.
@@ -1473,6 +1484,28 @@ mod inflight_tests {
         let tmps: std::collections::BTreeSet<PathBuf> = names.iter().map(|n| temp_beside(&dir.join(n))).collect();
         assert_eq!(tmps.len(), 3);
         assert_eq!(temp_beside(&dir.join(names[0])), dir.join("chain-212.exits-inflight.tmp"));
+    }
+
+    /// Anchor riders are bounded as payouts are: dust waits, and at most 50
+    /// ride, in index order.
+    #[test]
+    fn riders_skip_dust_and_take_at_most_fifty() {
+        let reveals: Vec<Reveal> = (0..120u8)
+            .map(|k| Reveal { address: Destination::Transparent(zcash_transparent::address::TransparentAddress::PublicKeyHash([k; 20])), salt: [k; 32] })
+            .collect();
+        let exits: Vec<objectvm::PendingExit> = reveals
+            .iter()
+            .enumerate()
+            .map(|(i, r)| objectvm::PendingExit {
+                asset: [0x7a; 32],
+                amount: from_zatoshi(if i < 10 { ZIP317_MARGINAL_FEE } else { 100_000 }),
+                destination: crate::settle::zcash_commitment(&r.address, &r.salt),
+                since_epoch: 0,
+                paid_by: None,
+            })
+            .collect();
+        let riders = rider_set(&exits, &[0x7a; 32], &reveals);
+        assert_eq!(riders.iter().map(|r| r.index).collect::<Vec<u32>>(), (10..60).collect::<Vec<u32>>());
     }
 
     /// A record that cannot be saved means no broadcast: the send is never
