@@ -116,7 +116,10 @@ export function vestingParams({ totalZec, releases, step, firstAt, stoppable, pa
   return { amount: String(amount), every: step, first_due: secs(firstAt), periods: String(n), stop: stoppable ? 'payer' : 'nobody', payer: stoppable ? payer : '', payout_address: payout, refund_address: refund };
 }
 
-const STATES = { active: 'Active', unfunded: 'Waiting for payment', ended: 'Complete', cancelled: 'Stopped' };
+/// The state words ZynScan uses too.
+export const STATES = { active: 'Active', unfunded: 'Waiting for payment', ended: 'Ended', cancelled: 'Stopped' };
+
+const cap = (t) => t[0].toUpperCase() + t.slice(1);
 
 /// The lock page's rows from a public `zyn_paySchedules` row. Never an address or id.
 export function releaseRows(s, nowSecs) {
@@ -125,12 +128,30 @@ export function releaseRows(s, nowSecs) {
   const total = s.remaining == null ? null : done + Number(s.remaining);
   const ended = s.state === 'ended' || s.state === 'cancelled';
   const next = s.nextDue == null || ended ? 'None' : `${when(s.nextDue)}${s.nextDue <= nowSecs ? ' (due)' : ''}`;
+  const schedule = total === 1
+    ? [['Unlocks', when(s.firstDue)]]
+    : [
+        ['First release', when(s.firstDue)],
+        ['Step', cap(stepText(s.every))],
+        ...(total == null ? [] : [['Last release', when(dueAt(s.firstDue, s.every, total - 1))]]),
+      ];
+  // After a stop the releases made are all there will be.
+  const releases = s.state === 'cancelled' ? `${done}` : total == null ? `${done} so far` : `${done} of ${total}`;
   return [
-    ['Amount', zecText(zat(s.amount))],
-    ['Releases', total == null ? `${done} so far` : `${done} of ${total}`],
+    ['Per release', zecText(zat(s.amount))],
+    ...schedule,
+    ['Releases', releases],
     ['Next release', next],
     ['Released', zecText(zat(s.released))],
     ['Can be stopped', s.stop === 'payer' && !ended ? 'By the payer' : 'No one'],
     ['State', STATES[s.state] || s.state],
   ];
+}
+
+/// For a grant paid for fewer releases than it was set up for (`planned`, from
+/// its link): the rest of the payment went back to the refund address.
+export function fundedNote(s, planned) {
+  if (planned == null || s.remaining == null) return null;
+  const funded = Number(s.index) + Number(s.remaining);
+  return funded < planned ? `Funded ${funded} of ${planned} releases; the rest was sent back.` : null;
 }

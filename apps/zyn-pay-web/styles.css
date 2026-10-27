@@ -41,3 +41,6 @@ textarea { width: 100%; padding: 10px 12px; border: 1px solid var(--line); borde
 .rows dd { margin: 0; overflow-wrap: anywhere; }
 .label { font-size: 14px; }
 .exact { justify-content: space-between; font: 600 20px Bricolage, sans-serif; }
+h2 { font: 700 20px/1.2 Bricolage, sans-serif; margin: 8px 0 0; }
+.list { margin: 0; padding: 0; list-style: none; display: grid; gap: 8px; }
+.list a { font-family: Mono, monospace; font-size: 13px; overflow-wrap: anywhere; word-break: break-all; color: var(--ink); }

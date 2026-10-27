@@ -6,8 +6,10 @@
 <h1>Lock details</h1>
 <p id="waiting" hidden>Waiting for payment. This page updates when the payment confirms.</p>
 <p id="returned" hidden>The payment did not set up this lock and was sent back to the refund address.</p>
+<p id="kept" hidden>The payment was below 0.001 ZEC, too small to send back, and went to the team treasury.</p>
 <section id="found" class="card" hidden>
 <dl id="rows" class="rows"></dl>
+<p id="partial" hidden></p>
 <p>Zyn's threshold vault holds the ZEC until it is paid out.</p>
 <a id="scan" rel="noreferrer">View on ZynScan</a>
 <button type="button" class="primary" id="stop" hidden>Stop vesting</button>
@@ -21,6 +23,17 @@
 </div>
 <button type="button" class="quiet" id="stop-cancel">Cancel</button>
 </div>
+</section>
+<section id="find" class="card" hidden>
+<h2>Find with stop key</h2>
+<button type="button" class="primary" id="find-passkey">Use my passkey</button>
+<button type="button" class="quiet" id="find-use-words">Use my words</button>
+<div id="find-words-form" class="card" hidden>
+<label>Your 24 words<textarea id="find-words" rows="3" autocomplete="off" spellcheck="false"></textarea></label>
+<button type="button" class="primary" id="find-go">Find</button>
+</div>
+<p id="find-none" hidden>No funded grants for this stop key.</p>
+<ul id="find-list" class="list" hidden></ul>
 </section>
 <p class="err" id="err" role="alert"></p>
 </main>

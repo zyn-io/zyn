@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { loadLock, intakeStatus, stateText, stop, canStop, scanLink } from '../src/view.js';
+import { loadLock, intakeStatus, stateText, stop, canStop, scanLink, findByStopKey, KEPT } from '../src/view.js';
 import { identityOf } from '../src/account.js';
 import { SCAN_URL } from '../src/config.js';
 
@@ -29,7 +29,7 @@ test('stateText covers waiting, active, ended, cancelled', () => {
   assert.equal(stateText(null, true), 'Waiting for payment');
   assert.equal(stateText(row({ state: 'unfunded' })), 'Waiting for payment');
   assert.equal(stateText(row()), 'Active');
-  assert.equal(stateText(row({ state: 'ended' })), 'Finished');
+  assert.equal(stateText(row({ state: 'ended' })), 'Ended');
   assert.equal(stateText(row({ state: 'cancelled' })), 'Stopped');
 });
 
@@ -48,10 +48,13 @@ test('scanLink puts the id in the fragment', () => {
   assert.ok(!l.split('#')[0].includes(ID));
 });
 
+const hexOf = (u8) => Buffer.from(u8).toString('hex');
+
 test('stop signs PayCancel for the account from the entropy', async () => {
   const entropy = new Uint8Array(32).fill(9);
   const calls = [];
-  await stop({ rpcUrl: 'x' }, entropy, ID, { submit: async (config, identity, intent) => { calls.push({ identity, intent }); return {}; } });
+  const payer = hexOf(identityOf(entropy).account).slice(0, 8);
+  await stop({ rpcUrl: 'x' }, entropy, ID, { payer, submit: async (config, identity, intent) => { calls.push({ identity, intent }); return {}; } });
   assert.equal(calls.length, 1);
   const { intent } = calls[0];
   const account = identityOf(entropy).account;
@@ -68,10 +71,42 @@ test('intakeStatus asks by intake and reads only the state', async () => {
   assert.deepEqual(seen[0], { url: '/rpc/testnet', method: 'zyn_payIntakeStatus', fields: { intake: ID } });
   assert.equal(await intakeStatus({ rpcUrl: 'x' }, ID, rpc({ state: 'scheduled' })), 'scheduled');
   assert.equal(await intakeStatus({ rpcUrl: 'x' }, ID, rpc({ state: 'waiting' })), 'waiting');
+  assert.equal(await intakeStatus({ rpcUrl: 'x' }, ID, rpc({ state: 'kept' })), 'kept');
   // Anything else, a node without the method, or a bad id: waiting.
   assert.equal(await intakeStatus({ rpcUrl: 'x' }, ID, rpc({ state: 'odd' })), 'waiting');
   assert.equal(await intakeStatus({ rpcUrl: 'x' }, ID, async () => { throw new Error('unknown method'); }), 'waiting');
   const before = seen.length;
   assert.equal(await intakeStatus({ rpcUrl: 'x' }, 'nothex', rpc({ state: 'returned' })), 'waiting');
   assert.equal(seen.length, before, 'a bad id is not sent');
+});
+
+test('the kept state says where a dust payment went', () => {
+  assert.equal(KEPT, 'The payment was below 0.001 ZEC, too small to send back, and went to the team treasury.');
+});
+
+test('stop refuses a key that is not this grant\'s, with nothing signed or sent', async () => {
+  const mine = new Uint8Array(32).fill(9);
+  const other = new Uint8Array(32).fill(4);
+  const payer = hexOf(identityOf(mine).account).slice(0, 8);
+  let sent = 0;
+  const submit = async () => { sent++; return {}; };
+  await assert.rejects(stop({ rpcUrl: 'x' }, other, ID, { payer, submit }), /^Error: These words are not this grant's stop key\.$/);
+  await assert.rejects(stop({ rpcUrl: 'x' }, other, ID, { payer, submit, wrongKey: 'This passkey is not this grant\'s stop key.' }), /^Error: This passkey is not this grant's stop key\.$/);
+  // A link without the check cannot say whose key it is: nothing is signed either.
+  await assert.rejects(stop({ rpcUrl: 'x' }, mine, ID, { submit }), /^Error: Open the grant link to stop this grant\.$/);
+  assert.equal(sent, 0);
+});
+
+test('findByStopKey asks zyn_payByPayer for the hidden account and lists the grants as links', async () => {
+  const entropy = new Uint8Array(32).fill(9);
+  const account = hexOf(identityOf(entropy).account);
+  const seen = [];
+  const ids = ['ab'.repeat(32), 'cd'.repeat(32)];
+  const rpc = (result) => async (url, method, fields) => { seen.push({ url, method, fields }); return result; };
+  const links = await findByStopKey({ rpcUrl: '/rpc/testnet' }, entropy, rpc({ ids: [...ids, 'nothex', 7] }));
+  assert.deepEqual(seen[0], { url: '/rpc/testnet', method: 'zyn_payByPayer', fields: { payer: account } });
+  assert.deepEqual(links, ids.map((id) => `view.html#${id}&payer=${account.slice(0, 8)}`));
+  assert.deepEqual(await findByStopKey({ rpcUrl: 'x' }, entropy, rpc({ ids: [] })), []);
+  assert.deepEqual(await findByStopKey({ rpcUrl: 'x' }, entropy, rpc({})), []);
+  await assert.rejects(findByStopKey({ rpcUrl: 'x' }, entropy, async () => { throw new Error('payer must be 64 hex characters'); }), /payer must be/);
 });

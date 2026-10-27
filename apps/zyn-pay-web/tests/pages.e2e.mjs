@@ -5,7 +5,7 @@ import { spawn, execSync } from 'node:child_process';
 import assert from 'node:assert/strict';
 import { fileURLToPath } from 'node:url';
 import { dirname } from 'node:path';
-import { identityOf } from '../src/account.js';
+import { identityOf, wordsOf } from '../src/account.js';
 
 const root = dirname(dirname(fileURLToPath(import.meta.url)));
 // playwright-core comes from apps/nap-connect's install.
@@ -36,12 +36,15 @@ try {
   const frames = [];
   let intakeState = 'waiting';
   const statusAsks = [];
+  const byPayer = new Map();
+  const byPayerAsks = [];
   await page.route('**/rpc/**', (r) => {
     const body = JSON.parse(r.request().postData());
     let result;
     if (body.method === 'zyn_paySchedules') result = String(body.ids).split(',').filter((i) => schedules.has(i)).map((i) => schedules.get(i));
     else if (body.method === 'zyn_payIntakeStatus') { statusAsks.push(body.intake); result = { state: intakeState, ...(intakeState === 'returned' ? { paid: false } : {}) }; }
     else if (body.method === 'zyn_status') result = { chain: 212, epoch: 5 };
+    else if (body.method === 'zyn_payByPayer') { byPayerAsks.push(body.payer); result = { ids: byPayer.get(body.payer) || [] }; }
     else if (body.method === 'zyn_submitSigned') {
       frames.push(body);
       for (const [k, v] of schedules) schedules.set(k, { ...v, state: 'cancelled', nextDue: null });
@@ -201,11 +204,34 @@ try {
 
   // lock details: the public vesting grant by link, stopped with the saved passkey
   const row = { id: ID, asset: 'aa', amount: '10000000000000000', every: { unit: 'days', count: 1 }, firstDue: 1900000000, nextDue: 1900000000, index: 0, remaining: 4, pot: '0', reference: '00', state: 'active', public: true, stop: 'payer', released: '0', exit: true };
+  const GRANT = `${ID}&n=4&payer=${hiddenHex.slice(0, 8)}`;
+
+  // Find with stop key: the passkey's hidden account asks zyn_payByPayer, and the grant shows as a link
+  await page.goto(`${BASE}/view.html`);
+  await page.waitForSelector('#find:not([hidden])');
+  assert.equal(await page.textContent('#err'), '');
+  await page.click('#find-passkey');
+  await page.waitForSelector('#find-none:not([hidden])');
+  assert.equal(await page.textContent('#find-none'), 'No funded grants for this stop key.');
+  assert.deepEqual(byPayerAsks, [hiddenHex]);
+  byPayer.set(hiddenHex, [ID]);
+  await page.click('#find-passkey');
+  await page.waitForSelector('#find-list:not([hidden])');
+  assert.equal(await visible('#find-none'), false);
+  assert.equal(await page.getAttribute('#find-list a', 'href'), `view.html#${ID}&payer=${hiddenHex.slice(0, 8)}`);
+  // the words find it too
+  await page.click('#find-use-words');
+  await page.fill('#find-words', wordsOf(new Uint8Array(Buffer.from(saved[0].userHandle, 'base64'))));
+  await page.click('#find-go');
+  await page.waitForFunction(() => document.querySelectorAll('#find-list a').length === 1);
+  assert.deepEqual(byPayerAsks, [hiddenHex, hiddenHex, hiddenHex]);
+  assert.equal(frames.length, 0);
 
   // not found yet: waiting, and it polls every 30 s until the payment confirms
   await page.clock.install();
-  await page.goto(`${BASE}/view.html#${ID}`);
+  await page.goto(`${BASE}/view.html#${GRANT}`);
   await page.waitForSelector('#waiting:not([hidden])');
+  assert.equal(await visible('#find'), false);
   assert.match(await page.textContent('#waiting'), /^Waiting for payment\. This page updates when the payment confirms\.$/);
   assert.equal(await visible('#found'), false);
   assert.equal(statusAsks.at(-1), ID, 'an unknown schedule asks where the intake stands');
@@ -226,6 +252,16 @@ try {
   const asked = statusAsks.length;
   await page.clock.fastForward(95000);
   assert.equal(statusAsks.length, asked, 'no more polling once it was sent back');
+
+  // a payment below 0.001 ZEC: kept, said so, and polling stops
+  intakeState = 'kept';
+  await page.reload();
+  await page.waitForSelector('#kept:not([hidden])');
+  assert.equal(await page.textContent('#kept'), 'The payment was below 0.001 ZEC, too small to send back, and went to the team treasury.');
+  assert.equal(await visible('#waiting'), false);
+  const askedKept = statusAsks.length;
+  await page.clock.fastForward(95000);
+  assert.equal(statusAsks.length, askedKept, 'no more polling once it was kept');
   intakeState = 'waiting';
 
   // a schedule that is not public is never shown
@@ -240,9 +276,9 @@ try {
   await page.reload();
   await page.waitForSelector('#found:not([hidden])');
   const text = await page.textContent('#rows');
-  assert.match(text, /Amount0\.01 ZEC/);
-  assert.match(text, /Releases0 of 4/);
+  assert.match(text, /^Per release0\.01 ZECFirst release2030-03-17 17:46 UTCStepDailyLast release2030-03-20 17:46 UTCReleases0 of 4/);
   assert.match(text, /StateActive/);
+  assert.equal(await visible('#partial'), false);
   assert.equal(await page.getAttribute('#scan', 'href'), `https://zynscan.pages.dev/?network=testnet#/lock/${ID}`);
   assert.match(await page.textContent('#found'), /Zyn's threshold vault holds the ZEC until it is paid out\./);
 
@@ -250,6 +286,13 @@ try {
   assert.equal(await visible('#stop'), true);
   await page.click('#stop');
   assert.match(await page.textContent('#stop-panel'), /Unreleased ZEC goes to the refund address you gave\. This cannot be undone\./);
+  assert.equal(frames.length, 0);
+  // words that are not this grant's stop key: refused here, nothing signed or sent
+  await page.click('#use-words');
+  await page.fill('#words', wordsOf(new Uint8Array(32).fill(5)));
+  await page.click('#stop-words');
+  await page.waitForFunction(() => document.querySelector('#err').textContent !== '');
+  assert.equal(await page.textContent('#err'), "These words are not this grant's stop key.");
   assert.equal(frames.length, 0);
   await page.click('#stop-passkey');
   await page.waitForFunction(() => document.querySelector('#rows')?.textContent.includes('Stopped'));
@@ -260,6 +303,13 @@ try {
   assert.ok(frames[0].frame.includes(account), 'the frame is signed for the passkey account');
   assert.equal(await visible('#stop'), false);
   assert.equal(await page.textContent('#err'), '');
+
+  // paid for 2 of the 4 releases it was set up for: the rest was sent back
+  schedules.set(ID, { ...row, remaining: 2 });
+  await page.reload();
+  await page.waitForSelector('#found:not([hidden])');
+  assert.equal(await page.textContent('#partial'), 'Funded 2 of 4 releases; the rest was sent back.');
+  assert.match(await page.textContent('#rows'), /Releases0 of 2/);
 
   // a grant nobody can stop has no Stop control
   schedules.set(ID, { ...row, stop: 'nobody' });
