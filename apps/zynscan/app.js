@@ -279,7 +279,7 @@ function lockView(l) {
         <div><dt>First release</dt><dd>${utc(l.first_due)}</dd></div>
         <div><dt>Releases</dt><dd class="mono">${total}</dd></div>
         <div><dt>Released</dt><dd class="mono">${wad(l.released, 8)} ZEC · ${num(l.index)} paid out</dd></div>
-        <div><dt>Can be stopped</dt><dd>${l.stop === 'payer' ? 'Yes, grantor' : 'No'}</dd></div>
+        <div><dt>Stop</dt><dd>${l.stop === 'payer' ? 'Grantor can stop it' : 'No one can stop it'}</dd></div>
         <div><dt>State</dt><dd>${state}</dd></div>
       </dl>
       <h2>Releases paid</h2>
