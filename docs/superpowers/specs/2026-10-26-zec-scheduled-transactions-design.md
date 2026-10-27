@@ -180,9 +180,10 @@ reads schedules through the operator's tier-2 view to send webhooks.
 - **Without passkeys** (Tor and other privacy browsers, managers that do not
   sync): the page offers the 24 words instead, confirmed saved before the
   payment request appears. *My call.*
-- **Bound to `zyn-network.com`.** The passkey's relying party is the parent
-  domain, so any subdomain can use it and the product's name or host can
-  change without breaking cancel buttons. *My call.*
+- **Bound to `pay.zyn-network.com`.** The passkey's relying party is the pay
+  host itself, so no other Zyn site can read a stop key; a host rename needs
+  the words. Changed after the audit (I6) from the parent domain
+  `zyn-network.com`; see DECISIONS §189.10.
 - **Money never passes through the hidden account.** Create-on-deposit puts
   the deposit straight into the schedule, and payouts and refunds are exits
   to fixed destinations, so the account never holds notes from these flows

@@ -30,7 +30,7 @@
 - **Small remainders.** Any amount owed back below `MIN_EXIT_REMAINDER = 0.001 ZEC` (`Fixed(1_000_000_000_000_000)`) goes to the ZYN pot instead of an exit, because the settler takes the network fee from the payout. The create page states this.
 - **Public terms.** Every lock and vesting schedule is `public: true`, which means `zyn_paySchedules` and ZynScan show its terms by id. Neither ever returns a payer, a destination or an address.
 - **Stop authority.** `Stop::Nobody` refuses every `PayCancel`. `Stop::Payer` lets the payer stop it, and the remainder goes to the refund destination. A public schedule refuses `PayTopUp`.
-- **Passkeys** use relying party `zyn-network.com` on any `*.zyn-network.com` host, and the page's own hostname elsewhere (localhost). The passkey's `user.id` is the 32-byte account entropy.
+- **Passkeys** use relying party `pay.zyn-network.com` (the page's own host; `localhost`/`127.0.0.1` for a local build), changed after the audit from `zyn-network.com`; see DECISIONS §189.10. The passkey's `user.id` is the 32-byte account entropy.
 - **Copy** follows `~/.claude/CLAUDE.md` and `docs/MESSAGING.md`:
   - **Page titles:** "Lock", "Vesting", "Lock details".
   - **Inline before payment:** "Zyn's threshold vault holds the ZEC until it is paid out.", "Zyn's operator sees who pays whom." and "0.5% of each release and the Zcash network fee come out of each payment."
@@ -347,7 +347,7 @@ Rules, in order:
   - `export function entropyOfWords(words): Uint8Array(32)`
 - **`passkey.js`:** adapted from `apps/cave-den/web/passkey.js`.
   - `export const passkeys = () => boolean`
-  - `export function rpId(hostname): string`: `'zyn-network.com'` for `zyn-network.com` and its subdomains, `hostname` otherwise.
+  - `export function rpId(hostname): string`: the hostname itself (`pay.zyn-network.com`, or a local build's host); stop keys are saved only on those hosts. Changed after the audit; see DECISIONS §189.10.
   - `export async function saveEntropy(entropy, label, creds = navigator.credentials)`: `rp: { id: rpId(location.hostname), name: 'Zyn' }`, `user: { id: entropy, name: label, displayName: label }`, `residentKey: 'required'`, `userVerification: 'required'`.
   - `export async function entropyFromPasskey(creds = navigator.credentials): Uint8Array(32)`: `get` with `rpId`, reading `response.userHandle`.
 - **`terms.js`:** pure functions. `lockParams` and `vestingParams` return exactly `zyn_payIntake`'s fields (Task 5) as strings, with `amount` in zatoshi.
@@ -363,7 +363,7 @@ Rules, in order:
 - [ ] **Step 1: Write the failing tests** (`node --test`)
 
 ```js
-test('rpId binds subdomains to zyn-network.com and leaves localhost alone', ...)  // 'pay.zyn-network.com'→'zyn-network.com', 'localhost'→'localhost'
+test('rpId is the pay host itself', ...)  // 'pay.zyn-network.com'→'pay.zyn-network.com', 'localhost'→'localhost' (DECISIONS §189.10)
 test('words round-trip to the same entropy and the same account', ...)            // entropyOfWords(wordsOf(e)) == e; identityOf(e).account stable
 test('saveEntropy puts the entropy in user.id with the right rp', ...)            // fake creds records the create options
 test('entropyFromPasskey returns userHandle and refuses a wrong length', ...)
@@ -505,7 +505,7 @@ test('stop signs PayCancel for the account from the entropy', ...)  // fake subm
   - the user's direction (quote);
   - custodial with no cap;
   - public lock terms;
-  - passkey bound to `zyn-network.com`;
+  - passkey bound to `pay.zyn-network.com` (DECISIONS §189.10);
   - `PayFund` (75), and why it needs no payer signature (terms fixed by the intake id, which names the deposit address);
   - destinations fixed;
   - the fee rounded to whole zatoshi;
