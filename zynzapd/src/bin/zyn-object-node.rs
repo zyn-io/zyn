@@ -958,7 +958,41 @@ const INTAKE_COMPACT_EVERY_SECS: u64 = 86_400;
 struct PayFiles {
     live: std::path::PathBuf,
     archive: std::path::PathBuf,
+    /// `chain-{chain}.pay-kept`: one intake id per line (see [`PAY_KEPT`]).
+    kept: std::path::PathBuf,
     network: zcash_protocol::consensus::Network,
+}
+
+/// Intakes whose deposit the ledger kept whole: below 0.001 ZEC and short
+/// of one release, so no schedule and no exit exist, and the ledger records
+/// nothing a status call could find (the deposit set holds the Zcash txid,
+/// not the intake). The bridge writes the id down when such a PayFund is
+/// credited; `zyn_payIntakeStatus` answers "kept" for it. Bounded by real
+/// deposits, each a Zcash transaction.
+static PAY_KEPT: Mutex<std::collections::BTreeSet<zyn_vm::spec::AccountId>> = Mutex::new(std::collections::BTreeSet::new());
+
+fn pay_kept_path(dir: &str, chain: u32) -> std::path::PathBuf {
+    std::path::Path::new(dir).join(format!("chain-{chain}.pay-kept"))
+}
+
+/// Whether a PayFund for `terms`, just credited, left nothing behind: no
+/// schedule under its id and no exit to its refund. Under the node lock.
+fn pay_fund_kept(vm: &ObjectVm, terms: &objectvm::pay::PayTerms) -> bool {
+    !vm.market.pay.schedules.contains_key(&objectvm::pay::intake_id(terms)) && exits_to(vm, &terms.ext.refund).is_empty()
+}
+
+/// Remember that an intake's deposit was kept: in memory, and appended to
+/// the kept file whole and synced. A failed write is logged; the status then
+/// reads "waiting" after a restart, as it did before this existed.
+fn record_kept(id: &zyn_vm::spec::AccountId) {
+    if !PAY_KEPT.lock().unwrap().insert(*id) {
+        return;
+    }
+    if let Some(files) = PAY_FILES.get() {
+        if let Err(e) = append_whole_lines(&files.kept, &format!("{}\n", hex(id)), |l| l.trim().len() == 64 && unhex(l.trim()).is_some()) {
+            eprintln!("zyn-object-node: could not record kept intake {}: {e}", hex(id));
+        }
+    }
 }
 
 static PAY_FILES: std::sync::OnceLock<PayFiles> = std::sync::OnceLock::new();
@@ -1545,20 +1579,25 @@ enum IntakeStatus {
     /// payment did not set up the schedule and goes back. `paid` once every
     /// such exit is settled.
     Returned { paid: bool },
+    /// Funded, but below 0.001 ZEC and short of a release: no schedule, no
+    /// exit, the whole deposit went to the pot.
+    Kept,
 }
 
 /// The funded test of [`funded_intakes`] for one intake, with whether the
 /// refund was settled: a schedule under its id, or an exit to its refund.
-fn intake_status(vm: &ObjectVm, id: &zyn_vm::spec::AccountId, intake: Option<&PayIntake>) -> IntakeStatus {
+/// `kept`: the bridge recorded the intake's deposit as kept whole.
+fn intake_status(vm: &ObjectVm, id: &zyn_vm::spec::AccountId, intake: Option<&PayIntake>, kept: bool) -> IntakeStatus {
     if vm.market.pay.schedules.contains_key(id) {
         return IntakeStatus::Scheduled;
     }
+    let none = if kept { IntakeStatus::Kept } else { IntakeStatus::Waiting };
     let Some(i) = intake else {
-        return IntakeStatus::Waiting;
+        return none;
     };
     let back = exits_to(vm, &i.terms.ext.refund);
     if back.is_empty() {
-        return IntakeStatus::Waiting;
+        return none;
     }
     IntakeStatus::Returned { paid: back.iter().all(|x| vm.exits[*x as usize].paid_by.is_some()) }
 }
@@ -2713,11 +2752,13 @@ fn handle(
                 return err("intake is not 32 hex bytes");
             };
             let intake = pay_intakes().lock().unwrap().get(&id).cloned();
-            let status = intake_status(node.lock().unwrap().state(), &id, intake.as_ref());
+            let kept = PAY_KEPT.lock().unwrap().contains(&id);
+            let status = intake_status(node.lock().unwrap().state(), &id, intake.as_ref(), kept);
             let result = match status {
                 IntakeStatus::Waiting => "{\"state\":\"waiting\"}".to_string(),
                 IntakeStatus::Scheduled => "{\"state\":\"scheduled\"}".to_string(),
                 IntakeStatus::Returned { paid } => format!("{{\"state\":\"returned\",\"paid\":{paid}}}"),
+                IntakeStatus::Kept => "{\"state\":\"kept\"}".to_string(),
             };
             format!("{{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{result}}}")
         }
@@ -3301,8 +3342,12 @@ fn bridge_pass(
                 // intent: dropping a debt in that window is the loss this
                 // whole list exists to prevent.
                 bridge.pending.settle(&txid);
-                // A funded intake: its destinations go to the settler now.
+                // A funded intake: its destinations go to the settler now, and
+                // a deposit the ledger kept whole is written down for its status.
                 if let Op::PayFund { terms, .. } = &*op {
+                    if node.lock().is_ok_and(|n| pay_fund_kept(n.state(), terms)) {
+                        record_kept(&objectvm::pay::intake_id(terms));
+                    }
                     lodge_funded(&objectvm::pay::intake_id(terms));
                 }
                 credited += 1;
@@ -3928,7 +3973,17 @@ fn build_anchoring(chain: u32, dir: &str) -> Option<Anchoring> {
         Network::Mainnet => zcash_protocol::consensus::Network::MainNetwork,
         _ => zcash_protocol::consensus::Network::TestNetwork,
     };
-    let _ = PAY_FILES.set(PayFiles { live: pay_intakes_path(dir, chain), archive: pay_archive_path(dir, chain), network: pay_network });
+    let _ = PAY_FILES.set(PayFiles {
+        live: pay_intakes_path(dir, chain),
+        archive: pay_archive_path(dir, chain),
+        kept: pay_kept_path(dir, chain),
+        network: pay_network,
+    });
+    {
+        let text = std::fs::read_to_string(pay_kept_path(dir, chain)).unwrap_or_default();
+        let mut kept = PAY_KEPT.lock().unwrap();
+        kept.extend(text.lines().filter_map(|l| unhex(l.trim())).filter_map(|b| <[u8; 32]>::try_from(b).ok()));
+    }
     let ids: Vec<_> = pay_intakes().lock().unwrap().keys().copied().collect();
     for id in &ids {
         if let Err(e) = remember_issued(id) {
@@ -5954,13 +6009,25 @@ mod market_door {
         // Enough for the lock: scheduled, whatever its refund exits.
         fund(&full, 4_000_000, 0x92);
         assert_eq!(state(status(&fid)), serde_json::json!({ "state": "scheduled" }));
+        // Below 0.001 ZEC: no schedule, no exit; the bridge records it as
+        // kept and the status says so (audit N10). An unknown id still waits.
+        let dust = make(0x83);
+        let did = intake_id(&dust.terms);
+        fund(&dust, 50_000, 0x93);
+        assert_eq!(state(status(&did)), serde_json::json!({ "state": "waiting" }), "nothing on the ledger says it");
+        assert!(pay_fund_kept(r.node.lock().unwrap().state(), &dust.terms));
+        assert!(!pay_fund_kept(r.node.lock().unwrap().state(), &short.terms), "sent back");
+        assert!(!pay_fund_kept(r.node.lock().unwrap().state(), &full.terms), "scheduled");
+        record_kept(&did);
+        assert_eq!(state(status(&did)), serde_json::json!({ "state": "kept" }));
+        assert_eq!(state(status(&[0x98; 32])), serde_json::json!({ "state": "waiting" }));
         // Not an id.
         let v = r.call("{\"method\":\"zyn_payIntakeStatus\",\"intake\":\"abcd\"}");
         assert!(v["error"]["message"].as_str().unwrap().contains("32 hex bytes"), "{v}");
         // The pure decision agrees, and needs the intake to say "returned".
         let n = r.node.lock().unwrap();
-        assert_eq!(intake_status(n.state(), &sid, None), IntakeStatus::Waiting);
-        assert_eq!(intake_status(n.state(), &sid, Some(&short)), IntakeStatus::Returned { paid: true });
+        assert_eq!(intake_status(n.state(), &sid, None, false), IntakeStatus::Waiting);
+        assert_eq!(intake_status(n.state(), &sid, Some(&short), false), IntakeStatus::Returned { paid: true });
     }
 
     /// Reveals from many writers at once land as whole lines, each once
@@ -6040,7 +6107,7 @@ mod market_door {
         let dir = std::env::temp_dir().join(format!("zyn-expiry-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let files = PayFiles { live: dir.join("chain-212.pay-intakes"), archive: dir.join("chain-212.pay-intakes.archive"), network: net };
+        let files = PayFiles { live: dir.join("chain-212.pay-intakes"), archive: dir.join("chain-212.pay-intakes.archive"), kept: dir.join("chain-212.pay-kept"), network: net };
         let now = 1_800_000_000;
         let make = |nonce: u8, created: u64| {
             let mut i = intake_terms(
