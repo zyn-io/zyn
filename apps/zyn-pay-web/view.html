@@ -3,7 +3,7 @@
 <body>
 <header><a href="index.html">Zyn Pay</a><span class="pill">Testnet</span></header>
 <main>
-<h1>Lock details</h1>
+<h1 id="title">Lock details</h1>
 <p id="waiting" hidden>Waiting for payment. This page updates when the payment confirms.</p>
 <p id="returned" hidden>The payment did not set up this lock and was sent back to the refund address.</p>
 <p id="kept" hidden>The payment was below 0.001 ZEC, too small to send back, and went to the team treasury.</p>
@@ -25,7 +25,6 @@
 </div>
 </section>
 <section id="find" class="card" hidden>
-<h2>Find with stop key</h2>
 <button type="button" class="primary" id="find-passkey">Use my passkey</button>
 <button type="button" class="quiet" id="find-use-words">Use my words</button>
 <div id="find-words-form" class="card" hidden>

@@ -110,6 +110,8 @@ $('find-passkey').addEventListener('click', () => doFind(() => entropyFromPasske
 $('find-go').addEventListener('click', () => doFind(async () => entropyOfWords($('find-words').value)));
 
 if (!link) {
+  // No grant in the link: this is the page that finds them.
+  $('title').textContent = document.title = 'Find with stop key';
   $('waiting').hidden = true;
   $('find').hidden = false;
   if (location.hash.length > 1) err.textContent = 'This link has no lock in it.';
