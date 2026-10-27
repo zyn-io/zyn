@@ -1,6 +1,6 @@
 import { networkConfig } from './config.js';
-import { loadLock, intakeStatus, stateText, canStop, scanLink, stop, findByStopKey, WRONG_WORDS, WRONG_PASSKEY } from './view.js';
-import { releaseRows, fundedNote } from './terms.js';
+import { loadLock, intakeStatus, stateText, canStop, scanLink, stop, findByStopKey, returnedText, WRONG_WORDS, WRONG_PASSKEY } from './view.js';
+import { releaseRows, fundedNote, isLock } from './terms.js';
 import { readLink } from './link.js';
 import { entropyFromPasskey, passkeys } from './passkey.js';
 import { entropyOfWords } from './account.js';
@@ -17,8 +17,17 @@ let timer = null;
 const err = $('err');
 const fail = (e) => { if (!e?.quiet || e.message) err.textContent = e?.message || String(e); };
 
+// A lock or a grant: the link says so until the schedule is found (a grant's
+// link names its releases or its stop key), then the schedule's terms do.
+function name(noun) {
+  $('title').textContent = document.title = noun === 'lock' ? 'Lock details' : 'Grant details';
+  $('returned').textContent = returnedText(noun);
+}
+if (link) name(link.planned != null || link.payer != null ? 'grant' : 'lock');
+
 function show(s) {
   const found = !!s;
+  if (found) name(isLock(s) ? 'lock' : 'grant');
   $('waiting').hidden = found;
   $('found').hidden = !found;
   if (!found) return;

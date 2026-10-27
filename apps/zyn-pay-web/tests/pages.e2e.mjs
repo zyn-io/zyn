@@ -38,6 +38,7 @@ try {
   const statusAsks = [];
   const byPayer = new Map();
   const byPayerAsks = [];
+  let badIntake = false;
   await page.route('**/rpc/**', (r) => {
     const body = JSON.parse(r.request().postData());
     let result;
@@ -49,7 +50,7 @@ try {
       frames.push(body);
       for (const [k, v] of schedules) schedules.set(k, { ...v, state: 'cancelled', nextDue: null });
       result = { receipts: '[Applied]' };
-    } else { intakes.push(body); result = { intake: ID, address: 'utest1fakepayaddress', payout: 'cd'.repeat(32) }; }
+    } else { intakes.push(body); result = { intake: badIntake ? 'not-an-id' : ID, address: 'utest1fakepayaddress', payout: 'cd'.repeat(32) }; }
     // An intake answers slowly, as a real node can: long enough for a second click.
     const answer = () => r.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ jsonrpc: '2.0', id: body.id, result }) });
     if (body.method === 'zyn_payIntake') setTimeout(answer, 300); else answer();
@@ -73,6 +74,16 @@ try {
   assert.equal(await page.textContent('#schedule'), 'Unlocks2030-01-01 10:00 UTC');
   assert.match(await page.textContent('label:has(#payout)'), /^Beneficiary unified address/);
   assert.match(await page.textContent('#details .notes'), /No one can stop a lock\. The ZEC cannot come back before the unlock date\./);
+  // A node answering with something that is not an intake id: said so, nothing drawn
+  badIntake = true;
+  await page.click('button[type=submit]');
+  await page.waitForFunction(() => document.querySelector('#err').textContent !== '');
+  assert.equal(await page.textContent('#err'), 'The node gave an unexpected answer. Nothing was created on your side; try again.');
+  assert.equal(await visible('#pay'), false);
+  assert.equal(await page.textContent('#link'), '');
+  assert.equal(await visible('#details'), true);
+  badIntake = false;
+  intakes = [];
   // A double click on Continue makes one intake.
   await page.dblclick('button[type=submit]');
   await page.waitForSelector('#pay:not([hidden])');
@@ -84,7 +95,7 @@ try {
   for (const sel of ['#qr', '#address', '#pay-exact', '#uri', 'text=You can close this page.']) assert.equal(await visible(sel), true, sel);
   assert.equal(await page.textContent('#pay-exact'), 'Pay exactly 1.5 ZEC');
   assert.match(await page.textContent('#pay-now .notes'), /^Send exactly this amount in one transaction\. If you send less, all of it is sent back to the refund address \(the beneficiary, unless you changed it\) at once; anything over the amount is sent back there too\.$/);
-  assert.equal(await page.textContent('#summary'), 'Amount1.5 ZECBeneficiaryutest1beneficiaryUnlocks2030-01-01 10:00 UTCCan be stoppedNo one');
+  assert.equal(await page.textContent('#summary'), 'Amount1.5 ZECBeneficiaryutest1beneficiaryUnlocks2030-01-01 10:00 UTCStopNo one can stop it');
   await page.click('#copy-amount');
   assert.equal(await page.evaluate(() => navigator.clipboard.readText()), '1.5');
   assert.match(await page.getAttribute('#uri', 'href'), /^zcash:utest1fakepayaddress\?amount=1\.5$/);
@@ -165,8 +176,17 @@ try {
   assert.equal(await page.inputValue('#amount'), '0.04');
   assert.equal(await page.inputValue('#payout'), ADDR);
   await page.click('button[type=submit]');
-  await page.click('#save-key');
+  // A double click asks for one passkey: no second prompt, no stale error.
+  await page.evaluate(() => {
+    const create = navigator.credentials.create.bind(navigator.credentials);
+    window.creates = 0;
+    navigator.credentials.create = (o) => { window.creates++; return create(o); };
+  });
+  await page.dblclick('#save-key');
   await page.waitForSelector('#key-saved:not([hidden])');
+  assert.equal(await page.evaluate(() => window.creates), 1);
+  assert.equal(await page.textContent('#err'), '');
+  assert.equal(await visible('#words-instead'), false);
   assert.equal(await visible('#key-local'), false, 'a synced passkey needs no words');
   const saved = (await cdp.send('WebAuthn.getCredentials', { authenticatorId })).credentials;
   assert.equal(saved.length, 1);
@@ -185,7 +205,7 @@ try {
   await page.dblclick('#go');
   await page.waitForSelector('#pay:not([hidden])');
   assert.equal(intakes.length, before + 1, 'one intake for a double click');
-  assert.match(await page.textContent('#pay'), /Pay each lock in its own Zcash transaction\./);
+  assert.match(await page.textContent('#pay'), /Pay each grant in its own Zcash transaction\./);
   assert.equal(intakes.at(-1).stop, 'payer');
   assert.equal(intakes.at(-1).refund_address, MINE);
   // The grant link names its 4 releases and the stop key's first 8 hex. Copy link counts as saved.
@@ -199,7 +219,7 @@ try {
   assert.equal(await visible('#qr'), true);
   assert.equal(await page.textContent('#pay-exact'), 'Pay exactly 0.04 ZEC');
   assert.match(await page.textContent('#pay-now .notes'), /^Send exactly this amount in one transaction\. If you send less, fewer releases are funded; what does not fill a release, and anything over the amount, is sent back to your refund address at once\.$/);
-  assert.match(await page.textContent('#summary'), /Per release0\.01 ZEC.*Can be stoppedYou, with the stop key$/);
+  assert.match(await page.textContent('#summary'), /Per release0\.01 ZEC.*StopGrantor can stop it$/);
   assert.deepEqual(await page.evaluate(() => [Object.keys(localStorage), Object.keys(sessionStorage)]), [[], []]);
 
   // lock details: the public vesting grant by link, stopped with the saved passkey
@@ -246,7 +266,8 @@ try {
   intakeState = 'returned';
   await page.reload();
   await page.waitForSelector('#returned:not([hidden])');
-  assert.equal(await page.textContent('#returned'), 'The payment did not set up this lock and was sent back to the refund address.');
+  assert.equal(await page.textContent('#returned'), 'The payment did not set up this grant and was sent back to the refund address.');
+  assert.equal(await page.textContent('h1'), 'Grant details');
   assert.equal(await visible('#waiting'), false);
   assert.equal(await visible('#found'), false);
   const asked = statusAsks.length;
@@ -278,6 +299,7 @@ try {
   const text = await page.textContent('#rows');
   assert.match(text, /^Per release0\.01 ZECFirst release2030-03-17 17:46 UTCStepDailyLast release2030-03-20 17:46 UTCReleases0 of 4/);
   assert.match(text, /StateActive/);
+  assert.match(text, /StopGrantor can stop it/);
   assert.equal(await visible('#partial'), false);
   assert.equal(await page.getAttribute('#scan', 'href'), `https://zynscan.pages.dev/?network=testnet#/lock/${ID}`);
   assert.match(await page.textContent('#found'), /Zyn's threshold vault holds the ZEC until it is paid out\./);
@@ -296,6 +318,9 @@ try {
   assert.equal(frames.length, 0);
   await page.click('#stop-passkey');
   await page.waitForFunction(() => document.querySelector('#rows')?.textContent.includes('Stopped'));
+  // The stop is the end: no planned last release is shown.
+  assert.match(await page.textContent('#rows'), /EndStopped/);
+  assert.doesNotMatch(await page.textContent('#rows'), /Last release/);
   assert.equal(frames.length, 1);
   assert.equal(frames[0].method, 'zyn_submitSigned');
   const [cred] = (await cdp.send('WebAuthn.getCredentials', { authenticatorId })).credentials;

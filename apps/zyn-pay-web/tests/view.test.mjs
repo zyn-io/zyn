@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { loadLock, intakeStatus, stateText, stop, canStop, scanLink, findByStopKey, KEPT } from '../src/view.js';
+import { loadLock, intakeStatus, stateText, stop, canStop, scanLink, findByStopKey, KEPT, returnedText } from '../src/view.js';
 import { identityOf } from '../src/account.js';
 import { SCAN_URL } from '../src/config.js';
 
@@ -109,4 +109,9 @@ test('findByStopKey asks zyn_payByPayer for the hidden account and lists the gra
   assert.deepEqual(await findByStopKey({ rpcUrl: 'x' }, entropy, rpc({ ids: [] })), []);
   assert.deepEqual(await findByStopKey({ rpcUrl: 'x' }, entropy, rpc({})), []);
   await assert.rejects(findByStopKey({ rpcUrl: 'x' }, entropy, async () => { throw new Error('payer must be 64 hex characters'); }), /payer must be/);
+});
+
+test('a payment sent back names a lock or a grant', () => {
+  assert.equal(returnedText('lock'), 'The payment did not set up this lock and was sent back to the refund address.');
+  assert.equal(returnedText('grant'), 'The payment did not set up this grant and was sent back to the refund address.');
 });

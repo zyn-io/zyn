@@ -72,7 +72,7 @@ test('paySummary: amount, beneficiary short form, the date or schedule, who can 
     ['Amount', '1.5 ZEC'],
     ['Beneficiary', 'utest1qqqq…zzzzzz'],
     ['Unlocks', '2030-01-01 10:00 UTC'],
-    ['Can be stopped', 'No one'],
+    ['Stop', 'No one can stop it'],
   ]);
   const grant = { totalZec: '0.04', releases: '4', step: 'm:1', firstAt: Date.UTC(2030, 0, 31, 10) / 1000, payout: BEN, stoppable: true };
   assert.deepEqual(paySummary('vesting', grant), [
@@ -83,7 +83,17 @@ test('paySummary: amount, beneficiary short form, the date or schedule, who can 
     ['First release', '2030-01-31 10:00 UTC'],
     ['Second release', '2030-02-28 10:00 UTC'],
     ['Last release (end)', '2030-04-30 10:00 UTC'],
-    ['Can be stopped', 'You, with the stop key'],
+    ['Stop', 'Grantor can stop it'],
   ]);
-  assert.deepEqual(paySummary('vesting', { ...grant, stoppable: false }).at(-1), ['Can be stopped', 'No one']);
+  assert.deepEqual(paySummary('vesting', { ...grant, stoppable: false }).at(-1), ['Stop', 'No one can stop it']);
+});
+
+test('an intake id that is not 64 lowercase hex is refused and nothing is returned', async () => {
+  for (const intake of ['AB'.repeat(32), 'ab'.repeat(31), 'zz'.repeat(32), '', null, 7, `${'ab'.repeat(32)}&n=1`]) {
+    await assert.rejects(
+      create('lock', { amountZec: '1', unlockAt: 1900000000, payout: 'u1b', refund: 'u1r' }, { makeIntake: async () => ({ intake, address: 'u1pay' }) }),
+      /^Error: The node gave an unexpected answer\. Nothing was created on your side; try again\.$/,
+      String(intake),
+    );
+  }
 });

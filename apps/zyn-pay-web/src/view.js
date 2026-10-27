@@ -34,7 +34,8 @@ export async function intakeStatus(config, id, rpc = objectCall) {
   }
 }
 
-export const RETURNED = 'The payment did not set up this lock and was sent back to the refund address.';
+/// `noun` is `lock` or `grant`.
+export const returnedText = (noun) => `The payment did not set up this ${noun} and was sent back to the refund address.`;
 export const KEPT = 'The payment was below 0.001 ZEC, too small to send back, and went to the team treasury.';
 
 /// "Waiting for payment", "Active", "Ended" or "Stopped", as on ZynScan.

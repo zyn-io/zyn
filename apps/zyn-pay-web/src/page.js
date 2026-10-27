@@ -78,6 +78,9 @@ async function finish() {
   err.textContent = '';
   try {
     const form = readForm();
+    // Everything the pay step shows is worked out before the node is asked, so a
+    // failure after it can never leave a half-drawn pay step.
+    const summary = paySummary(kind, form);
     const out = await create(kind, form, { config, saveKey: async () => { if (!keySaved) throw new Error('Save the stop key first.'); } });
     $('details').hidden = true;
     if ($('key')) $('key').hidden = true;
@@ -86,7 +89,7 @@ async function finish() {
     $('link').textContent = new URL(out.link, location.href).href;
     exact = exactZec(out.total);
     $('pay-exact').textContent = `Pay exactly ${exact} ZEC`;
-    $('summary').replaceChildren(...rowsOf(paySummary(kind, form)));
+    $('summary').replaceChildren(...rowsOf(summary));
     $('uri').href = out.uri;
     $('uri').textContent = out.uri;
     $('address').textContent = out.address;
@@ -148,9 +151,12 @@ if ($('save-key')) {
       useWords();
       return;
     }
+    // One save at a time: a second click while the passkey prompt is open does nothing.
+    if ($('save-key').disabled) return;
+    $('save-key').disabled = true;
     try {
       const { synced } = await saveEntropy(entropy, stopKeyLabel({ ...readForm(), entropy }));
-      $('save-key').disabled = true;
+      err.textContent = '';
       $('key-saved').hidden = false;
       $('words-instead').hidden = true;
       if (synced) {
@@ -164,6 +170,7 @@ if ($('save-key')) {
       }
     } catch (e) {
       fail(e);
+      $('save-key').disabled = false;
       $('words-instead').hidden = false;
     }
   });

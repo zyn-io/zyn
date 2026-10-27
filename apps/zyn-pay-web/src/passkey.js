@@ -55,6 +55,8 @@ export async function saveEntropy(entropy, label, creds = navigator.credentials)
     if (cancelled(e)) throw quiet('Not saved.');
     throw e;
   }
+  // A create() that resolves to nothing saved nothing.
+  if (!credential) throw quiet('Not saved.');
   return { synced: backupEligible(credential) };
 }
 

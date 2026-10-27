@@ -12,7 +12,7 @@ test('saveEntropy puts the entropy in user.id with the right rp', async () => {
   globalThis.location = { hostname: 'pay.zyn-network.com' };
   let seen;
   const entropy = new Uint8Array(32).fill(7);
-  await saveEntropy(entropy, 'Vesting grant', { create: async (o) => { seen = o; } });
+  await saveEntropy(entropy, 'Vesting grant', { create: async (o) => { seen = o; return { response: {} }; } });
   const pk = seen.publicKey;
   assert.deepEqual(pk.rp, { id: 'pay.zyn-network.com', name: 'Zyn' });
   assert.deepEqual(pk.user.id, entropy);
@@ -72,11 +72,12 @@ test('backupEligible reads the BE flag (0x08) of the authenticator data', () => 
   assert.equal(backupEligible({ response: { getAuthenticatorData: () => { throw new Error('x'); } } }), false);
 });
 
-test('saveEntropy says whether the passkey syncs; null or no BE means device only', async () => {
+test('saveEntropy says whether the passkey syncs; no BE means device only, null is not saved', async () => {
   globalThis.location = { hostname: 'localhost' };
   const e = new Uint8Array(32).fill(3);
   assert.deepEqual(await saveEntropy(e, 'x', { create: async () => cred(0x4d) }), { synced: true });
   assert.deepEqual(await saveEntropy(e, 'x', { create: async () => cred(0x45) }), { synced: false });
-  assert.deepEqual(await saveEntropy(e, 'x', { create: async () => null }), { synced: false });
+  // A create() that resolves to nothing saved nothing.
+  await assert.rejects(saveEntropy(e, 'x', { create: async () => null }), (x) => x.quiet === true && x.message === 'Not saved.');
   assert.deepEqual(await saveEntropy(e, 'x', { create: async () => ({ response: {} }) }), { synced: false });
 });

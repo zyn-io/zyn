@@ -80,13 +80,17 @@ export function scheduleRows({ unlockAt, firstAt, step, releases }) {
   if (unlockAt !== undefined) return unlockAt > 0 ? [['Unlocks', when(unlockAt)]] : [];
   const n = Number(releases);
   if (!(firstAt > 0) || !Number.isSafeInteger(n) || n < 1 || !STEPS.test(step)) return [];
-  if (n === 1) return [['Release', when(firstAt)]];
-  return [
-    ['Releases', `${n}, ${stepText(step)}`],
-    ['First release', when(firstAt)],
-    ...(n > 2 ? [['Second release', when(dueAt(firstAt, step, 1))]] : []),
-    ['Last release (end)', when(dueAt(firstAt, step, n - 1))],
-  ];
+  try {
+    if (n === 1) return [['Release on', when(firstAt)]];
+    return [
+      ['Releases', `${n}, ${stepText(step)}`],
+      ['First release', when(firstAt)],
+      ...(n > 2 ? [['Second release', when(dueAt(firstAt, step, 1))]] : []),
+      ['Last release (end)', when(dueAt(firstAt, step, n - 1))],
+    ];
+  } catch {
+    return []; // a date past what JavaScript can hold; the node refuses such terms
+  }
 }
 
 function checkAddresses(payout, refund, refundMissing) {
@@ -121,6 +125,13 @@ export const STATES = { active: 'Active', unfunded: 'Waiting for payment', ended
 
 const cap = (t) => t[0].toUpperCase() + t.slice(1);
 
+/// What the lock page makes (lockParams): one daily release that nobody can stop.
+export const isLock = (s) => s.stop === 'nobody' && s.every?.unit === 'days' && Number(s.every?.count) === 1
+  && s.remaining != null && Number(s.index) + Number(s.remaining) === 1;
+
+/// The same stop words as the forms and ZynScan.
+export const stopText = (canStop) => (canStop ? 'Grantor can stop it' : 'No one can stop it');
+
 /// The lock page's rows from a public `zyn_paySchedules` row. Never an address or id.
 export function releaseRows(s, nowSecs) {
   const zat = (fixed) => BigInt(fixed) / 10_000_000_000n; // the chain counts 1e18 to a ZEC
@@ -128,22 +139,22 @@ export function releaseRows(s, nowSecs) {
   const total = s.remaining == null ? null : done + Number(s.remaining);
   const ended = s.state === 'ended' || s.state === 'cancelled';
   const next = s.nextDue == null || ended ? 'None' : `${when(s.nextDue)}${s.nextDue <= nowSecs ? ' (due)' : ''}`;
-  const schedule = total === 1
-    ? [['Unlocks', when(s.firstDue)]]
-    : [
-        ['First release', when(s.firstDue)],
-        ['Step', cap(stepText(s.every))],
-        ...(total == null ? [] : [['Last release', when(dueAt(s.firstDue, s.every, total - 1))]]),
-      ];
+  // A stop is the end: no release comes after it.
+  const stopped = s.state === 'cancelled';
+  const end = stopped ? [['End', 'Stopped']] : total == null ? [] : [['Last release', when(dueAt(s.firstDue, s.every, total - 1))]];
+  let schedule;
+  if (total === 1 && isLock(s)) schedule = [['Unlocks', when(s.firstDue)]];
+  else if (total === 1) schedule = stopped ? end : [['Release on', when(s.firstDue)]];
+  else schedule = [['First release', when(s.firstDue)], ['Step', cap(stepText(s.every))], ...end];
   // After a stop the releases made are all there will be.
-  const releases = s.state === 'cancelled' ? `${done}` : total == null ? `${done} so far` : `${done} of ${total}`;
+  const releases = stopped ? `${done}` : total == null ? `${done} so far` : `${done} of ${total}`;
   return [
     ['Per release', zecText(zat(s.amount))],
     ...schedule,
     ['Releases', releases],
     ['Next release', next],
     ['Released', zecText(zat(s.released))],
-    ['Can be stopped', s.stop === 'payer' && !ended ? 'By the payer' : 'No one'],
+    ['Stop', stopText(s.stop === 'payer' && !ended)],
     ['State', STATES[s.state] || s.state],
   ];
 }

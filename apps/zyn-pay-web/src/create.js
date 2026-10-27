@@ -1,4 +1,4 @@
-import { lockParams, vestingParams, zatoshi, zecText, scheduleRows } from './terms.js';
+import { lockParams, vestingParams, zatoshi, zecText, scheduleRows, stopText } from './terms.js';
 import { viewLink } from './link.js';
 import { makeIntake as realMakeIntake, paymentUri } from './intake.js';
 import { identityOf } from './account.js';
@@ -28,6 +28,8 @@ export function stopKeyLabel({ totalZec, firstAt, entropy }) {
   return `Stop key · ${zecText(zatoshi(totalZec))} vesting · ${day} · ${hex(identityOf(entropy).account).slice(0, 6)}`;
 }
 
+export const UNEXPECTED = 'The node gave an unexpected answer. Nothing was created on your side; try again.';
+
 /// Build the terms, ask the node for an intake and return what the payer needs.
 /// A stoppable grant's key (`form.entropy`) is saved first; if that fails nothing is created.
 export async function create(kind, form, { saveKey = (e) => saveEntropy(e, stopKeyLabel({ ...form, entropy: e })), makeIntake = realMakeIntake, config } = {}) {
@@ -44,6 +46,8 @@ export async function create(kind, form, { saveKey = (e) => saveEntropy(e, stopK
     params = vestingParams({ ...form, payer });
   }
   const { intake, address } = await makeIntake(config, params);
+  // The id becomes the only handle to what is paid: never show a link the node did not make.
+  if (typeof intake !== 'string' || !/^[0-9a-f]{64}$/.test(intake)) throw new Error(UNEXPECTED);
   const total = BigInt(params.amount) * BigInt(params.periods);
   const link = kind === 'lock' ? viewLink(intake) : viewLink(intake, { planned: params.periods, payer: params.payer });
   return { uri: paymentUri(address, total), address, link, total };
@@ -62,7 +66,7 @@ export function paySummary(kind, form) {
       ['Amount', zecText(zatoshi(form.amountZec))],
       ['Beneficiary', shortAddress(form.payout)],
       ...scheduleRows({ unlockAt: form.unlockAt }),
-      ['Can be stopped', 'No one'],
+      ['Stop', stopText(false)],
     ];
   }
   const total = zatoshi(form.totalZec);
@@ -71,6 +75,6 @@ export function paySummary(kind, form) {
     ['Beneficiary', shortAddress(form.payout)],
     ['Per release', zecText(total / BigInt(Number(form.releases)))],
     ...scheduleRows({ firstAt: form.firstAt, step: form.step, releases: form.releases }),
-    ['Can be stopped', form.stoppable ? 'You, with the stop key' : 'No one'],
+    ['Stop', stopText(!!form.stoppable)],
   ];
 }
