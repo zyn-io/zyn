@@ -1118,6 +1118,45 @@ fn expire_pay_intakes(node: &Arc<Mutex<Node<ObjectVm>>>) {
     }
 }
 
+/// Whether this node's deposit bridge and exit settler are running: an
+/// intake is a promise to credit a deposit and to pay its releases, and the
+/// node takes none it cannot carry out (audit, 27 Oct 2026).
+static PAY_BRIDGE_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static PAY_SETTLER_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(test)]
+thread_local! {
+    /// Per test thread, so tests that need the services on or off do not
+    /// race over the process-wide flags.
+    static PAY_SERVICES_TEST: std::cell::Cell<Option<(bool, bool)>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+fn set_pay_services_for_test(bridge: bool, settler: bool) {
+    PAY_SERVICES_TEST.with(|c| c.set(Some((bridge, settler))));
+}
+
+/// The bridge's and the settler's state, as [`intake_services`] reads it.
+fn pay_services() -> (bool, bool) {
+    #[cfg(test)]
+    if let Some(v) = PAY_SERVICES_TEST.with(|c| c.get()) {
+        return v;
+    }
+    (
+        PAY_BRIDGE_ON.load(std::sync::atomic::Ordering::SeqCst),
+        PAY_SETTLER_ON.load(std::sync::atomic::Ordering::SeqCst),
+    )
+}
+
+/// Whether the node takes intakes with its bridge and settler as given.
+fn intake_services((bridge, settler): (bool, bool)) -> Result<(), &'static str> {
+    if bridge && settler {
+        Ok(())
+    } else {
+        Err("this node is not taking scheduled payments right now")
+    }
+}
+
 /// A node-wide limit on new intakes: at most `max` in any `window` seconds.
 /// The clock is passed in, so the limit is testable.
 struct IntakeRate {
@@ -2598,6 +2637,9 @@ fn handle(
             let Some(keys) = vault.as_ref() else {
                 return err("this node custodies no vault, so it takes no scheduled payments");
             };
+            if let Err(why) = intake_services(pay_services()) {
+                return err(why);
+            }
             let mut salts = [[0u8; 32]; 2];
             for s in salts.iter_mut() {
                 rand::rngs::OsRng.fill_bytes(s);
@@ -4470,6 +4512,7 @@ fn main() {
                 addresses.clone(),
             )
         };
+        PAY_BRIDGE_ON.store(bridge.is_some(), std::sync::atomic::Ordering::SeqCst);
         if bridge.is_none() {
             eprintln!(
                 "zyn-object-node: deposit bridge OFF — no ZYN_BRIDGE_SEED, so no Zcash \
@@ -4590,6 +4633,7 @@ fn main() {
 
     // Carry roots to Zcash, and publish what lets anyone check them.
     if let Some((mut settler, da_dir, da_key, data_dir, mut exits)) = anchoring {
+        PAY_SETTLER_ON.store(exits.is_some(), std::sync::atomic::Ordering::SeqCst);
         // Repair, deliberately awkward to reach (§50.6), as on the retired
         // chain: when a fork took a settled anchor off Zcash, the operator
         // names its epoch here and restarts. The anchor is re-sent from the
@@ -5516,6 +5560,7 @@ mod market_door {
     fn intake_refuses_bad_terms_and_returns_an_address() {
         use zcash_protocol::consensus::NetworkType;
         let r = rig("intake");
+        set_pay_services_for_test(true, true);
         let keys = (zyn_custody::shielded::VaultKeys::from_spending_key([7u8; 32]).unwrap(), NetworkType::Test);
         let call = |body: &str| -> serde_json::Value {
             let out = handle(body, &r.node, &r.journal, false, &r.pub_log, &r.dir, CHAIN, None, &r.sync, Some(&keys));
@@ -5958,6 +6003,26 @@ mod market_door {
         assert_eq!(pay_stop_clock(n.state(), &cancel, t0 + PAY_CLOCK_STALE_SECS + 1), Err(PAY_CATCHING_UP));
     }
 
+    /// No intakes unless the deposit bridge and the exit settler both run
+    /// (audit N8): a deposit would not be credited, or a release not paid.
+    #[test]
+    fn intakes_wait_for_the_bridge_and_the_settler() {
+        let r = rig("intakeservices");
+        let keys = test_keys();
+        r.operator(Op::PayClock { program: zyn_vm::program::pay_clock(), at: now_secs() });
+        let body = intake_body(&keys.0.address(80, keys.1), &keys.0.address(81, keys.1), "nobody", "", 0x47, now_secs() + 86_400, 2, 2_000_000);
+        let call = || -> serde_json::Value {
+            serde_json::from_str(&handle(&body, &r.node, &r.journal, false, &r.pub_log, &r.dir, CHAIN, None, &r.sync, Some(&keys))).unwrap()
+        };
+        for (bridge, settler) in [(false, false), (true, false), (false, true)] {
+            set_pay_services_for_test(bridge, settler);
+            assert_eq!(call()["error"]["message"], "this node is not taking scheduled payments right now");
+        }
+        set_pay_services_for_test(true, true);
+        let v = call();
+        assert!(v["error"].is_null(), "{v}");
+    }
+
     /// Caps at the door (audit N0): releases, the step between them and the
     /// last release's distance from now are bounded, in one sentence.
     #[test]
@@ -5997,6 +6062,7 @@ mod market_door {
     fn the_audits_calendar_request_is_refused_and_the_node_keeps_answering() {
         let r = rig("intakecal");
         let keys = test_keys();
+        set_pay_services_for_test(true, true);
         r.operator(Op::PayClock { program: zyn_vm::program::pay_clock(), at: now_secs() });
         let (payout, refund) = (keys.0.address(11, keys.1), keys.0.address(12, keys.1));
         let call = |body: &str| -> serde_json::Value {
