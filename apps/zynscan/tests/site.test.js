@@ -58,4 +58,18 @@ test('a lock page shows its public terms and links each paid release to Zcash', 
   assert.match(html, /refund/);
   assert.match(lockView({ id: 'ab'.repeat(32), amount: '1', every: { days: 7 }, periods: null, released: '0', index: 0, state: 'active', stop: 'nobody', exits: [] }), />No</);
   assert.match(app, /\/api\/lock\/\$\{/);
+  // As the Zyn Pay page shows it: full precision, "once" for a lock, plain states, releases made after a stop.
+  const fine = lockView({ id: 'ab'.repeat(32), amount: '12345670000000000', every: { days: 1 }, first_due: 1793491200, periods: 1, released: '0', index: 0, state: 'unfunded', stop: 'nobody', exits: [] });
+  assert.match(fine, /0\.01234567 ZEC once/);
+  assert.doesNotMatch(fine, /every day/);
+  assert.match(fine, /<dd>Waiting for payment<\/dd>/);
+  assert.match(html, /<dd>Active<\/dd>/);
+  assert.match(html, /0\.03 ZEC every month/);
+  assert.match(html, /<dt>Releases<\/dt><dd class="mono">6<\/dd>/);
+  const states = { ended: 'Ended', cancelled: 'Stopped' };
+  for (const [state, label] of Object.entries(states)) assert.match(lockView({ id: 'ab'.repeat(32), amount: '1', every: { days: 1 }, periods: 2, released: '2', index: 2, state, stop: 'payer', exits: [] }), new RegExp(`<dd>${label}</dd>`));
+  const stopped = lockView({ id: 'ab'.repeat(32), amount: '30000000000000000', every: { months: 1 }, periods: 2, released: '60000000000000000', index: 2, state: 'cancelled', stop: 'payer', exits: [] });
+  assert.match(stopped, /<dt>Releases<\/dt><dd class="mono">2<\/dd>/);
+  assert.match(stopped, /0\.06 ZEC · 2 paid out/);
+  assert.match(lockView({ id: 'ab'.repeat(32), amount: '1', every: { days: 1 }, periods: 0, released: '123456789012345678', index: 1, state: 'ended', stop: 'nobody', exits: [] }), /0\.12345678 ZEC · 1 paid out/);
 });

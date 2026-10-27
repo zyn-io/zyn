@@ -254,28 +254,33 @@ async function payoutLink(d, sig) {
 
 /// A lock or vesting grant by id: its public terms and the releases it has
 /// made. The API never serves a payer or a destination, so neither shows.
+/// Amounts at full precision and the same words as the Zyn Pay lock page.
 function lockView(l) {
-  const every = l.every?.months != null ? `every ${l.every.months === 1 ? 'month' : `${num(l.every.months)} months`}` : `every ${l.every?.days === 1 ? 'day' : `${num(l.every?.days)} days`}`;
-  const total = l.periods == null ? 'until stopped' : num(l.index + l.periods);
+  const states = { active: 'Active', unfunded: 'Waiting for payment', ended: 'Ended', cancelled: 'Stopped' };
+  const planned = l.periods == null ? null : l.index + l.periods;
+  const every = planned === 1 ? 'once' : l.every?.months != null ? `every ${l.every.months === 1 ? 'month' : `${num(l.every.months)} months`}` : `every ${l.every?.days === 1 ? 'day' : `${num(l.every?.days)} days`}`;
+  // After a stop, the releases made are all there will be.
+  const total = l.state === 'cancelled' ? num(l.index) : planned == null ? 'until stopped' : num(planned);
+  const state = Object.hasOwn(states, l.state) ? states[l.state] : esc(l.state);
   const txid = (t) => {
     if (!t) return '<span class="dim">not yet</span>';
     return network === 'mainnet'
       ? `<a href="https://mainnet.zcashexplorer.app/transactions/${esc(t)}" rel="noreferrer" class="mono small">${short(t, 6)}</a>`
       : hash(t);
   };
-  const rows = (l.exits || []).map((e) => `<tr><td class="mono">#${num(e.index)}</td><td>${e.kind === 'refund' ? 'refund' : 'release'}</td><td class="mono">${wad(e.amount)} ZEC</td><td>${txid(e.paid_by)}</td></tr>`).join('');
+  const rows = (l.exits || []).map((e) => `<tr><td class="mono">#${num(e.index)}</td><td>${e.kind === 'refund' ? 'refund' : 'release'}</td><td class="mono">${wad(e.amount, 8)} ZEC</td><td>${txid(e.paid_by)}</td></tr>`).join('');
   return `
     <nav class="crumbs"><a href="/" data-link>Home</a> / Lock</nav>
     <section class="panel">
       <h1>Lock</h1>
       <dl class="facts">
         <div class="wide"><dt>Lock</dt><dd>${hash(l.id)}</dd></div>
-        <div><dt>Amount per release</dt><dd class="mono">${wad(l.amount)} ZEC ${every}</dd></div>
+        <div><dt>Amount per release</dt><dd class="mono">${wad(l.amount, 8)} ZEC ${every}</dd></div>
         <div><dt>First release</dt><dd>${utc(l.first_due)}</dd></div>
         <div><dt>Releases</dt><dd class="mono">${total}</dd></div>
-        <div><dt>Released</dt><dd class="mono">${wad(l.released)} ZEC · ${num(l.index)} paid out</dd></div>
+        <div><dt>Released</dt><dd class="mono">${wad(l.released, 8)} ZEC · ${num(l.index)} paid out</dd></div>
         <div><dt>Can be stopped</dt><dd>${l.stop === 'payer' ? 'Yes, grantor' : 'No'}</dd></div>
-        <div><dt>State</dt><dd>${esc(l.state)}</dd></div>
+        <div><dt>State</dt><dd>${state}</dd></div>
       </dl>
       <h2>Releases paid</h2>
       ${rows ? `<div class="scroll"><table><thead><tr><th>Exit</th><th>Kind</th><th>Amount</th><th>Zcash transaction</th></tr></thead><tbody>${rows}</tbody></table></div>` : '<p class="empty">No release has been made yet.</p>'}
