@@ -1231,23 +1231,25 @@ fn intake_services((bridge, settler): (bool, bool)) -> Result<(), &'static str> 
     }
 }
 
-/// A node-wide limit on new intakes: at most `max` in any `window` seconds.
-/// The clock is passed in, so the limit is testable.
+/// A node-wide limit on new intakes: at most `max` in any `window`. The
+/// clock is monotonic (audit, 27 Oct 2026): with wall-clock stamps, a clock
+/// stepped backwards kept every stamp inside the window and refused all
+/// intakes until it caught up. It is passed in, so the limit is testable.
 struct IntakeRate {
-    stamps: std::collections::VecDeque<u64>,
+    stamps: std::collections::VecDeque<std::time::Instant>,
 }
 
 impl IntakeRate {
     const MAX: usize = 30;
-    const WINDOW: u64 = 60;
+    const WINDOW: std::time::Duration = std::time::Duration::from_secs(60);
 
     const fn new() -> Self {
         IntakeRate { stamps: std::collections::VecDeque::new() }
     }
 
     /// Record one intake at `now` if the limit allows it.
-    fn allow(&mut self, now: u64) -> bool {
-        while self.stamps.front().is_some_and(|t| now.saturating_sub(*t) >= Self::WINDOW) {
+    fn allow(&mut self, now: std::time::Instant) -> bool {
+        while self.stamps.front().is_some_and(|t| now.saturating_duration_since(*t) >= Self::WINDOW) {
             self.stamps.pop_front();
         }
         if self.stamps.len() >= Self::MAX {
@@ -2807,7 +2809,7 @@ fn handle(
             if known.len() >= MAX_PAY_INTAKES {
                 return err("the node holds as many scheduled payments as it can");
             }
-            if !INTAKE_RATE.lock().unwrap().allow(now_secs()) {
+            if !INTAKE_RATE.lock().unwrap().allow(std::time::Instant::now()) {
                 return err("too many scheduled payments are being set up; try again in a minute");
             }
             // The file first, whole and synced: an address handed out that the
@@ -6525,13 +6527,34 @@ mod market_door {
 
     #[test]
     fn new_intakes_are_limited_to_thirty_a_minute() {
+        let t0 = std::time::Instant::now();
+        let at = |s: u64| t0 + std::time::Duration::from_secs(s);
         let mut r = IntakeRate::new();
         for _ in 0..30 {
-            assert!(r.allow(1_000));
+            assert!(r.allow(at(1_000)));
         }
-        assert!(!r.allow(1_000));
-        assert!(!r.allow(1_059));
-        assert!(r.allow(1_060), "the window rolls");
+        assert!(!r.allow(at(1_000)));
+        assert!(!r.allow(at(1_059)));
+        assert!(r.allow(at(1_060)), "the window rolls");
+    }
+
+    /// The limiter runs on a monotonic clock (audit N12): stamps are
+    /// `Instant`s, so a wall clock stepped back an hour changes nothing, and
+    /// an instant earlier than a stamp (which a monotonic clock never gives)
+    /// still cannot hold the window shut past a minute of real time.
+    #[test]
+    fn a_wall_clock_stepped_back_cannot_lock_intakes() {
+        let t0 = std::time::Instant::now();
+        let at = |s: u64| t0 + std::time::Duration::from_secs(s);
+        let mut r = IntakeRate::new();
+        for _ in 0..30 {
+            assert!(r.allow(at(3_600)));
+        }
+        // An earlier instant: refused, not recorded.
+        assert!(!r.allow(at(10)));
+        assert_eq!(r.stamps.len(), 30);
+        // A minute of monotonic time after the stamps, the window is open.
+        assert!(r.allow(at(3_660)));
     }
 
     /// After a crash between credit and lodge, the next start lodges the
