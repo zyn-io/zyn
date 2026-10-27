@@ -2823,8 +2823,13 @@ fn handle(
             let Some(salt) = unhex(&salt).and_then(|b| <[u8; 32]>::try_from(b).ok()) else {
                 return err("the salt is not 32 hex bytes");
             };
-            let Some(dest) = zynzapd::settle::parse_destination(address.trim(), consensus_network(keys.1)) else {
-                return err("not a transparent or unified address for this network");
+            // The canonical form, as for intakes: capped, re-encoded from what
+            // it parses to, so the reveals file never holds the caller's own
+            // text. The commitment is over the destination, which the
+            // re-encoding does not change.
+            let (canon, dest) = match canonical_destination(&address, consensus_network(keys.1)) {
+                Ok(c) => c,
+                Err(e) => return err(&e),
             };
             let commitment = zynzapd::settle::zcash_commitment(&dest, &salt);
             if method == "zyn_exitCommitment" {
@@ -2848,7 +2853,7 @@ fn handle(
             if let Some(path) = REVEALS_PATH.get() {
                 let _w = REVEALS_WRITE.lock().unwrap_or_else(|e| e.into_inner());
                 let known = std::fs::read_to_string(path).unwrap_or_default();
-                let line = format!("{} {}", address.trim(), hex(&salt));
+                let line = format!("{canon} {}", hex(&salt));
                 if !known.lines().any(|l| l.trim() == line)
                     && append_whole_lines(path, &format!("{line}\n"), reveal_line_whole).is_err()
                 {
@@ -6485,6 +6490,48 @@ mod market_door {
         }
         let v = r.call("{\"method\":\"zyn_payByPayer\"}");
         assert_eq!(v["error"]["message"], "payer must be 64 hex characters");
+    }
+
+    /// `zyn_exitReveal` files the canonical address (round 2, F2): a padded
+    /// unified address reproduces the same commitment and is written as its
+    /// Orchard-only re-encoding; one past the cap is refused.
+    #[test]
+    fn an_exit_reveal_is_filed_in_canonical_form() {
+        use zcash_address::unified::{Address as Ua, Container, Encoding, Receiver};
+        let r = rig("revealcanon");
+        let keys = test_keys();
+        let net = consensus_network(keys.1);
+        let t0: u64 = 1_793_491_200;
+        r.operator(Op::PayClock { program: zyn_vm::program::pay_clock(), at: t0 - 600 });
+        let plain = keys.0.address(95, keys.1);
+        let salt = [0x5C; 32];
+        let i = intake_terms(&intake_body(&keys.0.address(94, keys.1), &plain, "nobody", "", 0x4A, t0, 2, 2_000_000), zec_asset(), net, [[0x5B; 32], salt]).unwrap();
+        // Under one release: everything goes back to the refund, as an exit.
+        r.operator(Op::PayFund { program: zyn_vm::program::pay_fund(), terms: i.terms, gross: Fixed::raw(1_000_000 * 10_000_000_000), external_ref: [0x78; 32] });
+        let (_, ua) = <Ua as Encoding>::decode(&plain).unwrap();
+        let mut items = ua.items();
+        items.push(Receiver::Unknown { typecode: 0xC0, data: vec![0x5A; 60] });
+        let padded = Ua::try_from_items(items.clone()).unwrap().encode(&keys.1);
+        let path = std::env::temp_dir().join(format!("zyn-reveal-canon-{}", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let _ = REVEALS_PATH.set(path);
+        let path = REVEALS_PATH.get().unwrap().clone();
+        let call = |method: &str, address: &str| -> serde_json::Value {
+            let body = format!("{{\"method\":\"{method}\",\"address\":\"{address}\",\"salt\":\"{}\"}}", hex(&salt));
+            serde_json::from_str(&handle(&body, &r.node, &r.journal, false, &r.pub_log, &r.dir, CHAIN, None, &r.sync, Some(&keys))).unwrap()
+        };
+        // The same commitment either way, and the one the exit carries.
+        assert_eq!(call("zyn_exitCommitment", &padded)["result"], call("zyn_exitCommitment", &plain)["result"]);
+        assert_eq!(call("zyn_exitCommitment", &plain)["result"]["destination"], hex(&i.terms.ext.refund));
+        let v = call("zyn_exitReveal", &padded);
+        assert_eq!(v["result"]["filed"], true, "{v}");
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.lines().any(|l| l == format!("{plain} {}", hex(&salt))), "{text}");
+        assert!(!text.contains(&padded));
+        // Past the cap: refused, nothing filed.
+        items.push(Receiver::Unknown { typecode: 0xC1, data: vec![0x5A; 600] });
+        let huge = Ua::try_from_items(items).unwrap().encode(&keys.1);
+        assert_eq!(call("zyn_exitReveal", &huge)["error"]["message"], "that address is too long");
     }
 
     /// Caps at the door (audit N0): releases, the step between them and the
