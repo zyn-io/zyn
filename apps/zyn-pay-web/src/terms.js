@@ -159,10 +159,12 @@ export function releaseRows(s, nowSecs) {
   ];
 }
 
-/// For a grant paid for fewer releases than it was set up for (`planned`, from
-/// its link): the rest of the payment went back to the refund address.
-export function fundedNote(s, planned) {
-  if (planned == null || s.remaining == null) return null;
+/// For a grant paid for fewer releases than its terms planned (the node's
+/// `planned`; null when the node does not hold the intake, and then nothing is
+/// said): the rest of the payment went back to the refund address.
+export function fundedNote(s) {
+  if (s.planned == null || s.remaining == null) return null;
   const funded = Number(s.index) + Number(s.remaining);
+  const planned = Number(s.planned);
   return funded < planned ? `Funded ${funded} of ${planned} releases; the rest was sent back.` : null;
 }

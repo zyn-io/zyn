@@ -28,7 +28,7 @@ test('a vesting grant pays the whole total', async () => {
   const out = await create('vesting', { totalZec: '1', releases: 4, step: 'm:1', firstAt: 1900000000, stoppable: false, payout: 'u1b', refund: 'u1r' }, { makeIntake: fakeIntake(seen) });
   assert.match(out.uri, /amount=1$/);
   assert.equal(seen[0].params.stop, 'nobody');
-  assert.equal(out.link, `view.html#${ID}&n=4`);
+  assert.equal(out.link, `view.html#${ID}`);
   assert.equal(out.total, 100000000n);
 });
 
@@ -42,8 +42,8 @@ test('a stoppable grant saves the key first and stops if that fails', async () =
   assert.equal(saved, 1);
   assert.equal(seen[0].params.stop, 'payer');
   assert.match(seen[0].params.payer, /^[0-9a-f]{64}$/);
-  // The grant link carries its 4 releases and the stop key's first 8 hex.
-  assert.equal(out.link, `view.html#${ID}&n=4&payer=${seen[0].params.payer.slice(0, 8)}`);
+  // The grant link is the id alone: the node's row names the payer and the planned releases.
+  assert.equal(out.link, `view.html#${ID}`);
 });
 
 test('each stop key is saved under its own plain label', () => {

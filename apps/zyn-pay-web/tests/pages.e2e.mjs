@@ -31,7 +31,9 @@ try {
   page.on('pageerror', (e) => errors.push(e.message));
   let intakes = [];
   await page.route('**/*', (r) => (r.request().url().startsWith(BASE) ? r.fallback() : r.abort()));
-  // the faked node: schedules by id, and every write it is sent
+  // the faked node: schedules by id, and every write it is sent. Its answers have the node's real
+  // shapes (zyn-object-node.rs; checked in view.test.mjs): kept is { state: 'kept' }, zyn_payByPayer
+  // is { ids }, and a public lock or grant row names its payer and planned releases.
   const schedules = new Map();
   const frames = [];
   let intakeState = 'waiting';
@@ -208,9 +210,9 @@ try {
   assert.match(await page.textContent('#pay'), /Pay each grant in its own Zcash transaction\./);
   assert.equal(intakes.at(-1).stop, 'payer');
   assert.equal(intakes.at(-1).refund_address, MINE);
-  // The grant link names its 4 releases and the stop key's first 8 hex. Copy link counts as saved.
+  // The grant link is the id alone. Copy link counts as saved.
   assert.match(await page.textContent('#pay'), /^\s*Grant link/);
-  const grantLink = new RegExp(`/view\\.html#${ID}&n=4&payer=${hiddenHex.slice(0, 8)}$`);
+  const grantLink = new RegExp(`/view\\.html#${ID}$`);
   assert.match(await page.textContent('#link'), grantLink);
   assert.equal(await visible('#qr'), false);
   await page.click('#copy-link');
@@ -223,8 +225,9 @@ try {
   assert.deepEqual(await page.evaluate(() => [Object.keys(localStorage), Object.keys(sessionStorage)]), [[], []]);
 
   // lock details: the public vesting grant by link, stopped with the saved passkey
-  const row = { id: ID, asset: 'aa', amount: '10000000000000000', every: { unit: 'days', count: 1 }, firstDue: 1900000000, nextDue: 1900000000, index: 0, remaining: 4, pot: '0', reference: '00', state: 'active', public: true, stop: 'payer', released: '0', exit: true };
-  const GRANT = `${ID}&n=4&payer=${hiddenHex.slice(0, 8)}`;
+  const row = { id: ID, asset: 'aa', amount: '10000000000000000', every: { unit: 'days', count: 1 }, firstDue: 1900000000, nextDue: 1900000000, index: 0, remaining: 4, pot: '0', reference: '00', state: 'active', public: true, stop: 'payer', released: '0', exit: true, payer: hiddenHex, planned: 4 };
+  // An old-style link whose `n` and `payer` were doctored: the page goes by the node's row only.
+  const GRANT = `${ID}&n=10&payer=00000000`;
 
   // Find with stop key: the passkey's hidden account asks zyn_payByPayer, and the grant shows as a link
   await page.goto(`${BASE}/view.html`);
@@ -238,7 +241,7 @@ try {
   await page.click('#find-passkey');
   await page.waitForSelector('#find-list:not([hidden])');
   assert.equal(await visible('#find-none'), false);
-  assert.equal(await page.getAttribute('#find-list a', 'href'), `view.html#${ID}&payer=${hiddenHex.slice(0, 8)}`);
+  assert.equal(await page.getAttribute('#find-list a', 'href'), `view.html#${ID}`);
   // the words find it too
   await page.click('#find-use-words');
   await page.fill('#find-words', wordsOf(new Uint8Array(Buffer.from(saved[0].userHandle, 'base64'))));
@@ -266,8 +269,8 @@ try {
   intakeState = 'returned';
   await page.reload();
   await page.waitForSelector('#returned:not([hidden])');
-  assert.equal(await page.textContent('#returned'), 'The payment did not set up this grant and was sent back to the refund address.');
-  assert.equal(await page.textContent('h1'), 'Grant details');
+  // Without a schedule the page cannot tell a lock from a grant.
+  assert.equal(await page.textContent('#returned'), 'The payment did not set up this lock or grant and was sent back to the refund address.');
   assert.equal(await visible('#waiting'), false);
   assert.equal(await visible('#found'), false);
   const asked = statusAsks.length;
@@ -300,6 +303,8 @@ try {
   assert.match(text, /^Per release0\.01 ZECFirst release2030-03-17 17:46 UTCStepDailyLast release2030-03-20 17:46 UTCReleases0 of 4/);
   assert.match(text, /StateActive/);
   assert.match(text, /StopGrantor can stop it/);
+  assert.equal(await page.textContent('h1'), 'Grant details');
+  // Fully funded per the node's `planned`: the doctored `n=10` says nothing.
   assert.equal(await visible('#partial'), false);
   assert.equal(await page.getAttribute('#scan', 'href'), `https://zynscan.pages.dev/?network=testnet#/lock/${ID}`);
   assert.match(await page.textContent('#found'), /Zyn's threshold vault holds the ZEC until it is paid out\./);
@@ -335,6 +340,11 @@ try {
   await page.waitForSelector('#found:not([hidden])');
   assert.equal(await page.textContent('#partial'), 'Funded 2 of 4 releases; the rest was sent back.');
   assert.match(await page.textContent('#rows'), /Releases0 of 2/);
+  // A node that does not hold the intake says planned: null, and then nothing is said.
+  schedules.set(ID, { ...row, remaining: 2, planned: null });
+  await page.reload();
+  await page.waitForSelector('#found:not([hidden])');
+  assert.equal(await visible('#partial'), false);
 
   // a grant nobody can stop has no Stop control
   schedules.set(ID, { ...row, stop: 'nobody' });

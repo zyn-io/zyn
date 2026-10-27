@@ -34,8 +34,8 @@ export async function intakeStatus(config, id, rpc = objectCall) {
   }
 }
 
-/// `noun` is `lock` or `grant`.
-export const returnedText = (noun) => `The payment did not set up this ${noun} and was sent back to the refund address.`;
+/// `noun` is `lock` or `grant`; without a schedule the page cannot tell which.
+export const returnedText = (noun = 'lock or grant') => `The payment did not set up this ${noun} and was sent back to the refund address.`;
 export const KEPT = 'The payment was below 0.001 ZEC, too small to send back, and went to the team treasury.';
 
 /// "Waiting for payment", "Active", "Ended" or "Stopped", as on ZynScan.
@@ -54,12 +54,12 @@ export const WRONG_WORDS = "These words are not this grant's stop key.";
 export const WRONG_PASSKEY = "This passkey is not this grant's stop key.";
 
 /// Stop a vesting grant as its payer: the unreleased ZEC goes to the refund address.
-/// `payer` is the link's check (the stop key account's first 8 hex): a key that
-/// does not match is refused here, so nothing is signed or sent for it.
+/// `payer` is the account the node's row names (64 hex). A key whose account is
+/// not it is refused here, so nothing is signed or sent for it.
 export async function stop(config, entropy, id, { payer, wrongKey = WRONG_WORDS, submit = submitIntent } = {}) {
+  if (typeof payer !== 'string' || !HEX32.test(payer) || /^0+$/.test(payer)) throw new Error('This node does not say whose stop key this is. Nothing was signed.');
   const identity = identityOf(entropy);
-  if (!payer) throw new Error('Open the grant link to stop this grant.');
-  if (!hex(identity.account).startsWith(payer)) throw new Error(wrongKey);
+  if (hex(identity.account) !== payer) throw new Error(wrongKey);
   return submit(config, identity, payCancelIntent({ payer: identity.account, schedule: unhex(id) }));
 }
 
@@ -68,5 +68,5 @@ export async function findByStopKey(config, entropy, rpc = objectCall) {
   const payer = hex(identityOf(entropy).account);
   const r = await rpc(config.rpcUrl, 'zyn_payByPayer', { payer });
   const ids = Array.isArray(r?.ids) ? r.ids.filter((i) => typeof i === 'string' && HEX32.test(i)) : [];
-  return ids.map((i) => viewLink(i, { payer }));
+  return ids.map((i) => viewLink(i));
 }

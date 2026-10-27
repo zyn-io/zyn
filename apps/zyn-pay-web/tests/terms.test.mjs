@@ -103,13 +103,15 @@ test('releaseRows shows a lock\'s unlock date, and an open-ended schedule has no
   assert.ok(!('Last release' in open));
 });
 
-test('fundedNote says when a grant was paid for fewer releases than planned', () => {
-  const s = { index: 0, remaining: 2, state: 'active' };
-  assert.equal(fundedNote(s, 4), 'Funded 2 of 4 releases; the rest was sent back.');
-  assert.equal(fundedNote({ index: 1, remaining: 1, state: 'cancelled' }, 4), 'Funded 2 of 4 releases; the rest was sent back.');
-  assert.equal(fundedNote(s, 2), null);
-  assert.equal(fundedNote(s, null), null);
-  assert.equal(fundedNote({ ...s, remaining: null }, 4), null);
+test('fundedNote says when a grant was paid for fewer releases than the node says it planned', () => {
+  const s = { index: 0, remaining: 2, state: 'active', planned: 4 };
+  assert.equal(fundedNote(s), 'Funded 2 of 4 releases; the rest was sent back.');
+  assert.equal(fundedNote({ index: 1, remaining: 1, state: 'cancelled', planned: 4 }), 'Funded 2 of 4 releases; the rest was sent back.');
+  assert.equal(fundedNote({ ...s, planned: 2 }), null);
+  // Unknown on this node (null) or not served: nothing is said.
+  assert.equal(fundedNote({ ...s, planned: null }), null);
+  assert.equal(fundedNote({ index: 0, remaining: 2 }), null);
+  assert.equal(fundedNote({ ...s, remaining: null }), null);
 });
 
 const utc = (y, m, d, h = 0, min = 0) => Date.UTC(y, m - 1, d, h, min) / 1000;

@@ -17,15 +17,17 @@ let timer = null;
 const err = $('err');
 const fail = (e) => { if (!e?.quiet || e.message) err.textContent = e?.message || String(e); };
 
-// A lock or a grant: the link says so until the schedule is found (a grant's
-// link names its releases or its stop key), then the schedule's terms do.
+// A lock or a grant: the schedule's terms say which once it is found.
 function name(noun) {
   $('title').textContent = document.title = noun === 'lock' ? 'Lock details' : 'Grant details';
   $('returned').textContent = returnedText(noun);
 }
-if (link) name(link.planned != null || link.payer != null ? 'grant' : 'lock');
+
+// The row on show: its payer is the one stop key accepted here.
+let shown = null;
 
 function show(s) {
+  shown = s;
   const found = !!s;
   if (found) name(isLock(s) ? 'lock' : 'grant');
   $('waiting').hidden = found;
@@ -36,7 +38,7 @@ function show(s) {
     const dd = Object.assign(document.createElement('dd'), { textContent: k === 'State' ? stateText(s) : v });
     return [dt, dd];
   }));
-  const note = fundedNote(s, link.planned);
+  const note = fundedNote(s);
   $('partial').textContent = note || '';
   $('partial').hidden = !note;
   $('scan').href = scanLink(id);
@@ -86,7 +88,7 @@ async function doStop(getEntropy, wrongKey) {
   err.textContent = '';
   try {
     const entropy = await getEntropy();
-    await stop(config, entropy, id, { payer: link.payer, wrongKey });
+    await stop(config, entropy, id, { payer: shown?.payer, wrongKey });
     $('stop-panel').hidden = true;
     await refresh();
   } catch (e) { fail(e); } finally { stopping = false; }

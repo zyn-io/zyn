@@ -49,7 +49,7 @@ export async function create(kind, form, { saveKey = (e) => saveEntropy(e, stopK
   // The id becomes the only handle to what is paid: never show a link the node did not make.
   if (typeof intake !== 'string' || !/^[0-9a-f]{64}$/.test(intake)) throw new Error(UNEXPECTED);
   const total = BigInt(params.amount) * BigInt(params.periods);
-  const link = kind === 'lock' ? viewLink(intake) : viewLink(intake, { planned: params.periods, payer: params.payer });
+  const link = viewLink(intake);
   return { uri: paymentUri(address, total), address, link, total };
 }
 
