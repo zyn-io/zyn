@@ -1176,14 +1176,58 @@ fn intake_status(vm: &ObjectVm, id: &zyn_vm::spec::AccountId, intake: Option<&Pa
 /// lock whose dates the clock no longer checks.
 const PAY_CLOCK_STALE_SECS: u64 = 120;
 
+/// The most releases one intake may have.
+const MAX_INTAKE_PERIODS: u32 = 1200;
+/// The longest step between releases, in days (`d:N`) and months (`m:N`).
+const MAX_INTAKE_DAYS: u32 = 3660;
+const MAX_INTAKE_MONTHS: u32 = 120;
+/// How far after now an intake's last release may fall: 100 years.
+const MAX_INTAKE_HORIZON_SECS: u64 = 36_525 * 86_400;
+const TOO_LONG: &str = "the schedule is too long";
+
+/// Whether an intake's last release falls within [`MAX_INTAKE_HORIZON_SECS`]
+/// of `now`. Pure, so the handler runs it before it takes the node lock.
+fn intake_horizon(terms: &objectvm::pay::PayTerms, now: u64) -> Result<(), &'static str> {
+    let last = terms.periods.unwrap_or(1).saturating_sub(1);
+    match objectvm::pay::due_at(terms.first_due, terms.every, last) {
+        Some(t) if t <= now.saturating_add(MAX_INTAKE_HORIZON_SECS) => Ok(()),
+        _ => Err(TOO_LONG),
+    }
+}
+
 /// Whether the node takes a new intake with its pay clock at `pay_time` and
 /// the wall clock at `now`.
 fn intake_clock(pay_time: u64, now: u64) -> Result<(), &'static str> {
     if pay_time == 0 {
         return Err("the pay clock has not started");
     }
-    if now > pay_time.saturating_add(PAY_CLOCK_STALE_SECS) {
+    if pay_clock_stale(pay_time, now) {
         return Err("scheduled payments are paused on this node");
+    }
+    Ok(())
+}
+
+/// Whether the pay clock at `pay_time` stands more than
+/// [`PAY_CLOCK_STALE_SECS`] behind the wall clock at `now`.
+fn pay_clock_stale(pay_time: u64, now: u64) -> bool {
+    now > pay_time.saturating_add(PAY_CLOCK_STALE_SECS)
+}
+
+/// Why a stop is refused while the pay clock catches up.
+const PAY_CATCHING_UP: &str = "scheduled payments are catching up; try again in a few minutes";
+
+/// Whether the node sequences `op` now, for the pay clock's sake (audit, 27
+/// Oct 2026). A stop decides what is due by the pay clock, so one sequenced
+/// while the clock catches up after an outage would send releases that fell
+/// due meanwhile back to the payer. Stops on extended schedules wait until
+/// the clock is within [`PAY_CLOCK_STALE_SECS`] of the wall clock.
+fn pay_stop_clock(vm: &ObjectVm, op: &Op, now: u64) -> Result<(), &'static str> {
+    let Op::PayCancel { schedule, .. } = op else {
+        return Ok(());
+    };
+    let pay = &vm.market.pay;
+    if pay.schedules.get(schedule).is_some_and(|s| s.ext.is_some()) && pay_clock_stale(pay.time, now) {
+        return Err(PAY_CATCHING_UP);
     }
     Ok(())
 }
@@ -1224,6 +1268,15 @@ fn intake_terms(
     .ok_or_else(|| "every is d:N for days or m:N for months".to_string())?;
     let first_due = num("first_due")?;
     let periods = u32::try_from(num("periods")?).map_err(|_| "periods is too large".to_string())?;
+    // Caps at the door (audit, 27 Oct 2026): nothing a request names reaches
+    // the calendar maths at sizes no lock or grant needs.
+    let long = match every {
+        Every::Days(n) => n > MAX_INTAKE_DAYS,
+        Every::Months(n) => n > MAX_INTAKE_MONTHS,
+    };
+    if long || periods > MAX_INTAKE_PERIODS {
+        return Err(TOO_LONG.to_string());
+    }
     let stop = match field(body, "stop").unwrap_or_default().trim() {
         "payer" => Stop::Payer,
         "nobody" => Stop::Nobody,
@@ -2294,6 +2347,9 @@ fn handle(
                 Err(e) => return err(&e),
             };
             let terms = intake.terms;
+            if let Err(why) = intake_horizon(&terms, now_secs()) {
+                return err(why);
+            }
             {
                 let n = node.lock().unwrap();
                 let now = n.state().market.pay.time;
@@ -2390,6 +2446,9 @@ fn handle(
                 if stood {
                     return err("lending waits: the lending clock has not moved for five minutes; try again shortly");
                 }
+            }
+            if let Err(why) = pay_stop_clock(node.lock().unwrap().state(), authorized.intent(), now_secs()) {
+                return err(why);
             }
             if let Some(r) = REPLAY.get() {
                 let mut r = r.lock().unwrap();
@@ -5410,6 +5469,105 @@ mod market_door {
         let n = r.node.lock().unwrap();
         assert_eq!(intake_status(n.state(), &sid, None), IntakeStatus::Waiting);
         assert_eq!(intake_status(n.state(), &sid, Some(&short)), IntakeStatus::Returned { paid: true });
+    }
+
+    /// A stop on an extended schedule waits while the pay clock is more than
+    /// two minutes behind the wall clock (audit N1): the releases that fell
+    /// due meanwhile are the beneficiary's.
+    #[test]
+    fn a_stop_waits_while_the_pay_clock_catches_up() {
+        use objectvm::pay::intake_id;
+        let r = rig("stopclock");
+        let keys = test_keys();
+        let net = consensus_network(keys.1);
+        let t0 = now_secs();
+        r.operator(Op::PayClock { program: zyn_vm::program::pay_clock(), at: t0 - 600 });
+        let hidden = SigningKey::from_bytes(&[0x32; 32]);
+        let payer = account(&hidden);
+        let grant = intake_terms(
+            &intake_body(&keys.0.address(47, keys.1), &keys.0.address(48, keys.1), "payer", &hex(&payer), 0x63, t0 + 86_400, 4, 2_000_000),
+            zec_asset(),
+            net,
+            [[0x55; 32], [0x56; 32]],
+        )
+        .unwrap();
+        r.operator(Op::PayFund { program: zyn_vm::program::pay_fund(), terms: grant.terms, gross: Fixed::raw(8_000_000 * 10_000_000_000), external_ref: [0x73; 32] });
+        let schedule = intake_id(&grant.terms);
+        let stop = || r.signed(&hidden, Op::PayCancel { payer, program: zyn_vm::program::pay_manage(), schedule });
+        let v = stop();
+        assert_eq!(v["error"]["message"], "scheduled payments are catching up; try again in a few minutes", "{v}");
+        assert!(r.node.lock().unwrap().state().market.pay.schedules[&schedule].state == objectvm::pay::ScheduleState::Active);
+        // Caught up: the stop goes through.
+        r.operator(Op::PayClock { program: zyn_vm::program::pay_clock(), at: t0 });
+        let v = stop();
+        assert!(v["error"].is_null(), "{v}");
+        assert!(!v["result"]["receipts"].as_str().unwrap().contains("Refused"), "{v}");
+        // The pure rule: only extended schedules, and only a stale clock.
+        let n = r.node.lock().unwrap();
+        let cancel = Op::PayCancel { payer, program: zyn_vm::program::pay_manage(), schedule: [0x99; 32] };
+        assert_eq!(pay_stop_clock(n.state(), &cancel, t0 + 3600), Ok(()), "no such schedule: the ledger refuses it");
+        let cancel = Op::PayCancel { payer, program: zyn_vm::program::pay_manage(), schedule };
+        assert_eq!(pay_stop_clock(n.state(), &cancel, t0 + PAY_CLOCK_STALE_SECS), Ok(()));
+        assert_eq!(pay_stop_clock(n.state(), &cancel, t0 + PAY_CLOCK_STALE_SECS + 1), Err(PAY_CATCHING_UP));
+    }
+
+    /// Caps at the door (audit N0): releases, the step between them and the
+    /// last release's distance from now are bounded, in one sentence.
+    #[test]
+    fn intake_caps_refuse_a_schedule_that_is_too_long() {
+        use objectvm::pay::Every;
+        let keys = test_keys();
+        let net = consensus_network(keys.1);
+        let (payout, refund) = (keys.0.address(11, keys.1), keys.0.address(12, keys.1));
+        let body = |every: &str, periods: u32| {
+            intake_body(&payout, &refund, "nobody", "", 0x44, 1_793_491_200, periods, 2_000_000).replace("d:1", every)
+        };
+        let parse = |every: &str, periods: u32| intake_terms(&body(every, periods), ZEC, net, [[1; 32], [2; 32]]);
+        for (every, periods) in [("d:3661", 2), ("m:121", 2), ("d:1", 1201), ("m:4294967295", 80_000_001)] {
+            assert_eq!(parse(every, periods).unwrap_err(), "the schedule is too long", "{every} {periods}");
+        }
+        for (every, periods) in [("d:3660", 2), ("m:120", 2), ("d:1", 1200)] {
+            assert!(parse(every, periods).is_ok(), "{every} {periods}");
+        }
+        // The last release at most 100 years after now.
+        let now = 1_793_491_200;
+        let mut t = parse("d:3650", 11).unwrap().terms;
+        t.first_due = now;
+        assert_eq!(intake_horizon(&t, now), Ok(()), "10 x 3650 days is under 100 years");
+        t.every = Every::Days(3660);
+        assert_eq!(intake_horizon(&t, now), Err("the schedule is too long"));
+        t.every = Every::Months(120);
+        t.periods = Some(12);
+        assert_eq!(intake_horizon(&t, now), Err("the schedule is too long"), "1320 months");
+        t.periods = Some(10);
+        assert_eq!(intake_horizon(&t, now), Ok(()), "1080 months");
+    }
+
+    /// The audit's request (`m:4294967295`, 80000001 releases) is refused, and
+    /// the node keeps answering: its lock is not poisoned. The ledger's own
+    /// check of such terms, under the lock, is an error and not a panic.
+    #[test]
+    fn the_audits_calendar_request_is_refused_and_the_node_keeps_answering() {
+        let r = rig("intakecal");
+        let keys = test_keys();
+        r.operator(Op::PayClock { program: zyn_vm::program::pay_clock(), at: now_secs() });
+        let (payout, refund) = (keys.0.address(11, keys.1), keys.0.address(12, keys.1));
+        let call = |body: &str| -> serde_json::Value {
+            let out = handle(body, &r.node, &r.journal, false, &r.pub_log, &r.dir, CHAIN, None, &r.sync, Some(&keys));
+            serde_json::from_str(&out).expect("JSON")
+        };
+        let body = intake_body(&payout, &refund, "nobody", "", 0x44, now_secs() + 86_400, 80_000_001, 2_000_000)
+            .replace("d:1", "m:4294967295");
+        let v = call(&body);
+        assert_eq!(v["error"]["message"], "the schedule is too long", "{v}");
+        // The terms past the door's caps still get an error from the ledger.
+        let mut t = intake_terms(&intake_body(&payout, &refund, "nobody", "", 0x44, now_secs() + 86_400, 2, 2_000_000), ZEC, consensus_network(keys.1), [[1; 32], [2; 32]]).unwrap().terms;
+        t.every = objectvm::pay::Every::Months(u32::MAX);
+        t.periods = Some(80_000_001);
+        assert!(r.node.lock().unwrap().state().check_terms(&t).is_err());
+        assert!(!r.node.is_poisoned());
+        let v = call("{\"method\":\"zyn_status\"}");
+        assert!(v["error"].is_null(), "{v}");
     }
 
     /// The beneficiary must be shielded; the refund may go to either kind.
