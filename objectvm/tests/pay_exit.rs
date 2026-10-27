@@ -420,6 +420,32 @@ fn fund_tops_up_an_existing_private_schedule_up_to_remaining() {
     assert_eq!(c.issued(), zec(1500).0);
 }
 
+// Audit, 27 Oct 2026: reviving a schedule that ran dry skips the periods
+// missed while unfunded, as PayTopUp does; it used to pay them all at once.
+#[test]
+fn fund_reviving_an_unfunded_schedule_skips_the_missed_periods() {
+    let mut c = Chain::new();
+    let mut t = terms(zec(500), 20);
+    t.ext.public = false;
+    fund(&mut c, &t, zec(500), [7; 32]);
+    c.clock_to(NOV1 + DAY);
+    let s = sched(&c, &t).unwrap();
+    assert_eq!((s.state, s.index, s.remaining, s.pot), (ScheduleState::Unfunded, 1, Some(19), Fixed::ZERO));
+    assert_eq!(c.vm.exits.len(), 1);
+    // Ten daily releases (1 to 10) fall due while it is dry.
+    c.clock_to(NOV1 + 10 * DAY);
+    fund(&mut c, &t, zec(5000), [8; 32]);
+    let s = sched(&c, &t).unwrap();
+    // It resumes at the period due now; 1 to 9 count against the term.
+    assert_eq!((s.state, s.index, s.remaining, s.pot), (ScheduleState::Active, 10, Some(10), zec(5000)));
+    assert_eq!(c.vm.exits.len(), 1);
+    c.clock_to(NOV1 + 10 * DAY + 1);
+    let s = sched(&c, &t).unwrap();
+    assert_eq!((s.index, s.remaining, s.pot), (11, Some(9), zec(4500)));
+    assert_eq!(c.vm.exits.len(), 2);
+    assert_eq!(c.vm.exits[1].destination, PAYOUT);
+}
+
 #[test]
 fn a_private_extended_schedule_cannot_be_topped_up() {
     let mut c = Chain::new();

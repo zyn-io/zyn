@@ -478,6 +478,23 @@ fn check_amount(amount: Fixed) -> Result<(), &'static str> {
     Ok(())
 }
 
+/// Where a schedule resumes when it is funded again: the periods missed while
+/// unfunded are skipped. They count against the term, so a fixed term keeps
+/// its end date. An Active schedule resumes where it is.
+fn resume_at(s: &Schedule, time: u64) -> (u32, Option<u32>) {
+    let (mut index, mut remaining) = (s.index, s.remaining);
+    if s.state == ScheduleState::Unfunded {
+        while let Some(next) = index.checked_add(1) {
+            if remaining.is_some_and(|r| r <= 1) || !due_at(s.first_due, s.every, next).is_some_and(|d| d <= time) {
+                break;
+            }
+            index = next;
+            remaining = remaining.map(|r| r - 1);
+        }
+    }
+    (index, remaining)
+}
+
 impl ObjectVm {
     /// Whether terms may become a lock or vesting grant. The first due date is
     /// not checked against the clock: the money may arrive after the date.
@@ -613,19 +630,8 @@ impl ObjectVm {
         if periods == 0 {
             return Err("fund at least one period");
         }
-        // Resuming skips the periods missed while unfunded. They count against
-        // the term, so a fixed term keeps its end date. Worked out on copies.
-        let time = self.market.pay.time;
-        let (mut index, mut remaining) = (s.index, s.remaining);
-        if s.state == ScheduleState::Unfunded {
-            while let Some(next) = index.checked_add(1) {
-                if remaining.is_some_and(|r| r <= 1) || !due_at(s.first_due, s.every, next).is_some_and(|d| d <= time) {
-                    break;
-                }
-                index = next;
-                remaining = remaining.map(|r| r - 1);
-            }
-        }
+        // Worked out on copies.
+        let (index, remaining) = resume_at(&s, self.market.pay.time);
         if remaining == Some(0) {
             return Err("nothing left to pay on that schedule");
         }
@@ -729,6 +735,10 @@ impl ObjectVm {
         let credited = held.checked_add(gross.0).ok_or("supply overflow")?;
         let id = intake_id(terms);
         let existing = self.market.pay.schedules.get(&id).copied();
+        // A schedule that ran dry resumes as PayTopUp resumes it, so the
+        // periods missed meanwhile are not paid at the next tick (audit, 27
+        // Oct 2026).
+        let resumed = existing.map(|s| resume_at(&s, self.market.pay.time));
         // Worked out before the first write: how much the schedule takes.
         let take = if self.check_terms(terms).is_err() || self.pay_clock_started().is_err() {
             0
@@ -739,7 +749,7 @@ impl ObjectVm {
                 Some(s) => {
                     // Phase 2's path: grow a schedule by whole periods, never
                     // past what it still has to pay.
-                    let room = match s.remaining {
+                    let room = match resumed.and_then(|(_, r)| r) {
                         Some(r) => (s.amount.0.saturating_mul(r as i128).saturating_sub(s.pot.0) / s.amount.0).max(0),
                         None => whole,
                     };
@@ -764,6 +774,7 @@ impl ObjectVm {
                 Some(_) => {
                     let m = self.market.pay.schedules.get_mut(&id).expect("checked above");
                     m.pot = Fixed(pot.expect("worked out with take"));
+                    (m.index, m.remaining) = resumed.expect("worked out with existing");
                     if m.state == ScheduleState::Unfunded {
                         m.state = ScheduleState::Active;
                     }
