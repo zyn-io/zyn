@@ -1009,6 +1009,12 @@ fn record_kept(id: &zyn_vm::spec::AccountId) {
 
 static PAY_FILES: std::sync::OnceLock<PayFiles> = std::sync::OnceLock::new();
 
+/// One writer at a time on the intakes file: an append (a new intake, a
+/// restore) or the daily rewrite. Taken before the intakes lock, never
+/// after it, so the file's IO never runs under the intakes lock that the
+/// node-lock holders (the bridge pass, `zyn_paySchedules`) wait on.
+static PAY_FILE_WRITE: Mutex<()> = Mutex::new(());
+
 /// Debt accounts already looked up in the archive this run: a debt is
 /// checked once, not on every bridge pass.
 static PAY_DEBTS_CHECKED: Mutex<std::collections::BTreeSet<zyn_vm::spec::AccountId>> =
@@ -1020,52 +1026,47 @@ fn intake_was_funded(vm: &ObjectVm, id: &zyn_vm::spec::AccountId, i: &PayIntake,
     vm.market.pay.schedules.contains_key(id) || exit_to(&i.terms.ext.payout) || exit_to(&i.terms.ext.refund)
 }
 
-/// Move the intakes created more than [`INTAKE_EXPIRY_SECS`] before `now`
-/// with no deposit from `live` to the archive file: appended whole and
-/// synced first, removed from memory only once that worked. Returns the ids
-/// moved. Meant to run under the node lock, then the intakes lock.
+/// The intakes created more than [`INTAKE_EXPIRY_SECS`] before `now` with
+/// no deposit: what [`expire_pay_intakes`] moves to the archive. No IO, so
+/// it can run under the node lock and the intakes lock.
 fn expire_intakes(
     vm: &ObjectVm,
-    live: &mut std::collections::BTreeMap<zyn_vm::spec::AccountId, PayIntake>,
-    archive: &std::path::Path,
-    network: zcash_protocol::consensus::Network,
+    live: &std::collections::BTreeMap<zyn_vm::spec::AccountId, PayIntake>,
     now: u64,
-) -> Result<Vec<zyn_vm::spec::AccountId>, String> {
-    let old: Vec<zyn_vm::spec::AccountId> = live
-        .iter()
+) -> Vec<PayIntake> {
+    live.iter()
         .filter(|(_, i)| i.created.saturating_add(INTAKE_EXPIRY_SECS) <= now)
-        .map(|(id, _)| *id)
-        .collect();
-    if old.is_empty() {
-        return Ok(Vec::new());
-    }
-    let gone: Vec<zyn_vm::spec::AccountId> = old
-        .into_iter()
-        .filter(|id| !intake_was_funded(vm, id, &live[id], &|c| !exits_to(vm, c).is_empty()))
-        .collect();
-    if gone.is_empty() {
-        return Ok(gone);
-    }
-    let body: String = gone.iter().map(|id| format!("{}\n", intake_line(&live[id]))).collect();
-    append_whole_lines(archive, &body, |l| parse_intake_line(l, network).is_some())
-        .map_err(|e| format!("could not archive {} expired intake(s): {e}", gone.len()))?;
-    for id in &gone {
-        live.remove(id);
-    }
-    Ok(gone)
+        .filter(|(id, i)| !intake_was_funded(vm, id, i, &|c| !exits_to(vm, c).is_empty()))
+        .map(|(_, i)| i.clone())
+        .collect()
 }
 
-/// Rewrite the intakes file with the live intakes only: a temporary file,
-/// synced, renamed over it, and the directory synced. Run under the intakes
-/// lock, so no new line is appended meanwhile.
-fn compact_intakes(
-    live: &std::collections::BTreeMap<zyn_vm::spec::AccountId, PayIntake>,
-    path: &std::path::Path,
-) -> std::io::Result<()> {
+/// Rewrite the intakes file with `lines` (the live intakes) and the lines
+/// in it that do not decode: a temporary file, synced, renamed over it, and
+/// the directory synced. Takes no lock; the caller holds [`PAY_FILE_WRITE`]
+/// so nothing is appended meanwhile.
+fn compact_intakes(lines: &[String], path: &std::path::Path, network: zcash_protocol::consensus::Network) -> std::io::Result<()> {
     use std::io::Write as _;
+    // Lines this build cannot decode are carried through unchanged: the
+    // live map never held them, and they may be the only copy of an intake
+    // (audit, 27 Oct 2026). A last line without its newline was never
+    // acknowledged and is not.
+    let old = std::fs::read_to_string(path).unwrap_or_default();
+    let mut body = String::new();
+    for line in old.split_inclusive('\n') {
+        let whole = line.ends_with('\n');
+        let text = line.trim_end_matches('\n');
+        let decodes = parse_intake_line(text, network).is_some();
+        if whole && !text.trim().is_empty() && !decodes {
+            body.push_str(line);
+        }
+    }
+    for l in lines {
+        body.push_str(l);
+        body.push('\n');
+    }
     let tmp = zynzapd::object_exit::temp_beside(path);
     let mut f = std::fs::File::create(&tmp)?;
-    let body: String = live.values().map(|i| format!("{}\n", intake_line(i))).collect();
     f.write_all(body.as_bytes())?;
     f.sync_all()?;
     std::fs::rename(&tmp, path)?;
@@ -1123,17 +1124,18 @@ fn find_archived(
 /// Make archived intakes live again, for deposits that reached them late:
 /// each line is appended to the intakes file whole and synced, and the
 /// intake is back in `live` with a fresh `created`. One already live is
-/// left as it is. Run under the intakes lock. Returns how many came back.
+/// left as it is. Run under [`PAY_FILE_WRITE`]; `live` is locked only to
+/// check and to insert, never across the write. Returns how many came back.
 fn restore_intakes(
     found: Vec<PayIntake>,
-    live: &mut std::collections::BTreeMap<zyn_vm::spec::AccountId, PayIntake>,
+    live: &Mutex<std::collections::BTreeMap<zyn_vm::spec::AccountId, PayIntake>>,
     files: &PayFiles,
     now: u64,
 ) -> usize {
     let mut n = 0;
     for mut i in found {
         let id = objectvm::pay::intake_id(&i.terms);
-        if live.contains_key(&id) {
+        if live.lock().unwrap().contains_key(&id) {
             continue;
         }
         i.created = now;
@@ -1144,7 +1146,7 @@ fn restore_intakes(
             continue;
         }
         eprintln!("zyn-object-node: a deposit reached archived intake {}; it is live again", hex(&id));
-        live.insert(id, i);
+        live.lock().unwrap().insert(id, i);
         n += 1;
     }
     n
@@ -1173,7 +1175,8 @@ fn restore_archived(ids: impl IntoIterator<Item = zyn_vm::spec::AccountId>) {
     }
     let found = find_archived(&files.archive, files.network, &wanted);
     if !found.is_empty() {
-        restore_intakes(found, &mut pay_intakes().lock().unwrap(), files, now_secs());
+        let _file = PAY_FILE_WRITE.lock().unwrap_or_else(|e| e.into_inner());
+        restore_intakes(found, pay_intakes(), files, now_secs());
     }
 }
 
@@ -1184,23 +1187,52 @@ fn expire_pay_intakes(node: &Arc<Mutex<Node<ObjectVm>>>) {
     let Some(files) = PAY_FILES.get() else {
         return;
     };
-    let Ok(n) = node.lock() else {
+    // A line that did not decode keeps the bridge off; nothing rewrites the
+    // file around it until the operator repairs it.
+    if PAY_INTAKES_UNREADABLE.load(std::sync::atomic::Ordering::SeqCst) {
         return;
+    }
+    // 1. Under the locks, choose; no IO.
+    let chosen = match node.lock() {
+        Ok(n) => expire_intakes(n.state(), &pay_intakes().lock().unwrap(), now_secs()),
+        Err(_) => return,
     };
-    let mut live = pay_intakes().lock().unwrap();
-    match expire_intakes(n.state(), &mut live, &files.archive, files.network, now_secs()) {
-        Ok(gone) if gone.is_empty() => {}
-        Ok(gone) => {
-            eprintln!("zyn-object-node: {} unfunded intake(s) older than 14 days archived; {} live", gone.len(), live.len());
-            let now = now_secs();
-            if now.saturating_sub(LAST_COMPACT.load(std::sync::atomic::Ordering::SeqCst)) >= INTAKE_COMPACT_EVERY_SECS {
-                match compact_intakes(&live, &files.live) {
-                    Ok(()) => LAST_COMPACT.store(now, std::sync::atomic::Ordering::SeqCst),
-                    Err(e) => eprintln!("zyn-object-node: could not compact {}: {e}", files.live.display()),
+    if chosen.is_empty() {
+        return;
+    }
+    // 2. Archive them, holding no lock.
+    let body: String = chosen.iter().map(|i| format!("{}\n", intake_line(i))).collect();
+    if let Err(e) = append_whole_lines(&files.archive, &body, |l| parse_intake_line(l, files.network).is_some()) {
+        eprintln!("zyn-object-node: could not archive {} expired intake(s): {e}", chosen.len());
+        return;
+    }
+    // 3. Out of memory, under the locks again, unless one was funded
+    // meanwhile (it stays live; its archived line is never read).
+    let live_after = match node.lock() {
+        Ok(n) => {
+            let mut live = pay_intakes().lock().unwrap();
+            for i in &chosen {
+                let id = objectvm::pay::intake_id(&i.terms);
+                if !intake_was_funded(n.state(), &id, i, &|c| !exits_to(n.state(), c).is_empty()) {
+                    live.remove(&id);
                 }
             }
+            live.len()
         }
-        Err(e) => eprintln!("zyn-object-node: {e}"),
+        Err(_) => return,
+    };
+    eprintln!("zyn-object-node: {} unfunded intake(s) older than 14 days archived; {live_after} live", chosen.len());
+    // 4. At most daily, rewrite the intakes file without them: a snapshot of
+    // the live lines under the intakes lock, the rewrite under the file lock
+    // alone, so appends wait and nothing else does.
+    let now = now_secs();
+    if now.saturating_sub(LAST_COMPACT.load(std::sync::atomic::Ordering::SeqCst)) >= INTAKE_COMPACT_EVERY_SECS {
+        let _file = PAY_FILE_WRITE.lock().unwrap_or_else(|e| e.into_inner());
+        let lines: Vec<String> = pay_intakes().lock().unwrap().values().map(intake_line).collect();
+        match compact_intakes(&lines, &files.live, files.network) {
+            Ok(()) => LAST_COMPACT.store(now, std::sync::atomic::Ordering::SeqCst),
+            Err(e) => eprintln!("zyn-object-node: could not compact {}: {e}", files.live.display()),
+        }
     }
 }
 
@@ -2942,8 +2974,12 @@ fn handle(
                 }
             }
             let id = objectvm::pay::intake_id(&terms);
-            let mut known = pay_intakes().lock().unwrap();
-            if known.len() >= MAX_PAY_INTAKES {
+            // The file lock first and held to the insert, so the daily rewrite
+            // never sees the line without the intake or the intake without the
+            // line; the intakes lock only briefly, so the fsync below never
+            // holds up the bridge pass.
+            let file = PAY_FILE_WRITE.lock().unwrap_or_else(|e| e.into_inner());
+            if pay_intakes().lock().unwrap().len() >= MAX_PAY_INTAKES {
                 return err("the node holds as many scheduled payments as it can");
             }
             if !INTAKE_RATE.lock().unwrap().allow(std::time::Instant::now()) {
@@ -2958,8 +2994,8 @@ fn handle(
             }
             // The settler hears of the destinations only once a deposit has
             // funded the intake (see `lodge_funded`).
-            known.insert(id, intake);
-            drop(known);
+            pay_intakes().lock().unwrap().insert(id, intake);
+            drop(file);
             if let Err(e) = remember_issued(&id) {
                 eprintln!("zyn-object-node: {e}");
                 return err("the node could not record that scheduled payment");
@@ -6279,16 +6315,22 @@ mod market_door {
             [&stale, &funded, &refunded, &young].into_iter().map(|i| (objectvm::pay::intake_id(&i.terms), i.clone())).collect();
         let sid = objectvm::pay::intake_id(&stale.terms);
 
-        let gone = expire_intakes(&vm, &mut live, &files.archive, net, now).unwrap();
-        assert_eq!(gone, vec![sid]);
+        let gone = expire_intakes(&vm, &live, now);
+        assert_eq!(gone, vec![stale.clone()]);
+        // What expire_pay_intakes does with them: archived (no lock held),
+        // then out of memory.
+        append_whole_lines(&files.archive, &format!("{}\n", intake_line(&stale)), |l| parse_intake_line(l, net).is_some()).unwrap();
+        live.remove(&sid);
         assert_eq!(live.len(), 3, "the ceiling counts these three");
-        assert!(!live.contains_key(&sid));
         let text = std::fs::read_to_string(&files.archive).unwrap();
         assert_eq!(text, format!("{}\n", intake_line(&stale)), "the same line format");
-        // A second pass moves nothing more.
-        assert!(expire_intakes(&vm, &mut live, &files.archive, net, now).unwrap().is_empty());
+        // A second pass chooses nothing more.
+        assert!(expire_intakes(&vm, &live, now).is_empty());
         // Compacting leaves only the live lines.
-        compact_intakes(&live, &files.live).unwrap();
+        let all: Vec<String> = [&stale, &funded, &refunded, &young].iter().map(|i| intake_line(i)).collect();
+        std::fs::write(&files.live, all.join("\n") + "\n").unwrap();
+        let lines: Vec<String> = live.values().map(intake_line).collect();
+        compact_intakes(&lines, &files.live, net).unwrap();
         let kept = std::fs::read_to_string(&files.live).unwrap();
         assert_eq!(kept.lines().count(), 3);
         assert!(!kept.contains(&intake_line(&stale)));
@@ -6303,9 +6345,10 @@ mod market_door {
         let found = find_archived(&files.archive, net, &std::collections::BTreeSet::from([sid]));
         assert_eq!(found.len(), 1);
         assert!(find_archived(&files.archive, net, &std::collections::BTreeSet::from([[0x55; 32]])).is_empty(), "an id the archive lacks");
-        assert_eq!(restore_intakes(found.clone(), &mut live, &files, now + 5), 1);
-        assert_eq!(restore_intakes(found, &mut live, &files, now + 6), 0, "already live");
-        let back = live[&sid].clone();
+        let live = Mutex::new(live);
+        assert_eq!(restore_intakes(found.clone(), &live, &files, now + 5), 1);
+        assert_eq!(restore_intakes(found, &live, &files, now + 6), 0, "already live");
+        let back = live.lock().unwrap()[&sid].clone();
         assert_eq!(back.terms, stale.terms);
         assert_eq!(back.created, now + 5);
         assert!(std::fs::read_to_string(&files.live).unwrap().lines().any(|l| parse_intake_line(l, net).is_some_and(|i| i.terms == stale.terms)));
@@ -6316,6 +6359,28 @@ mod market_door {
             Pass::Apply(d) => assert!(matches!(&d[..], [Decided::Credit { op, .. }] if matches!(**op, Op::PayFund { .. })), "{d:?}"),
             other => panic!("{other:?}"),
         }
+    }
+
+    /// The intakes rewrite never deletes a line it cannot decode (final
+    /// review I-3): such a line is the only copy of that intake. A last line
+    /// cut off before its newline was never acknowledged and is not kept.
+    /// The rewrite takes no lock (final review m1).
+    #[test]
+    fn the_intakes_rewrite_keeps_lines_it_cannot_decode() {
+        let keys = test_keys();
+        let net = consensus_network(keys.1);
+        let dir = std::env::temp_dir().join(format!("zyn-compact-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("chain-212.pay-intakes");
+        let a = intake_line(&PayIntake { created: 5, ..sample_intake(&keys, false) });
+        let b = intake_line(&PayIntake { created: 6, ..sample_intake(&keys, true) });
+        let future = "ff00 a line a later build wrote";
+        std::fs::write(&path, format!("{a}\n{future}\n{b}\n{}", &a[..40])).unwrap();
+        // Only `b` is live now.
+        compact_intakes(std::slice::from_ref(&b), &path, net).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(text, format!("{future}\n{b}\n"));
     }
 
     /// A stop on an extended schedule waits while the pay clock is more than
