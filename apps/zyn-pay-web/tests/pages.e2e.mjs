@@ -83,7 +83,7 @@ try {
   await page.check('#link-saved');
   for (const sel of ['#qr', '#address', '#pay-exact', '#uri', 'text=You can close this page.']) assert.equal(await visible(sel), true, sel);
   assert.equal(await page.textContent('#pay-exact'), 'Pay exactly 1.5 ZEC');
-  assert.match(await page.textContent('#pay-now .notes'), /^Send exactly this amount in one transaction\. A different amount is sent back to the refund address \(the beneficiary, unless you changed it\) at once\.$/);
+  assert.match(await page.textContent('#pay-now .notes'), /^Send exactly this amount in one transaction\. If you send less, all of it is sent back to the refund address \(the beneficiary, unless you changed it\) at once; anything over the amount is sent back there too\.$/);
   assert.equal(await page.textContent('#summary'), 'Amount1.5 ZECBeneficiaryutest1beneficiaryUnlocks2030-01-01 10:00 UTCCan be stoppedNo one');
   await page.click('#copy-amount');
   assert.equal(await page.evaluate(() => navigator.clipboard.readText()), '1.5');
@@ -198,7 +198,7 @@ try {
   assert.equal(await page.isChecked('#link-saved'), true);
   assert.equal(await visible('#qr'), true);
   assert.equal(await page.textContent('#pay-exact'), 'Pay exactly 0.04 ZEC');
-  assert.match(await page.textContent('#pay-now .notes'), /^Send exactly this amount in one transaction\. A different amount is sent back to the refund address at once\.$/);
+  assert.match(await page.textContent('#pay-now .notes'), /^Send exactly this amount in one transaction\. If you send less, fewer releases are funded; what does not fill a release, and anything over the amount, is sent back to your refund address at once\.$/);
   assert.match(await page.textContent('#summary'), /Per release0\.01 ZEC.*Can be stoppedYou, with the stop key$/);
   assert.deepEqual(await page.evaluate(() => [Object.keys(localStorage), Object.keys(sessionStorage)]), [[], []]);
 
