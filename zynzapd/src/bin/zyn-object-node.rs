@@ -1952,14 +1952,23 @@ fn remember_issued(account: &zyn_vm::spec::AccountId) -> Result<(), String> {
         return Ok(());
     };
     let index = *zyn_custody::shielded::deposit_index(account).as_bytes();
-    let mut map = register.lock().unwrap();
-    if map.get(&index) == Some(account) {
-        return Ok(());
+    {
+        let mut map = register.lock().unwrap();
+        if map.get(&index) == Some(account) {
+            return Ok(());
+        }
+        map.insert(index, *account);
     }
-    map.insert(index, *account);
+    // The append and its fsync run off the register lock, which the bridge
+    // pass takes under the node lock (final review N-1); its own lock keeps
+    // one writer on the file.
+    let _write = ISSUED_WRITE.lock().unwrap_or_else(|e| e.into_inner());
     append_whole_lines(path, &format!("{}\n", hex(account)), |l| l.trim().len() == 64 && unhex(l.trim()).is_some())
         .map_err(|e| format!("could not record deposit account {}: {e}", hex(account)))
 }
+
+/// One writer at a time on the deposit-accounts file.
+static ISSUED_WRITE: Mutex<()> = Mutex::new(());
 
 /// The zatoshi the vault holds for others: issued ZEC.zy, exits owed, and
 /// deposits waiting for their account to register.
