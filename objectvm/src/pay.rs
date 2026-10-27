@@ -243,28 +243,31 @@ pub fn intake_id(t: &PayTerms) -> Hash {
 }
 
 /// Days since 1970-01-01 → (year, month, day). Howard Hinnant's algorithm.
-pub(crate) fn civil_from_days(z: i64) -> (i64, u32, u32) {
-    let z = z + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = (z - era * 146_097) as u64;
+/// `None` where a step would overflow; every date that fits is unchanged.
+pub(crate) fn civil_from_days(z: i64) -> Option<(i64, u32, u32)> {
+    let z = z.checked_add(719_468)?;
+    let era = if z >= 0 { z } else { z.checked_sub(146_096)? } / 146_097;
+    let doe = z.checked_sub(era.checked_mul(146_097)?)? as u64;
     let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe as i64 + era * 400;
+    let y = (yoe as i64).checked_add(era.checked_mul(400)?)?;
     let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
     let mp = (5 * doy + 2) / 153;
     let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
     let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
-    (if m <= 2 { y + 1 } else { y }, m, d)
+    Some((if m <= 2 { y.checked_add(1)? } else { y }, m, d))
 }
 
-/// (year, month, day) → days since 1970-01-01.
-pub(crate) fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
-    let y = if m <= 2 { y - 1 } else { y };
-    let era = if y >= 0 { y } else { y - 399 } / 400;
-    let yoe = (y - era * 400) as u64;
+/// (year, month, day) → days since 1970-01-01. `None` where a step would
+/// overflow (audit, 27 Oct 2026: a huge month count panicked here). No year
+/// cap: that could refuse terms an earlier op accepted.
+pub(crate) fn days_from_civil(y: i64, m: u32, d: u32) -> Option<i64> {
+    let y = if m <= 2 { y.checked_sub(1)? } else { y };
+    let era = if y >= 0 { y } else { y.checked_sub(399)? } / 400;
+    let yoe = y.checked_sub(era.checked_mul(400)?)? as u64;
     let m = m as u64;
     let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d as u64 - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe as i64 - 719_468
+    era.checked_mul(146_097)?.checked_add(doe as i64)?.checked_sub(719_468)
 }
 
 fn days_in_month(y: i64, m: u32) -> u32 {
@@ -282,12 +285,12 @@ pub fn due_at(first_due: u64, every: Every, k: u32) -> Option<u64> {
         Every::Days(0) | Every::Months(0) => None,
         Every::Days(n) => first_due.checked_add((n as u64).checked_mul(k as u64)?.checked_mul(DAY)?),
         Every::Months(n) => {
-            let (y, m, d) = civil_from_days((first_due / DAY) as i64);
+            let (y, m, d) = civil_from_days((first_due / DAY) as i64)?;
             let months = (m as i64 - 1).checked_add((n as i64).checked_mul(k as i64)?)?;
             let ny = y.checked_add(months.div_euclid(12))?;
             let nm = (months.rem_euclid(12) + 1) as u32;
             let nd = d.min(days_in_month(ny, nm));
-            let day = days_from_civil(ny, nm, nd);
+            let day = days_from_civil(ny, nm, nd)?;
             u64::try_from(day).ok()?.checked_mul(DAY)?.checked_add(first_due % DAY)
         }
     }
@@ -995,7 +998,7 @@ mod tests {
 
     fn ymd(secs: u64) -> (i64, u32, u32) {
         let days = (secs / 86_400) as i64;
-        civil_from_days(days)
+        civil_from_days(days).unwrap()
     }
 
     #[test]
@@ -1236,6 +1239,43 @@ mod tests {
         // One release is just the first due date.
         let one = PayTerms { first_due: 1_793_491_200, periods: Some(1), ..terms() };
         assert_eq!(v.check_terms(&one), Ok(()));
+    }
+
+    // Audit, 27 Oct 2026: a huge month count used to overflow the calendar
+    // maths and panic, in release too (overflow-checks are on).
+    #[test]
+    fn a_huge_month_count_has_no_due_date() {
+        assert_eq!(due_at(JAN31, Every::Months(u32::MAX), 80_000_000), None);
+        let v = vm();
+        let t = PayTerms { every: Every::Months(u32::MAX), periods: Some(80_000_001), ..terms() };
+        assert_eq!(v.check_terms(&t), Err("that schedule runs past the calendar"));
+    }
+
+    #[test]
+    fn the_calendar_never_panics_at_the_extremes() {
+        let ns = [1, 2, 11, 12, 13, 1_000, 65_535, 1 << 20, u32::MAX / 12, u32::MAX / 2, u32::MAX - 1, u32::MAX];
+        let ks = [0, 1, 2, 1_000, 80_000_000, 80_000_001, 1 << 30, u32::MAX - 1, u32::MAX];
+        let firsts = [0, 1, DAY - 1, JAN31, i64::MAX as u64, u64::MAX / 2, u64::MAX - DAY, u64::MAX - 1, u64::MAX];
+        let v = vm();
+        for &n in &ns {
+            for &k in &ks {
+                for &first_due in &firsts {
+                    for every in [Every::Months(n), Every::Days(n)] {
+                        let _ = due_at(first_due, every, k);
+                        let t = PayTerms { every, first_due, periods: Some(k.saturating_add(1)), ..terms() };
+                        let _ = v.check_terms(&t);
+                    }
+                }
+            }
+        }
+        for z in [i64::MIN, i64::MIN + 1, -1, 0, 1, i64::MAX - 719_468, i64::MAX] {
+            let _ = civil_from_days(z);
+        }
+        for y in [i64::MIN, i64::MIN + 1, -1, 0, 1, i64::MAX - 1, i64::MAX] {
+            for m in [1, 2, 3, 12] {
+                let _ = days_from_civil(y, m, 28);
+            }
+        }
     }
 
     #[test]

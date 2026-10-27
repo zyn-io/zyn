@@ -352,6 +352,21 @@ fn fund_with_bad_terms_is_returned_not_lost() {
     assert_eq!((c.vm.exits[0].destination, c.vm.exits[0].amount), (REFUND, zec(1000)));
 }
 
+// Audit, 27 Oct 2026: terms whose last release overflows the calendar used
+// to panic the VM; they are bad terms, so the deposit goes back.
+#[test]
+fn fund_with_a_huge_month_count_is_returned_not_a_panic() {
+    let mut c = Chain::new();
+    let mut t = terms(zec(500), 80_000_001);
+    t.every = Every::Months(u32::MAX);
+    let r = fund(&mut c, &t, zec(1000), [7; 32]);
+    assert_eq!(r, Receipt::Paid { id: pay::intake_id(&t) });
+    assert!(sched(&c, &t).is_none());
+    assert_eq!(c.vm.exits.len(), 1);
+    assert_eq!((c.vm.exits[0].destination, c.vm.exits[0].amount), (REFUND, zec(1000)));
+    assert_eq!(c.issued(), 0);
+}
+
 #[test]
 fn fund_before_the_clock_started_is_returned() {
     let mut vm = ObjectVm::genesis(212, Limits { max_io: 16 });
