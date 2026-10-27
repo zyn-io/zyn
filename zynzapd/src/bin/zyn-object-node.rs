@@ -4463,7 +4463,9 @@ fn main() {
             let polled = settler.poll_once(&node, now_secs());
             if let Some(ex) = exits.as_mut() {
                 if let Some((txid, covers)) = settler.take_carried() {
-                    ex.carried(txid, covers);
+                    if let Err(e) = ex.carried(txid, covers) {
+                        eprintln!("zyn-object-node: {e}; kept in memory and saved again next pass");
+                    }
                 }
                 let dropped = settler.take_dropped();
                 if !dropped.is_empty() {

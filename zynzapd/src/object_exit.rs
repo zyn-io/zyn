@@ -290,6 +290,8 @@ pub struct ExitSettler {
     /// The waiting set last logged as unable to carry its fee share, so a
     /// set that stays the same is said once, not every pass.
     warned_waiting: Vec<u32>,
+    /// The in-flight file is behind memory (a save failed); retried each pass.
+    unsaved: bool,
 }
 
 impl ExitSettler {
@@ -335,6 +337,7 @@ impl ExitSettler {
             proving: None,
             warned: false,
             warned_waiting: Vec::new(),
+            unsaved: false,
         }
     }
 
@@ -359,10 +362,13 @@ impl ExitSettler {
 
     /// An anchor transaction paid these exits: follow it as this settler's
     /// own payment, so the ledger records them once Zcash buries it.
-    pub fn carried(&mut self, txid: String, covers: Vec<u32>) {
+    /// The anchor is already broadcast, so a failed save cannot stop it: the
+    /// entry is kept in memory, the error returned, and the save retried on
+    /// every pass until it lands.
+    pub fn carried(&mut self, txid: String, covers: Vec<u32>) -> Result<(), String> {
         eprintln!("zyn-object-node: exit payment {txid} rides on the anchor, {} exit(s)", covers.len());
         self.inflight.push(InFlight { txid, covers });
-        self.save();
+        self.persist()
     }
 
     /// Anchor transactions that can no longer land: exits one carried are
@@ -372,7 +378,9 @@ impl ExitSettler {
         self.inflight.retain(|f| !txids.contains(&f.txid));
         if self.inflight.len() != before {
             eprintln!("zyn-object-node: {} exit payment(s) were on an anchor that can no longer land; paying them again", before - self.inflight.len());
-            self.save();
+            if let Err(e) = self.persist() {
+                eprintln!("zyn-object-node: {e}");
+            }
         }
     }
 
@@ -382,8 +390,11 @@ impl ExitSettler {
         }
     }
 
-    fn save(&self) {
-        let _ = std::fs::write(&self.path, encode_inflight(&self.inflight));
+    /// Save, remembering a failure so the next pass tries again.
+    fn persist(&mut self) -> Result<(), String> {
+        let r = save_inflight(&self.path, &self.inflight);
+        self.unsaved = r.is_err();
+        r
     }
 
     /// One pass. Returns the intents to apply.
@@ -393,6 +404,11 @@ impl ExitSettler {
     /// `hold`: an anchor is on its way and will carry these exits once it
     /// lands, so this pass pays nothing alone.
     pub fn poll_once(&mut self, exits: &[objectvm::PendingExit], hold: bool) -> Result<Vec<objectvm::Op>, String> {
+        if self.unsaved {
+            if let Err(e) = self.persist() {
+                eprintln!("zyn-object-node: {e}");
+            }
+        }
         let settled = self.follow_up(exits)?;
         // One payment in flight at a time, and "in flight" lasts until the
         // ledger has recorded it — not until Zcash buries it. `exits` is a
@@ -425,7 +441,11 @@ impl ExitSettler {
         })?;
         if keep.len() != self.inflight.len() {
             self.inflight = keep;
-            self.save();
+            // Only entries the ledger has recorded were dropped, so a file
+            // left behind is a superset: logged, and the settlements still go.
+            if let Err(e) = self.persist() {
+                eprintln!("zyn-object-node: {e}");
+            }
         }
         Ok(out)
     }
@@ -557,24 +577,73 @@ impl ExitSettler {
         let sealed = built
             .extract(sighash, &env, rand::rngs::OsRng)
             .map_err(|e| e.to_string())?;
-        let txid = self
-            .zebra
-            .send_raw_transaction(&sealed.hex())
-            .map_err(|e| e.to_string())?;
-
-        // Written down **before** it is reported. A broadcast this node
-        // forgets is a payment it will make twice.
-        self.inflight.push(InFlight {
-            txid: txid.clone(),
-            covers: covers.clone(),
-        });
-        self.save();
+        let zebra = &self.zebra;
+        let txid = record_then_send(&mut self.inflight, &self.path, sealed.txid_hex(), covers.clone(), || {
+            zebra.send_raw_transaction(&sealed.hex())
+        })?;
         eprintln!(
             "zyn-object-node: exit payment {txid} broadcast from {:?}, {} exit(s), fee {fee} zat",
             version.circuit_version(),
             covers.len()
         );
         Ok(())
+    }
+}
+
+/// Write the in-flight list to `path` atomically: a temporary file, synced,
+/// renamed over the old one, and the directory synced. `fs::write` truncated
+/// first, so a crash or a full disk could leave the file without the payment
+/// that was just broadcast, and the next start would pay it again.
+pub fn save_inflight(path: &Path, inflight: &[InFlight]) -> Result<(), String> {
+    use std::io::Write as _;
+    let fail = |e: std::io::Error| format!("could not save the exits in flight to {}: {e}", path.display());
+    let tmp = path.with_extension("tmp");
+    let mut f = std::fs::File::create(&tmp).map_err(fail)?;
+    f.write_all(encode_inflight(inflight).as_bytes()).map_err(fail)?;
+    f.sync_all().map_err(fail)?;
+    std::fs::rename(&tmp, path).map_err(fail)?;
+    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+        std::fs::File::open(dir).and_then(|d| d.sync_all()).map_err(fail)?;
+    }
+    Ok(())
+}
+
+/// Write the payment down, then broadcast it: the txid is known once the
+/// transaction is extracted, so the record comes first, and a record that
+/// cannot be saved means no broadcast (audit, 27 Oct 2026). A broadcast this
+/// node forgets is a payment it will make twice. A refusal from the node
+/// (an RPC error object) means Zcash never took it, so the record goes; any
+/// other failure may have reached the node, so the record stays and the
+/// payment is followed as if it had been sent.
+pub fn record_then_send(
+    inflight: &mut Vec<InFlight>,
+    path: &Path,
+    txid: String,
+    covers: Vec<u32>,
+    send: impl FnOnce() -> Result<String, zyn_custody::zebra::RpcError>,
+) -> Result<String, String> {
+    inflight.push(InFlight { txid: txid.clone(), covers });
+    if let Err(e) = save_inflight(path, inflight) {
+        inflight.pop();
+        return Err(format!("{e}; the payment was not broadcast"));
+    }
+    match send() {
+        Ok(sent) => {
+            if sent != txid {
+                eprintln!("zyn-object-node: Zcash named exit payment {txid} as {sent}");
+            }
+            Ok(txid)
+        }
+        Err(zyn_custody::zebra::RpcError::Node(why)) => {
+            inflight.pop();
+            if let Err(e) = save_inflight(path, inflight) {
+                eprintln!("zyn-object-node: {e}");
+            }
+            Err(format!("Zcash refused exit payment {txid}: {why}"))
+        }
+        Err(e) => Err(format!(
+            "broadcasting exit payment {txid} failed ({e}); it is followed as sent until it confirms"
+        )),
     }
 }
 
@@ -989,6 +1058,74 @@ mod inflight_tests {
         assert!(decode_inflight("ab 1,two,3\n").is_empty());
         // A record with no covers at all is not a payment worth remembering.
         assert!(decode_inflight("ab\n").is_empty());
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("zyn-inflight-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.join("chain-212.exits-inflight")
+    }
+
+    /// Saved by rename, and read back the same; no temporary file is left.
+    #[test]
+    fn the_in_flight_file_round_trips_after_the_rename() {
+        let path = scratch("rename");
+        std::fs::write(&path, "old contents\n").unwrap();
+        let v = vec![InFlight { txid: "ab".repeat(32), covers: vec![0, 3] }, InFlight { txid: "cd".repeat(32), covers: vec![5] }];
+        save_inflight(&path, &v).unwrap();
+        assert_eq!(decode_inflight(&std::fs::read_to_string(&path).unwrap()), v);
+        assert!(!path.with_extension("tmp").exists());
+        save_inflight(&path, &[]).unwrap();
+        assert!(decode_inflight(&std::fs::read_to_string(&path).unwrap()).is_empty());
+    }
+
+    /// A record that cannot be saved means no broadcast: the send is never
+    /// called and nothing is left in memory as if it had been.
+    #[test]
+    fn a_failed_save_means_no_broadcast() {
+        let path = std::env::temp_dir().join(format!("zyn-no-such-dir-{}", std::process::id())).join("x").join("inflight");
+        let mut inflight = vec![InFlight { txid: "ab".repeat(32), covers: vec![1] }];
+        let mut sent = false;
+        let r = record_then_send(&mut inflight, &path, "cd".repeat(32), vec![2], || {
+            sent = true;
+            Ok("cd".repeat(32))
+        });
+        assert!(r.unwrap_err().contains("not broadcast"));
+        assert!(!sent);
+        assert_eq!(inflight.len(), 1);
+    }
+
+    /// Saved before the send; kept after a send that may have reached the
+    /// node; dropped after the node refused it.
+    #[test]
+    fn the_record_comes_before_the_send() {
+        let path = scratch("send");
+        let tx = "cd".repeat(32);
+        let mut inflight = Vec::new();
+        let r = record_then_send(&mut inflight, &path, tx.clone(), vec![2], || {
+            // On disk already when the broadcast happens.
+            assert_eq!(decode_inflight(&std::fs::read_to_string(&path).unwrap()).len(), 1);
+            Ok(tx.clone())
+        });
+        assert_eq!(r.unwrap(), tx);
+        assert_eq!(inflight, vec![InFlight { txid: tx.clone(), covers: vec![2] }]);
+
+        let mut inflight = Vec::new();
+        let r = record_then_send(&mut inflight, &path, tx.clone(), vec![2], || {
+            Err(zyn_custody::zebra::RpcError::Io(std::io::Error::other("timed out")))
+        });
+        assert!(r.is_err());
+        assert_eq!(inflight.len(), 1, "it may have reached the node");
+        assert_eq!(decode_inflight(&std::fs::read_to_string(&path).unwrap()).len(), 1);
+
+        let mut inflight = Vec::new();
+        let r = record_then_send(&mut inflight, &path, tx.clone(), vec![2], || {
+            Err(zyn_custody::zebra::RpcError::Node("bad-txns".into()))
+        });
+        assert!(r.unwrap_err().contains("refused"));
+        assert!(inflight.is_empty());
+        assert!(decode_inflight(&std::fs::read_to_string(&path).unwrap()).is_empty());
     }
 
     /// An empty list is a valid state, not a parse failure — it is what a
