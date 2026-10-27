@@ -31,3 +31,13 @@ test('makeIntake passes the node refusal on', async () => {
   globalThis.fetch = async (_u, init) => ({ ok: true, status: 200, json: async () => ({ id: JSON.parse(init.body).id, error: { message: 'no' } }) });
   try { await assert.rejects(makeIntake({ rpcUrl: 'http://n/rpc' }, {}), /no/); } finally { globalThis.fetch = real; }
 });
+
+test('makeIntake asks once: a network error is not retried', async () => {
+  const real = globalThis.fetch;
+  let calls = 0;
+  globalThis.fetch = async () => { calls++; throw new TypeError('network down'); };
+  try {
+    await assert.rejects(makeIntake({ rpcUrl: 'http://n/rpc' }, {}), /could not be reached/);
+    assert.equal(calls, 1);
+  } finally { globalThis.fetch = real; }
+});
