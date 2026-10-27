@@ -80,6 +80,17 @@ pub enum RpcError {
     NonIntegerAmount,
 }
 
+/// Whether a node's RPC error object is "no such transaction": the JSON-RPC
+/// code -5, read as a number. A text match also caught codes like -50 and
+/// any message mentioning "not found", and "not found" now lets an expired
+/// exit payment be paid again (final review m4).
+pub fn is_not_found(error: &str) -> bool {
+    serde_json::from_str::<Value>(error)
+        .ok()
+        .and_then(|v| v.get("code").and_then(Value::as_i64))
+        == Some(-5)
+}
+
 impl From<std::io::Error> for RpcError {
     fn from(e: std::io::Error) -> Self {
         RpcError::Io(e)
@@ -541,11 +552,7 @@ impl Zebra {
     pub fn confirmations(&self, txid: &str) -> Result<Option<u64>, RpcError> {
         let v = match self.call("getrawtransaction", serde_json::json!([txid, 1])) {
             Ok(v) => v,
-            Err(RpcError::Node(e))
-                if e.contains("-5") || e.to_lowercase().contains("not found") =>
-            {
-                return Ok(None)
-            }
+            Err(RpcError::Node(e)) if is_not_found(&e) => return Ok(None),
             Err(e) => return Err(e),
         };
         if let Some(c) = v.get("confirmations").and_then(Value::as_u64) {
@@ -763,6 +770,17 @@ pub(crate) fn base64(input: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Only the code -5, as a number, is "not found" (final review m4).
+    #[test]
+    fn only_code_minus_five_is_not_found() {
+        assert!(is_not_found(r#"{"code":-5,"message":"No such mempool or main chain transaction"}"#));
+        assert!(!is_not_found(r#"{"code":-50,"message":"transaction not found in the index"}"#));
+        assert!(!is_not_found(r#"{"code":-25,"message":"-5 inputs missing"}"#));
+        assert!(!is_not_found(r#"{"code":-1,"message":"block not found"}"#));
+        assert!(!is_not_found("-5"));
+        assert!(!is_not_found("not found"));
+    }
 
     /// A node that answers every request with `result`, once per connection.
     fn node_answering(result: Value, replies: usize) -> Zebra {
