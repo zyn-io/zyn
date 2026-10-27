@@ -205,6 +205,79 @@ pub fn share_fee<E>(
     }
 }
 
+/// The most exits one payout carries, taken in ledger index order (audit, 27
+/// Oct 2026). Each shielded exit is an action with its proof, a few KB, so an
+/// uncapped batch could grow past what Zcash relays, and a batch refused for
+/// its size would be retried, and refused, on every pass.
+pub const MAX_EXITS_PER_TX: usize = 50;
+
+/// How many times the fee is shared again after the final build disagrees
+/// with the fee the shares were taken for.
+const FEE_ROUNDS: usize = 3;
+
+/// What one pool can do with a batch.
+#[derive(Debug)]
+pub enum Batch<B> {
+    /// Built, and its fee is the one the shares were taken for.
+    Ready { built: B, shared: Shared },
+    /// Nothing to pay from this pool now: its notes cannot cover even one
+    /// exit, or every exit is too small for its share (`shared` says which).
+    Nothing { shared: Option<Shared> },
+    /// The built fee kept moving away from the shared one. Nothing is
+    /// broadcast: the vault would pay the difference, or the exits would.
+    FeeUnsettled { built_fee: u64, shared_fee: u64 },
+}
+
+/// Choose, share and build one pool's batch.
+///
+/// At most [`MAX_EXITS_PER_TX`] exits, in the order given (ledger index
+/// order). When the pool's notes cannot cover the batch, the first half is
+/// tried, down to one exit, so a pool that can pay some exits pays them. The
+/// fee is learned at full amounts ([`share_fee`]); the final transaction is
+/// built at the reduced amounts, which can spend fewer notes or drop a zero
+/// change output, so its fee is compared with the shared one and the shares
+/// are taken again for the built fee, up to [`FEE_ROUNDS`] times.
+pub fn price_batch<B>(
+    pay: Vec<Payment>,
+    covers: Vec<u32>,
+    mut build: impl FnMut(&[Payment]) -> Result<B, payout::PayoutError>,
+    fee_of: impl Fn(&B) -> u64,
+) -> Result<Batch<B>, payout::PayoutError> {
+    let mut n = pay.len().min(covers.len()).min(MAX_EXITS_PER_TX);
+    'size: while n > 0 {
+        let (full, cov) = (pay[..n].to_vec(), covers[..n].to_vec());
+        let mut shared = match share_fee(full.clone(), cov.clone(), |p| build(p).map(|b| fee_of(&b))) {
+            Ok(s) => s,
+            Err(payout::PayoutError::Notes(_)) => {
+                n /= 2;
+                continue 'size;
+            }
+            Err(e) => return Err(e),
+        };
+        for round in 0..=FEE_ROUNDS {
+            if shared.pay.is_empty() {
+                return Ok(Batch::Nothing { shared: Some(shared) });
+            }
+            let built = match build(&shared.pay) {
+                Ok(b) => b,
+                Err(payout::PayoutError::Notes(_)) => {
+                    n /= 2;
+                    continue 'size;
+                }
+                Err(e) => return Err(e),
+            };
+            let fee = fee_of(&built);
+            if fee == shared.fee {
+                return Ok(Batch::Ready { built, shared });
+            }
+            if round == FEE_ROUNDS {
+                return Ok(Batch::FeeUnsettled { built_fee: fee, shared_fee: shared.fee });
+            }
+            shared = share_fee(full.clone(), cov.clone(), |_| Ok::<u64, payout::PayoutError>(fee))?;
+        }
+    }
+    Ok(Batch::Nothing { shared: None })
+}
 
 // ---------------------------------------------------------------------------
 // Paying them.
@@ -292,6 +365,8 @@ pub struct ExitSettler {
     warned_waiting: Vec<u32>,
     /// The in-flight file is behind memory (a save failed); retried each pass.
     unsaved: bool,
+    /// The last batch whose built fee would not settle, logged once.
+    warned_fee: Vec<u32>,
 }
 
 impl ExitSettler {
@@ -338,6 +413,7 @@ impl ExitSettler {
             warned: false,
             warned_waiting: Vec::new(),
             unsaved: false,
+            warned_fee: Vec::new(),
         }
     }
 
@@ -395,6 +471,24 @@ impl ExitSettler {
         let r = save_inflight(&self.path, &self.inflight);
         self.unsaved = r.is_err();
         r
+    }
+
+    /// Log the exits too small for their fee share, once per set.
+    fn note_waiting(&mut self, shared: &Shared) {
+        if shared.waiting.is_empty() {
+            self.warned_waiting.clear();
+            return;
+        }
+        let mut set = shared.waiting.clone();
+        set.sort_unstable();
+        if set != self.warned_waiting {
+            eprintln!(
+                "zyn-object-node: {} exit(s) cannot carry their share of the network fee; they wait: {:?}",
+                shared.waiting.len(),
+                &shared.waiting[..shared.waiting.len().min(8)]
+            );
+            self.warned_waiting = set;
+        }
     }
 
     /// One pass. Returns the intents to apply.
@@ -495,52 +589,51 @@ impl ExitSettler {
             if pay.is_empty() {
                 continue;
             }
-            let store = self
-                .notes
-                .of(pool)
-                .lock()
-                .map_err(|_| "note store poisoned".to_string())?;
             // Build to learn the fee, then share it across the payouts, so
             // what leaves the vault equals what the ledger burned. Charging
             // it to the vault instead would drift the balance below issuance,
             // and the next solvency check would refuse. An exit too small to
             // carry its share waits; the rest are paid.
-            let shared = match share_fee(pay, cov, |p| {
-                payout::build(&store, &self.fvk, ovk.clone(), p, change_to, version, rand::rngs::OsRng).map(|b| b.fee)
-            }) {
-                Ok(s) => s,
-                Err(payout::PayoutError::Notes(_)) => continue,
-                Err(e) => return Err(format!("cannot build payout: {e}")),
+            let batch = {
+                let store = self
+                    .notes
+                    .of(pool)
+                    .lock()
+                    .map_err(|_| "note store poisoned".to_string())?;
+                price_batch(
+                    pay,
+                    cov,
+                    |p| payout::build(&store, &self.fvk, ovk.clone(), p, change_to, version, rand::rngs::OsRng),
+                    |b| b.fee,
+                )
+                .map_err(|e| format!("cannot build payout: {e}"))?
             };
-            if shared.waiting.is_empty() {
-                self.warned_waiting.clear();
-            } else {
-                let mut set = shared.waiting.clone();
-                set.sort_unstable();
-                if set != self.warned_waiting {
-                    eprintln!(
-                        "zyn-object-node: {} exit(s) cannot carry their share of the network fee; they wait: {:?}",
-                        shared.waiting.len(),
-                        &shared.waiting[..shared.waiting.len().min(8)]
-                    );
-                    self.warned_waiting = set;
+            let (built, shared) = match batch {
+                Batch::Ready { built, shared } => (built, shared),
+                Batch::Nothing { shared } => {
+                    if let Some(s) = shared {
+                        self.note_waiting(&s);
+                    }
+                    // This pool pays nothing now; the next pool may still
+                    // pay (as when its notes are missing).
+                    continue;
                 }
-            }
-            if shared.pay.is_empty() {
-                // This pool's batch is empty after the shares; the next pool
-                // may still pay (as when its notes are missing).
-                continue;
-            }
-            match payout::build(
-                &store, &self.fvk, ovk.clone(), &shared.pay, change_to, version, rand::rngs::OsRng,
-            ) {
-                Ok(p) => {
-                    attempt = Some((p, shared.covers, version));
-                    break;
+                Batch::FeeUnsettled { built_fee, shared_fee } => {
+                    let set: Vec<u32> = ready.iter().map(|r| r.index).take(MAX_EXITS_PER_TX).collect();
+                    if set != self.warned_fee {
+                        eprintln!(
+                            "zyn-object-node: the exit payout's fee would not settle ({built_fee} zat built, \
+                             {shared_fee} zat shared); nothing sent this pass"
+                        );
+                        self.warned_fee = set;
+                    }
+                    return Ok(());
                 }
-                Err(payout::PayoutError::Notes(_)) => continue,
-                Err(e) => return Err(format!("cannot build payout: {e}")),
-            }
+            };
+            self.warned_fee.clear();
+            self.note_waiting(&shared);
+            attempt = Some((built, shared.covers, version));
+            break;
         }
         let Some((mut built, covers, version)) = attempt else {
             eprintln!(
@@ -1026,6 +1119,111 @@ mod fee_share_tests {
         // Nothing to pay never builds.
         let s = share_fee(Vec::new(), Vec::new(), |_| -> Result<u64, String> { panic!("built an empty batch") }).unwrap();
         assert!(s.pay.is_empty() && s.waiting.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod batch_tests {
+    use super::*;
+    use zcash_transparent::address::TransparentAddress;
+    use zyn_custody::notes::NoteError;
+    use zyn_custody::payout::PayoutError;
+
+    fn batch(amounts: &[u64]) -> (Vec<Payment>, Vec<u32>) {
+        amounts
+            .iter()
+            .enumerate()
+            .map(|(i, z)| (Payment::new(Destination::Transparent(TransparentAddress::PublicKeyHash([i as u8; 20])), *z), i as u32))
+            .unzip()
+    }
+
+    fn short() -> PayoutError {
+        PayoutError::Notes(NoteError::Insufficient { held: 0, needed: 1 })
+    }
+
+    /// A fake builder over `notes`, spent in order: ZIP-317-shaped, 5,000 zat
+    /// per action (the larger of spends and outputs, at least two), with a
+    /// change output only when there is change. Returns the fee it built.
+    fn build_from(notes: &[u64], p: &[Payment]) -> Result<u64, PayoutError> {
+        let owed: u64 = p.iter().map(|x| x.zatoshi).sum();
+        let fee = |spends: usize, outputs: usize| 5_000 * spends.max(outputs).max(2) as u64;
+        for k in 1..=notes.len() {
+            let held: u64 = notes[..k].iter().sum();
+            if held == owed + fee(k, p.len()) {
+                return Ok(fee(k, p.len()));
+            }
+            if held > owed + fee(k, p.len() + 1) {
+                return Ok(fee(k, p.len() + 1));
+            }
+        }
+        Err(short())
+    }
+
+    /// 120 exits ready: the first payout carries the first 50, in index order.
+    #[test]
+    fn a_batch_carries_at_most_fifty_exits() {
+        let (pay, cov) = batch(&[100_000; 120]);
+        let mut sizes = Vec::new();
+        let b = price_batch(pay, cov, |p| { sizes.push(p.len()); Ok::<u64, PayoutError>(10_000) }, |f| *f).unwrap();
+        let Batch::Ready { built, shared } = b else { panic!("{b:?}") };
+        assert_eq!(built, 10_000);
+        assert_eq!(shared.covers, (0..50).collect::<Vec<u32>>());
+        assert!(sizes.iter().all(|n| *n == 50), "{sizes:?}");
+    }
+
+    /// Notes enough for only some: halved until a prefix fits, and that
+    /// prefix is paid.
+    #[test]
+    fn a_pool_short_of_notes_pays_a_smaller_prefix() {
+        let (pay, cov) = batch(&[100_000; 50]);
+        let held = 1_500_000;
+        let b = price_batch(pay, cov, |p| {
+            let owed: u64 = p.iter().map(|x| x.zatoshi).sum();
+            if owed + 10_000 > held { Err(short()) } else { Ok(10_000) }
+        }, |f| *f)
+        .unwrap();
+        let Batch::Ready { shared, .. } = b else { panic!("{b:?}") };
+        assert_eq!(shared.covers, (0..12).collect::<Vec<u32>>(), "50, 25, then 12");
+        // Not even one fits: nothing from this pool.
+        let (pay, cov) = batch(&[100_000; 3]);
+        let b = price_batch(pay, cov, |_| Err::<u64, _>(short()), |f| *f).unwrap();
+        assert!(matches!(b, Batch::Nothing { shared: None }), "{b:?}");
+        // Any other build error is returned as is.
+        let (pay, cov) = batch(&[100_000; 3]);
+        assert!(price_batch(pay, cov, |_| Err::<u64, _>(PayoutError::Build("no".into())), |f| *f).is_err());
+    }
+
+    /// The final build is at the reduced amounts. When its fee differs from
+    /// the shared one, the shares are taken again for the built fee; once
+    /// they agree, the batch is ready and what it pays plus its fee is what
+    /// the exits burned.
+    #[test]
+    fn the_fee_is_shared_again_when_the_final_build_differs() {
+        let (pay, cov) = batch(&[100_000, 100_000]);
+        // Above 190,000 owed this builder needs a second note and charges
+        // 15,000; at or below, 10,000.
+        let b = price_batch(pay, cov, |p| {
+            let owed: u64 = p.iter().map(|x| x.zatoshi).sum();
+            Ok::<u64, PayoutError>(if owed > 190_000 { 15_000 } else { 10_000 })
+        }, |f| *f)
+        .unwrap();
+        let Batch::Ready { built, shared } = b else { panic!("{b:?}") };
+        assert_eq!((built, shared.fee), (10_000, 10_000));
+        assert_eq!(shared.pay.iter().map(|p| p.zatoshi).collect::<Vec<_>>(), vec![95_000, 95_000]);
+    }
+
+    /// A fee that depends on the output count and never settles: at full
+    /// amounts the batch needs two notes and a change output (15,000); at
+    /// the shares for 15,000 one note pays it exactly with no change
+    /// (10,000); at the shares for 10,000 it needs both notes again. After
+    /// three rounds nothing is built to send.
+    #[test]
+    fn a_fee_that_will_not_settle_sends_nothing() {
+        let notes = [195_000, 100_000];
+        let (pay, cov) = batch(&[100_000, 100_000]);
+        assert_eq!(build_from(&notes, &pay).unwrap(), 15_000);
+        let b = price_batch(pay, cov, |p| build_from(&notes, p), |f| *f).unwrap();
+        assert!(matches!(b, Batch::FeeUnsettled { .. }), "{b:?}");
     }
 }
 
