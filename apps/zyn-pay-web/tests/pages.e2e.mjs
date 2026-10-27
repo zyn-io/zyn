@@ -8,7 +8,8 @@ import { dirname } from 'node:path';
 import { identityOf } from '../src/account.js';
 
 const root = dirname(dirname(fileURLToPath(import.meta.url)));
-const require = createRequire('/Users/tobiasd/Downloads/zyn/apps/nap-connect/');
+// playwright-core comes from apps/nap-connect's install.
+const require = createRequire(new URL('../../nap-connect/', import.meta.url));
 const { chromium } = require('playwright-core');
 const PORT = 4179;
 const BASE = `http://localhost:${PORT}`;

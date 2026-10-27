@@ -6,10 +6,14 @@
   "scripts": {
     "dev": "vite",
     "build": "vite build",
-    "test": "node --test tests/*.test.mjs",
-    "test:pages": "node tests/pages.e2e.mjs"
+    "test": "node --import ./tests/resolve.mjs --test tests/*.test.mjs",
+    "test:pages": "node --import ./tests/resolve.mjs tests/pages.e2e.mjs"
   },
   "dependencies": {
+    "@noble/ciphers": "^1.3.0",
+    "@noble/curves": "^1.9.7",
+    "@noble/ed25519": "3.2.0",
+    "@noble/hashes": "2.4.0",
     "@scure/bip39": "2.4.0",
     "qrcode": "1.5.4"
   },
