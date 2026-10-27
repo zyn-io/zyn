@@ -1029,6 +1029,61 @@ fn load_pay_intakes(path: &std::path::Path, network: zcash_protocol::consensus::
     map.len()
 }
 
+/// One writer at a time on the reveals file, across the bridge pass, the
+/// start-up reconciliation and `zyn_exitReveal` (audit, 27 Oct 2026): each
+/// reads the file to skip lines it already has, then appends.
+static REVEALS_WRITE: Mutex<()> = Mutex::new(());
+
+/// Append `body` (whole lines, each ending in a newline) to the file at
+/// `path` in one `write_all`, then `sync_data`. Split writes could interleave
+/// two writers' lines, and a crash between them left a line without its
+/// newline. A file whose tail lacks its newline is repaired first: a tail
+/// `valid` accepts was a whole line and gets its newline; anything else is a
+/// write that never finished and is cut off, so it cannot end up in the
+/// middle of the file.
+fn append_whole_lines(path: &std::path::Path, body: &str, valid: impl Fn(&str) -> bool) -> std::io::Result<()> {
+    use std::io::{Read as _, Seek as _, Write as _};
+    let mut f = std::fs::OpenOptions::new().create(true).read(true).append(true).open(path)?;
+    let len = f.metadata()?.len();
+    let mut lead = "";
+    if len > 0 {
+        let window = len.min(64 * 1024);
+        f.seek(std::io::SeekFrom::Start(len - window))?;
+        let mut tail = Vec::new();
+        f.read_to_end(&mut tail)?;
+        let mut base = len - window;
+        if tail.last() != Some(&b'\n') && !tail.contains(&b'\n') && window < len {
+            f.seek(std::io::SeekFrom::Start(0))?;
+            tail.clear();
+            f.read_to_end(&mut tail)?;
+            base = 0;
+        }
+        if tail.last() != Some(&b'\n') {
+            let start = tail.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
+            if std::str::from_utf8(&tail[start..]).is_ok_and(&valid) {
+                lead = "\n";
+            } else {
+                eprintln!(
+                    "zyn-object-node: {} ended in {} byte(s) of an unfinished line; cut off",
+                    path.display(),
+                    tail.len() - start
+                );
+                f.set_len(base + start as u64)?;
+            }
+        }
+    }
+    f.write_all(format!("{lead}{body}").as_bytes())?;
+    f.sync_data()
+}
+
+/// Whether `line` is a whole reveals-file line: `<address> <salt hex>`, or a
+/// comment.
+fn reveal_line_whole(line: &str) -> bool {
+    let line = line.split('#').next().unwrap_or("").trim();
+    let f: Vec<&str> = line.split_whitespace().collect();
+    line.is_empty() || (f.len() == 2 && f[1].len() == 64 && unhex(f[1]).is_some())
+}
+
 /// Hand the destinations of funded intakes to the settler: into the reveals
 /// file, in the format `zyn_exitReveal` uses, and into the queue the settler
 /// drains. The file is read once; only the lines it lacks are appended (in one
@@ -1037,43 +1092,35 @@ fn load_pay_intakes(path: &std::path::Path, network: zcash_protocol::consensus::
 /// With no file, everything is queued. Returns each intake whose write failed,
 /// with the error; the reconciliation at the next start retries those.
 fn lodge_many(intakes: &[PayIntake], file: Option<&std::path::Path>) -> Vec<([u8; 32], String)> {
+    // Held from the read to the write, so two lodgers never add one line twice.
+    let _w = REVEALS_WRITE.lock().unwrap_or_else(|e| e.into_inner());
     let mut have: std::collections::HashSet<String> = file
         .map(|p| std::fs::read_to_string(p).unwrap_or_default())
         .map(|t| t.lines().map(|l| l.trim().to_string()).collect())
         .unwrap_or_default();
-    let needs_newline = file
-        .and_then(|p| std::fs::read(p).ok())
-        .is_some_and(|b| b.last().is_some_and(|c| *c != b'\n'));
-    let mut out = file.and_then(|p| std::fs::OpenOptions::new().create(true).append(true).open(p).ok());
-    let mut failures = Vec::new();
+    let mut body = String::new();
+    let mut wrote = Vec::new();
     let mut queue = Vec::new();
-    let mut first = true;
     for i in intakes {
-        let mut failed = None;
+        let mut new = false;
         for l in [&i.payout, &i.refund] {
             let line = l.line();
             if !have.insert(line.clone()) {
                 continue;
             }
             queue.push(l.reveal());
-            if file.is_none() {
-                continue;
-            }
-            use std::io::Write as _;
-            let wrote = match out.as_mut() {
-                Some(f) => {
-                    let lead = if first && needs_newline { "\n" } else { "" };
-                    first = false;
-                    write!(f, "{lead}{line}\n")
-                }
-                None => Err(std::io::Error::other("cannot open the reveals file")),
-            };
-            if let Err(e) = wrote {
-                failed = Some(e.to_string());
-            }
+            body.push_str(&line);
+            body.push('\n');
+            new = true;
         }
-        if let Some(e) = failed {
-            failures.push((objectvm::pay::intake_id(&i.terms), e));
+        if new {
+            wrote.push(objectvm::pay::intake_id(&i.terms));
+        }
+    }
+    let mut failures = Vec::new();
+    if let (Some(p), false) = (file, body.is_empty()) {
+        if let Err(e) = append_whole_lines(p, &body, reveal_line_whole) {
+            failures = wrote.into_iter().map(|id| (id, e.to_string())).collect();
         }
     }
     if let Ok(mut v) = NEW_REVEALS.lock() {
@@ -2293,19 +2340,19 @@ fn handle(
                 return err("no unpaid exit names that address and salt");
             }
             let reveal = zynzapd::object_exit::Reveal { address: dest, salt };
+            if let Some(path) = REVEALS_PATH.get() {
+                let _w = REVEALS_WRITE.lock().unwrap_or_else(|e| e.into_inner());
+                let known = std::fs::read_to_string(path).unwrap_or_default();
+                let line = format!("{} {}", address.trim(), hex(&salt));
+                if !known.lines().any(|l| l.trim() == line)
+                    && append_whole_lines(path, &format!("{line}\n"), reveal_line_whole).is_err()
+                {
+                    return err("the node could not record that reveal; try again");
+                }
+            }
             if let Ok(mut v) = NEW_REVEALS.lock() {
                 if !v.contains(&reveal) {
                     v.push(reveal);
-                }
-            }
-            if let Some(path) = REVEALS_PATH.get() {
-                use std::io::Write as _;
-                let known = std::fs::read_to_string(path).unwrap_or_default();
-                let line = format!("{} {}", address.trim(), hex(&salt));
-                if !known.lines().any(|l| l.trim() == line) {
-                    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
-                        let _ = writeln!(f, "{line}");
-                    }
                 }
             }
             "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"filed\":true}}".to_string()
@@ -5469,6 +5516,70 @@ mod market_door {
         let n = r.node.lock().unwrap();
         assert_eq!(intake_status(n.state(), &sid, None), IntakeStatus::Waiting);
         assert_eq!(intake_status(n.state(), &sid, Some(&short)), IntakeStatus::Returned { paid: true });
+    }
+
+    /// Reveals from many writers at once land as whole lines, each once
+    /// (audit N2): the bridge's lodging and `zyn_exitReveal` share one lock
+    /// and write each batch in one call.
+    #[test]
+    fn concurrent_reveal_writers_leave_only_whole_lines() {
+        let keys = test_keys();
+        let net = consensus_network(keys.1);
+        let dir = std::env::temp_dir().join(format!("zyn-reveals-many-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("reveals");
+        let intakes: Vec<PayIntake> = (0..48u8)
+            .map(|k| {
+                intake_terms(
+                    &intake_body(&keys.0.address(60, keys.1), T_ADDR, "nobody", "", k, 1_793_491_200, 2, 2_000_000),
+                    ZEC,
+                    net,
+                    [[k; 32], [k ^ 0x80; 32]],
+                )
+                .unwrap()
+            })
+            .collect();
+        std::thread::scope(|sc| {
+            for chunk in intakes.chunks(6) {
+                let file = &file;
+                sc.spawn(move || {
+                    for i in chunk {
+                        assert!(lodge_many(std::slice::from_ref(i), Some(file)).is_empty());
+                        // The same lines again, as a reconciliation would.
+                        assert!(lodge_many(std::slice::from_ref(i), Some(file)).is_empty());
+                    }
+                });
+            }
+        });
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(text.ends_with('\n'));
+        assert!(text.lines().all(reveal_line_whole), "a torn or joined line");
+        assert_eq!(text.lines().count(), 96);
+        assert_eq!(zynzapd::object_exit::load_reveals(&file, net).unwrap().len(), 96);
+    }
+
+    /// An append after a crash: a whole last line missing only its newline
+    /// gets one; a line cut off mid-write is removed, so it can never end up
+    /// in the middle of the file.
+    #[test]
+    fn an_append_repairs_an_unfinished_tail() {
+        let dir = std::env::temp_dir().join(format!("zyn-append-tail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let line = |b: u8| format!("{T_ADDR} {}", hex(&[b; 32]));
+        let whole = dir.join("whole");
+        std::fs::write(&whole, line(1)).unwrap();
+        append_whole_lines(&whole, &format!("{}\n", line(2)), reveal_line_whole).unwrap();
+        assert_eq!(std::fs::read_to_string(&whole).unwrap(), format!("{}\n{}\n", line(1), line(2)));
+        let torn = dir.join("torn");
+        std::fs::write(&torn, format!("{}\n{}", line(1), &line(3)[..50])).unwrap();
+        append_whole_lines(&torn, &format!("{}\n", line(2)), reveal_line_whole).unwrap();
+        assert_eq!(std::fs::read_to_string(&torn).unwrap(), format!("{}\n{}\n", line(1), line(2)));
+        let only = dir.join("only");
+        std::fs::write(&only, &line(3)[..20]).unwrap();
+        append_whole_lines(&only, &format!("{}\n", line(2)), reveal_line_whole).unwrap();
+        assert_eq!(std::fs::read_to_string(&only).unwrap(), format!("{}\n", line(2)));
     }
 
     /// A stop on an extended schedule waits while the pay clock is more than

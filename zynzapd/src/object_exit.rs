@@ -639,15 +639,38 @@ fn unhex32(s: &str) -> Option<Hash> {
 ///
 /// A line that does not parse is an error rather than a skip. A reveal the
 /// operator believes they filed and that was silently dropped is an exit that
-/// waits forever for a reason nobody can see.
+/// waits forever for a reason nobody can see. The one exception is a final
+/// line with no newline that does not parse: the node writes each line whole
+/// with its newline, so that is a write that never finished and was never
+/// acknowledged. It is skipped with a warning.
 pub fn load_reveals(path: &Path, network: Network) -> Result<Vec<Reveal>, String> {
     let text = std::fs::read_to_string(path)
         .map_err(|e| format!("cannot read {}: {}", path.display(), e))?;
+    let torn = !text.is_empty() && !text.ends_with('\n');
+    let count = text.lines().count();
     let mut out = Vec::new();
     for (n, line) in text.lines().enumerate() {
+        match reveal_line(line, network, n) {
+            Ok(Some(r)) => out.push(r),
+            Ok(None) => {}
+            Err(_) if torn && n + 1 == count => eprintln!(
+                "zyn-object-node: {} ends in an unfinished line {}; skipped",
+                path.display(),
+                n + 1
+            ),
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(out)
+}
+
+/// One line of the reveals file: a reveal, nothing (blank or a comment), or
+/// why it does not parse.
+fn reveal_line(line: &str, network: Network, n: usize) -> Result<Option<Reveal>, String> {
+    {
         let line = line.split('#').next().unwrap_or("").trim();
         if line.is_empty() {
-            continue;
+            return Ok(None);
         }
         let f: Vec<&str> = line.split_whitespace().collect();
         if f.len() != 2 {
@@ -662,9 +685,8 @@ pub fn load_reveals(path: &Path, network: Network) -> Result<Vec<Reveal>, String
         let salt: [u8; 32] = unhex_bytes(f[1])
             .and_then(|v| v.try_into().ok())
             .ok_or_else(|| format!("line {}: salt must be 64 hex characters", n + 1))?;
-        out.push(Reveal { address, salt });
+        Ok(Some(Reveal { address, salt }))
     }
-    Ok(out)
 }
 
 #[cfg(test)]
@@ -1064,6 +1086,29 @@ mod reveal_file_tests {
             Network::TestNetwork
         )
         .is_err());
+    }
+
+    /// A final line with no newline that does not parse was a write that
+    /// never finished: skipped, and the rest loads. A whole final line with
+    /// no newline still loads; a bad line anywhere else is still an error.
+    #[test]
+    fn a_torn_final_line_is_skipped_and_the_rest_loads() {
+        const GOOD: &str = "tm9iMLAuYMzJ6jtFLcA7rzUmfreGuKvr7Ma 0101010101010101010101010101010101010101010101010101010101010101";
+        let dir = std::env::temp_dir().join(format!("zyn-reveals-torn-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let file = |name: &str, text: &str| {
+            let p = dir.join(name);
+            std::fs::write(&p, text).unwrap();
+            p
+        };
+        let torn = file("torn", &format!("{GOOD}\ntm9iMLAuYMzJ6jtFLc"));
+        assert_eq!(load_reveals(&torn, Network::TestNetwork).unwrap().len(), 1);
+        let whole = file("whole", &format!("{GOOD}\n{}", GOOD.replace("0101", "0202")));
+        assert_eq!(load_reveals(&whole, Network::TestNetwork).unwrap().len(), 2);
+        let middle = file("middle", &format!("tm9iMLAuYMzJ6jtFLc\n{GOOD}\n"));
+        assert!(load_reveals(&middle, Network::TestNetwork).is_err());
+        let ended = file("ended", &format!("{GOOD}\ntm9iMLAuYMzJ6jtFLc\n"));
+        assert!(load_reveals(&ended, Network::TestNetwork).is_err(), "a bad line that has its newline was written whole");
     }
 
     /// An empty file is a valid state: no reveals filed yet.
