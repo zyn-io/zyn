@@ -108,6 +108,10 @@ pub enum Planned {
         account: AccountId,
         amount: Fixed,
         txid: [u8; 32],
+        /// The coin that arrived, when it is not the bridge's own; `None`
+        /// for the bridge's coin. Kept with the debt, so a replay credits
+        /// the coin that came in.
+        asset: Option<AssetId>,
     },
     /// Already on the ledger. The normal result of a restart, and not a
     /// problem: the intent was built from the same seed and txid, so the
@@ -127,6 +131,8 @@ pub enum Planned {
         account: AccountId,
         amount: Fixed,
         txid: [u8; 32],
+        /// As for [`Planned::AwaitingViewingKey`].
+        asset: Option<AssetId>,
         why: &'static str,
     },
 }
@@ -186,6 +192,7 @@ pub fn plan(
                             account: *account,
                             amount: *amount,
                             txid,
+                            asset: asset.filter(|a| *a != zec),
                             why: "a payment intake takes only the coin its terms name",
                         }
                     } else {
@@ -197,6 +204,7 @@ pub fn plan(
                         }))
                     };
                 }
+                let arrived = asset.filter(|a| *a != zec);
                 let asset = asset.unwrap_or(zec);
                 match ingress::credit(
                     vm,
@@ -212,6 +220,7 @@ pub fn plan(
                         account: *account,
                         amount: *amount,
                         txid,
+                        asset: arrived,
                     },
                     Err(ingress::IngressError::AlreadyCredited) => {
                         Planned::AlreadyCredited { txid }
@@ -553,6 +562,35 @@ mod tests {
         let named = WatcherAction::Credit { account, amount, index, external_ref, asset: Some(ZEC) };
         assert!(matches!(plan(&vm, SEED, ZEC, &[named], &intakes)[0], Planned::Submit(_)));
     }
+
+    /// A held debt keeps the coin that arrived (final review m3): its replay
+    /// names that coin, so it is held again rather than funded as ZEC. Old
+    /// debt files, and files with no such debt, keep the first format.
+    #[test]
+    fn a_held_debt_remembers_the_coin_that_arrived() {
+        const OTHER: AssetId = [0x7b; 32];
+        let vm = ObjectVm::genesis(212, Limits { max_io: 8 });
+        let terms = lock_terms();
+        let (intakes, credit) = intake_credit(&terms, [0xDF; 32], 28);
+        let WatcherAction::Credit { account, amount, index, external_ref, .. } = credit else { unreachable!() };
+        let named = WatcherAction::Credit { account, amount, index, external_ref, asset: Some(OTHER) };
+        let Planned::Held { asset, .. } = plan(&vm, SEED, ZEC, &[named], &intakes)[0] else { panic!() };
+        assert_eq!(asset, Some(OTHER));
+        let mut owed = pending::Pending::default();
+        owed.owe_in(account, amount, external_ref, 100, asset);
+        owed.owe(ALICE, amount, [0xE0; 32], 100);
+        let back = pending::Pending::decode(&owed.encode()).expect("the second format reads back");
+        assert_eq!(back, owed);
+        let replay = back.replayable_with(&vm, |a| *a == account);
+        assert!(matches!(replay[0], WatcherAction::Credit { asset: Some(OTHER), .. }), "{replay:?}");
+        assert!(matches!(plan(&vm, SEED, ZEC, &replay, &intakes)[0], Planned::Held { .. }), "held again, not funded as ZEC");
+        // Without a named coin, the first format, which older builds read.
+        let mut plain = pending::Pending::default();
+        plain.owe(ALICE, amount, [0xE0; 32], 100);
+        let bytes = plain.encode();
+        assert_eq!(&bytes[..8], b"ZYNPEND1");
+        assert_eq!(pending::Pending::decode(&bytes).unwrap().debts()[0].asset, None);
+    }
 }
 
 /// Deposits the vault holds and the ledger has not credited.
@@ -589,6 +627,8 @@ pub mod pending {
     /// prevents double-credits should never share a write with the set that
     /// records debts.
     const MAGIC: &[u8; 8] = b"ZYNPEND1";
+    /// The same, with the coin each debt arrived in.
+    const MAGIC_V2: &[u8; 8] = b"ZYNPEND2";
 
     /// One deposit in the vault with nowhere to go yet.
     #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -598,6 +638,9 @@ pub mod pending {
         pub txid: [u8; 32],
         /// The Zcash height it was mined at. The way back to the evidence.
         pub height: u64,
+        /// The coin that arrived when it is not the bridge's own; `None` for
+        /// the bridge's coin, and for every debt written before this was kept.
+        pub asset: Option<AssetId>,
     }
 
     /// Everything the vault owes and has not credited.
@@ -645,6 +688,7 @@ pub mod pending {
                     account,
                     amount,
                     txid,
+                    asset,
                 } = p
                 {
                     self.debts.entry(*txid).or_insert(Debt {
@@ -652,6 +696,7 @@ pub mod pending {
                         amount: *amount,
                         txid: *txid,
                         height,
+                        asset: *asset,
                     });
                 }
             }
@@ -664,11 +709,17 @@ pub mod pending {
         /// from the other side — same map, same "first height wins" rule, so
         /// a deposit recorded twice is still one debt.
         pub fn owe(&mut self, account: AccountId, amount: Fixed, txid: [u8; 32], height: u64) {
+            self.owe_in(account, amount, txid, height, None);
+        }
+
+        /// [`owe`], naming the coin that arrived when it is not the bridge's.
+        pub fn owe_in(&mut self, account: AccountId, amount: Fixed, txid: [u8; 32], height: u64, asset: Option<AssetId>) {
             self.debts.entry(txid).or_insert(Debt {
                 account,
                 amount,
                 txid,
                 height,
+                asset,
             });
         }
 
@@ -710,19 +761,29 @@ pub mod pending {
                     amount: d.amount,
                     index: 0,
                     external_ref: d.txid,
-                    asset: None,
+                    asset: d.asset,
                 })
                 .collect()
         }
 
+        /// The first format while no debt names another coin, so a file an
+        /// older build may have to read stays one it understands; the second
+        /// (one flag and the asset per debt) only when one does.
         pub fn encode(&self) -> Vec<u8> {
+            let named = self.debts.values().any(|d| d.asset.is_some());
             let mut e = Encoder::new();
-            e.bytes(MAGIC).u32(self.debts.len() as u32);
+            e.bytes(if named { MAGIC_V2 } else { MAGIC }).u32(self.debts.len() as u32);
             for d in self.debts() {
                 e.bytes(&d.account)
                     .fixed(d.amount)
                     .bytes(&d.txid)
                     .u64(d.height);
+                if named {
+                    match d.asset {
+                        Some(a) => e.u8(1).bytes(&a),
+                        None => e.u8(0),
+                    };
+                }
             }
             e.finish().to_vec()
         }
@@ -735,9 +796,11 @@ pub mod pending {
         /// from the chain instead of trusting a number.
         pub fn decode(b: &[u8]) -> Option<Pending> {
             let mut d = Decoder::new(b);
-            if d.array::<8>().ok()? != *MAGIC {
-                return None;
-            }
+            let named = match d.array::<8>().ok()? {
+                m if m == *MAGIC => false,
+                m if m == *MAGIC_V2 => true,
+                _ => return None,
+            };
             let n = d.u32().ok()?;
             let mut debts = BTreeMap::new();
             for _ in 0..n {
@@ -745,6 +808,11 @@ pub mod pending {
                 let amount = d.fixed().ok()?;
                 let txid = d.hash().ok()?;
                 let height = d.u64().ok()?;
+                let asset = match (named, if named { d.u8().ok()? } else { 0 }) {
+                    (false, _) | (true, 0) => None,
+                    (true, 1) => Some(d.hash().ok()?),
+                    _ => return None,
+                };
                 debts.insert(
                     txid,
                     Debt {
@@ -752,6 +820,7 @@ pub mod pending {
                         amount,
                         txid,
                         height,
+                        asset,
                     },
                 );
             }

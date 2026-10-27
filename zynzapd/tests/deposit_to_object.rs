@@ -342,6 +342,7 @@ fn an_unregistered_holders_debt_is_not_replayable_and_is_not_dropped() {
             account: ALICE,
             amount: Fixed::whole(3),
             txid: [0xD1; 32],
+            asset: None,
         }],
         100,
     );
@@ -360,6 +361,7 @@ fn replaying_a_range_does_not_double_the_debt() {
         account: ALICE,
         amount: Fixed::whole(3),
         txid: [0xD1; 32],
+        asset: None,
     }];
     owed.record(&p, 100);
     owed.record(&p, 100);
@@ -372,11 +374,11 @@ fn replaying_a_range_does_not_double_the_debt() {
 fn the_earliest_debt_says_how_far_to_rewind() {
     let mut owed = Pending::new();
     owed.record(
-        &[Planned::AwaitingViewingKey { account: ALICE, amount: Fixed::whole(1), txid: [0xD2; 32] }],
+        &[Planned::AwaitingViewingKey { account: ALICE, amount: Fixed::whole(1), txid: [0xD2; 32], asset: None }],
         140,
     );
     owed.record(
-        &[Planned::AwaitingViewingKey { account: ALICE, amount: Fixed::whole(1), txid: [0xD1; 32] }],
+        &[Planned::AwaitingViewingKey { account: ALICE, amount: Fixed::whole(1), txid: [0xD1; 32], asset: None }],
         100,
     );
     assert_eq!(owed.earliest_height(), Some(100));
@@ -389,7 +391,7 @@ fn the_earliest_debt_says_how_far_to_rewind() {
 fn a_truncated_or_padded_debts_file_is_refused_not_guessed() {
     let mut owed = Pending::new();
     owed.record(
-        &[Planned::AwaitingViewingKey { account: ALICE, amount: Fixed::whole(3), txid: [0xD1; 32] }],
+        &[Planned::AwaitingViewingKey { account: ALICE, amount: Fixed::whole(3), txid: [0xD1; 32], asset: None }],
         100,
     );
     let good = owed.encode();
@@ -430,13 +432,14 @@ fn every_field_survives_the_round_trip() {
             account: [0xAB; 32],
             amount: Fixed::whole(123_456),
             txid: [0xCD; 32],
+            asset: None,
         }],
         4_371_399,
     );
     let back = Pending::decode(&owed.encode()).unwrap();
     assert_eq!(
         back.debts()[0],
-        Debt { account: [0xAB; 32], amount: Fixed::whole(123_456), txid: [0xCD; 32], height: 4_371_399 }
+        Debt { account: [0xAB; 32], amount: Fixed::whole(123_456), txid: [0xCD; 32], height: 4_371_399, asset: None }
     );
 }
 

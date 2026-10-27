@@ -83,6 +83,8 @@ pub enum Decided {
         account: zyn_vm::spec::AccountId,
         amount: Fixed,
         txid: [u8; 32],
+        /// The coin that arrived when it is not the bridge's own.
+        asset: Option<AssetId>,
     },
     /// Already on the ledger. Counted, not applied — the normal result of a
     /// restart, and the proof that the derived nonce did its job.
@@ -97,6 +99,7 @@ pub enum Decided {
         account: zyn_vm::spec::AccountId,
         amount: Fixed,
         txid: [u8; 32],
+        asset: Option<AssetId>,
         why: &'static str,
     },
 }
@@ -161,14 +164,16 @@ pub fn decide(
                     account,
                     amount,
                     txid,
+                    asset,
                 } => Some(Decided::Owed {
                     account,
                     amount,
                     txid,
+                    asset,
                 }),
                 Planned::AlreadyCredited { txid } => Some(Decided::AlreadyCredited { txid }),
                 Planned::Rejected { txid, why } => Some(Decided::Rejected { txid, why }),
-                Planned::Held { account, amount, txid, why } => Some(Decided::Held { account, amount, txid, why }),
+                Planned::Held { account, amount, txid, asset, why } => Some(Decided::Held { account, amount, txid, asset, why }),
                 // Attestations were the gate above and carry nothing to apply.
                 Planned::Attestation { .. } => None,
             })

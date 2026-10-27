@@ -3570,8 +3570,9 @@ fn bridge_pass(
                 account,
                 amount,
                 txid,
+                asset,
             } => {
-                bridge.pending.owe(account, amount, txid, from);
+                bridge.pending.owe_in(account, amount, txid, from, asset);
                 eprintln!(
                     "zyn-object-node: deposit {} is owed to an account that has not \
                      registered a viewing key — the ZEC stays in the vault and nothing \
@@ -3583,7 +3584,7 @@ fn bridge_pass(
                 // On the ledger already, so the debt (if any) is discharged.
                 bridge.pending.settle(&txid);
             }
-            zynzapd::object_bridge::Decided::Held { account, amount, txid, why } => {
+            zynzapd::object_bridge::Decided::Held { account, amount, txid, asset, why } => {
                 if !bridge.pending.owes(&txid) {
                     eprintln!(
                         "zyn-object-node: deposit {} to intake {} is held as owed: {why}",
@@ -3591,7 +3592,7 @@ fn bridge_pass(
                         hex(&account)
                     );
                 }
-                bridge.pending.owe(account, amount, txid, from);
+                bridge.pending.owe_in(account, amount, txid, from, asset);
             }
             zynzapd::object_bridge::Decided::Rejected { txid, why } => {
                 eprintln!(
@@ -6875,7 +6876,7 @@ mod market_door {
         let mut pending = zynzapd::object_ingress::pending::Pending::default();
         match decide(&vm, b"a bridge seed", ZEC, &credit, gross, &Default::default()) {
             Pass::Apply(d) => match &d[..] {
-                [Decided::Owed { account, amount, txid }] => pending.owe(*account, *amount, *txid, 100),
+                [Decided::Owed { account, amount, txid, asset }] => pending.owe_in(*account, *amount, *txid, 100, *asset),
                 other => panic!("{other:?}"),
             },
             other => panic!("{other:?}"),
