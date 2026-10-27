@@ -1139,17 +1139,55 @@ fn restore_intakes(
             continue;
         }
         i.created = now;
+        // Live again in memory even if the intakes file cannot take the line:
+        // a deposit has reached it, and its reveals must reach the settler
+        // this run. The archive still holds the line, and the start-up
+        // reconciliation looks there for funded intakes.
         if let Err(e) = append_whole_lines(&files.live, &format!("{}\n", intake_line(&i)), |l| parse_intake_line(l, files.network).is_some()) {
-            // The deposit is owed to the id meanwhile, and the next start
-            // looks again.
-            eprintln!("zyn-object-node: could not restore archived intake {}: {e}", hex(&id));
-            continue;
+            eprintln!("zyn-object-node: archived intake {} is live again in memory only: {e}", hex(&id));
+        } else {
+            eprintln!("zyn-object-node: a deposit reached archived intake {}; it is live again", hex(&id));
         }
-        eprintln!("zyn-object-node: a deposit reached archived intake {}; it is live again", hex(&id));
         live.lock().unwrap().insert(id, i);
         n += 1;
     }
     n
+}
+
+/// The archived intakes `funded` accepts, read line by line with no lock
+/// held: at start, the ones a schedule or an unpaid exit names, which a race
+/// between expiry and a credit can leave in the archive (final review m2).
+fn archived_funded(
+    archive: &std::path::Path,
+    network: zcash_protocol::consensus::Network,
+    funded: impl Fn(&zyn_vm::spec::AccountId, &objectvm::pay::PayTerms) -> bool,
+) -> Vec<PayIntake> {
+    use std::io::BufRead as _;
+    let Ok(f) = std::fs::File::open(archive) else {
+        return Vec::new();
+    };
+    let mut seen = std::collections::BTreeSet::new();
+    let mut out = Vec::new();
+    for line in std::io::BufReader::new(f).lines() {
+        let Ok(line) = line else {
+            break;
+        };
+        let Some(terms) = line
+            .split_whitespace()
+            .next()
+            .and_then(unhex)
+            .and_then(|b| objectvm::pay::decode_terms(&mut zyn_vm::read::Decoder::new(&b)))
+        else {
+            continue;
+        };
+        let id = objectvm::pay::intake_id(&terms);
+        if funded(&id, &terms) && seen.insert(id) {
+            if let Some(i) = parse_intake_line(&line, network) {
+                out.push(i);
+            }
+        }
+    }
+    out
 }
 
 /// Bring back from the archive whichever of `ids` were handed out (in the
@@ -5064,6 +5102,29 @@ fn main() {
                 expire_pay_intakes(&node);
             }
             if exits.is_some() && !PAY_RECONCILED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                // A funded intake that a race left in the archive comes back
+                // first: the ids with an extended schedule and the unpaid exit
+                // destinations, under the node lock; the archive read without.
+                if let Some(files) = PAY_FILES.get() {
+                    let marks = node.lock().map(|n| {
+                        let vm = n.state();
+                        let schedules: std::collections::BTreeSet<[u8; 32]> =
+                            vm.market.pay.schedules.iter().filter(|(_, s)| s.ext.is_some()).map(|(id, _)| *id).collect();
+                        let owed: std::collections::BTreeSet<[u8; 32]> =
+                            vm.exits.iter().filter(|e| e.paid_by.is_none()).map(|e| e.destination).collect();
+                        (schedules, owed)
+                    });
+                    if let Ok((schedules, owed)) = marks {
+                        let back = archived_funded(&files.archive, files.network, |id, t| {
+                            schedules.contains(id) || owed.contains(&t.ext.payout) || owed.contains(&t.ext.refund)
+                        });
+                        if !back.is_empty() {
+                            let _file = PAY_FILE_WRITE.lock().unwrap_or_else(|e| e.into_inner());
+                            let n = restore_intakes(back, pay_intakes(), files, now_secs());
+                            eprintln!("zyn-object-node: {n} funded intake(s) found in the archive and made live again");
+                        }
+                    }
+                }
                 // Only the cheap selection under the locks (node, then
                 // intakes), cloning the funded intakes alone; the lodging
                 // after both are released.
@@ -6359,6 +6420,34 @@ mod market_door {
             Pass::Apply(d) => assert!(matches!(&d[..], [Decided::Credit { op, .. }] if matches!(**op, Op::PayFund { .. })), "{d:?}"),
             other => panic!("{other:?}"),
         }
+    }
+
+    /// A funded intake that a race left in the archive is found at start
+    /// and made live again, even when the intakes file cannot take its line
+    /// (final review m2).
+    #[test]
+    fn a_funded_intake_in_the_archive_is_found_and_restored() {
+        let keys = test_keys();
+        let net = consensus_network(keys.1);
+        let dir = std::env::temp_dir().join(format!("zyn-archived-funded-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let archive = dir.join("archive");
+        let funded = PayIntake { created: 5, ..sample_intake(&keys, false) };
+        let mut idle = PayIntake { created: 6, ..sample_intake(&keys, true) };
+        idle.terms.ext.refund = [0x33; 32];
+        let fid = objectvm::pay::intake_id(&funded.terms);
+        std::fs::write(&archive, format!("{}\n{}\n{}\n", intake_line(&idle), intake_line(&funded), intake_line(&funded))).unwrap();
+        let back = archived_funded(&archive, net, |id, _| *id == fid);
+        assert_eq!(back, vec![funded.clone()], "once, and only the funded one");
+        // By its refund commitment too (a fund that made only a refund).
+        let refund = funded.terms.ext.refund;
+        assert_eq!(archived_funded(&archive, net, |_, t| t.ext.refund == refund).len(), 1);
+        // The intakes file cannot be written: live in memory all the same.
+        let files = PayFiles { live: dir.join("no-such-dir").join("live"), archive, kept: dir.join("kept"), network: net };
+        let live = Mutex::new(std::collections::BTreeMap::new());
+        assert_eq!(restore_intakes(back, &live, &files, 99), 1);
+        assert_eq!(live.lock().unwrap()[&fid].created, 99);
     }
 
     /// The intakes rewrite never deletes a line it cannot decode (final
