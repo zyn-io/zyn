@@ -3111,7 +3111,13 @@ fn handle(
             if let Some(r) = REPLAY.get() {
                 let mut r = r.lock().unwrap();
                 r.prune(epoch_now);
-                if !r.fresh(frame_key(&frame), expiry) {
+                // Keyed by what was signed, not the signature bytes, so a
+                // re-encoded copy of an applied action is the same action.
+                // The frame hash stays checked too: entries written before
+                // this key existed are frame hashes, and must still refuse.
+                let fresh_frame = r.fresh(frame_key(&frame), expiry);
+                let fresh_act = r.fresh(zyn_vm::verify::replay_key::<ObjectVm>(&authorized), expiry);
+                if !fresh_frame || !fresh_act {
                     return err("already applied: this exact authorization has been used");
                 }
                 let _ = r.save(std::path::Path::new(dir), chain);

@@ -673,6 +673,44 @@ pub fn encode_authorized<V: MicrochainVm>(authorized: &Authorized<V::Intent>) ->
     e.finish().to_vec()
 }
 
+/// What a replay index keys an authorised action by: the envelope, the
+/// delegation and the intent — everything the signer signed — and none of the
+/// signature bytes.
+///
+/// Keying by the whole frame let a third party re-submit an applied action
+/// under a different key: an Ethereum signature verifies with `v` as 27/28 or
+/// 0/1, and a credential can be listed twice, so the same authorisation came
+/// in as a fresh frame. A fresh signature over the same envelope and intent is
+/// the same act and gets the same key; a new expiry is a new act and does not.
+pub fn replay_key<V: MicrochainVm>(authorized: &Authorized<V::Intent>) -> crate::Hash {
+    use sha2::{Digest, Sha256};
+    let mut e = Encoder::new();
+    match &authorized.evidence {
+        Evidence::Operator => {
+            e.u8(COMMITTED_OPERATOR);
+        }
+        Evidence::Signed { authorization, .. } => {
+            e.u8(COMMITTED_SIGNED);
+            encode_authorization(&mut e, authorization);
+        }
+        Evidence::Delegated { authorization, delegated } => {
+            e.u8(COMMITTED_DELEGATED);
+            encode_authorization(&mut e, authorization);
+            e.bytes(&delegated.delegation.account)
+                .bytes(&delegated.delegation.session_key)
+                .u32(delegated.delegation.capabilities);
+            encode_delegation_policy(&mut e, &delegated.delegation);
+            e.u64(delegated.delegation.valid_until_epoch);
+        }
+    }
+    let intent = V::encode_intent(&authorized.intent);
+    e.u32(intent.len() as u32).bytes(&intent);
+    let mut h = Sha256::new();
+    h.update(b"zyn.replay.v1");
+    h.update(e.finish());
+    h.finalize().into()
+}
+
 /// Decode and independently verify a committed action against the state at the
 /// point where it will execute.
 pub fn decode_authorized<V: MicrochainVm>(
