@@ -1396,7 +1396,9 @@ impl ObjectVm {
             }
             match commitment(&out.note) {
                 Ok(c) => {
-                    if self.live.contains_key(&c) {
+                    // Two identical outputs are one commitment: appended twice,
+                    // held once, and the books stop reconciling at the seal.
+                    if self.live.contains_key(&c) || created.iter().any(|(x, _)| x == &c) {
                         return vec![Receipt::Refused("output already exists")];
                     }
                     created.push((c, out.note))
@@ -1537,7 +1539,9 @@ impl ObjectVm {
             }
             match commitment(&out.note) {
                 Ok(c) => {
-                    if self.live.contains_key(&c) {
+                    // Two identical outputs are one commitment: appended twice,
+                    // held once, and the books stop reconciling at the seal.
+                    if self.live.contains_key(&c) || created.iter().any(|(x, _)| x == &c) {
                         return vec![Receipt::Refused("output already exists")];
                     }
                     created.push((c, out.note))
@@ -1741,7 +1745,9 @@ impl ObjectVm {
             }
             match commitment(&out.note) {
                 Ok(c) => {
-                    if self.live.contains_key(&c) {
+                    // Two identical outputs are one commitment: appended twice,
+                    // held once, and the books stop reconciling at the seal.
+                    if self.live.contains_key(&c) || created.iter().any(|(x, _)| x == &c) {
                         return vec![Receipt::Refused("output already exists")];
                     }
                     created.push((c, out.note))
