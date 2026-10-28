@@ -45,6 +45,12 @@ impl ReplayIndex {
         true
     }
 
+    /// Whether `k` is held, without recording it — for refusing a replay
+    /// before it costs the signer anything else, such as an admission slot.
+    pub fn contains(&self, k: &[u8; 32]) -> bool {
+        self.seen.contains_key(k)
+    }
+
     /// Forget what can no longer be replayed: an authorisation past its epoch
     /// is refused by the VM's own envelope check.
     pub fn prune(&mut self, current_epoch: u64) {
