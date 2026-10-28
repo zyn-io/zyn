@@ -114,3 +114,37 @@ fn distinct_nullifiers_still_spend() {
     assert!(matches!(r[0], Receipt::Spent { .. }), "{r:?}");
     assert!(vm.reconciled().is_ok());
 }
+
+// The same shape on the other side: two identical outputs are one commitment,
+// appended to the tree twice and held once, and the books stop reconciling.
+
+#[test]
+fn a_spend_with_two_identical_outputs_is_refused() {
+    let (mut vm, seq, c1, c2) = two_objects(USD);
+    let before = books(&vm);
+    let r = vm.apply(seq + 1, &Op::Spend {
+        spender: A,
+        program: program::private_transfer(),
+        inputs: vec![(c1, [0x71; 32]), (c2, [0x72; 32])],
+        outputs: vec![out(A, USD, Fixed::whole(1), 3), out(A, USD, Fixed::whole(1), 3)],
+    });
+    assert_eq!(r, vec![Receipt::Refused("output already exists")]);
+    unchanged(&vm, before);
+}
+
+#[test]
+fn a_withdrawal_with_two_identical_change_outputs_is_refused() {
+    let (mut vm, seq, c1, c2) = two_objects(USD);
+    let before = books(&vm);
+    let r = vm.apply(seq + 1, &Op::Withdraw {
+        holder: A,
+        program: program::withdraw(),
+        inputs: vec![(c1, [0x73; 32]), (c2, [0x74; 32])],
+        asset: USD,
+        amount: Fixed::whole(1),
+        destination: [0xDE; 32],
+        outputs: vec![out(A, USD, Fixed(Fixed::whole(1).0 / 2), 3), out(A, USD, Fixed(Fixed::whole(1).0 / 2), 3)],
+    });
+    assert_eq!(r, vec![Receipt::Refused("output already exists")]);
+    unchanged(&vm, before);
+}
