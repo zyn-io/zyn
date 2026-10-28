@@ -711,6 +711,68 @@ pub fn replay_key<V: MicrochainVm>(authorized: &Authorized<V::Intent>) -> crate:
     h.finalize().into()
 }
 
+/// [`replay_key`] and the last epoch it guards, read from a committed record
+/// without verifying its signatures — for rebuilding a replay index from a
+/// journal whose records were verified when they were applied. `None` for an
+/// operator record, which nobody signs and nothing replays.
+pub fn committed_replay_key<V: MicrochainVm>(
+    bytes: &[u8],
+) -> Result<Option<(crate::Hash, u64)>, CommittedError> {
+    let mut d = Decoder::new(bytes);
+    if d.take_bytes(COMMITTED_MAGIC.len())
+        .map_err(|_| CommittedError::Malformed)?
+        != COMMITTED_MAGIC
+    {
+        return Err(CommittedError::Malformed);
+    }
+    let evidence = match d.u8().map_err(|_| CommittedError::Malformed)? {
+        COMMITTED_OPERATOR => return Ok(None),
+        COMMITTED_SIGNED => {
+            let authorization = decode_authorization(&mut d)?;
+            let count = d.u8().map_err(|_| CommittedError::Malformed)? as usize;
+            if count == 0 || count > MAX_CREDENTIALS {
+                return Err(CommittedError::Malformed);
+            }
+            let mut credentials = Vec::with_capacity(count);
+            for _ in 0..count {
+                credentials.push(decode_credential(&mut d)?);
+            }
+            Evidence::Signed { authorization, credentials }
+        }
+        COMMITTED_DELEGATED => {
+            let authorization = decode_authorization(&mut d)?;
+            let delegation = Delegation {
+                account: d.array::<32>().map_err(|_| CommittedError::Malformed)?,
+                session_key: d.array::<32>().map_err(|_| CommittedError::Malformed)?,
+                capabilities: d.u32().map_err(|_| CommittedError::Malformed)?,
+                allowed_assets: decode_ids(&mut d)?,
+                allowed_pools: decode_ids(&mut d)?,
+                max_per_action: decode_limits(&mut d)?,
+                max_slippage_bps: d.u16().map_err(|_| CommittedError::Malformed)?,
+                valid_from_epoch: d.u64().map_err(|_| CommittedError::Malformed)?,
+                salt: d.array::<32>().map_err(|_| CommittedError::Malformed)?,
+                valid_until_epoch: d.u64().map_err(|_| CommittedError::Malformed)?,
+            };
+            let owner = decode_credential(&mut d)?;
+            let session_signature = d.array::<64>().map_err(|_| CommittedError::Malformed)?;
+            Evidence::Delegated {
+                authorization,
+                delegated: Delegated { delegation, owner, session_signature },
+            }
+        }
+        _ => return Err(CommittedError::Malformed),
+    };
+    let intent = decode_intent::<V>(&mut d)?;
+    let until = match &evidence {
+        Evidence::Signed { authorization, .. } | Evidence::Delegated { authorization, .. } => {
+            authorization.valid_until_epoch
+        }
+        Evidence::Operator => return Ok(None),
+    };
+    let unverified = Authorized { intent, by: Authority::Operator, evidence };
+    Ok(Some((replay_key::<V>(&unverified), until)))
+}
+
 /// Decode and independently verify a committed action against the state at the
 /// point where it will execute.
 pub fn decode_authorized<V: MicrochainVm>(

@@ -2012,6 +2012,73 @@ fn frame_expiry(frame: &[u8]) -> Option<u64> {
     Some(u64::from_be_bytes(frame.get(at..at + 8)?.try_into().ok()?))
 }
 
+/// Marks a replay index whose act keys were rebuilt from the journal.
+fn backfill_marker() -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(b"zyn.replay.v1.backfilled").into()
+}
+
+/// Give the replay index an act key for every signed record in the journal
+/// whose window is still open, once.
+///
+/// Indexes written before act keys existed hold only frame hashes, and a
+/// re-encoded copy of an applied frame (an Ethereum `v` given the other way)
+/// has a new frame hash — so until its window closed it would have passed.
+/// The journal holds every applied frame; reading it once closes that. If any
+/// file cannot be read the marker is not set and the next start tries again.
+fn backfill_act_keys(r: &mut zyn::replay::ReplayIndex, dir: &str, chain: u32, now_epoch: u64) {
+    if r.contains(&backfill_marker()) {
+        return;
+    }
+    let jdir = zyn::journal::dir_for(dir, chain);
+    let Ok(entries) = std::fs::read_dir(&jdir) else {
+        // No journal yet: nothing was ever applied here.
+        r.fresh(backfill_marker(), u64::MAX);
+        let _ = r.save(std::path::Path::new(dir), chain);
+        return;
+    };
+    let (mut records, mut added, mut unreadable) = (0usize, 0usize, 0usize);
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if !(name.starts_with("epoch-") && name.ends_with(".intents")) {
+            continue;
+        }
+        let Ok(file) = std::fs::read(entry.path())
+            .map_err(|_| ())
+            .and_then(|b| zyn::journal::read_epoch(&b).map_err(|_| ()))
+        else {
+            unreadable += 1;
+            continue;
+        };
+        if file.version < 2 {
+            continue; // bare intents: nothing signed to replay
+        }
+        for (_, bytes) in &file.records {
+            records += 1;
+            match zyn_vm::verify::committed_replay_key::<ObjectVm>(bytes) {
+                Ok(Some((k, until))) if until >= now_epoch => {
+                    if r.fresh(k, until) {
+                        added += 1;
+                    }
+                }
+                Ok(_) => {}
+                Err(_) => unreadable += 1,
+            }
+        }
+    }
+    if unreadable == 0 {
+        r.fresh(backfill_marker(), u64::MAX);
+    }
+    if let Err(e) = r.save(std::path::Path::new(dir), chain) {
+        eprintln!("zyn-object-node: cannot save the replay index: {e}");
+    }
+    eprintln!(
+        "zyn-object-node: replay index: {added} act key(s) rebuilt from {records} journal record(s){}",
+        if unreadable == 0 { String::new() } else { format!("; {unreadable} unreadable, will retry at the next start") }
+    );
+}
+
 fn frame_key(frame: &[u8]) -> [u8; 32] {
     use sha2::{Digest, Sha256};
     let mut h = Sha256::new();
@@ -3083,6 +3150,15 @@ fn handle(
                 return err("frame is truncated");
             };
             let epoch_now = node.lock().unwrap().state().epoch;
+            // A replay is refused before admission, so re-sending someone's
+            // applied frames cannot use up their intents for the epoch.
+            let act_key = zyn_vm::verify::replay_key::<ObjectVm>(&authorized);
+            if let Some(r) = REPLAY.get() {
+                let r = r.lock().unwrap();
+                if r.contains(&frame_key(&frame)) || r.contains(&act_key) {
+                    return err("already applied: this exact authorization has been used");
+                }
+            }
             // Inclusion, not consensus (audit, 6 Oct 2026): an order refunded at
             // the seal costs nothing, so one account could fill a curve's,
             // pool's or the routes' batch with dust every epoch. The
@@ -3116,7 +3192,7 @@ fn handle(
                 // The frame hash stays checked too: entries written before
                 // this key existed are frame hashes, and must still refuse.
                 let fresh_frame = r.fresh(frame_key(&frame), expiry);
-                let fresh_act = r.fresh(zyn_vm::verify::replay_key::<ObjectVm>(&authorized), expiry);
+                let fresh_act = r.fresh(act_key, expiry);
                 if !fresh_frame || !fresh_act {
                     return err("already applied: this exact authorization has been used");
                 }
@@ -4458,7 +4534,9 @@ fn main() {
     // it was closing. A corrupt index stops the node rather than starting
     // empty: an empty one would accept every replay it had refused.
     match zyn::replay::ReplayIndex::load(std::path::Path::new(&dir), chain) {
-        Ok(r) => {
+        Ok(mut r) => {
+            let now = node.lock().unwrap().state().epoch;
+            backfill_act_keys(&mut r, &dir, chain, now);
             let _ = REPLAY.set(Mutex::new(r));
         }
         Err(e) => {
@@ -5765,6 +5843,58 @@ mod signed_door {
             again["error"]["message"].as_str().unwrap().contains("already applied"),
             "{again}"
         );
+    }
+
+    /// The same authorisation re-encoded — its credential listed twice — is a
+    /// new frame but the same act, and is refused as one.
+    #[test]
+    fn a_reencoded_copy_of_an_applied_authorization_is_refused() {
+        let r = rig("reencoded");
+        let key = SigningKey::from_bytes(&[9u8; 32]);
+        let frame = register_frame(&key, &key, 1_000);
+        assert!(r.submit(&frame).get("error").is_none());
+        // Credential count is the byte after magic, kind and the envelope.
+        let at = 8 + 1 + 4 + 32 + 8;
+        assert_eq!(frame[at], 1);
+        let cred_len = 1 + 32 + 64;
+        let mut twice = frame[..at].to_vec();
+        twice.push(2);
+        twice.extend_from_slice(&frame[at + 1..at + 1 + cred_len]);
+        twice.extend_from_slice(&frame[at + 1..]);
+        assert_ne!(twice, frame);
+        let again = r.submit(&twice);
+        assert!(
+            again["error"]["message"].as_str().unwrap_or("").contains("already applied"),
+            "{again}"
+        );
+    }
+
+    /// An index from before act keys gets one for each signed record still in
+    /// its window, read from the journal once.
+    #[test]
+    fn act_keys_are_rebuilt_from_the_journal_once() {
+        let dir = std::env::temp_dir().join(format!("zyn-backfill-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let d = dir.to_str().unwrap();
+        let key = SigningKey::from_bytes(&[10u8; 32]);
+        let live = register_frame(&key, &key, 1_000);
+        let gone = register_frame(&key, &key, 5);
+        {
+            let mut j = Journal::open(d, CHAIN).unwrap();
+            j.record(1, 1, &live).unwrap();
+            j.record(1, 2, &gone).unwrap();
+        }
+        let (k_live, _) = zyn_vm::verify::committed_replay_key::<ObjectVm>(&live).unwrap().unwrap();
+        let (k_gone, _) = zyn_vm::verify::committed_replay_key::<ObjectVm>(&gone).unwrap().unwrap();
+        let mut idx = zyn::replay::ReplayIndex::default();
+        backfill_act_keys(&mut idx, d, CHAIN, 10);
+        assert!(idx.contains(&k_live), "a record still in its window is remembered");
+        assert!(!idx.contains(&k_gone), "an expired one is not");
+        assert!(idx.contains(&backfill_marker()));
+        let saved = zyn::replay::ReplayIndex::load(&dir, CHAIN).unwrap();
+        assert_eq!(saved, idx, "and the result is saved");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The attack the door exists to stop: a valid signature, from the wrong
