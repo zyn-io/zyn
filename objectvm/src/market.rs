@@ -1364,6 +1364,7 @@ impl ObjectVm {
             return Err("too many objects in one intent");
         }
         let mut delta: BTreeMap<Address, i128> = BTreeMap::new();
+        let mut nullifiers_here: Vec<Hash> = Vec::new();
         let mut seen: Vec<Hash> = Vec::with_capacity(inputs.len());
         for (c, n) in inputs {
             if seen.contains(c) {
@@ -1380,6 +1381,12 @@ impl ObjectVm {
             if self.nullifiers.contains(n) {
                 return Err("already spent");
             }
+            // A nullifier names one spend; the same one twice in an intent would
+            // retire two objects under one entry and the books stop reconciling.
+            if nullifiers_here.contains(n) {
+                return Err("the same nullifier twice in one intent");
+            }
+            nullifiers_here.push(*n);
             let e = delta.entry(note.asset).or_insert(0);
             *e = e.checked_add(note.amount.0).ok_or("input overflow")?;
         }
@@ -1830,6 +1837,7 @@ impl ObjectVm {
         if inputs.is_empty() || inputs.len() as u32 > self.limits.max_io {
             return Err("redeem between one and max_io items");
         }
+        let mut nullifiers_here: Vec<Hash> = Vec::new();
         let mut burned: Vec<(Hash, Hash, Address)> = Vec::new();
         for (c, n) in inputs {
             if burned.iter().any(|(x, _, _)| x == c) {
@@ -1851,6 +1859,12 @@ impl ObjectVm {
             if self.nullifiers.contains(n) {
                 return Err("already spent");
             }
+            // A nullifier names one spend; the same one twice in an intent would
+            // retire two objects under one entry and the books stop reconciling.
+            if nullifiers_here.contains(n) {
+                return Err("the same nullifier twice in one intent");
+            }
+            nullifiers_here.push(*n);
             burned.push((*c, *n, note.asset));
         }
         let k = burned.len() as u32;

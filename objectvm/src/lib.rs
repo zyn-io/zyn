@@ -1275,6 +1275,7 @@ impl ObjectVm {
         // before anything mutates, so a refusal leaves the tree byte-identical
         // — which is what conformance S3 requires of a rejected batch.
         let mut consumed: Vec<Note> = Vec::with_capacity(inputs.len());
+        let mut nullifiers_here: Vec<Hash> = Vec::new();
         let mut seen: Vec<Hash> = Vec::with_capacity(inputs.len());
         for (c, n) in inputs {
             if seen.contains(c) {
@@ -1291,6 +1292,12 @@ impl ObjectVm {
             if self.nullifiers.contains(n) {
                 return vec![Receipt::Refused("already spent")];
             }
+            // A nullifier names one spend; the same one twice in an intent would
+            // retire two objects under one entry and the books stop reconciling.
+            if nullifiers_here.contains(n) {
+                return vec![Receipt::Refused("the same nullifier twice in one intent")];
+            }
+            nullifiers_here.push(*n);
             // The encumbrance in one line: it is still yours, and you still
             // cannot spend it while it is listed (§132.1).
             if self.offers.contains_key(c) {
@@ -1394,6 +1401,7 @@ impl ObjectVm {
         if self.epoch > offer.expires_at_epoch {
             return vec![Receipt::Refused("the listing expired")];
         }
+        let mut nullifiers_here: Vec<Hash> = Vec::new();
         let item_note = match self.live.get(item) {
             Some(n) => *n,
             None => return vec![Receipt::Refused("the listed object is gone")],
@@ -1401,6 +1409,12 @@ impl ObjectVm {
         if self.nullifiers.contains(item_nullifier) {
             return vec![Receipt::Refused("already spent")];
         }
+        // A nullifier names one spend; the same one twice in an intent would
+        // retire two objects under one entry and the books stop reconciling.
+        if nullifiers_here.contains(item_nullifier) {
+            return vec![Receipt::Refused("the same nullifier twice in one intent")];
+        }
+        nullifiers_here.push(*item_nullifier);
         if payment.len() as u32 > self.limits.max_io || outputs.len() as u32 > self.limits.max_io {
             return vec![Receipt::Refused("too many objects in one claim")];
         }
@@ -1426,6 +1440,12 @@ impl ObjectVm {
             if self.nullifiers.contains(n) {
                 return vec![Receipt::Refused("already spent")];
             }
+            // A nullifier names one spend; the same one twice in an intent would
+            // retire two objects under one entry and the books stop reconciling.
+            if nullifiers_here.contains(n) {
+                return vec![Receipt::Refused("the same nullifier twice in one intent")];
+            }
+            nullifiers_here.push(*n);
             consumed.push(note);
         }
 
@@ -1604,6 +1624,7 @@ impl ObjectVm {
         }
 
         let mut consumed: Vec<Note> = Vec::with_capacity(inputs.len());
+        let mut nullifiers_here: Vec<Hash> = Vec::new();
         let mut seen: Vec<Hash> = Vec::with_capacity(inputs.len());
         for (c, n) in inputs {
             if seen.contains(c) {
@@ -1623,6 +1644,12 @@ impl ObjectVm {
             if self.nullifiers.contains(n) {
                 return vec![Receipt::Refused("already spent")];
             }
+            // A nullifier names one spend; the same one twice in an intent would
+            // retire two objects under one entry and the books stop reconciling.
+            if nullifiers_here.contains(n) {
+                return vec![Receipt::Refused("the same nullifier twice in one intent")];
+            }
+            nullifiers_here.push(*n);
             consumed.push(note);
         }
 
