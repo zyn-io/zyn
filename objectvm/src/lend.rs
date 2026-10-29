@@ -325,6 +325,29 @@ impl Lend {
 
     /// What lending holds of `asset` for somebody: pool cash, collateral in
     /// positions and lots, auction proceeds not yet settled, bids in escrow.
+    /// [`Self::holdings`] for every asset, one pass (see `Market::holdings_all`).
+    pub fn holdings_all(&self) -> Option<crate::market::Sums> {
+        use crate::market::add;
+        let mut s = crate::market::Sums::new();
+        for (asset, l) in &self.listed {
+            add(&mut s, asset, l.pool.cash);
+        }
+        for p in self.positions.values() {
+            add(&mut s, &p.collateral_asset, p.collateral.0);
+        }
+        for l in self.lots.values() {
+            add(&mut s, &l.collateral_asset, l.collateral.0);
+            add(&mut s, &l.borrow_asset, l.proceeds.0);
+        }
+        for b in &self.bids {
+            add(&mut s, &self.lots.get(&b.lot)?.borrow_asset, b.pay.0);
+        }
+        for (asset, i) in &self.insurance {
+            add(&mut s, asset, i.0);
+        }
+        Some(s)
+    }
+
     pub fn holdings(&self, asset: &Address) -> Option<i128> {
         let mut t: i128 = 0;
         if let Some(l) = self.listed.get(asset) {

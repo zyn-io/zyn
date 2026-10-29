@@ -293,6 +293,20 @@ pub fn resale_split(taken: Fixed) -> (Fixed, Fixed, Fixed) {
     (Fixed(taken.0 - to_floor.0 - to_creator.0), to_floor, to_creator)
 }
 
+/// Per-asset sums, each `None` once it overflowed.
+pub type Sums = BTreeMap<Address, Option<i128>>;
+
+/// Add `v` to `asset`'s sum.
+pub(crate) fn add(s: &mut Sums, asset: &Address, v: i128) {
+    add_sum(s, asset, Some(v));
+}
+
+/// Add a sum that may itself have overflowed.
+pub(crate) fn add_sum(s: &mut Sums, asset: &Address, v: Option<i128>) {
+    let t = s.entry(*asset).or_insert(Some(0));
+    *t = t.and_then(|t| t.checked_add(v?));
+}
+
 /// A fee of `bps` on `amount`, rounded down.
 pub fn fee_of(amount: Fixed, bps: u32) -> Option<Fixed> {
     zyn_vm::fixed::mul_div(amount.0, bps as i128, BPS).map(Fixed)
@@ -421,6 +435,58 @@ impl Market {
     /// Conservation is "live objects plus this equals issued". Leave any of it
     /// out and the check fails on the first trade; count any of it twice and
     /// it passes while value leaks.
+    /// [`Self::holdings`] for every asset at once, one pass over each
+    /// container rather than one per asset (LF-14). Each asset's
+    /// contributions are added in the same order, so a sum that overflows
+    /// there overflows here. `None` is a reference to something missing — an
+    /// order's pool, a commit's launch — which fails every asset there too.
+    pub fn holdings_all(&self) -> Option<Sums> {
+        let mut s = Sums::new();
+        for (pid, p) in &self.pools {
+            add(&mut s, &p.a, p.reserve_a.0);
+            add(&mut s, &p.b, p.reserve_b.0);
+            add(&mut s, &lp_asset(pid), p.locked.0);
+        }
+        for o in &self.orders {
+            let p = self.pools.get(&o.pool)?;
+            add(&mut s, if o.sell_a { &p.a } else { &p.b }, o.amount_in.0);
+        }
+        for c in self.claims.values() {
+            add(&mut s, &c.asset, c.amount.0);
+        }
+        for w in self.waiting.values() {
+            add(&mut s, &w.asset, w.amount.0);
+        }
+        for l in self.launches.values() {
+            if l.state == LaunchState::Open {
+                add(&mut s, &l.token, l.total_supply.0);
+            }
+        }
+        for c in self.commits.values() {
+            let l = self.launches.get(&c.launch)?;
+            add(&mut s, &l.quote, c.amount.0);
+        }
+        for (asset, p) in &self.pol {
+            add(&mut s, asset, p.0);
+        }
+        for c in self.collections.values() {
+            add(&mut s, &c.quote, c.floor.0);
+        }
+        for c in self.curves.values() {
+            add_sum(&mut s, &c.quote, c.quote_held());
+        }
+        for o in &self.curve_orders {
+            let c = self.curves.get(&o.token)?;
+            add(&mut s, if o.buy { &c.quote } else { &c.token }, o.amount_in.0);
+        }
+        for part in [self.lend.holdings_all()?, crate::dao::holdings_all(&self.daos)] {
+            for (asset, v) in part {
+                add_sum(&mut s, &asset, v);
+            }
+        }
+        Some(s)
+    }
+
     pub fn holdings(&self, asset: &Address) -> Option<i128> {
         let mut t: i128 = 0;
         for (pid, p) in &self.pools {

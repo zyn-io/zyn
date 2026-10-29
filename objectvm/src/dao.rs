@@ -836,6 +836,17 @@ impl ObjectVm {
 }
 
 /// What every DAO's treasury holds of `asset`, for conservation.
+/// [`holdings`] for every asset, one pass (see `Market::holdings_all`).
+pub(crate) fn holdings_all(daos: &BTreeMap<Address, Dao>) -> crate::market::Sums {
+    let mut s = crate::market::Sums::new();
+    for d in daos.values() {
+        for (asset, v) in &d.treasury {
+            crate::market::add(&mut s, asset, v.0);
+        }
+    }
+    s
+}
+
 pub(crate) fn holdings(daos: &BTreeMap<Address, Dao>, asset: &Address) -> Option<i128> {
     daos.values().try_fold(0i128, |t, d| t.checked_add(d.treasury.get(asset).map_or(0, |v| v.0)))
 }

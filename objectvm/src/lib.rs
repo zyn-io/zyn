@@ -1244,6 +1244,15 @@ impl ObjectVm {
     }
 
     /// Sum of live amounts for one asset.
+    /// Every asset's live total, one pass over `live` (LF-14).
+    fn held_all(&self) -> market::Sums {
+        let mut s = market::Sums::new();
+        for note in self.live.values() {
+            market::add(&mut s, &note.asset, note.amount.0);
+        }
+        s
+    }
+
     fn held(&self, asset: &Address) -> Option<Fixed> {
         let mut total: i128 = 0;
         for note in self.live.values() {
@@ -4142,16 +4151,32 @@ impl MicrochainVm for ObjectVm {
     /// sum runs over live note amounts rather than account balances, which is
     /// the same equality over a different container. It breaks at tier 3, when
     /// there is no readable amount left to sum.
+    ///
+    /// One pass over the live objects and the market for every asset, not one
+    /// per asset: at a seal every few seconds, with an asset per curve, the
+    /// per-asset scan grew with assets times objects (LF-14). Debug builds
+    /// check each sum against the per-asset one.
     fn conserved(&self) -> Result<(), &'static str> {
+        if self.issued.is_empty() {
+            return Ok(());
+        }
+        let live = self.held_all();
+        let market = self.market.holdings_all();
         for (asset, issued) in &self.issued {
             // Live objects, plus what the market holds for somebody: pool
             // reserves, orders in the batch, claims not yet redeemed, sales
             // in escrow.
-            let held = self
-                .held(asset)
-                .and_then(|h| h.0.checked_add(self.market.holdings(asset)?))
-                .map(Fixed)
-                .ok_or("held overflow")?;
+            let sum = |s: &market::Sums| s.get(asset).copied().unwrap_or(Some(0));
+            let held = market
+                .as_ref()
+                .and_then(|m| sum(&live)?.checked_add(sum(m)?))
+                .map(Fixed);
+            debug_assert_eq!(
+                held,
+                self.held(asset).and_then(|h| h.0.checked_add(self.market.holdings(asset)?)).map(Fixed),
+                "one pass and the per-asset sums disagree"
+            );
+            let held = held.ok_or("held overflow")?;
             if held != *issued {
                 return Err("live objects do not sum to issued supply");
             }
