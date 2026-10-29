@@ -20,6 +20,29 @@
 /// for "the testnet", and the testnet is 212.
 const ROUTES = { '': '', testnet: 'object' };
 
+// The operator's own methods, each behind the operator's token. The wallet
+// never calls one, so this relay does not carry them: nobody gets to make
+// guesses at the token through Nap's front door (LF-10).
+const OPERATOR = new Set(['zyn_submit', 'zyn_mintItem', 'zyn_depositWatched', 'zyn_bridgeExits']);
+
+// The method as the node will read it: the first `"method"` key anywhere in
+// the body, its value up to the next quote, unescaped. Read any other way — a
+// JSON parser takes the last of two keys — and a body could say one thing
+// here and another there.
+export function nodeMethod(body) {
+  const key = '"method"';
+  const at = body.indexOf(key);
+  if (at < 0) return null;
+  let rest = body.slice(at + key.length);
+  const colon = rest.indexOf(':');
+  if (colon < 0) return null;
+  rest = rest.slice(colon + 1).trimStart();
+  if (!rest.startsWith('"')) return null;
+  rest = rest.slice(1);
+  const end = rest.indexOf('"');
+  return end < 0 ? null : rest.slice(0, end);
+}
+
 // Who is asking, for the gateway's rate limit. Every request from here
 // reaches the gateway from a few Cloudflare addresses, so a limit keyed on
 // the connection is one budget shared by every Nap user. The visitor's own
@@ -50,12 +73,15 @@ export async function onRequest({ request, env, params }) {
     return new Response('method not allowed', { status: 405, headers: { allow: 'POST' } });
   }
 
+  const body = await request.text();
+  if (OPERATOR.has(nodeMethod(body))) return json({ error: 'not a wallet method' }, 403);
+
   let response;
   try {
     response = await fetch(base.replace(/\/$/, '') + '/' + upstream, {
       method: 'POST',
       headers: relayHeaders(request, env, 'application/json'),
-      body: await request.text(),
+      body,
       signal: AbortSignal.timeout(15_000),
     });
   } catch {

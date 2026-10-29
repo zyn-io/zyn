@@ -36,3 +36,40 @@ for (const [name, mod, path, body] of [['rpc', rpc, ['testnet'], '{}'], ['zec', 
     assert.equal(anon.headers['x-zyn-relay-key'], undefined, 'the key never travels alone');
   });
 }
+
+// The operator's methods take the operator's token, and the wallet never calls
+// one, so the relay does not carry them (LF-10). The method is read the way
+// the node reads it — the first "method" key, raw — so a body that parses one
+// way in JavaScript and another in the node cannot carry one past.
+async function relayed(body) {
+  let called = false;
+  const real = globalThis.fetch;
+  globalThis.fetch = async () => { called = true; return new Response('{}'); };
+  let response;
+  try {
+    const request = new Request('https://nap.example/x', { method: 'POST', body });
+    response = await rpc.onRequest({ request, env: { ZYN_RPC_URL: 'https://gw.example' }, params: { path: ['testnet'] } });
+  } finally { globalThis.fetch = real; }
+  return { called, status: response.status };
+}
+
+test('rpc: operator methods are not relayed', async () => {
+  for (const m of ['zyn_submit', 'zyn_mintItem', 'zyn_depositWatched', 'zyn_bridgeExits']) {
+    const r = await relayed(JSON.stringify({ jsonrpc: '2.0', id: 1, method: m, token: 'guess' }));
+    assert.equal(r.called, false, `${m} must not reach the gateway`);
+    assert.equal(r.status, 403);
+  }
+});
+
+test('rpc: a second "method" key cannot hide the one the node reads', async () => {
+  const r = await relayed('{"method":"zyn_submit","method":"zyn_status"}');
+  assert.equal(r.called, false);
+  assert.equal(JSON.parse('{"method":"zyn_submit","method":"zyn_status"}').method, 'zyn_status', 'JSON.parse alone would have passed it');
+});
+
+test('rpc: the wallet\'s own methods still go through', async () => {
+  for (const m of ['zyn_status', 'zyn_submitSigned', 'zyn_claims', 'zyn_depositAddress']) {
+    const r = await relayed(JSON.stringify({ jsonrpc: '2.0', id: 1, method: m }));
+    assert.equal(r.called, true, m);
+  }
+});
