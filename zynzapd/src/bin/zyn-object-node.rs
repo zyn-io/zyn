@@ -990,16 +990,20 @@ const RESERVED_TICKERS: &[&str] = &[
     "ZEC", "TAZ", "ZYN", "ZCAVE", "REGI", "SOL", "ETH", "BTC", "BOLD", "USDC", "USDT", "USDE", "DAI",
 ];
 
-/// The ticker in a curve's meta (its first 8 bytes), if it is reserved: on the
-/// list, ending in ZY (the bridged `.zy` family), or on the node's own list.
-fn reserved_ticker(meta: &[u8; 32], extra: &[String]) -> Option<String> {
-    let t: String = meta[..8]
-        .iter()
-        .take_while(|b| **b != 0)
-        .map(|b| (*b as char).to_ascii_uppercase())
-        .collect();
-    let hit = RESERVED_TICKERS.contains(&t.as_str()) || t.ends_with("ZY") || extra.iter().any(|e| *e == t);
-    hit.then_some(t)
+/// Why a launch's meta may not be admitted, if it may not. Its ticker (the
+/// first 8 bytes) must be 1-8 capitals or digits and then zeros — the form
+/// Nap and the app write — so no lower case, stray byte or padding trick
+/// can look like a reserved name on screen and not to this check. Then it
+/// must not be reserved: on the list, ending in ZY (the bridged `.zy`
+/// family), or on the node's own list.
+fn ticker_refusal(meta: &[u8; 32], extra: &[String]) -> Option<String> {
+    let len = meta[..8].iter().take_while(|b| b.is_ascii_uppercase() || b.is_ascii_digit()).count();
+    if len == 0 || meta[len..8].iter().any(|b| *b != 0) {
+        return Some("a ticker is 1-8 capitals or digits".into());
+    }
+    let t = std::str::from_utf8(&meta[..len]).expect("ASCII");
+    let reserved = RESERVED_TICKERS.contains(&t) || t.ends_with("ZY") || extra.iter().any(|e| e == t);
+    reserved.then(|| format!("the ticker {t} is reserved for the chain's own assets"))
 }
 
 /// More reserved tickers from `ZYN_RESERVED_SYMBOLS`, comma-separated.
@@ -1910,9 +1914,9 @@ fn handle(
                     return err("already applied: this exact authorization has been used");
                 }
             }
-            if let Op::CreateCurve { meta, .. } = authorized.intent() {
-                if let Some(t) = reserved_ticker(meta, reserved_extra()) {
-                    return err(&format!("the ticker {t} is reserved for the chain's own assets"));
+            if let Op::CreateCurve { meta, .. } | Op::CreateLaunch { meta, .. } = authorized.intent() {
+                if let Some(why) = ticker_refusal(meta, reserved_extra()) {
+                    return err(&why);
                 }
             }
             // Inclusion, not consensus (audit, 6 Oct 2026): an order refunded at
@@ -4882,13 +4886,20 @@ mod market_door {
     /// coin to wear (LF-11).
     #[test]
     fn reserved_tickers() {
-        for t in ["ZEC", "TAZ", "ZYN", "ZCAVE", "REGI", "SOL", "ETH", "BTC", "BOLD", "USDC", "USDT", "USDE", "DAI", "SOLZY", "ZY", "zec"] {
-            assert!(reserved_ticker(&meta(t), &[]).is_some(), "{t}");
+        for t in ["ZEC", "TAZ", "ZYN", "ZCAVE", "REGI", "SOL", "ETH", "BTC", "BOLD", "USDC", "USDT", "USDE", "DAI", "SOLZY", "ZY"] {
+            assert!(ticker_refusal(&meta(t), &[]).unwrap().contains("reserved"), "{t}");
         }
-        for t in ["CAVE", "ZECA", "ZYNX", "MOON", "ZYA"] {
-            assert_eq!(reserved_ticker(&meta(t), &[]), None, "{t}");
+        for t in ["CAVE", "ZECA", "ZYNX", "MOON", "ZYA", "A1"] {
+            assert_eq!(ticker_refusal(&meta(t), &[]), None, "{t}");
         }
-        assert!(reserved_ticker(&meta("MOON"), &["MOON".to_string()]).is_some(), "and the node's own list");
+        assert!(ticker_refusal(&meta("MOON"), &["MOON".to_string()]).is_some(), "and the node's own list");
+        // Not the form Nap writes, so not admitted at all: lower case, a byte
+        // after the padding, a leading zero byte, punctuation.
+        let mut after = meta("ZEC");
+        after[5] = b'X';
+        for m in [meta("zec"), after, meta("\0ZEC"), meta("ZE.C"), [0u8; 32]] {
+            assert!(ticker_refusal(&m, &[]).unwrap().contains("1-8 capitals"), "{m:?}");
+        }
     }
 
     #[test]
@@ -4906,6 +4917,23 @@ mod market_door {
         };
         let v = r.signed(&key, curve("ZEC"));
         assert!(v["error"]["message"].as_str().unwrap_or_default().contains("ZEC is reserved"), "{v}");
+        let launch = Op::CreateLaunch {
+            creator: account(&key),
+            program: zyn_vm::program::launch_create(),
+            nonce: [8; 32],
+            quote: ZEC,
+            total_supply: Fixed::whole(1_000),
+            sale_supply: Fixed::whole(500),
+            pool_supply: Fixed::whole(500),
+            soft_cap: Fixed::whole(1),
+            hard_cap: Fixed::whole(2),
+            pool_bps: 5_000,
+            fee_bps: 100,
+            closes_at_epoch: 10,
+            meta: meta("ETH"),
+        };
+        let v = r.signed(&key, launch);
+        assert!(v["error"]["message"].as_str().unwrap_or_default().contains("ETH is reserved"), "{v}");
         let v = r.signed(&key, curve("MOON"));
         assert!(!v.to_string().contains("reserved"), "{v}");
     }
