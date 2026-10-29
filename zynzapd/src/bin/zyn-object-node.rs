@@ -1028,10 +1028,9 @@ fn reserved_extra() -> &'static [String] {
 }
 
 /// What `zyn_submit` will not apply. On mainnet nothing it takes may issue on
-/// the caller's word alone (audit M1 of LF-9): ZEC and scheduled-payment
-/// funding are credited by the node's own bridge pass from what the vault
-/// scanner saw, items by `zyn_mintItem`, and the bridges send
-/// `DepositCommitted`.
+/// the caller's word alone (audit M1 of LF-9): ZEC is credited by the node's
+/// own bridge pass from what the vault scanner saw, items by `zyn_mintItem`,
+/// and the bridges send `DepositCommitted`.
 fn operator_door_refusal(chain: u32, op: &Op) -> Option<&'static str> {
     (issues_on_its_word(op) && !objectvm::faucet_open(chain))
         .then_some("on mainnet this door issues nothing: deposits are credited by the bridge from what Zcash shows")
@@ -1042,7 +1041,7 @@ fn operator_door_refusal(chain: u32, op: &Op) -> Option<&'static str> {
 /// one does not compile until someone decides whether it issues.
 fn issues_on_its_word(op: &Op) -> bool {
     match op {
-        Op::Mint { .. } | Op::Deposit { .. } | Op::DepositWithFee { .. } | Op::PayFund { .. } | Op::MintItem { .. } => true,
+        Op::Mint { .. } | Op::Deposit { .. } | Op::DepositWithFee { .. } | Op::MintItem { .. } => true,
         // Attested by a bridge daemon watching its own chain, by design; the
         // SOL, ETH, BTC and EVM bridges credit this way through this door.
         Op::DepositCommitted { .. } => false,
@@ -1061,8 +1060,7 @@ fn issues_on_its_word(op: &Op) -> bool {
         | Op::ClaimVoucherItems { .. } | Op::RegisterBridged { .. } | Op::ClaimDeposit { .. } | Op::LendList { .. }
         | Op::LendPrices { .. } | Op::LendSupply { .. } | Op::LendWithdraw { .. } | Op::LendOpen { .. } | Op::LendRepay { .. }
         | Op::LendAddCollateral { .. } | Op::LendRemoveCollateral { .. } | Op::LendLimits { .. } | Op::LendRules { .. }
-        | Op::LendTime { .. } | Op::LendInsure { .. } | Op::LendBid { .. } | Op::PayCreate { .. } | Op::PayTopUp { .. }
-        | Op::PayCancel { .. } | Op::PayOnce { .. } | Op::PayRefund { .. } | Op::PayClock { .. } | Op::Seal => false,
+        | Op::LendTime { .. } | Op::LendInsure { .. } | Op::LendBid { .. } | Op::Seal => false,
     }
 }
 
