@@ -426,6 +426,11 @@ fn a_clock_post_is_held_to_the_replicas_zcash_node() {
     // A height past this replica's tip cannot be checked yet: not certified,
     // not a disagreement either — the replica's own node may be behind.
     assert!(matches!(check_clock(&[(121, [121; 32])], 120, real), Clock::NotYet { .. }));
+    // Further ahead than any lag explains: a clock jumped ahead, said loudly.
+    match check_clock(&[(221, [0; 32])], 120, real) {
+        Clock::Wrong { why } => assert!(why.contains("101 blocks past"), "{why}"),
+        other => panic!("{other:?}"),
+    }
     let down = |_: u64| -> Result<[u8; 32], String> { Err("no node".into()) };
     assert!(matches!(check_clock(&[(100, [100; 32])], 120, down), Clock::NotYet { .. }));
 }

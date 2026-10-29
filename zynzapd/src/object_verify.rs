@@ -91,15 +91,23 @@ pub fn clock_posts(epochs: &[Vec<u8>]) -> Result<Vec<(u32, [u8; 32])>, String> {
     Ok(out)
 }
 
+/// How far past a replica's own Zcash tip a clock post may be and still be
+/// "not yet". The node posts 10 blocks under its tip, so a replica's node can
+/// lag by about two hours (75 s blocks) before a post ahead of it stops being
+/// its own node's delay and becomes a clock jumped ahead.
+pub const CLOCK_LEAD_ALLOWED: u64 = 100;
+
 /// What holding clock posts to a Zcash node concluded.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Clock {
     Agrees,
-    /// Past this node's tip, or the node could not answer. Not certified,
-    /// and not a disagreement: the replica's own node may be behind.
+    /// Just past this node's tip, or the node could not answer. Not
+    /// certified, and not a disagreement: the replica's own node may be
+    /// behind.
     NotYet { why: String },
-    /// A height whose block has another hash. A clock jumped or invented,
-    /// which closes DAO windows early (LF-7).
+    /// A height whose block has another hash, or one too far past this
+    /// node's tip for its lag to explain. A clock jumped or invented, which
+    /// closes DAO windows early (LF-7).
     Wrong { why: String },
 }
 
@@ -113,6 +121,15 @@ pub fn check_clock(
 ) -> Clock {
     for &(height, hash) in posts {
         let at = u64::from(height);
+        if at > tip.saturating_add(CLOCK_LEAD_ALLOWED) {
+            return Clock::Wrong {
+                why: format!(
+                    "a Zcash clock post at height {at} is {} blocks past this node's tip {tip}; \
+                     check this node is synced, then treat it as a clock jumped ahead",
+                    at - tip
+                ),
+            };
+        }
         if at > tip {
             return Clock::NotYet { why: format!("a Zcash clock post at height {at} is past this node's tip {tip}") };
         }
