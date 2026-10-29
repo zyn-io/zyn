@@ -983,6 +983,38 @@ fn submit_token() -> Option<&'static str> {
         .as_deref()
 }
 
+/// Tickers a launchpad coin may not wear: the chain's own names and the
+/// bridged bases, so "ZEC" on a curve is never mistaken for ZEC (LF-11).
+/// Inclusion, not consensus; curves launched before keep their names.
+const RESERVED_TICKERS: &[&str] = &[
+    "ZEC", "TAZ", "ZYN", "ZCAVE", "REGI", "SOL", "ETH", "BTC", "BOLD", "USDC", "USDT", "USDE", "DAI",
+];
+
+/// The ticker in a curve's meta (its first 8 bytes), if it is reserved: on the
+/// list, ending in ZY (the bridged `.zy` family), or on the node's own list.
+fn reserved_ticker(meta: &[u8; 32], extra: &[String]) -> Option<String> {
+    let t: String = meta[..8]
+        .iter()
+        .take_while(|b| **b != 0)
+        .map(|b| (*b as char).to_ascii_uppercase())
+        .collect();
+    let hit = RESERVED_TICKERS.contains(&t.as_str()) || t.ends_with("ZY") || extra.iter().any(|e| *e == t);
+    hit.then_some(t)
+}
+
+/// More reserved tickers from `ZYN_RESERVED_SYMBOLS`, comma-separated.
+fn reserved_extra() -> &'static [String] {
+    static EXTRA: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    EXTRA.get_or_init(|| {
+        std::env::var("ZYN_RESERVED_SYMBOLS")
+            .unwrap_or_default()
+            .split(',')
+            .map(|s| s.trim().to_ascii_uppercase())
+            .filter(|s| !s.is_empty())
+            .collect()
+    })
+}
+
 /// Equal-time comparison, so the check does not leak the token a byte at a
 /// time to someone timing refusals.
 fn token_matches(given: &str, want: &str) -> bool {
@@ -1876,6 +1908,11 @@ fn handle(
                 let r = r.lock().unwrap();
                 if r.contains(&frame_key(&frame)) || r.contains(&act_key) {
                     return err("already applied: this exact authorization has been used");
+                }
+            }
+            if let Op::CreateCurve { meta, .. } = authorized.intent() {
+                if let Some(t) = reserved_ticker(meta, reserved_extra()) {
+                    return err(&format!("the ticker {t} is reserved for the chain's own assets"));
                 }
             }
             // Inclusion, not consensus (audit, 6 Oct 2026): an order refunded at
@@ -4832,5 +4869,44 @@ mod market_door {
         let n = r.node.lock().unwrap();
         let refused = authorize_intent::<ObjectVm>(&[cred], &auth, intent, n.state());
         assert!(format!("{refused:?}").contains("MissingSignature"), "{refused:?}");
+    }
+
+    fn meta(ticker: &str) -> [u8; 32] {
+        let mut m = [0u8; 32];
+        m[..ticker.len()].copy_from_slice(ticker.as_bytes());
+        m[8..12].copy_from_slice(b"Name");
+        m
+    }
+
+    /// The chain's own names and the bridged bases are not for a launchpad
+    /// coin to wear (LF-11).
+    #[test]
+    fn reserved_tickers() {
+        for t in ["ZEC", "TAZ", "ZYN", "ZCAVE", "REGI", "SOL", "ETH", "BTC", "BOLD", "USDC", "USDT", "USDE", "DAI", "SOLZY", "ZY", "zec"] {
+            assert!(reserved_ticker(&meta(t), &[]).is_some(), "{t}");
+        }
+        for t in ["CAVE", "ZECA", "ZYNX", "MOON", "ZYA"] {
+            assert_eq!(reserved_ticker(&meta(t), &[]), None, "{t}");
+        }
+        assert!(reserved_ticker(&meta("MOON"), &["MOON".to_string()]).is_some(), "and the node's own list");
+    }
+
+    #[test]
+    fn a_curve_with_a_reserved_ticker_is_not_admitted() {
+        let r = rig("reserved");
+        let key = SigningKey::from_bytes(&[41u8; 32]);
+        let curve = |t: &str| Op::CreateCurve {
+            creator: account(&key),
+            program: zyn_vm::program::curve_create(),
+            nonce: [7; 32],
+            quote: ZEC,
+            meta: meta(t),
+            inputs: vec![],
+            change: vec![],
+        };
+        let v = r.signed(&key, curve("ZEC"));
+        assert!(v["error"]["message"].as_str().unwrap_or_default().contains("ZEC is reserved"), "{v}");
+        let v = r.signed(&key, curve("MOON"));
+        assert!(!v.to_string().contains("reserved"), "{v}");
     }
 }
