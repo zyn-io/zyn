@@ -399,3 +399,33 @@ fn another_chains_or_epochs_anchor_is_not_this_one() {
         other => panic!("{other:?}"),
     }
 }
+
+fn clock(height: u32, hash: [u8; 32]) -> Op {
+    Op::DaoClock { program: program::dao_configure(), height, hash }
+}
+
+/// The Zcash clock DAO windows run on is the operator's word until a replica
+/// holds each post to its own Zcash node (LF-7).
+#[test]
+fn clock_posts_are_read_from_the_journal() {
+    let dir = tmp("clock-posts");
+    let op = clock(3_500_000, [0xC1; 32]);
+    let (raw, _) = forged_epoch(&dir, &op, encode_authorized::<ObjectVm>(&Authorized::operator(op.clone())));
+    assert_eq!(zynzapd::object_verify::clock_posts(&[raw]).unwrap(), vec![(3_500_000, [0xC1; 32])]);
+}
+
+#[test]
+fn a_clock_post_is_held_to_the_replicas_zcash_node() {
+    use zynzapd::object_verify::{check_clock, Clock};
+    let real = |h: u64| -> Result<[u8; 32], String> { Ok([h as u8; 32]) };
+    assert_eq!(check_clock(&[(100, [100; 32]), (90, [90; 32])], 120, real), Clock::Agrees);
+    match check_clock(&[(100, [0xEE; 32])], 120, real) {
+        Clock::Wrong { why } => assert!(why.contains("height 100"), "{why}"),
+        other => panic!("a post with another block's hash: {other:?}"),
+    }
+    // A height past this replica's tip cannot be checked yet: not certified,
+    // not a disagreement either — the replica's own node may be behind.
+    assert!(matches!(check_clock(&[(121, [121; 32])], 120, real), Clock::NotYet { .. }));
+    let down = |_: u64| -> Result<[u8; 32], String> { Err("no node".into()) };
+    assert!(matches!(check_clock(&[(100, [100; 32])], 120, down), Clock::NotYet { .. }));
+}

@@ -74,6 +74,65 @@ pub fn replay_epoch(raw: &[u8], vm: &mut ObjectVm, seq: &mut u64) -> Result<[u8;
     committed.ok_or_else(|| "the seal was refused, so the epoch never closed".into())
 }
 
+/// Every Zcash clock post in these epochs' journals, as (height, hash), in
+/// order. The operator posts them (§173); nothing in the ledger can check one.
+pub fn clock_posts(epochs: &[Vec<u8>]) -> Result<Vec<(u32, [u8; 32])>, String> {
+    let mut out = Vec::new();
+    for raw in epochs {
+        let f = read_epoch(raw).map_err(|e| format!("the journal does not parse: {e:?}"))?;
+        for (_, bytes) in &f.records {
+            if let Ok(objectvm::Op::DaoClock { height, hash, .. }) =
+                zyn_vm::verify::decode_committed_intent::<ObjectVm>(bytes)
+            {
+                out.push((height, hash));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// What holding clock posts to a Zcash node concluded.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum Clock {
+    Agrees,
+    /// Past this node's tip, or the node could not answer. Not certified,
+    /// and not a disagreement: the replica's own node may be behind.
+    NotYet { why: String },
+    /// A height whose block has another hash. A clock jumped or invented,
+    /// which closes DAO windows early (LF-7).
+    Wrong { why: String },
+}
+
+/// Hold each post to a Zcash node whose tip is `tip` and which answers
+/// `hash_at`. Check before replaying, so a post that cannot be checked yet
+/// leaves the replica where it was.
+pub fn check_clock(
+    posts: &[(u32, [u8; 32])],
+    tip: u64,
+    mut hash_at: impl FnMut(u64) -> Result<[u8; 32], String>,
+) -> Clock {
+    for &(height, hash) in posts {
+        let at = u64::from(height);
+        if at > tip {
+            return Clock::NotYet { why: format!("a Zcash clock post at height {at} is past this node's tip {tip}") };
+        }
+        match hash_at(at) {
+            Err(e) => return Clock::NotYet { why: format!("cannot read Zcash block {at}: {e}") },
+            Ok(h) if h != hash => {
+                return Clock::Wrong {
+                    why: format!(
+                        "the Zcash clock post at height {at} names block {} and Zcash has {}",
+                        hex(&hash),
+                        hex(&h)
+                    ),
+                }
+            }
+            Ok(_) => {}
+        }
+    }
+    Clock::Agrees
+}
+
 /// Replay every epoch one anchor covers, in order, and check the root it
 /// reaches against the one the anchor committed.
 ///

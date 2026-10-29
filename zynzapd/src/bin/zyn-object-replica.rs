@@ -94,6 +94,16 @@ fn main() -> Result<(), String> {
         ),
     }
 
+    // The Zcash clock DAO windows run on (LF-7). Needs a Zcash node and no
+    // key, so it is separate from the anchor check.
+    let clock = build_clock();
+    if clock.is_none() {
+        eprintln!(
+            "zyn-object-replica: no ZYN_ZEBRA_HOST — the operator's Zcash clock posts are NOT \
+             checked, so a clock jumped ahead to close a DAO window early would pass"
+        );
+    }
+
     eprintln!(
         "zyn-object-replica: verifying chain {chain} from {} mirror(s)",
         mirrors.len()
@@ -101,7 +111,7 @@ fn main() -> Result<(), String> {
 
     let mut verified_through: u64 = 0;
     loop {
-        match pass(&agent, &mirrors, chain, verified_through, zcash.as_ref()) {
+        match pass(&agent, &mirrors, chain, verified_through, zcash.as_ref(), clock.as_ref()) {
             Ok(through) => {
                 if through > verified_through {
                     eprintln!(
@@ -135,6 +145,7 @@ fn pass(
     chain: u32,
     from: u64,
     zcash: Option<&Zcash>,
+    clock: Option<&zyn_custody::zebra::Zebra>,
 ) -> Result<u64, String> {
     let index = fetch(agent, mirrors, &zynzapd::publish::index_rel(chain))
         .map_err(|e| format!("cannot read the index: {e}"))?;
@@ -165,7 +176,7 @@ fn pass(
     for e in &entries {
         let covered = next_epoch..=e.epoch;
         next_epoch = e.epoch.saturating_add(1);
-        match verify_one(agent, mirrors, chain, e, covered, key.as_ref(), &mut vm, &mut seq, zcash) {
+        match verify_one(agent, mirrors, chain, e, covered, key.as_ref(), &mut vm, &mut seq, zcash, clock) {
             Verdict::Verified { epoch, root } => {
                 through = epoch;
                 if epoch > from {
@@ -226,6 +237,25 @@ fn build_zcash() -> Option<Zcash> {
     Some((scanner, zebra))
 }
 
+/// A Zcash node to hold clock posts to, when `ZYN_ZEBRA_HOST` is set. Read
+/// only: no vault key, so mainnet is allowed.
+fn build_clock() -> Option<zyn_custody::zebra::Zebra> {
+    use zyn_custody::zebra::{Network, Zebra};
+    let host = std::env::var("ZYN_ZEBRA_HOST").ok().filter(|s| !s.is_empty())?;
+    let network = match env("ZYN_NETWORK", "testnet").as_str() {
+        "mainnet" | "main" => Network::Mainnet,
+        _ => Network::Testnet,
+    };
+    let port: u16 = env("ZYN_ZEBRA_PORT", "18232").parse().ok()?;
+    let user = std::env::var("ZYN_ZEBRA_USER").ok();
+    let pass = std::env::var("ZYN_ZEBRA_PASSWORD").ok();
+    let auth = match (&user, &pass) {
+        (Some(u), Some(p)) => Some((u.as_str(), p.as_str())),
+        _ => None,
+    };
+    Zebra::connect_reader(&host, port, auth, network).ok()
+}
+
 /// Fetch one path from the first mirror that serves it.
 fn fetch(agent: &ureq::Agent, mirrors: &[String], rel: &str) -> Result<Vec<u8>, String> {
     let mut last = String::new();
@@ -262,6 +292,7 @@ fn verify_one(
     vm: &mut ObjectVm,
     seq: &mut u64,
     zcash: Option<&Zcash>,
+    clock: Option<&zyn_custody::zebra::Zebra>,
 ) -> Verdict {
     // The same layout the sequencer wrote: every covered epoch's journal sits
     // under the anchored epoch's directory. A replica reading a different path
@@ -288,6 +319,31 @@ fn verify_one(
                     epoch: e.epoch,
                     why: format!("epoch {n}: {why}"),
                 }
+            }
+        }
+    }
+    // Before replaying: a post that cannot be checked yet has to leave this
+    // replica where it was, to try again.
+    if let Some(z) = clock {
+        use zynzapd::object_verify::{check_clock, clock_posts, Clock};
+        let posts = match clock_posts(&epochs) {
+            Ok(p) => p,
+            Err(why) => return Verdict::Disagrees { epoch: e.epoch, why },
+        };
+        if !posts.is_empty() {
+            let tip = match z.block_count() {
+                Ok(t) => t,
+                Err(err) => {
+                    return Verdict::Unavailable {
+                        epoch: e.epoch,
+                        why: format!("cannot read the Zcash tip to check the clock: {err:?}"),
+                    }
+                }
+            };
+            match check_clock(&posts, tip, |h| z.block_hash(h).map_err(|err| format!("{err:?}"))) {
+                Clock::Agrees => {}
+                Clock::NotYet { why } => return Verdict::Unavailable { epoch: e.epoch, why },
+                Clock::Wrong { why } => return Verdict::Disagrees { epoch: e.epoch, why },
             }
         }
     }
