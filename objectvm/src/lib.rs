@@ -1570,7 +1570,7 @@ impl ObjectVm {
         *self.accounts.entry(*buyer).or_insert(0) += 1;
         self.accounts.entry(offer.seller).or_insert(0);
         if let (Some(t), Some(coll), true) = (terms, collection, each.0 > 0) {
-            let (to_pol, to_floor, to_creator) = market::resale_split(Fixed(each.0 * 2));
+            let (to_pol, to_floor, to_creator) = market::resale_split(Fixed(each.0.saturating_mul(2)));
             let _ = self.market.to_pol(t.quote, to_pol);
             self.market
                 .collections

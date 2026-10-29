@@ -282,9 +282,14 @@ pub fn listing_source(seller: &AccountId, nonce: &Hash) -> Hash {
 
 /// The fee split of one resale: `(to ZYN pot, to floor, to creator)`, shares
 /// rounded down and the remainder to the ZYN pot (§69.27's rule).
+///
+/// Without forming `taken * share`, which overflowed for amounts near the top
+/// of i128 and, with overflow checks on, halted the chain (LF-13). Gives the
+/// same parts as the product wherever the product fit.
 pub fn resale_split(taken: Fixed) -> (Fixed, Fixed, Fixed) {
-    let to_floor = Fixed(taken.0 * 40 / 100);
-    let to_creator = Fixed(taken.0 * 10 / 100);
+    let percent = |share: i128| taken.0 / 100 * share + taken.0 % 100 * share / 100;
+    let to_floor = Fixed(percent(40));
+    let to_creator = Fixed(percent(10));
     (Fixed(taken.0 - to_floor.0 - to_creator.0), to_floor, to_creator)
 }
 
