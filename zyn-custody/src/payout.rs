@@ -1640,6 +1640,27 @@ mod tests {
         assert_eq!(crate::shielded::classify(&scanned, false, None, planted.txid, 1), Ok(vec![]));
     }
 
+    /// What `Scanner::anchors` returns for each: the vault's own anchor, and
+    /// nothing for the planted one (LF-4).
+    #[test]
+    fn only_the_vaults_own_anchor_is_a_sighting() {
+        let mut memo = [0u8; 512];
+        memo[..3].copy_from_slice(crate::memo::ANCHOR_TAG);
+        memo[3] = crate::memo::MEMO_VERSION;
+        memo[4..crate::memo::ANCHOR_LEN].copy_from_slice(&[0xA2; crate::memo::ANCHOR_LEN - 4]);
+        let (ours, anchor) = sealed_payment(None, memo);
+        let vault = crate::shielded::VaultKeys::from_full_viewing_key(ours.clone());
+        let seen = |sealed: &Sealed| {
+            let scanned = vault.scan_actions_lenient(&sealed.bytes, sealed.txid, 7).unwrap();
+            crate::shielded::anchor_sightings(&scanned, 7, sealed.txid)
+        };
+        let found = seen(&anchor);
+        assert_eq!(found.len(), 1);
+        assert_eq!(&found[0].memo[..], &memo[..crate::memo::ANCHOR_LEN]);
+        let (_, planted) = sealed_payment(Some(ours.address_at(0u32, Scope::External)), memo);
+        assert!(seen(&planted).is_empty(), "a stranger's anchor memo is no sighting");
+    }
+
     fn payout_fee(_s: &Sealed) -> u64 {
         zip317_fee(2, 0)
     }

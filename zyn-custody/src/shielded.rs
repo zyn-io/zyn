@@ -650,6 +650,21 @@ pub struct AnchorSighting {
     pub memo: [u8; memo::ANCHOR_LEN],
 }
 
+/// The anchors one scanned transaction carries: only outputs the vault itself
+/// sent. Anyone can pay the vault a note with an anchor memo, and one counted
+/// here made honest replicas report a disagreement, or paired with a forged
+/// journal (LF-4).
+pub fn anchor_sightings(scanned: &Scanned, height: u64, txid: [u8; 32]) -> Vec<AnchorSighting> {
+    let mut found = Vec::new();
+    for a in scanned.actions.iter().filter(|a| a.anchor && a.by_vault) {
+        let Some(m) = &a.memo else { continue };
+        let mut memo = [0u8; memo::ANCHOR_LEN];
+        memo.copy_from_slice(&m[..memo::ANCHOR_LEN]);
+        found.push(AnchorSighting { height, txid, memo });
+    }
+    found
+}
+
 /// One transaction's actions and deposits.
 #[derive(Default)]
 pub struct Scanned {
@@ -1001,16 +1016,7 @@ impl Scanner {
                 let Ok(scanned) = self.keys.scan_actions_lenient(&raw, txid, height) else {
                     continue;
                 };
-                // Only the vault's own self-sends. Anyone can pay the vault a
-                // note with an anchor memo, and one counted here made honest
-                // replicas report a disagreement, or paired with a forged
-                // journal (LF-4).
-                for a in scanned.actions.iter().filter(|a| a.anchor && a.by_vault) {
-                    let Some(m) = &a.memo else { continue };
-                    let mut memo = [0u8; memo::ANCHOR_LEN];
-                    memo.copy_from_slice(&m[..memo::ANCHOR_LEN]);
-                    found.push(AnchorSighting { height, txid, memo });
-                }
+                found.extend(anchor_sightings(&scanned, height, txid));
             }
         }
         Ok((end, found))
