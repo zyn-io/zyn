@@ -26,7 +26,6 @@ ssh_opts=(-o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=
 
 hetzner=root@168.119.53.39   # aarch64: testnet sequencer + ZynScan
 contabo=root@95.111.240.24   # x86_64: testnet replica; mainnet sequencer + ZynScan
-windows=tobia@192.168.1.21   # Windows box, WSL distro `zyn`: the mainnet replica
 
 case "$net" in
   testnet)
@@ -37,7 +36,9 @@ case "$net" in
   mainnet)
     seq_host=$contabo seq_unit=zyn-object-mainnet seq_src=$x86/zyn-object-node
     scan_host=$contabo scan_unit=zynscan-mainnet scan_src=$x86/zynscan
-    rep_host=wsl:$windows rep_unit=zyn-replica-main rep_src=$x86/zyn-object-replica
+    # No mainnet replica runs (the Windows box's WSL replica is gone, Oct 2026);
+    # ZynScan's replay on Contabo is the only check.
+    rep_host= rep_unit=none rep_src=
     ;;
   *) echo "testnet or mainnet" >&2; exit 1 ;;
 esac
@@ -222,12 +223,14 @@ rsh "$seq_host" "$seq_unit" <<<'sleep 20; journalctl -u "$1" -n 12 --no-pager -o
 
 step "3/4 ZynScan $scan_unit and replica $rep_unit, straight after"
 install_on "$scan_host" "$scan_unit" "$scan_src"
-install_on "$rep_host" "$rep_unit" "$rep_src"
+[ -z "$rep_host" ] || install_on "$rep_host" "$rep_unit" "$rep_src"
 
 step "4/4 gates: ZynScan agrees, the replica verifies through the last anchor"
 gate_scan
 target=$(anchored)
-if [ -n "$target" ]; then
+if [ -z "$rep_host" ]; then
+  echo "== no replica on $net: ZynScan's agreement is the only check"
+elif [ -n "$target" ]; then
   gate_replica "$target"
 else
   echo "== no anchor yet on $net: the replica has nothing to verify through; checking it stays active"
