@@ -1019,6 +1019,17 @@ fn reserved_extra() -> &'static [String] {
     })
 }
 
+/// What `zyn_submit` will not apply. On mainnet nothing it takes may issue:
+/// `Mint` is the devnet faucet, and a `Deposit` or `DepositWithFee` through
+/// this door credits whatever the caller names, on the operator's word. ZEC
+/// is credited by the node's own bridge pass from what the vault scanner saw,
+/// and the bridges send `DepositCommitted` (audit M1 of LF-9).
+fn operator_door_refusal(chain: u32, op: &Op) -> Option<&'static str> {
+    let issues = matches!(op, Op::Mint { .. } | Op::Deposit { .. } | Op::DepositWithFee { .. });
+    (issues && !objectvm::faucet_open(chain))
+        .then_some("on mainnet this door issues nothing: deposits are credited by the bridge from what Zcash shows")
+}
+
 /// Equal-time comparison, so the check does not leak the token a byte at a
 /// time to someone timing refusals.
 fn token_matches(given: &str, want: &str) -> bool {
@@ -1749,6 +1760,9 @@ fn handle(
             let Some(op) = ObjectVm::decode_intent(&mut d) else {
                 return err("intent did not decode");
             };
+            if let Some(why) = operator_door_refusal(chain, &op) {
+                return err(why);
+            }
             let receipts = format!(
                 "{:?}",
                 apply_operator(&op, node, journal, pub_log, dir, chain)
@@ -3044,7 +3058,9 @@ fn build_anchoring(chain: u32, dir: &str) -> Option<Anchoring> {
         confirmations,
         settler,
         da_dir: std::path::PathBuf::from(env("ZYN_DA_DIR", &format!("{dir}/da"))),
-        da_key: da_key(matches!(network, Network::Mainnet)),
+        // By chain id as well as network name: a 26460 node with
+        // ZYN_NETWORK unset or misspelt is still mainnet (audit L4).
+        da_key: da_key(chain == 26460 || matches!(network, Network::Mainnet)),
         data_dir: std::path::PathBuf::from(dir),
     })
 }
@@ -4213,6 +4229,23 @@ mod tests {
 
     /// Mainnet publishes sealed, or the operator says in writing that it
     /// does not (LF-6). Testnet keeps the old default.
+    #[test]
+    fn the_operator_door_issues_nothing_on_mainnet() {
+        use zyn_vm::Fixed;
+        let enc = zyn_vm::note_enc::EncryptedNote { epk: [1; 32], ciphertext: vec![1] };
+        let p = zyn_vm::program::deposit();
+        let ops = [
+            Op::Mint { asset: [3; 32], amount: Fixed::whole(1), owner: [7; 32], nonce: [5; 32] },
+            Op::Deposit { program: p, asset: [3; 32], amount: Fixed::whole(1), owner: [7; 32], nonce: [5; 32], enc: enc.clone(), external_ref: [9; 32] },
+            Op::DepositWithFee { program: p, asset: [3; 32], gross: Fixed::whole(1), amount: Fixed::whole(1), owner: [7; 32], nonce: [5; 32], enc, external_ref: [9; 32] },
+        ];
+        for op in &ops {
+            assert!(operator_door_refusal(26460, op).is_some(), "{op:?}");
+            assert!(operator_door_refusal(212, op).is_none(), "testnet keeps its faucet: {op:?}");
+        }
+        assert!(operator_door_refusal(26460, &ObjectVm::seal_intent()).is_none());
+    }
+
     #[test]
     fn mainnet_will_not_publish_unsealed_by_default() {
         let key = "ab".repeat(32);
