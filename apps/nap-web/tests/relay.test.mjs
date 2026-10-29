@@ -79,3 +79,19 @@ test('rpc: the wallet\'s own methods still go through', async () => {
     assert.equal(r.called, true, m);
   }
 });
+
+// One IPv6 subscriber holds a whole /64, so keying the limit by the full
+// address gave each of them 2^64 budgets (LF-15). However the address is
+// written, the relay sends its /64.
+for (const [name, mod] of [['rpc', rpc], ['zec', zec]]) {
+  test(`${name}: an IPv6 visitor is keyed by their /64`, async () => {
+    const key = async (ip) => (await sent(mod, { ZYN_RELAY_KEY: 'k' }, ['testnet'], name === 'rpc' ? '{}' : new Uint8Array([1]), ip)).headers['x-zyn-client'];
+    const same = ['2001:db8:1:2:aaaa:bbbb:cccc:1', '2001:db8:1:2::5', '2001:DB8:1:2:5::', '2001:0db8:0001:0002:0:0:0:9'];
+    for (const ip of same) assert.equal(await key(ip), '2001:db8:1:2::/64', ip);
+    assert.equal(await key('2001:db8::1:2:3:4'), '2001:db8:0:0::/64');
+    assert.equal(await key('2001:db8::2:3:4'), '2001:db8:0:0::/64', 'wherever the zeros fall');
+    assert.notEqual(await key('2001:db8:1:3::5'), '2001:db8:1:2::/64');
+    assert.equal(await key('203.0.113.7'), '203.0.113.7', 'IPv4 as it was');
+    assert.equal(await key('::ffff:203.0.113.7'), '203.0.113.7', 'an IPv4-mapped address is its IPv4');
+  });
+}
