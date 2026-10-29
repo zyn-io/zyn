@@ -93,5 +93,6 @@ for (const [name, mod] of [['rpc', rpc], ['zec', zec]]) {
     assert.notEqual(await key('2001:db8:1:3::5'), '2001:db8:1:2::/64');
     assert.equal(await key('203.0.113.7'), '203.0.113.7', 'IPv4 as it was');
     assert.equal(await key('::ffff:203.0.113.7'), '203.0.113.7', 'an IPv4-mapped address is its IPv4');
+    assert.equal(await key('1:2:3:4:5:6:7:8::9'), '1:2:3:4:5:6:7:8::9', 'too many groups: as it came, not a thrown error');
   });
 }

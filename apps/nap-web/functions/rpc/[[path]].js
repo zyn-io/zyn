@@ -47,6 +47,7 @@ export function clientKey(ip) {
   if (halves.length > 2) return ip;
   const part = (s) => (s ? s.split(':') : []);
   const [head, tail] = [part(halves[0]), part(halves[1])];
+  if (halves.length === 2 && head.length + tail.length > 7) return ip;
   const groups = halves.length === 2 ? [...head, ...Array(8 - head.length - tail.length).fill('0'), ...tail] : head;
   if (groups.length !== 8 || !groups.every((g) => /^[0-9a-f]{1,4}$/.test(g))) return ip;
   return groups.slice(0, 4).map((g) => parseInt(g, 16).toString(16)).join(':') + '::/64';

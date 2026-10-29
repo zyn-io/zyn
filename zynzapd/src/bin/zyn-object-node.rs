@@ -988,6 +988,8 @@ fn submit_token() -> Option<&'static str> {
 /// Inclusion, not consensus; curves launched before keep their names.
 const RESERVED_TICKERS: &[&str] = &[
     "ZEC", "TAZ", "ZYN", "ZCAVE", "REGI", "SOL", "ETH", "BTC", "BOLD", "USDC", "USDT", "USDE", "DAI",
+    // ZEAL's wrapped ZEC on Robinhood Chain.
+    "ZZEC",
 ];
 
 /// Why a launch's meta may not be admitted, if it may not. Its ticker (the
@@ -1002,7 +1004,13 @@ fn ticker_refusal(meta: &[u8; 32], extra: &[String]) -> Option<String> {
         return Some("a ticker is 1-8 capitals or digits".into());
     }
     let t = std::str::from_utf8(&meta[..len]).expect("ASCII");
-    let reserved = RESERVED_TICKERS.contains(&t) || t.ends_with("ZY") || extra.iter().any(|e| e == t);
+    // Wrapped and staked forms of a reserved name too: WETH, STETH, WZEC.
+    let base = |t: &str| RESERVED_TICKERS.contains(&t);
+    let reserved = base(t)
+        || t.strip_prefix('W').is_some_and(base)
+        || t.strip_prefix("ST").is_some_and(base)
+        || t.ends_with("ZY")
+        || extra.iter().any(|e| e == t);
     reserved.then(|| format!("the ticker {t} is reserved for the chain's own assets"))
 }
 
@@ -4950,10 +4958,10 @@ mod market_door {
     /// coin to wear (LF-11).
     #[test]
     fn reserved_tickers() {
-        for t in ["ZEC", "TAZ", "ZYN", "ZCAVE", "REGI", "SOL", "ETH", "BTC", "BOLD", "USDC", "USDT", "USDE", "DAI", "SOLZY", "ZY"] {
+        for t in ["ZEC", "TAZ", "ZYN", "ZCAVE", "REGI", "SOL", "ETH", "BTC", "BOLD", "USDC", "USDT", "USDE", "DAI", "SOLZY", "ZY", "WETH", "STETH", "WBTC", "WZEC", "ZZEC"] {
             assert!(ticker_refusal(&meta(t), &[]).unwrap().contains("reserved"), "{t}");
         }
-        for t in ["CAVE", "ZECA", "ZYNX", "MOON", "ZYA", "A1"] {
+        for t in ["CAVE", "ZECA", "ZYNX", "MOON", "ZYA", "A1", "WAVE", "STAR"] {
             assert_eq!(ticker_refusal(&meta(t), &[]), None, "{t}");
         }
         assert!(ticker_refusal(&meta("MOON"), &["MOON".to_string()]).is_some(), "and the node's own list");
