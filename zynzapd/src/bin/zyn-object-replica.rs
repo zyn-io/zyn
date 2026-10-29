@@ -312,6 +312,16 @@ fn verify_one(
                             why,
                         }
                     }
+                    zynzapd::object_verify::OnChain::CarriedWithAnother { height, other } => {
+                        eprintln!(
+                            "zyn-object-replica: CHECK — epoch {} is anchored at height {height}, and an output \
+                             the vault's viewing key recovers carries another anchor {} for it: two signed \
+                             histories, or one built by someone holding the viewing key. Compare the anchor \
+                             certificates",
+                            e.epoch,
+                            hex(&other)
+                        );
+                    }
                 }
             }
             Verdict::Verified {

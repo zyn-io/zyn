@@ -591,8 +591,11 @@ pub struct ScannedAction {
     /// (`memo::is_anchor`). Never a deposit, never change. Evidence only when
     /// [`Self::by_vault`] too: anyone can pay the vault that memo.
     pub anchor: bool,
-    /// The vault's outgoing viewing key recovers this output, so the vault
-    /// built the transaction. Always false for an output that is not ours.
+    /// The vault's outgoing viewing key recovers this output: the vault, or
+    /// someone holding its full viewing key, built the transaction. Stops a
+    /// stranger planting an anchor; it is not spend authority, which only the
+    /// custodians' anchor certificate shows. Always false for an output that
+    /// is not ours.
     pub by_vault: bool,
     /// A signed submission the memo carried (`memo::forced_frame`). The note's
     /// value is a deposit to the signer; the frame is for the sequencer to

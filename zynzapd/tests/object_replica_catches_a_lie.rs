@@ -363,20 +363,32 @@ fn the_anchor_the_chain_names_is_carried() {
     assert_eq!(anchor_in(&s, CHAIN, &entry(7, [1; 32]), 90, 110), OnChain::Carried { height: 101 });
 }
 
-/// The vault sent two anchors for one epoch: two histories, whichever came
-/// first. Stopping at the first sighting passed this when the chain's own
-/// anchor was the earlier one (LF-4).
+/// The chain's anchor is carried wherever it sits: stopping at the first
+/// sighting failed the epoch whenever another id came first (LF-4). The other
+/// id is reported, not taken as proof of a second history, because anyone
+/// holding the vault's viewing key can build an output its outgoing key
+/// recovers.
 #[test]
-fn two_vault_anchors_for_one_epoch_are_a_disagreement_in_either_order() {
+fn another_vault_anchor_for_the_epoch_is_reported_in_either_order() {
     use zynzapd::object_verify::{anchor_in, OnChain};
-    for s in [
-        [sighting(CHAIN, 7, [1; 32], 100), sighting(CHAIN, 7, [2; 32], 101)],
-        [sighting(CHAIN, 7, [2; 32], 100), sighting(CHAIN, 7, [1; 32], 101)],
+    for (s, height) in [
+        ([sighting(CHAIN, 7, [1; 32], 100), sighting(CHAIN, 7, [2; 32], 101)], 100),
+        ([sighting(CHAIN, 7, [2; 32], 100), sighting(CHAIN, 7, [1; 32], 101)], 101),
     ] {
-        match anchor_in(&s, CHAIN, &entry(7, [1; 32]), 90, 110) {
-            OnChain::Missing { why } => assert!(why.contains("two anchors"), "{why}"),
-            other => panic!("an equivocating vault must be reported: {other:?}"),
-        }
+        assert_eq!(
+            anchor_in(&s, CHAIN, &entry(7, [1; 32]), 90, 110),
+            OnChain::CarriedWithAnother { height, other: [2; 32] }
+        );
+    }
+}
+
+/// Only another id, and not the chain's: the chain's anchor is not on Zcash.
+#[test]
+fn another_id_alone_is_a_disagreement() {
+    use zynzapd::object_verify::{anchor_in, OnChain};
+    match anchor_in(&[sighting(CHAIN, 7, [2; 32], 100)], CHAIN, &entry(7, [1; 32]), 90, 110) {
+        OnChain::Missing { why } => assert!(why.contains("the chain published"), "{why}"),
+        other => panic!("{other:?}"),
     }
 }
 
