@@ -80,9 +80,14 @@ impl Chain {
         h
     }
 
+    /// Credited as a deposit, the way mainnet issues; its faucet is closed.
     fn mint(&mut self, owner: AccountId, asset: [u8; 32], whole: i64) {
+        self.deposit(owner, asset, Fixed::whole(whole));
+    }
+
+    fn deposit(&mut self, owner: AccountId, asset: [u8; 32], amount: Fixed) {
         let nonce = self.fresh();
-        self.ok(Op::Mint { asset, amount: Fixed::whole(whole), owner, nonce });
+        self.ok(Op::Deposit { program: program::deposit(), asset, amount, owner, nonce, enc: enc(), external_ref: nonce });
     }
 
     fn note(&mut self, owner: AccountId, asset: [u8; 32], amount: Fixed) -> Output {
@@ -336,8 +341,8 @@ fn extreme_units_graduate_without_overflow() {
         c.ok(Op::SetCurveQuote { program: program::configure_curves(), quote: USD, graduation_mc: grad_mc(unit), bond: Fixed::ZERO });
         assert_eq!(c.vm.market.curve_quotes[&USD].unit, unit);
         let need = curve::cost_at(0, curve::GRADUATE_AT, unit) * 2;
-        c.ok(Op::Mint { asset: USD, amount: Fixed(need), owner: ALICE, nonce: [0x99; 32] });
-        c.ok(Op::Mint { asset: USD, amount: Fixed(need), owner: CAROL, nonce: [0x98; 32] });
+        c.deposit(ALICE, USD, Fixed(need));
+        c.deposit(CAROL, USD, Fixed(need));
         let t = c.create(BOB, USD);
         c.buy(CAROL, t, Fixed(need / 4));
         c.buy(ALICE, t, Fixed(need));

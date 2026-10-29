@@ -1076,6 +1076,13 @@ pub fn fair_batches_from(chain_id: u32) -> u64 {
     }
 }
 
+/// Whether `Op::Mint`, the devnet faucet, issues on this chain. Not on
+/// mainnet 26460, which issues only against deposits (LF-9); no record there
+/// was ever a Mint, so closing it from genesis moves no root.
+pub fn faucet_open(chain_id: u32) -> bool {
+    chain_id != 26460
+}
+
 impl ObjectVm {
     /// Whether this epoch's batches settle by `fair_batches_from`'s rules.
     pub(crate) fn fair_batches(&self) -> bool {
@@ -1925,6 +1932,9 @@ impl MicrochainVm for ObjectVm {
         self.epoch_intents += 1;
 
         match intent {
+            Op::Mint { .. } if !faucet_open(self.chain_id) => {
+                vec![Receipt::Refused("Mint is the devnet faucet; mainnet issues only against deposits")]
+            }
             Op::Mint {
                 asset,
                 amount,
