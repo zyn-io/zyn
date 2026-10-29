@@ -23,6 +23,9 @@ pub enum Verdict {
     /// Not a retry. A replica that re-fetched and moved on would be a replica
     /// that verifies nothing.
     Disagrees { why: String },
+    /// Something needed to check it is not there yet — this replica's Zcash
+    /// node is behind, or did not answer. Nothing was applied; try again.
+    NotYet { why: String },
 }
 
 /// The I/O limit an object ledger runs with unless its operator set
@@ -47,6 +50,16 @@ pub const DEFAULT_MAX_IO: u32 = 16;
 /// sequencer applied, a holder's intent in an operator envelope included,
 /// because the root does not say who signed (LF-3).
 pub fn replay_epoch(raw: &[u8], vm: &mut ObjectVm, seq: &mut u64) -> Result<[u8; 32], String> {
+    replay_epoch_collecting(raw, vm, seq, &mut Vec::new())
+}
+
+/// [`replay_epoch`], noting each Zcash clock post the ledger accepted.
+fn replay_epoch_collecting(
+    raw: &[u8],
+    vm: &mut ObjectVm,
+    seq: &mut u64,
+    clock: &mut Vec<(u32, [u8; 32])>,
+) -> Result<[u8; 32], String> {
     let f = read_epoch(raw).map_err(|e| format!("the journal does not parse: {e:?}"))?;
     match f.records.last() {
         None => return Err("the epoch is empty".into()),
@@ -66,36 +79,52 @@ pub fn replay_epoch(raw: &[u8], vm: &mut ObjectVm, seq: &mut u64) -> Result<[u8;
             .into_intent();
         *seq = *at;
         for r in vm.apply_committed(*at, &op, bytes) {
-            if let Receipt::Sealed(cp) = r {
-                committed = Some(cp.state_root);
+            match (r, &op) {
+                (Receipt::Sealed(cp), _) => committed = Some(cp.state_root),
+                (Receipt::DaoClock { .. }, objectvm::Op::DaoClock { height, hash, .. }) => clock.push((*height, *hash)),
+                _ => {}
             }
         }
     }
     committed.ok_or_else(|| "the seal was refused, so the epoch never closed".into())
 }
 
-/// Every Zcash clock post in these epochs' journals, as (height, hash), in
-/// order. The operator posts them (§173); nothing in the ledger can check one.
-pub fn clock_posts(epochs: &[Vec<u8>]) -> Result<Vec<(u32, [u8; 32])>, String> {
-    let mut out = Vec::new();
-    for raw in epochs {
-        let f = read_epoch(raw).map_err(|e| format!("the journal does not parse: {e:?}"))?;
-        for (_, bytes) in &f.records {
-            if let Ok(objectvm::Op::DaoClock { height, hash, .. }) =
-                zyn_vm::verify::decode_committed_intent::<ObjectVm>(bytes)
-            {
-                out.push((height, hash));
-            }
-        }
-    }
-    Ok(out)
+/// How far past a replica's own Zcash tip a clock post may be and still be
+/// "not yet" while that node says it is synced. The node posts 10 blocks under
+/// its tip, so this is about two hours (75 s blocks) of slack.
+pub const CLOCK_LEAD_ALLOWED: u64 = 100;
+
+/// How far a replica's Zcash node may be under the height it believes the
+/// network has reached and still count as synced. Behind by more, a post past
+/// its tip is its own lag, never a jumped clock (audit M3).
+pub const SYNCED_WITHIN: u64 = 10;
+
+/// What a replica asks its Zcash node about clock posts. A trait so the whole
+/// check can be exercised without a node.
+pub trait ZcashView {
+    /// Its own tip, and the height it believes the network has reached.
+    fn heights(&self) -> Result<(u64, u64), String>;
+    /// The hash of the block at `height`, as Zcash prints it.
+    fn hash_at(&self, height: u64) -> Result<[u8; 32], String>;
 }
 
-/// How far past a replica's own Zcash tip a clock post may be and still be
-/// "not yet". The node posts 10 blocks under its tip, so a replica's node can
-/// lag by about two hours (75 s blocks) before a post ahead of it stops being
-/// its own node's delay and becomes a clock jumped ahead.
-pub const CLOCK_LEAD_ALLOWED: u64 = 100;
+impl ZcashView for zyn_custody::zebra::Zebra {
+    fn heights(&self) -> Result<(u64, u64), String> {
+        self.chain_info().map(|i| (i.blocks, i.estimated)).map_err(|e| format!("{e:?}"))
+    }
+    fn hash_at(&self, height: u64) -> Result<[u8; 32], String> {
+        self.block_hash(height).map_err(|e| format!("{e:?}"))
+    }
+}
+
+/// A replica's clock checking across passes: posts already held to Zcash,
+/// which are not asked about again, and a height under which posts are not
+/// checked (`ZYN_CLOCK_FROM`, for history a human has looked at).
+#[derive(Clone, Debug, Default)]
+pub struct ClockState {
+    pub from: u32,
+    pub checked: std::collections::BTreeSet<(u32, [u8; 32])>,
+}
 
 /// What holding clock posts to a Zcash node concluded.
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -112,16 +141,17 @@ pub enum Clock {
 }
 
 /// Hold each post to a Zcash node whose tip is `tip` and which answers
-/// `hash_at`. Check before replaying, so a post that cannot be checked yet
-/// leaves the replica where it was.
+/// `hash_at`. Past the tip by more than [`CLOCK_LEAD_ALLOWED`] is a jumped
+/// clock only when the node is `synced`; otherwise it is the node's lag.
 pub fn check_clock(
     posts: &[(u32, [u8; 32])],
     tip: u64,
+    synced: bool,
     mut hash_at: impl FnMut(u64) -> Result<[u8; 32], String>,
 ) -> Clock {
     for &(height, hash) in posts {
         let at = u64::from(height);
-        if at > tip.saturating_add(CLOCK_LEAD_ALLOWED) {
+        if synced && at > tip.saturating_add(CLOCK_LEAD_ALLOWED) {
             return Clock::Wrong {
                 why: format!(
                     "a Zcash clock post at height {at} is {} blocks past this node's tip {tip}; \
@@ -150,6 +180,48 @@ pub fn check_clock(
     Clock::Agrees
 }
 
+/// [`verify_anchor`], and every Zcash clock post the ledger accepted in those
+/// epochs held to this replica's own Zcash node (LF-7).
+///
+/// Replays into a copy, so a post that cannot be checked yet leaves `vm` and
+/// `seq` where they were for the next try. Only accepted posts are checked: a
+/// refused one changed nothing (audit M2). Posts already checked in an
+/// earlier pass, or under `clock.from`, are not asked about again.
+pub fn verify_anchor_clocked(
+    epochs: &[Vec<u8>],
+    expected: &[u8; 32],
+    vm: &mut ObjectVm,
+    seq: &mut u64,
+    zcash: &dyn ZcashView,
+    clock: &mut ClockState,
+) -> Verdict {
+    let (mut trial, mut trial_seq) = (vm.clone(), *seq);
+    let mut posts = Vec::new();
+    let verdict = verify_anchor_collecting(epochs, expected, &mut trial, &mut trial_seq, &mut posts);
+    if !matches!(verdict, Verdict::Verified { .. }) {
+        return verdict;
+    }
+    let todo: Vec<_> = posts
+        .into_iter()
+        .filter(|p| p.0 >= clock.from && !clock.checked.contains(p))
+        .collect();
+    if !todo.is_empty() {
+        let (tip, network) = match zcash.heights() {
+            Ok(h) => h,
+            Err(e) => return Verdict::NotYet { why: format!("cannot read this replica's Zcash node: {e}") },
+        };
+        let synced = network.saturating_sub(tip) <= SYNCED_WITHIN;
+        match check_clock(&todo, tip, synced, |h| zcash.hash_at(h)) {
+            Clock::Agrees => clock.checked.extend(todo),
+            Clock::NotYet { why } => return Verdict::NotYet { why },
+            Clock::Wrong { why } => return Verdict::Disagrees { why },
+        }
+    }
+    *vm = trial;
+    *seq = trial_seq;
+    verdict
+}
+
 /// Replay every epoch one anchor covers, in order, and check the root it
 /// reaches against the one the anchor committed.
 ///
@@ -162,6 +234,16 @@ pub fn verify_anchor(
     vm: &mut ObjectVm,
     seq: &mut u64,
 ) -> Verdict {
+    verify_anchor_collecting(epochs, expected, vm, seq, &mut Vec::new())
+}
+
+fn verify_anchor_collecting(
+    epochs: &[Vec<u8>],
+    expected: &[u8; 32],
+    vm: &mut ObjectVm,
+    seq: &mut u64,
+    clock: &mut Vec<(u32, [u8; 32])>,
+) -> Verdict {
     if epochs.is_empty() {
         return Verdict::Disagrees {
             why: "an anchor that covers no epochs".into(),
@@ -169,7 +251,7 @@ pub fn verify_anchor(
     }
     let mut got = [0u8; 32];
     for (i, raw) in epochs.iter().enumerate() {
-        match replay_epoch(raw, vm, seq) {
+        match replay_epoch_collecting(raw, vm, seq, clock) {
             Ok(root) => got = root,
             Err(why) => {
                 return Verdict::Disagrees {

@@ -114,14 +114,18 @@ fn main() -> Result<(), String> {
             let f = zyn::journal::read_epoch(raw)
                 .map_err(|e| format!("epoch {epoch} is unreadable: {e:?}"))?;
             for (_, bytes) in &f.records {
-                let op = zyn_vm::verify::decode_committed_intent::<ObjectVm>(bytes)
-                    .map_err(|e| format!("epoch {epoch}: undecodable record: {e:?}"))?;
+                // Checked and applied as a replica does (LF-3): a record whose
+                // authorization does not hold is one a replica rejects, so
+                // this check says so rather than printing a root it accepts.
+                let op = zyn_vm::verify::decode_authorized::<ObjectVm>(bytes, &replay)
+                    .map_err(|e| format!("epoch {epoch}: a record does not verify: {e:?}"))?
+                    .into_intent();
                 // Seals are applied, not skipped. A seal advances the epoch
                 // and is part of the state the root commits to, so replaying
                 // without them reaches a different root than the node serves
                 // — which reads as a corrupted journal and is not one.
                 applied += 1;
-                zyn_vm::spec::MicrochainVm::apply(&mut replay, applied, &op);
+                zyn_vm::spec::MicrochainVm::apply_committed(&mut replay, applied, &op, bytes);
             }
         }
     }

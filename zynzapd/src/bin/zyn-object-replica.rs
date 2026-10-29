@@ -95,13 +95,22 @@ fn main() -> Result<(), String> {
     }
 
     // The Zcash clock DAO windows run on (LF-7). Needs a Zcash node and no
-    // key, so it is separate from the anchor check.
-    let clock = build_clock();
-    if clock.is_none() {
-        eprintln!(
-            "zyn-object-replica: no ZYN_ZEBRA_HOST — the operator's Zcash clock posts are NOT \
-             checked, so a clock jumped ahead to close a DAO window early would pass"
-        );
+    // key; the same node the anchor check uses, when there is one.
+    let clock = build_clock(chain)?;
+    let mut clock_state = zynzapd::object_verify::ClockState {
+        from: env("ZYN_CLOCK_FROM", "0").parse().map_err(|_| "ZYN_CLOCK_FROM is not a height")?,
+        ..Default::default()
+    };
+    match &clock {
+        Some(_) => eprintln!(
+            "zyn-object-replica: Zcash clock posts are checked against this replica's Zcash node{}",
+            if clock_state.from > 0 { format!(" from height {}", clock_state.from) } else { String::new() }
+        ),
+        None => eprintln!(
+            "zyn-object-replica: no Zcash node (ZYN_ZEBRA_HOST or ZYN_VAULT_FVK) — the operator's \
+             Zcash clock posts are NOT checked, so a clock jumped ahead to close a DAO window early \
+             would pass"
+        ),
     }
 
     eprintln!(
@@ -111,7 +120,7 @@ fn main() -> Result<(), String> {
 
     let mut verified_through: u64 = 0;
     loop {
-        match pass(&agent, &mirrors, chain, verified_through, zcash.as_ref(), clock.as_ref()) {
+        match pass(&agent, &mirrors, chain, verified_through, zcash.as_ref(), clock.as_ref(), &mut clock_state) {
             Ok(through) => {
                 if through > verified_through {
                     eprintln!(
@@ -146,6 +155,7 @@ fn pass(
     from: u64,
     zcash: Option<&Zcash>,
     clock: Option<&zyn_custody::zebra::Zebra>,
+    clock_state: &mut zynzapd::object_verify::ClockState,
 ) -> Result<u64, String> {
     let index = fetch(agent, mirrors, &zynzapd::publish::index_rel(chain))
         .map_err(|e| format!("cannot read the index: {e}"))?;
@@ -176,7 +186,7 @@ fn pass(
     for e in &entries {
         let covered = next_epoch..=e.epoch;
         next_epoch = e.epoch.saturating_add(1);
-        match verify_one(agent, mirrors, chain, e, covered, key.as_ref(), &mut vm, &mut seq, zcash, clock) {
+        match verify_one(agent, mirrors, chain, e, covered, key.as_ref(), &mut vm, &mut seq, zcash, clock, clock_state) {
             Verdict::Verified { epoch, root } => {
                 through = epoch;
                 if epoch > from {
@@ -207,28 +217,56 @@ fn da_key() -> Option<[u8; 32]> {
         .and_then(|k| zynzapd::dacrypt::key_from_hex(&k).ok())
 }
 
+/// This replica's Zcash node, one configuration for the anchor check and the
+/// clock check: `ZYN_ZEBRA_HOST` (127.0.0.1 when only `ZYN_VAULT_FVK` is
+/// set), `ZYN_ZEBRA_PORT` (the network's default), `ZYN_ZEBRA_USER` and
+/// `ZYN_ZEBRA_PASSWORD`. Mainnet by `ZYN_NETWORK` or by chain id 26460. A
+/// port that does not parse stops the replica rather than quietly turning
+/// the checks off (audit L5).
+struct ZebraConfig {
+    host: String,
+    port: u16,
+    auth: Option<(String, String)>,
+    network: zyn_custody::zebra::Network,
+}
+
+fn zebra_config(chain: u32) -> Result<Option<ZebraConfig>, String> {
+    use zyn_custody::zebra::Network;
+    let fvk_set = std::env::var("ZYN_VAULT_FVK").ok().is_some_and(|s| !s.is_empty());
+    let host = match std::env::var("ZYN_ZEBRA_HOST").ok().filter(|s| !s.is_empty()) {
+        Some(h) => h,
+        None if fvk_set => "127.0.0.1".to_string(),
+        None => return Ok(None),
+    };
+    let network = if chain == 26460 || matches!(env("ZYN_NETWORK", "testnet").as_str(), "mainnet" | "main") {
+        Network::Mainnet
+    } else {
+        Network::Testnet
+    };
+    let default_port = if network == Network::Mainnet { "8232" } else { "18232" };
+    let port = env("ZYN_ZEBRA_PORT", default_port)
+        .parse()
+        .map_err(|_| "ZYN_ZEBRA_PORT is not a port".to_string())?;
+    let auth = match (std::env::var("ZYN_ZEBRA_USER"), std::env::var("ZYN_ZEBRA_PASSWORD")) {
+        (Ok(u), Ok(p)) => Some((u, p)),
+        _ => None,
+    };
+    Ok(Some(ZebraConfig { host, port, auth, network }))
+}
+
 /// The Zcash side, if this replica was given a viewing key to use.
 fn build_zcash() -> Option<Zcash> {
-    use zyn_custody::zebra::{Network, Zebra};
+    use zyn_custody::zebra::Zebra;
     let fvk_hex = std::env::var("ZYN_VAULT_FVK").ok().filter(|s| !s.is_empty())?;
     let bytes = (0..fvk_hex.len() / 2)
         .map(|i| u8::from_str_radix(fvk_hex.get(i * 2..i * 2 + 2)?, 16).ok())
         .collect::<Option<Vec<u8>>>()?;
     let fvk = orchard::keys::FullViewingKey::from_bytes(&bytes.try_into().ok()?)?;
-    let network = match env("ZYN_NETWORK", "testnet").as_str() {
-        "mainnet" | "main" => Network::Mainnet,
-        _ => Network::Testnet,
-    };
-    let host = env("ZYN_ZEBRA_HOST", "127.0.0.1");
-    let port: u16 = env("ZYN_ZEBRA_PORT", "18232").parse().ok()?;
-    let user = std::env::var("ZYN_ZEBRA_USER").ok();
-    let pass = std::env::var("ZYN_ZEBRA_PASSWORD").ok();
-    let auth = match (&user, &pass) {
-        (Some(u), Some(p)) => Some((u.as_str(), p.as_str())),
-        _ => None,
-    };
+    let chain: u32 = env("ZYN_CHAIN_ID", "212").parse().ok()?;
+    let c = zebra_config(chain).ok()??;
+    let auth = c.auth.as_ref().map(|(u, p)| (u.as_str(), p.as_str()));
     let from: u64 = env("ZYN_FROM_HEIGHT", "0").parse().unwrap_or(0);
-    let zebra = Zebra::connect(&host, port, auth, network).ok()?;
+    let zebra = Zebra::connect(&c.host, c.port, auth, c.network).ok()?;
     let scanner = zyn_custody::shielded::Scanner::new(
         zyn_custody::shielded::VaultKeys::from_full_viewing_key(fvk),
         from,
@@ -237,23 +275,17 @@ fn build_zcash() -> Option<Zcash> {
     Some((scanner, zebra))
 }
 
-/// A Zcash node to hold clock posts to, when `ZYN_ZEBRA_HOST` is set. Read
-/// only: no vault key, so mainnet is allowed.
-fn build_clock() -> Option<zyn_custody::zebra::Zebra> {
-    use zyn_custody::zebra::{Network, Zebra};
-    let host = std::env::var("ZYN_ZEBRA_HOST").ok().filter(|s| !s.is_empty())?;
-    let network = match env("ZYN_NETWORK", "testnet").as_str() {
-        "mainnet" | "main" => Network::Mainnet,
-        _ => Network::Testnet,
-    };
-    let port: u16 = env("ZYN_ZEBRA_PORT", "18232").parse().ok()?;
-    let user = std::env::var("ZYN_ZEBRA_USER").ok();
-    let pass = std::env::var("ZYN_ZEBRA_PASSWORD").ok();
-    let auth = match (&user, &pass) {
-        (Some(u), Some(p)) => Some((u.as_str(), p.as_str())),
-        _ => None,
-    };
-    Zebra::connect_reader(&host, port, auth, network).ok()
+/// The Zcash node clock posts are held to: read only, so mainnet is allowed,
+/// and it must say it is on this replica's network.
+fn build_clock(chain: u32) -> Result<Option<zyn_custody::zebra::Zebra>, String> {
+    let Some(c) = zebra_config(chain)? else { return Ok(None) };
+    let auth = c.auth.as_ref().map(|(u, p)| (u.as_str(), p.as_str()));
+    let zebra = zyn_custody::zebra::Zebra::connect_reader(&c.host, c.port, auth, c.network)
+        .map_err(|e| format!("cannot reach the Zcash node for the clock check: {e:?}"))?;
+    zebra
+        .verify_network()
+        .map_err(|e| format!("the Zcash node for the clock check is not on this network: {e:?}"))?;
+    Ok(Some(zebra))
 }
 
 /// Fetch one path from the first mirror that serves it.
@@ -293,6 +325,7 @@ fn verify_one(
     seq: &mut u64,
     zcash: Option<&Zcash>,
     clock: Option<&zyn_custody::zebra::Zebra>,
+    clock_state: &mut zynzapd::object_verify::ClockState,
 ) -> Verdict {
     // The same layout the sequencer wrote: every covered epoch's journal sits
     // under the anchored epoch's directory. A replica reading a different path
@@ -322,32 +355,13 @@ fn verify_one(
             }
         }
     }
-    // Before replaying: a post that cannot be checked yet has to leave this
-    // replica where it was, to try again.
-    if let Some(z) = clock {
-        use zynzapd::object_verify::{check_clock, clock_posts, Clock};
-        let posts = match clock_posts(&epochs) {
-            Ok(p) => p,
-            Err(why) => return Verdict::Disagrees { epoch: e.epoch, why },
-        };
-        if !posts.is_empty() {
-            let tip = match z.block_count() {
-                Ok(t) => t,
-                Err(err) => {
-                    return Verdict::Unavailable {
-                        epoch: e.epoch,
-                        why: format!("cannot read the Zcash tip to check the clock: {err:?}"),
-                    }
-                }
-            };
-            match check_clock(&posts, tip, |h| z.block_hash(h).map_err(|err| format!("{err:?}"))) {
-                Clock::Agrees => {}
-                Clock::NotYet { why } => return Verdict::Unavailable { epoch: e.epoch, why },
-                Clock::Wrong { why } => return Verdict::Disagrees { epoch: e.epoch, why },
-            }
-        }
-    }
-    match zynzapd::object_verify::verify_anchor(&epochs, &e.root, vm, seq) {
+    // With a Zcash node, every clock post the ledger accepted is held to it,
+    // and a post it cannot check yet leaves this replica where it was.
+    let verdict = match clock {
+        Some(z) => zynzapd::object_verify::verify_anchor_clocked(&epochs, &e.root, vm, seq, z, clock_state),
+        None => zynzapd::object_verify::verify_anchor(&epochs, &e.root, vm, seq),
+    };
+    match verdict {
         zynzapd::object_verify::Verdict::Verified { root } => {
             // The replay agrees. Now: does Zcash say this root existed when
             // the chain says it did?
@@ -376,6 +390,10 @@ fn verify_one(
             }
         }
         zynzapd::object_verify::Verdict::Disagrees { why } => Verdict::Disagrees {
+            epoch: e.epoch,
+            why,
+        },
+        zynzapd::object_verify::Verdict::NotYet { why } => Verdict::Unavailable {
             epoch: e.epoch,
             why,
         },

@@ -404,33 +404,121 @@ fn clock(height: u32, hash: [u8; 32]) -> Op {
     Op::DaoClock { program: program::dao_configure(), height, hash }
 }
 
+/// A Zcash node as a replica sees one: its tip, the height it believes the
+/// network has reached, and a hash for every height it has (one wrong if
+/// asked), counting the questions.
+struct FakeZcash {
+    tip: u64,
+    network: u64,
+    wrong: Option<u64>,
+    asked: std::cell::Cell<u32>,
+}
+
+impl zynzapd::object_verify::ZcashView for FakeZcash {
+    fn heights(&self) -> Result<(u64, u64), String> {
+        Ok((self.tip, self.network))
+    }
+    fn hash_at(&self, h: u64) -> Result<[u8; 32], String> {
+        self.asked.set(self.asked.get() + 1);
+        if h > self.tip {
+            return Err("no such block yet".into());
+        }
+        Ok(if Some(h) == self.wrong { [0xEE; 32] } else { real(h) })
+    }
+}
+
+fn real(h: u64) -> [u8; 32] {
+    [(h % 251) as u8 + 1; 32]
+}
+
+fn synced(tip: u64) -> FakeZcash {
+    FakeZcash { tip, network: tip, wrong: None, asked: std::cell::Cell::new(0) }
+}
+
+/// One sealed, anchored epoch holding these clock posts, as the node writes
+/// it, and its root.
+fn clocked_epoch(dir: &std::path::Path, posts: &[(u32, [u8; 32])]) -> (Vec<u8>, [u8; 32]) {
+    let mut n = node(dir);
+    for (h, hash) in posts {
+        n.submit_operator(clock(*h, *hash), 0);
+    }
+    n.seal_now(0).expect("seals");
+    let anchor = n.anchor_now(0).expect("anchors");
+    drop(n);
+    (std::fs::read(zyn::journal::epoch_path(dir, CHAIN, 0)).unwrap(), anchor.checkpoint.state_root)
+}
+
+fn check(raw: &[u8], root: &[u8; 32], z: &FakeZcash, state: &mut zynzapd::object_verify::ClockState) -> (Verdict, u64) {
+    let mut vm = fresh(CHAIN, DEFAULT_MAX_IO);
+    let mut seq = 0u64;
+    let v = zynzapd::object_verify::verify_anchor_clocked(&[raw.to_vec()], root, &mut vm, &mut seq, z, state);
+    (v, seq)
+}
+
 /// The Zcash clock DAO windows run on is the operator's word until a replica
 /// holds each post to its own Zcash node (LF-7).
 #[test]
-fn clock_posts_are_read_from_the_journal() {
-    let dir = tmp("clock-posts");
-    let op = clock(3_500_000, [0xC1; 32]);
-    let (raw, _) = forged_epoch(&dir, &op, encode_authorized::<ObjectVm>(&Authorized::operator(op.clone())));
-    assert_eq!(zynzapd::object_verify::clock_posts(&[raw]).unwrap(), vec![(3_500_000, [0xC1; 32])]);
+fn clock_posts_that_match_zcash_verify_and_are_not_asked_twice() {
+    let (raw, root) = clocked_epoch(&tmp("clock-ok"), &[(100, real(100)), (116, real(116))]);
+    let z = synced(200);
+    let mut state = zynzapd::object_verify::ClockState::default();
+    assert_eq!(check(&raw, &root, &z, &mut state).0, Verdict::Verified { root });
+    assert_eq!(z.asked.get(), 2);
+    // The next pass replays from genesis again; the posts are not re-asked.
+    assert_eq!(check(&raw, &root, &z, &mut state).0, Verdict::Verified { root });
+    assert_eq!(z.asked.get(), 2, "checked posts are remembered");
 }
 
 #[test]
-fn a_clock_post_is_held_to_the_replicas_zcash_node() {
-    use zynzapd::object_verify::{check_clock, Clock};
-    let real = |h: u64| -> Result<[u8; 32], String> { Ok([h as u8; 32]) };
-    assert_eq!(check_clock(&[(100, [100; 32]), (90, [90; 32])], 120, real), Clock::Agrees);
-    match check_clock(&[(100, [0xEE; 32])], 120, real) {
-        Clock::Wrong { why } => assert!(why.contains("height 100"), "{why}"),
-        other => panic!("a post with another block's hash: {other:?}"),
-    }
-    // A height past this replica's tip cannot be checked yet: not certified,
-    // not a disagreement either — the replica's own node may be behind.
-    assert!(matches!(check_clock(&[(121, [121; 32])], 120, real), Clock::NotYet { .. }));
-    // Further ahead than any lag explains: a clock jumped ahead, said loudly.
-    match check_clock(&[(221, [0; 32])], 120, real) {
-        Clock::Wrong { why } => assert!(why.contains("101 blocks past"), "{why}"),
+fn a_clock_post_with_another_blocks_hash_is_a_disagreement() {
+    let (raw, root) = clocked_epoch(&tmp("clock-wrong"), &[(100, real(100)), (116, real(116))]);
+    let z = FakeZcash { wrong: Some(116), ..synced(200) };
+    match check(&raw, &root, &z, &mut Default::default()).0 {
+        Verdict::Disagrees { why } => assert!(why.contains("height 116"), "{why}"),
         other => panic!("{other:?}"),
     }
-    let down = |_: u64| -> Result<[u8; 32], String> { Err("no node".into()) };
-    assert!(matches!(check_clock(&[(100, [100; 32])], 120, down), Clock::NotYet { .. }));
+}
+
+/// A post the ledger refused changed nothing, so it is not held to Zcash: a
+/// zero hash, or a clock that did not move forward.
+#[test]
+fn a_post_the_ledger_refused_is_not_checked() {
+    let (raw, root) = clocked_epoch(&tmp("clock-refused"), &[(100, real(100)), (90, [0x44; 32]), (120, [0; 32])]);
+    let z = FakeZcash { wrong: Some(90), ..synced(200) };
+    assert_eq!(check(&raw, &root, &z, &mut Default::default()).0, Verdict::Verified { root });
+    assert_eq!(z.asked.get(), 1, "only the accepted post was asked about");
+}
+
+/// Just past this replica's tip: not yet, and the replica stays where it was
+/// so the same anchor is tried again.
+#[test]
+fn a_post_just_past_the_tip_is_not_yet_and_nothing_moves() {
+    let (raw, root) = clocked_epoch(&tmp("clock-soon"), &[(205, real(205))]);
+    let (v, seq) = check(&raw, &root, &synced(200), &mut Default::default());
+    assert!(matches!(v, Verdict::NotYet { .. }), "{v:?}");
+    assert_eq!(seq, 0, "nothing was applied");
+}
+
+/// Far past a synced node's tip is a clock jumped ahead. Far past a node that
+/// knows it is behind is that node's lag, and waits.
+#[test]
+fn a_post_far_ahead_is_a_disagreement_only_while_this_node_is_synced() {
+    let (raw, root) = clocked_epoch(&tmp("clock-far"), &[(500, real(500))]);
+    match check(&raw, &root, &synced(200), &mut Default::default()).0 {
+        Verdict::Disagrees { why } => assert!(why.contains("300 blocks past"), "{why}"),
+        other => panic!("{other:?}"),
+    }
+    let stalled = FakeZcash { network: 900, ..synced(200) };
+    assert!(matches!(check(&raw, &root, &stalled, &mut Default::default()).0, Verdict::NotYet { .. }));
+}
+
+/// `ZYN_CLOCK_FROM`: posts under it are not checked, for history a human has
+/// looked at.
+#[test]
+fn posts_below_the_starting_height_are_not_checked() {
+    let (raw, root) = clocked_epoch(&tmp("clock-from"), &[(100, real(100)), (150, real(150))]);
+    let z = FakeZcash { wrong: Some(100), ..synced(200) };
+    let mut state = zynzapd::object_verify::ClockState { from: 120, ..Default::default() };
+    assert_eq!(check(&raw, &root, &z, &mut state).0, Verdict::Verified { root });
+    assert_eq!(z.asked.get(), 1);
 }
