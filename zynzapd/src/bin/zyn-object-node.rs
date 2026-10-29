@@ -1019,15 +1019,43 @@ fn reserved_extra() -> &'static [String] {
     })
 }
 
-/// What `zyn_submit` will not apply. On mainnet nothing it takes may issue:
-/// `Mint` is the devnet faucet, and a `Deposit` or `DepositWithFee` through
-/// this door credits whatever the caller names, on the operator's word. ZEC
-/// is credited by the node's own bridge pass from what the vault scanner saw,
-/// and the bridges send `DepositCommitted` (audit M1 of LF-9).
+/// What `zyn_submit` will not apply. On mainnet nothing it takes may issue on
+/// the caller's word alone (audit M1 of LF-9): ZEC and scheduled-payment
+/// funding are credited by the node's own bridge pass from what the vault
+/// scanner saw, items by `zyn_mintItem`, and the bridges send
+/// `DepositCommitted`.
 fn operator_door_refusal(chain: u32, op: &Op) -> Option<&'static str> {
-    let issues = matches!(op, Op::Mint { .. } | Op::Deposit { .. } | Op::DepositWithFee { .. });
-    (issues && !objectvm::faucet_open(chain))
+    (issues_on_its_word(op) && !objectvm::faucet_open(chain))
         .then_some("on mainnet this door issues nothing: deposits are credited by the bridge from what Zcash shows")
+}
+
+/// Whether an operator op makes supply on the submitter's word, with nothing
+/// on the ledger behind it. Every op is named and there is no wildcard: a new
+/// one does not compile until someone decides whether it issues.
+fn issues_on_its_word(op: &Op) -> bool {
+    match op {
+        Op::Mint { .. } | Op::Deposit { .. } | Op::DepositWithFee { .. } | Op::PayFund { .. } | Op::MintItem { .. } => true,
+        // Attested by a bridge daemon watching its own chain, by design; the
+        // SOL, ETH, BTC and EVM bridges credit this way through this door.
+        Op::DepositCommitted { .. } => false,
+        // A holder's own op (refused here anyway, LF-3), or one that
+        // configures, settles or moves what already exists.
+        Op::Spend { .. } | Op::SettleExit { .. } | Op::Register { .. } | Op::Withdraw { .. } | Op::PlaceOffer { .. }
+        | Op::CancelOffer { .. } | Op::TakeOffer { .. } | Op::CreatePool { .. } | Op::AddLiquidity { .. }
+        | Op::RemoveLiquidity { .. } | Op::Swap { .. } | Op::Claim { .. } | Op::CreateLaunch { .. } | Op::Commit { .. }
+        | Op::SetFees { .. } | Op::RegisterCollection { .. } | Op::List { .. } | Op::Redeem { .. } | Op::CreateCurve { .. }
+        | Op::CurveTrade { .. } | Op::SetCurveTerms { .. } | Op::Route { .. } | Op::GateSale { .. } | Op::AllowBuyers { .. }
+        | Op::SetDao { .. } | Op::DaoClock { .. } | Op::SetDaoTerms { .. } | Op::MemberPass { .. } | Op::Propose { .. }
+        | Op::Vote { .. } | Op::SetZynTrack { .. } | Op::ProposeZyn { .. } | Op::TeamVote { .. } | Op::SetCurveQuote { .. }
+        | Op::SetSale { .. } | Op::BuyTickets { .. } | Op::CloseSale { .. } | Op::PostDraw { .. } | Op::ClaimItems { .. }
+        | Op::PostOpenMint { .. } | Op::SetOpenTerms { .. } | Op::MintOpen { .. } | Op::SetVoucherCap { .. }
+        | Op::FundSaleCredit { .. } | Op::PostCredit { .. } | Op::RedeemCredit { .. } | Op::PostVoucher { .. }
+        | Op::ClaimVoucherItems { .. } | Op::RegisterBridged { .. } | Op::ClaimDeposit { .. } | Op::LendList { .. }
+        | Op::LendPrices { .. } | Op::LendSupply { .. } | Op::LendWithdraw { .. } | Op::LendOpen { .. } | Op::LendRepay { .. }
+        | Op::LendAddCollateral { .. } | Op::LendRemoveCollateral { .. } | Op::LendLimits { .. } | Op::LendRules { .. }
+        | Op::LendTime { .. } | Op::LendInsure { .. } | Op::LendBid { .. } | Op::PayCreate { .. } | Op::PayTopUp { .. }
+        | Op::PayCancel { .. } | Op::PayOnce { .. } | Op::PayRefund { .. } | Op::PayClock { .. } | Op::Seal => false,
+    }
 }
 
 /// Equal-time comparison, so the check does not leak the token a byte at a
@@ -4237,13 +4265,16 @@ mod tests {
         let ops = [
             Op::Mint { asset: [3; 32], amount: Fixed::whole(1), owner: [7; 32], nonce: [5; 32] },
             Op::Deposit { program: p, asset: [3; 32], amount: Fixed::whole(1), owner: [7; 32], nonce: [5; 32], enc: enc.clone(), external_ref: [9; 32] },
-            Op::DepositWithFee { program: p, asset: [3; 32], gross: Fixed::whole(1), amount: Fixed::whole(1), owner: [7; 32], nonce: [5; 32], enc, external_ref: [9; 32] },
+            Op::DepositWithFee { program: p, asset: [3; 32], gross: Fixed::whole(1), amount: Fixed::whole(1), owner: [7; 32], nonce: [5; 32], enc: enc.clone(), external_ref: [9; 32] },
+            Op::MintItem { program: zyn_vm::program::mint_item(), collection: [4; 32], serial: 1, owner: [7; 32], nonce: [5; 32], enc },
         ];
         for op in &ops {
             assert!(operator_door_refusal(26460, op).is_some(), "{op:?}");
             assert!(operator_door_refusal(212, op).is_none(), "testnet keeps its faucet: {op:?}");
         }
         assert!(operator_door_refusal(26460, &ObjectVm::seal_intent()).is_none());
+        let bridged = Op::DepositCommitted { program: p, asset: [3; 32], gross: Fixed::whole(1), external_ref: [9; 32], commitment: [8; 32] };
+        assert!(operator_door_refusal(26460, &bridged).is_none(), "the bridges credit this way");
     }
 
     #[test]
