@@ -3003,7 +3003,7 @@ fn build_anchoring(chain: u32, dir: &str) -> Option<Anchoring> {
         confirmations,
         settler,
         da_dir: std::path::PathBuf::from(env("ZYN_DA_DIR", &format!("{dir}/da"))),
-        da_key: da_key(),
+        da_key: da_key(matches!(network, Network::Mainnet)),
         data_dir: std::path::PathBuf::from(dir),
     })
 }
@@ -3011,20 +3011,34 @@ fn build_anchoring(chain: u32, dir: &str) -> Option<Anchoring> {
 /// The key the published journals are sealed under. A key that is set but
 /// unreadable stops the node: falling back to publishing in the clear would
 /// hand every holder's intents to the public.
-fn da_key() -> Option<[u8; 32]> {
-    let v = std::env::var("ZYN_DA_KEY").ok().filter(|s| !s.trim().is_empty());
-    match v {
-        None => {
+fn da_key(mainnet: bool) -> Option<[u8; 32]> {
+    let key = std::env::var("ZYN_DA_KEY").ok();
+    let plaintext = std::env::var("ZYN_DA_PLAINTEXT").ok();
+    match da_key_from(key.as_deref(), plaintext.as_deref(), mainnet) {
+        Ok(None) => {
             eprintln!("zyn-object-node: no ZYN_DA_KEY — journals will be published UNSEALED");
             None
         }
-        Some(v) => match zynzapd::dacrypt::key_from_hex(v.trim()) {
-            Ok(k) => Some(k),
-            Err(_) => {
-                eprintln!("zyn-object-node: ZYN_DA_KEY is set but is not 64 hex characters; refusing to start");
-                std::process::exit(2);
-            }
-        },
+        Ok(k) => k,
+        Err(why) => {
+            eprintln!("zyn-object-node: {why}; refusing to start");
+            std::process::exit(2);
+        }
+    }
+}
+
+/// [`da_key`] without the environment. No key on mainnet is a refusal unless
+/// `ZYN_DA_PLAINTEXT=yes`: a missing key used to publish every holder's
+/// intents in the clear and carry on (LF-6).
+fn da_key_from(key: Option<&str>, plaintext: Option<&str>, mainnet: bool) -> Result<Option<[u8; 32]>, &'static str> {
+    match key.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(v) => zynzapd::dacrypt::key_from_hex(v)
+            .map(Some)
+            .map_err(|_| "ZYN_DA_KEY is set but is not 64 hex characters"),
+        None if mainnet && plaintext.map(str::trim) != Some("yes") => {
+            Err("no ZYN_DA_KEY on mainnet: journals would be published unsealed (ZYN_DA_PLAINTEXT=yes allows it)")
+        }
+        None => Ok(None),
     }
 }
 
@@ -4154,6 +4168,19 @@ mod tests {
         assert_eq!(v["anchored_epoch"], 7);
         assert_eq!(v["anchored_height"], 4_380_000u64);
         assert_eq!(v["anchor_txid"], "deadbeef");
+    }
+
+    /// Mainnet publishes sealed, or the operator says in writing that it
+    /// does not (LF-6). Testnet keeps the old default.
+    #[test]
+    fn mainnet_will_not_publish_unsealed_by_default() {
+        let key = "ab".repeat(32);
+        assert_eq!(da_key_from(Some(&key), None, true), Ok(Some([0xAB; 32])));
+        assert!(da_key_from(None, None, true).unwrap_err().contains("no ZYN_DA_KEY on mainnet"));
+        assert!(da_key_from(Some("  "), Some("no"), true).is_err(), "blank is no key");
+        assert_eq!(da_key_from(None, Some("yes"), true), Ok(None), "chosen in writing");
+        assert_eq!(da_key_from(None, None, false), Ok(None), "testnet");
+        assert!(da_key_from(Some("abc"), Some("yes"), true).unwrap_err().contains("not 64 hex"));
     }
 }
 
