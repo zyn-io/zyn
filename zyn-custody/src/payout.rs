@@ -1583,6 +1583,63 @@ mod tests {
         assert!(crate::compact::scan(&back, &nobody).is_empty());
     }
 
+    /// A sealed Ironwood transaction from a vault of its own (a fresh 2-of-3
+    /// ceremony), paying 10,000 zat with `memo` to `to`, or to itself.
+    fn sealed_payment(to: Option<Address>, memo: [u8; 512]) -> (FullViewingKey, Sealed) {
+        let keys: Vec<(Identifier, crate::ceremony::VaultKeys)> = Ceremony::new(2, 3)
+            .unwrap()
+            .run(&mut rand::rngs::OsRng)
+            .unwrap()
+            .into_iter()
+            .collect();
+        let env = Envelope::testnet_at(4_326_900);
+        let version = env.bundle_version_for(ValuePool::Ironwood).unwrap();
+        let (store, fvk, change_to) = funded_vault_v(100_000, &keys, version.note_version());
+        let to = to.unwrap_or_else(|| fvk.address_at(0u32, Scope::External));
+        let mut payout = build(
+            &store,
+            &fvk,
+            Some(fvk.to_ovk(Scope::External)),
+            &[Payment { to: Destination::Shielded(to), zatoshi: 10_000, memo }],
+            change_to,
+            version,
+            rand::rngs::OsRng,
+        )
+        .unwrap();
+        let sighash = payout.sighash(&env).unwrap();
+        payout.finalize_io(sighash, rand::rngs::OsRng).unwrap();
+        payout.prove(&proving_key(version), rand::rngs::OsRng).unwrap();
+        let refs: Vec<(Identifier, &crate::ceremony::VaultKeys)> = keys.iter().map(|(i, k)| (*i, k)).collect();
+        sign_all(&mut payout, sighash, &refs, 2, rand::rngs::OsRng).unwrap();
+        (fvk, payout.extract(sighash, &env, rand::rngs::OsRng).unwrap())
+    }
+
+    /// An anchor is the vault paying itself. Anyone can pay the vault a note
+    /// with the same memo; only the vault's own outgoing key recovers its own
+    /// output, so only the self-send is marked as the vault's (LF-4). The
+    /// planted one is still never credited, and never stops the scan.
+    #[test]
+    fn only_the_vaults_own_send_is_marked_as_its_own() {
+        let mut memo = [0u8; 512];
+        memo[..3].copy_from_slice(crate::memo::ANCHOR_TAG);
+        memo[3] = crate::memo::MEMO_VERSION;
+        memo[4..crate::memo::ANCHOR_LEN].copy_from_slice(&[0xA1; crate::memo::ANCHOR_LEN - 4]);
+
+        let (ours, anchor) = sealed_payment(None, memo);
+        let vault = crate::shielded::VaultKeys::from_full_viewing_key(ours.clone());
+        let scanned = vault.scan_actions_lenient(&anchor.bytes, anchor.txid, 1).unwrap();
+        let marked = scanned.actions.iter().filter(|a| a.anchor && a.by_vault).count();
+        assert_eq!(marked, 1, "the vault's own anchor");
+
+        let (_, planted) = sealed_payment(Some(ours.address_at(0u32, Scope::External)), memo);
+        let scanned = vault.scan_actions_lenient(&planted.bytes, planted.txid, 1).unwrap();
+        let received: Vec<_> = scanned.actions.iter().filter(|a| a.ours.is_some()).collect();
+        assert_eq!(received.len(), 1, "the stranger's note reached the vault");
+        assert!(received[0].anchor, "it carries an anchor memo");
+        assert!(!received[0].by_vault, "but the vault did not send it");
+        assert_eq!(crate::shielded::classify(&scanned, false, None, planted.txid, 1), Ok(vec![]));
+    }
+
     fn payout_fee(_s: &Sealed) -> u64 {
         zip317_fee(2, 0)
     }

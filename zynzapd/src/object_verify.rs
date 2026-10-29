@@ -205,7 +205,25 @@ pub fn anchor_on_zcash(
             }
         }
     };
-    for s in &sightings {
+    anchor_in(&sightings, chain, entry, from, to)
+}
+
+/// What the vault's anchor sightings between `from` and `to` say about the
+/// anchor `entry` names.
+///
+/// Every sighting for the epoch counts, not the first. An anchor's id is a
+/// hash of what it commits to, so an honest vault sends one id per epoch; a
+/// second is a second history, whichever was mined first (LF-4).
+pub fn anchor_in(
+    sightings: &[zyn_custody::shielded::AnchorSighting],
+    chain: u32,
+    entry: &crate::publish::IndexEntry,
+    from: u64,
+    to: u64,
+) -> OnChain {
+    let mut carried = None;
+    let mut other = None;
+    for s in sightings {
         let Some((seen_chain, seen_epoch, seen_id)) = zyn::anchor::Anchor::parse_memo(&s.memo)
         else {
             continue;
@@ -217,21 +235,34 @@ pub fn anchor_on_zcash(
         // commits to the state root — so matching it ties the root this
         // replica just recomputed to a transaction in a Zcash block.
         if seen_id == entry.anchor_id {
-            return OnChain::Carried { height: s.height };
+            carried.get_or_insert(s.height);
+        } else {
+            other.get_or_insert(seen_id);
         }
-        return OnChain::Missing {
+    }
+    match (carried, other) {
+        (Some(_), Some(seen)) => OnChain::Missing {
+            why: format!(
+                "the vault sent two anchors for epoch {}: {} and the chain's {}",
+                entry.epoch,
+                hex(&seen),
+                hex(&entry.anchor_id)
+            ),
+        },
+        (None, Some(seen)) => OnChain::Missing {
             why: format!(
                 "Zcash carries anchor {} for epoch {} and the chain published {}",
-                hex(&seen_id),
+                hex(&seen),
                 entry.epoch,
                 hex(&entry.anchor_id)
             ),
-        };
-    }
-    OnChain::Missing {
-        why: format!(
-            "no anchor for epoch {} found on Zcash in {from}..={to}",
-            entry.epoch
-        ),
+        },
+        (Some(height), None) => OnChain::Carried { height },
+        (None, None) => OnChain::Missing {
+            why: format!(
+                "no anchor for epoch {} found on Zcash in {from}..={to}",
+                entry.epoch
+            ),
+        },
     }
 }

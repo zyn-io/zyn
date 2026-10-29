@@ -34,10 +34,10 @@ use alloc_std::collections::BTreeMap;
 use alloc_std::string::String;
 use alloc_std::vec::Vec;
 
-use orchard::keys::{FullViewingKey, PreparedIncomingViewingKey, Scope, SpendingKey};
+use orchard::keys::{FullViewingKey, OutgoingViewingKey, PreparedIncomingViewingKey, Scope, SpendingKey};
 use orchard::note_encryption::{IronwoodDomain, OrchardDomain};
 use orchard::ValuePool;
-use zcash_note_encryption::try_note_decryption;
+use zcash_note_encryption::{try_note_decryption, try_output_recovery_with_ovk};
 use zcash_primitives::transaction::Transaction;
 use zcash_protocol::consensus::BranchId;
 use zcash_protocol::consensus::NetworkType;
@@ -79,6 +79,9 @@ pub struct VaultKeys {
     /// The same key unprepared, which is the only form that can recover a
     /// diversifier index from an address.
     plain_ivk: orchard::keys::IncomingViewingKey,
+    /// The key the vault's own transactions encrypt their outputs to, so an
+    /// output it recovers is one the vault built.
+    ovk: OutgoingViewingKey,
 }
 
 impl VaultKeys {
@@ -100,10 +103,12 @@ impl VaultKeys {
     pub fn from_full_viewing_key(fvk: FullViewingKey) -> VaultKeys {
         let plain = fvk.to_ivk(Scope::External);
         let ivk = PreparedIncomingViewingKey::new(&plain);
+        let ovk = fvk.to_ovk(Scope::External);
         VaultKeys {
             fvk,
             ivk,
             plain_ivk: plain,
+            ovk,
         }
     }
 
@@ -230,12 +235,15 @@ impl VaultKeys {
             for action in bundle.actions() {
                 let domain = OrchardDomain::for_action(action);
                 let decrypted = try_note_decryption(&domain, &self.ivk, action);
+                let by_vault = decrypted.is_some()
+                    && try_output_recovery_with_ovk(&domain, &self.ovk, action, action.cv_net(), &action.encrypted_note().out_ciphertext).is_some();
                 self.take(
                     &mut out,
                     ValuePool::Orchard,
                     *action.cmx(),
                     *action.nullifier(),
                     decrypted,
+                    by_vault,
                     txid,
                     height,
                     output_index,
@@ -249,12 +257,15 @@ impl VaultKeys {
             for action in bundle.actions() {
                 let domain = IronwoodDomain::for_action(action);
                 let decrypted = try_note_decryption(&domain, &self.ivk, action);
+                let by_vault = decrypted.is_some()
+                    && try_output_recovery_with_ovk(&domain, &self.ovk, action, action.cv_net(), &action.encrypted_note().out_ciphertext).is_some();
                 self.take(
                     &mut out,
                     ValuePool::Ironwood,
                     *action.cmx(),
                     *action.nullifier(),
                     decrypted,
+                    by_vault,
                     txid,
                     height,
                     output_index,
@@ -275,6 +286,7 @@ impl VaultKeys {
         cmx: ExtractedNoteCommitment,
         nullifier: orchard::note::Nullifier,
         decrypted: Option<(Note, orchard::Address, [u8; 512])>,
+        by_vault: bool,
         txid: [u8; 32],
         height: u64,
         output_index: u32,
@@ -291,6 +303,7 @@ impl VaultKeys {
                 memo: None,
                 to_index: None,
                 anchor: false,
+                by_vault,
                 forced: None,
                 cave_payment: None,
                 cave_reserved: false,
@@ -310,6 +323,7 @@ impl VaultKeys {
                 account: None,
                 memo: Some(memo_bytes.to_vec()),
                 anchor: true,
+                by_vault,
                 forced: None,
                 cave_payment: None,
                 cave_reserved: false,
@@ -334,6 +348,7 @@ impl VaultKeys {
                 account: None,
                 memo: Some(memo_bytes.to_vec()),
                 anchor: false,
+                by_vault,
                 forced: None,
                 cave_payment: Some(payment),
                 cave_reserved: true,
@@ -353,6 +368,7 @@ impl VaultKeys {
                 account: None,
                 memo: Some(memo_bytes.to_vec()),
                 anchor: false,
+                by_vault,
                 forced: None,
                 cave_payment: None,
                 cave_reserved: true,
@@ -387,6 +403,7 @@ impl VaultKeys {
                     account: Some(account),
                     memo: Some(memo_bytes.to_vec()),
                     anchor: false,
+                    by_vault,
                     forced: Some(frame.to_vec()),
                     cave_payment: None,
                     cave_reserved: false,
@@ -423,6 +440,7 @@ impl VaultKeys {
             account,
             memo: Some(memo_bytes.to_vec()),
             anchor: false,
+            by_vault,
             forced: None,
             cave_payment: None,
             cave_reserved: false,
@@ -569,9 +587,13 @@ pub struct ScannedAction {
     /// it. Zero is the vault's own address; anything else is one account's
     /// deposit address, and says whose the money is without a memo.
     pub to_index: Option<[u8; 11]>,
-    /// The note is the vault's own self-send carrying a Zyn anchor
-    /// (`memo::is_anchor`). Never a deposit, never change: evidence.
+    /// The note carries a Zyn anchor or publication memo
+    /// (`memo::is_anchor`). Never a deposit, never change. Evidence only when
+    /// [`Self::by_vault`] too: anyone can pay the vault that memo.
     pub anchor: bool,
+    /// The vault's outgoing viewing key recovers this output, so the vault
+    /// built the transaction. Always false for an output that is not ours.
+    pub by_vault: bool,
     /// A signed submission the memo carried (`memo::forced_frame`). The note's
     /// value is a deposit to the signer; the frame is for the sequencer to
     /// apply and for a replica to hold it to.
@@ -976,7 +998,11 @@ impl Scanner {
                 let Ok(scanned) = self.keys.scan_actions_lenient(&raw, txid, height) else {
                     continue;
                 };
-                for a in scanned.actions.iter().filter(|a| a.anchor) {
+                // Only the vault's own self-sends. Anyone can pay the vault a
+                // note with an anchor memo, and one counted here made honest
+                // replicas report a disagreement, or paired with a forged
+                // journal (LF-4).
+                for a in scanned.actions.iter().filter(|a| a.anchor && a.by_vault) {
                     let Some(m) = &a.memo else { continue };
                     let mut memo = [0u8; memo::ANCHOR_LEN];
                     memo.copy_from_slice(&m[..memo::ANCHOR_LEN]);
@@ -1397,6 +1423,7 @@ mod roundtrip {
             memo: Some(memo_back.to_vec()),
             to_index: None,
             anchor: memo::is_anchor(&memo_back),
+            by_vault: true,
             forced: None,
             cave_payment: None,
             cave_reserved: false,
@@ -1428,6 +1455,7 @@ mod roundtrip {
             ExtractedNoteCommitment::from(note.commitment()),
             nf,
             Some(decrypted),
+            false,
             [0x66; 32],
             90,
             3,
@@ -1461,6 +1489,7 @@ mod roundtrip {
             ExtractedNoteCommitment::from(bad_decrypted.0.commitment()),
             Nullifier::from_bytes(&[9u8; 32]).unwrap(),
             Some(bad_decrypted),
+            false,
             [0x77; 32],
             91,
             0,

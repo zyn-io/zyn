@@ -340,3 +340,52 @@ fn a_holders_signed_intent_verifies() {
     let mut seq = 0u64;
     assert_eq!(verify_epoch(&raw, &root, &mut vm, &mut seq), Verdict::Verified { root });
 }
+
+/// One vault self-send carrying an anchor memo for `chain`, `epoch`, `id`.
+fn sighting(chain: u32, epoch: u64, id: [u8; 32], height: u64) -> zyn_custody::shielded::AnchorSighting {
+    let mut memo = [0u8; zyn_custody::memo::ANCHOR_LEN];
+    memo[..3].copy_from_slice(zyn_custody::memo::ANCHOR_TAG);
+    memo[3] = zyn_custody::memo::MEMO_VERSION;
+    memo[4..8].copy_from_slice(&chain.to_be_bytes());
+    memo[8..16].copy_from_slice(&epoch.to_be_bytes());
+    memo[16..].copy_from_slice(&id);
+    zyn_custody::shielded::AnchorSighting { height, txid: [height as u8; 32], memo }
+}
+
+fn entry(epoch: u64, id: [u8; 32]) -> zynzapd::publish::IndexEntry {
+    zynzapd::publish::IndexEntry { epoch, root: [0; 32], anchor_id: id, txid: String::new(), height: 100 }
+}
+
+#[test]
+fn the_anchor_the_chain_names_is_carried() {
+    use zynzapd::object_verify::{anchor_in, OnChain};
+    let s = [sighting(CHAIN, 6, [9; 32], 99), sighting(CHAIN, 7, [1; 32], 101)];
+    assert_eq!(anchor_in(&s, CHAIN, &entry(7, [1; 32]), 90, 110), OnChain::Carried { height: 101 });
+}
+
+/// The vault sent two anchors for one epoch: two histories, whichever came
+/// first. Stopping at the first sighting passed this when the chain's own
+/// anchor was the earlier one (LF-4).
+#[test]
+fn two_vault_anchors_for_one_epoch_are_a_disagreement_in_either_order() {
+    use zynzapd::object_verify::{anchor_in, OnChain};
+    for s in [
+        [sighting(CHAIN, 7, [1; 32], 100), sighting(CHAIN, 7, [2; 32], 101)],
+        [sighting(CHAIN, 7, [2; 32], 100), sighting(CHAIN, 7, [1; 32], 101)],
+    ] {
+        match anchor_in(&s, CHAIN, &entry(7, [1; 32]), 90, 110) {
+            OnChain::Missing { why } => assert!(why.contains("two anchors"), "{why}"),
+            other => panic!("an equivocating vault must be reported: {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn another_chains_or_epochs_anchor_is_not_this_one() {
+    use zynzapd::object_verify::{anchor_in, OnChain};
+    let s = [sighting(CHAIN + 1, 7, [2; 32], 100), sighting(CHAIN, 8, [2; 32], 101)];
+    match anchor_in(&s, CHAIN, &entry(7, [1; 32]), 90, 110) {
+        OnChain::Missing { why } => assert!(why.contains("no anchor for epoch 7"), "{why}"),
+        other => panic!("{other:?}"),
+    }
+}
