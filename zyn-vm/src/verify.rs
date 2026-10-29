@@ -773,6 +773,15 @@ pub fn committed_replay_key<V: MicrochainVm>(
     Ok(Some((replay_key::<V>(&unverified), until)))
 }
 
+/// Whether a committed record is an operator envelope — vouched for by the
+/// sequencer, signed by nobody. Reads the kind byte only; a record that does
+/// not start like one is not one.
+pub fn committed_by_operator(bytes: &[u8]) -> bool {
+    bytes.len() > COMMITTED_MAGIC.len()
+        && &bytes[..COMMITTED_MAGIC.len()] == COMMITTED_MAGIC
+        && bytes[COMMITTED_MAGIC.len()] == COMMITTED_OPERATOR
+}
+
 /// Decode and independently verify a committed action against the state at the
 /// point where it will execute.
 pub fn decode_authorized<V: MicrochainVm>(

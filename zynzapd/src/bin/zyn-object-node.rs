@@ -2513,6 +2513,18 @@ fn apply_authorized(
         let op = authorized.intent().clone();
         let encoded = zyn_vm::verify::encode_authorized::<ObjectVm>(&authorized);
         let mut n = node.lock().unwrap();
+        // What a replica checks, against the state it applies to, under the
+        // lock it is applied under. Admission checked a holder's frame
+        // earlier, but a seal in between can expire it; and an operator
+        // envelope around a holder's intent fails here whichever door it
+        // came in by (LF-3). Either way it is never journalled, so no replica
+        // is left disagreeing with the sequencer.
+        if let Err(e) = zyn_vm::verify::decode_authorized::<ObjectVm>(&encoded, n.state()) {
+            eprintln!("zyn-object-node: refused an intent that does not verify where it would apply: {e:?}");
+            return vec![objectvm::Receipt::Refused(
+                "the authorization does not hold where the intent would apply; nothing was applied",
+            )];
+        }
         let step = n.submit(authorized, now_secs());
         
         // Write the intent down before anything derived from it is served.
@@ -4456,6 +4468,41 @@ mod signed_door {
         let v = r.submit(&register_frame(&key, &key, 0));
         assert!(v["error"]["message"].as_str().unwrap_or_default().contains("Expired"), "wrong reason: {v}");
     }
+
+    /// What `zyn_submit` and every internal door call: the operator's
+    /// envelope. Around a holder's intent it is never journalled, so the
+    /// sequencer cannot sign for anyone and no replica is left to disagree.
+    #[test]
+    fn the_operator_door_will_not_carry_a_holders_intent() {
+        let r = rig("operator-holder");
+        let key = SigningKey::from_bytes(&[13u8; 32]);
+        let account = zyn_vm::auth::account_of(zyn_vm::auth::Scheme::Ed25519, key.verifying_key().as_bytes());
+        let op = Op::Register { account, program: zyn_vm::program::register_viewing_key(), viewing: [0x42; 32] };
+        let receipts = apply_operator(&op, &r.node, &r.journal, &r.pub_log, &r.dir, CHAIN);
+        assert!(receipts.iter().all(ObjectVm::rejected), "{receipts:?}");
+        let n = r.node.lock().unwrap();
+        assert!(n.state().viewing.is_empty(), "nothing was registered");
+        assert_eq!(n.state().seq, 0, "nothing was sequenced or journalled");
+    }
+
+    /// Admitted while valid, applied after a seal moved the epoch past its
+    /// expiry: a replica checks it against the state it applies to and would
+    /// refuse it, so the sequencer checks it there too.
+    #[test]
+    fn a_frame_that_expired_after_admission_is_not_applied() {
+        let r = rig("expired-late");
+        let key = SigningKey::from_bytes(&[14u8; 32]);
+        let frame = register_frame(&key, &key, 0);
+        let authorized = zyn_vm::verify::decode_authorized::<ObjectVm>(&frame, r.node.lock().unwrap().state())
+            .expect("valid at admission");
+        r.node.lock().unwrap().submit_operator(ObjectVm::seal_intent(), now_secs());
+        let seq = r.node.lock().unwrap().state().seq;
+        let receipts = apply_authorized(authorized, &r.node, &r.journal, &r.pub_log, &r.dir, CHAIN);
+        assert!(receipts.iter().all(ObjectVm::rejected), "{receipts:?}");
+        let n = r.node.lock().unwrap();
+        assert!(n.state().viewing.is_empty());
+        assert_eq!(n.state().seq, seq, "nothing was sequenced or journalled");
+    }
 }
 
 #[cfg(test)]
@@ -4655,8 +4702,10 @@ mod market_door {
         let (a, b) = (account(&alice), account(&bob));
         const CAVE: [u8; 32] = [0xCA; 32];
         let view = |k: u8| zyn_vm::note_enc::viewing_public(&zyn_vm::note_enc::StaticSecret::from([k; 32]));
-        r.operator(Op::Register { account: a, program: zyn_vm::program::register_viewing_key(), viewing: view(1) });
-        r.operator(Op::Register { account: b, program: zyn_vm::program::register_viewing_key(), viewing: view(2) });
+        for (key, who, k) in [(&alice, a, 1), (&bob, b, 2)] {
+            let v = r.signed(key, Op::Register { account: who, program: zyn_vm::program::register_viewing_key(), viewing: view(k) });
+            assert!(v.get("error").is_none(), "{v}");
+        }
         r.operator(Op::Mint { asset: ZEC, amount: Fixed::whole(50), owner: b, nonce: [9; 32] });
         r.operator(Op::RegisterCollection {
             program: zyn_vm::program::register_collection(),
@@ -4721,10 +4770,13 @@ mod market_door {
     #[test]
     fn a_payer_can_look_up_where_to_pay_a_registered_account() {
         let r = rig("viewing");
-        let v = r.call(&format!("{{\"method\":\"zyn_viewingKey\",\"account\":\"{}\"}}", hex(&[0x77; 32])));
+        let key = SigningKey::from_bytes(&[0x77; 32]);
+        let who = account(&key);
+        let v = r.call(&format!("{{\"method\":\"zyn_viewingKey\",\"account\":\"{}\"}}", hex(&who)));
         assert!(v["error"]["message"].as_str().unwrap().contains("not registered"), "{v}");
-        r.operator(Op::Register { account: [0x77; 32], program: zyn_vm::program::register_viewing_key(), viewing: [0x42; 32] });
-        let v = r.call(&format!("{{\"method\":\"zyn_viewingKey\",\"account\":\"{}\"}}", hex(&[0x77; 32])));
+        let v = r.signed(&key, Op::Register { account: who, program: zyn_vm::program::register_viewing_key(), viewing: [0x42; 32] });
+        assert!(v.get("error").is_none(), "{v}");
+        let v = r.call(&format!("{{\"method\":\"zyn_viewingKey\",\"account\":\"{}\"}}", hex(&who)));
         assert_eq!(v["result"]["viewing"], hex(&[0x42; 32]));
     }
 

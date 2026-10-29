@@ -5,16 +5,48 @@
 //! satisfied; the rest prove it cannot be satisfied by a chain that cheated,
 //! which is the only property that makes the passing case mean anything.
 
+use ed25519_dalek::{Signer, SigningKey};
 use objectvm::{Limits, ObjectVm, Op};
 use zyn::journal::Journal;
+use zyn_vm::auth::{account_of, signing_payload, Authorization, Scheme};
 use zyn_vm::note_enc::{viewing_public, StaticSecret};
 use zyn_vm::spec::{AccountId, MicrochainVm};
+use zyn_vm::verify::{authorize_intent, encode_authorized, Authorized, Credential};
 use zyn_vm::{program, Fixed};
 use zynzapd::object_verify::{fresh, verify_epoch, Verdict, DEFAULT_MAX_IO};
 
 const CHAIN: u32 = 212;
-const ALICE: AccountId = [0xA1; 32];
 const ZEC: [u8; 32] = [0x7a; 32];
+
+/// The account a key byte names — a holder who signs for themselves.
+fn account(who: u8) -> AccountId {
+    account_of(Scheme::Ed25519, SigningKey::from_bytes(&[who; 32]).verifying_key().as_bytes())
+}
+
+fn alice() -> AccountId {
+    account(0xA1)
+}
+
+fn register_op(who: u8) -> Op {
+    Op::Register {
+        account: account(who),
+        program: program::register_viewing_key(),
+        viewing: viewing_public(&StaticSecret::from([who; 32])),
+    }
+}
+
+/// `who`'s own signature over registering their account, checked as the
+/// holders' door checks it.
+fn signed_register(state: &ObjectVm, who: u8) -> Authorized<Op> {
+    let key = SigningKey::from_bytes(&[who; 32]);
+    let op = register_op(who);
+    let auth = Authorization { chain_id: CHAIN, vm_id: zyn_vm::zvm::vm_id::<ObjectVm>(), valid_until_epoch: 1_000 };
+    let cred = Credential::Ed25519 {
+        key: key.verifying_key().to_bytes(),
+        signature: key.sign(&signing_payload::<ObjectVm>(&auth, &op)).to_bytes(),
+    };
+    authorize_intent::<ObjectVm>(&[cred], &auth, op, state).expect("a holder's own signature")
+}
 
 fn tmp(name: &str) -> std::path::PathBuf {
     let d = std::env::temp_dir().join(format!("zyn-replica-{}-{}", std::process::id(), name));
@@ -45,15 +77,9 @@ fn node(dir: &std::path::Path) -> zyn::Node<ObjectVm> {
 }
 
 fn register(n: &mut zyn::Node<ObjectVm>, who: u8) {
-    let step = n.submit_operator(
-        Op::Register {
-            account: [who; 32],
-            program: program::register_viewing_key(),
-            viewing: viewing_public(&StaticSecret::from([who; 32])),
-        },
-        0,
-    );
-    assert!(!step.receipts.iter().any(ObjectVm::rejected));
+    let signed = signed_register(n.state(), who);
+    let step = n.submit(signed, 0);
+    assert!(!step.receipts.iter().any(ObjectVm::rejected), "{:?}", step.receipts);
 }
 
 /// One sealed epoch — a registration and a credit — and the root the node
@@ -65,7 +91,7 @@ fn sealed_epoch(dir: &std::path::Path) -> (Vec<u8>, [u8; 32]) {
         n.state(),
         ZEC,
         Fixed::whole(4),
-        ALICE,
+        alice(),
         [0x01; 32],
         [0x02; 32],
         StaticSecret::from([0x03; 32]),
@@ -120,15 +146,9 @@ fn an_epoch_that_was_never_sealed_is_rejected() {
     let dir = tmp("unsealed");
     let mut vm = ObjectVm::genesis(CHAIN, Limits { max_io: 8 });
     let mut j = Journal::open(&dir, CHAIN).expect("journal opens");
-    let op = Op::Register {
-        account: ALICE,
-        program: program::register_viewing_key(),
-        viewing: viewing_public(&StaticSecret::from([0xA1; 32])),
-    };
-    vm.apply(1, &op);
-    let encoded = zyn_vm::verify::encode_authorized::<ObjectVm>(
-        &zyn_vm::verify::Authorized::operator(op),
-    );
+    let signed = signed_register(&vm, 0xA1);
+    vm.apply(1, signed.intent());
+    let encoded = encode_authorized::<ObjectVm>(&signed);
     j.record(0, 1, &encoded).expect("records");
     j.sync().expect("flushes");
 
@@ -255,4 +275,68 @@ fn the_verifier_must_run_the_chains_io_limit() {
         verify_epoch(&raw, &root, &mut fresh(CHAIN, 8), &mut seq),
         Verdict::Disagrees { .. }
     ));
+}
+
+/// A sealed epoch holding `record` and a seal, written the way a sequencer
+/// that applied it would write it, and the root that sequencer would publish
+/// — one that ignored who signed.
+fn forged_epoch(dir: &std::path::Path, op: &Op, record: Vec<u8>) -> (Vec<u8>, [u8; 32]) {
+    let mut vm = fresh(CHAIN, DEFAULT_MAX_IO);
+    vm.apply(1, op);
+    let root = ObjectVm::sealed(&vm.apply(2, &ObjectVm::seal_intent())).expect("seals").state_root;
+    let mut j = Journal::open(dir, CHAIN).expect("journal opens");
+    j.record(0, 1, &record).expect("records");
+    j.record(0, 2, &encode_authorized::<ObjectVm>(&Authorized::operator(ObjectVm::seal_intent()))).expect("records");
+    j.sync().expect("flushes");
+    (std::fs::read(zyn::journal::epoch_path(dir, CHAIN, 0)).unwrap(), root)
+}
+
+/// The sequencer signing for a holder: their intent in an operator envelope.
+/// The root it publishes is the one applying it gives, so only the envelope
+/// gives it away — and a replica that does not read the envelope certifies
+/// the forgery (LF-3).
+#[test]
+fn a_holders_intent_in_an_operator_envelope_is_rejected() {
+    let dir = tmp("operator-forged");
+    let op = register_op(0xB0);
+    let (raw, root) = forged_epoch(&dir, &op, encode_authorized::<ObjectVm>(&Authorized::operator(op.clone())));
+    let mut vm = fresh(CHAIN, DEFAULT_MAX_IO);
+    let mut seq = 0u64;
+    match verify_epoch(&raw, &root, &mut vm, &mut seq) {
+        Verdict::Disagrees { why } => assert!(why.contains("does not verify") && why.contains("NotEntitled"), "{why}"),
+        other => panic!("an operator envelope around a holder's intent must be rejected: {other:?}"),
+    }
+}
+
+/// A signature that does not verify is a disagreement, not something to apply.
+#[test]
+fn a_record_whose_signature_does_not_verify_is_rejected() {
+    let dir = tmp("badsig");
+    let vm = fresh(CHAIN, DEFAULT_MAX_IO);
+    let signed = signed_register(&vm, 0xB1);
+    let mut record = encode_authorized::<ObjectVm>(&signed);
+    // The last byte of the 64-byte signature, just before the intent's length.
+    let intent_len = ObjectVm::encode_intent(signed.intent()).len();
+    let at = record.len() - intent_len - 4 - 1;
+    record[at] ^= 0x01;
+    let (raw, root) = forged_epoch(&dir, signed.intent(), record);
+    let mut vm = fresh(CHAIN, DEFAULT_MAX_IO);
+    let mut seq = 0u64;
+    match verify_epoch(&raw, &root, &mut vm, &mut seq) {
+        Verdict::Disagrees { why } => assert!(why.contains("BadSignature"), "{why}"),
+        other => panic!("a bad signature must be rejected: {other:?}"),
+    }
+}
+
+/// The same epoch with the holder's real signature verifies — so the two
+/// above fail for the envelope, not for the shape of the epoch.
+#[test]
+fn a_holders_signed_intent_verifies() {
+    let dir = tmp("signed");
+    let vm = fresh(CHAIN, DEFAULT_MAX_IO);
+    let signed = signed_register(&vm, 0xB2);
+    let (raw, root) = forged_epoch(&dir, signed.intent(), encode_authorized::<ObjectVm>(&signed));
+    let mut vm = fresh(CHAIN, DEFAULT_MAX_IO);
+    let mut seq = 0u64;
+    assert_eq!(verify_epoch(&raw, &root, &mut vm, &mut seq), Verdict::Verified { root });
 }

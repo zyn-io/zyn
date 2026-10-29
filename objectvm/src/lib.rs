@@ -1897,6 +1897,25 @@ impl MicrochainVm for ObjectVm {
         self.epoch
     }
 
+    /// An operator envelope vouches for intents nobody signs. Around one a
+    /// holder signs it is the sequencer signing for them, and was applied as
+    /// if they had (LF-3). `decode_authorized` refuses that record, so a
+    /// replica never applies it; refusing it here too means no door into the
+    /// sequencer can. The record keeps its place in the sequence, like any
+    /// other refusal.
+    fn apply_committed(&mut self, seq: u64, intent: &Op, committed: &[u8]) -> Vec<Receipt> {
+        if zyn_vm::verify::committed_by_operator(committed) && !Self::intent_authorities(intent).is_empty() {
+            if seq != self.seq + 1 {
+                return vec![Receipt::Refused("out of order")];
+            }
+            self.seq = seq;
+            self.intent_acc = zyn_vm::fold_intent(self.intent_acc, seq, &Self::encode_intent(intent));
+            self.epoch_intents += 1;
+            return vec![Receipt::Refused("an operator envelope cannot carry an intent a holder signs")];
+        }
+        self.apply(seq, intent)
+    }
+
     fn apply(&mut self, seq: u64, intent: &Op) -> Vec<Receipt> {
         if seq != self.seq + 1 {
             return vec![Receipt::Refused("out of order")];

@@ -40,6 +40,12 @@ pub const DEFAULT_MAX_IO: u32 = 16;
 /// of what the next root commits to. Every record is applied at the sequence
 /// number the journal gives it, and a gap is refused: the VM numbers its
 /// objects by it, so a missing intent is a different history.
+///
+/// Every record's authorization is checked against the state it applies to,
+/// as the sequencer checked it: signatures, expiry, and that they cover every
+/// account the intent names. Without that a replica certifies whatever the
+/// sequencer applied, a holder's intent in an operator envelope included,
+/// because the root does not say who signed (LF-3).
 pub fn replay_epoch(raw: &[u8], vm: &mut ObjectVm, seq: &mut u64) -> Result<[u8; 32], String> {
     let f = read_epoch(raw).map_err(|e| format!("the journal does not parse: {e:?}"))?;
     match f.records.last() {
@@ -55,10 +61,11 @@ pub fn replay_epoch(raw: &[u8], vm: &mut ObjectVm, seq: &mut u64) -> Result<[u8;
         if *at != *seq + 1 {
             return Err(format!("the journal jumps from seq {} to {at}", *seq));
         }
-        let op = zyn_vm::verify::decode_committed_intent::<ObjectVm>(bytes)
-            .map_err(|e| format!("a record is not an authorized intent: {e:?}"))?;
+        let op = zyn_vm::verify::decode_authorized::<ObjectVm>(bytes, vm)
+            .map_err(|e| format!("seq {at} does not verify: {e:?}"))?
+            .into_intent();
         *seq = *at;
-        for r in vm.apply(*at, &op) {
+        for r in vm.apply_committed(*at, &op, bytes) {
             if let Receipt::Sealed(cp) = r {
                 committed = Some(cp.state_root);
             }
