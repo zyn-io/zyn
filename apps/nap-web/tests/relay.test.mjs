@@ -67,6 +67,12 @@ test('rpc: a second "method" key cannot hide the one the node reads', async () =
   assert.equal(JSON.parse('{"method":"zyn_submit","method":"zyn_status"}').method, 'zyn_status', 'JSON.parse alone would have passed it');
 });
 
+test('rpc: whitespace the node trims and JavaScript does not cannot hide one', async () => {
+  // U+0085 is whitespace to Rust's trim_start and not to String.trimStart.
+  const r = await relayed('{"method":\u0085"zyn_submit","token":"guess"}');
+  assert.equal(r.called, false);
+});
+
 test('rpc: the wallet\'s own methods still go through', async () => {
   for (const m of ['zyn_status', 'zyn_submitSigned', 'zyn_claims', 'zyn_depositAddress']) {
     const r = await relayed(JSON.stringify({ jsonrpc: '2.0', id: 1, method: m }));

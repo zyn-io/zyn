@@ -25,22 +25,15 @@ const ROUTES = { '': '', testnet: 'object' };
 // guesses at the token through Nap's front door (LF-10).
 const OPERATOR = new Set(['zyn_submit', 'zyn_mintItem', 'zyn_depositWatched', 'zyn_bridgeExits']);
 
-// The method as the node will read it: the first `"method"` key anywhere in
-// the body, its value up to the next quote, unescaped. Read any other way — a
-// JSON parser takes the last of two keys — and a body could say one thing
-// here and another there.
-export function nodeMethod(body) {
-  const key = '"method"';
-  const at = body.indexOf(key);
-  if (at < 0) return null;
-  let rest = body.slice(at + key.length);
-  const colon = rest.indexOf(':');
-  if (colon < 0) return null;
-  rest = rest.slice(colon + 1).trimStart();
-  if (!rest.startsWith('"')) return null;
-  rest = rest.slice(1);
-  const end = rest.indexOf('"');
-  return end < 0 ? null : rest.slice(0, end);
+// Whether a body could make the node run an operator method. The node takes
+// the method from the first `"method"` key, from its opening quote to the next
+// quote, unescaped, so running M needs the bytes `"M"` somewhere in the body.
+// Looking for those, rather than parsing, leaves nothing for a parser here and
+// the node's to disagree about: two method keys, whitespace one side trims
+// and the other does not.
+export function asksForOperator(body) {
+  for (const m of OPERATOR) if (body.includes(`"${m}"`)) return true;
+  return false;
 }
 
 // Who is asking, for the gateway's rate limit. Every request from here
@@ -74,7 +67,7 @@ export async function onRequest({ request, env, params }) {
   }
 
   const body = await request.text();
-  if (OPERATOR.has(nodeMethod(body))) return json({ error: 'not a wallet method' }, 403);
+  if (asksForOperator(body)) return json({ error: 'not a wallet method' }, 403);
 
   let response;
   try {
