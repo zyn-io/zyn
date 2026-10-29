@@ -171,13 +171,6 @@ pub enum OnChain {
     /// The transaction exists and does not say what the chain claims, or no
     /// transaction carrying this anchor was found in the range searched.
     Missing { why: String },
-    /// Carried, and an output the vault's viewing key recovers carries
-    /// another anchor id for the same epoch. Either the custodians signed two
-    /// histories, or someone holding the viewing key built it: the outgoing
-    /// key comes from the viewing key, so this alone cannot say which, and
-    /// it does not fail the epoch. It is reported for a human to check
-    /// against the anchor certificates.
-    CarriedWithAnother { height: u64, other: [u8; 32] },
 }
 
 /// Is the anchor the index names really on Zcash?
@@ -218,11 +211,13 @@ pub fn anchor_on_zcash(
 /// What the vault's anchor sightings between `from` and `to` say about the
 /// anchor `entry` names.
 ///
-/// Every sighting for the epoch counts, not the first (LF-4): the chain's
-/// anchor is carried wherever it sits among them. An anchor's id is a hash of
-/// what it commits to, so an honest vault sends one id per epoch; another id
-/// beside it is reported, not taken as proof (see
-/// [`OnChain::CarriedWithAnother`]).
+/// Every sighting for the epoch counts, not the first (LF-4), so the answer
+/// does not depend on which was mined first. An anchor's id is a hash of what
+/// it commits to, so an honest vault sends one id per epoch, and another id
+/// beside the chain's is a disagreement. It is either two signed histories
+/// or an output built by someone holding the vault's viewing key (the
+/// outgoing key comes from it); a sighting cannot say which, and both need a
+/// human, so the replica stops rather than passing it.
 pub fn anchor_in(
     sightings: &[zyn_custody::shielded::AnchorSighting],
     chain: u32,
@@ -250,7 +245,16 @@ pub fn anchor_in(
         }
     }
     match (carried, other) {
-        (Some(height), Some(other)) => OnChain::CarriedWithAnother { height, other },
+        (Some(_), Some(seen)) => OnChain::Missing {
+            why: format!(
+                "two anchors for epoch {}: {} and the chain's {}. Either the custodians signed two \
+                 histories or someone holding the vault's viewing key built one; compare the anchor \
+                 transactions' spends",
+                entry.epoch,
+                hex(&seen),
+                hex(&entry.anchor_id)
+            ),
+        },
         (None, Some(seen)) => OnChain::Missing {
             why: format!(
                 "Zcash carries anchor {} for epoch {} and the chain published {}",
