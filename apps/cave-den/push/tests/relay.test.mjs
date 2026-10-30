@@ -55,7 +55,7 @@ test("the app registers its token; a den's push goes to APNs unopened, as the al
   r.server.close();
 });
 
-test('refused: a bad registration, an address it did not make, a push not aes128gcm, empty or over 2 KB, more than 30 a minute', async () => {
+test('refused: a bad registration, an address it did not make, a push not aes128gcm, empty or over 2 KB, past 20 a minute an address or 60 a phone', async () => {
   const r = await relay();
   for (const b of [{}, { token: 'xyz', env: 'production' }, { token: TOKEN, env: 'staging' }]) assert.equal((await r.register(b)).status, 400, JSON.stringify(b));
   const path = new URL((await (await r.register({ token: TOKEN, env: 'sandbox' })).json()).endpoint).pathname;
@@ -64,13 +64,17 @@ test('refused: a bad registration, an address it did not make, a push not aes128
   assert.equal((await r.push(path, Buffer.alloc(0))).status, 400);
   assert.equal((await r.push(path, randomBytes(2049))).status, 413);
   assert.equal((await r.push('/elsewhere')).status, 404);
-  for (let i = 0; i < 30; i++) assert.equal((await r.push(path)).status, 201);
+  // 20 a minute an address (a den's share), 60 a phone over all its addresses.
+  for (let i = 0; i < 20; i++) assert.equal((await r.push(path)).status, 201);
   assert.equal((await r.push(path)).status, 429);
-  const another = new URL((await (await r.register({ token: TOKEN, env: 'sandbox' })).json()).endpoint).pathname;
-  assert.equal((await r.push(another)).status, 429, 'a new address for the same phone shares its limit');
+  const more = async () => new URL((await (await r.register({ token: TOKEN, env: 'sandbox' })).json()).endpoint).pathname;
+  const [b, c, d] = [await more(), await more(), await more()];
+  for (let i = 0; i < 20; i++) assert.equal((await r.push(b)).status, 201, "another den's address still gets its share");
+  for (let i = 0; i < 20; i++) assert.equal((await r.push(c)).status, 201);
+  assert.equal((await r.push(d)).status, 429, 'past 60 for the phone, a new address does not get round it');
   r.tick(60_000);
   assert.equal((await r.push(path)).status, 201, 'the next minute');
-  assert.equal(r.sent.length, 31);
+  assert.equal(r.sent.length, 61);
   r.server.close();
 });
 

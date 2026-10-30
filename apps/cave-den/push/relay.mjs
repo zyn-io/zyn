@@ -15,7 +15,8 @@ import { createCipheriv, createDecipheriv, createPrivateKey, randomBytes, sign }
 import http2 from 'node:http2';
 
 const MAX_BODY = 2048; // a den's push is ~200 bytes; sealed and in base64 it must fit APNs' 4 KB
-const PER_MINUTE = 30;
+const PER_ADDRESS = 20; // a minute: one den's share of a phone
+const PER_PHONE = 60; // a minute, all its addresses together
 const TOKEN = /^[0-9a-f]{64,200}$/;
 
 /// An address's id: the APNs token and its environment, sealed under `secret`.
@@ -99,24 +100,28 @@ export function apnsSender({ keyPem, keyId, teamId, topic, base = null, now = ()
   return send;
 }
 
+/// At most `max` a minute for each key. A full table drops its oldest entry,
+/// so nobody is refused for want of room.
+function limiter(max, now, size = 50_000) {
+  const counts = new Map();
+  return (key) => {
+    const minute = Math.floor(now() / 60_000);
+    const c = counts.get(key);
+    if (c && c.minute === minute) return ++c.n > max;
+    if (c) counts.delete(key);
+    else if (counts.size >= size) counts.delete(counts.keys().next().value);
+    counts.set(key, { minute, n: 1 });
+    return false;
+  };
+}
+
 /// The relay's HTTP handler. `send({token, env, payload})` → {status, reason}.
 export function createRelay({ secret, origin, send, now = () => Date.now() }) {
   if (!Buffer.isBuffer(secret) || secret.length !== 32) throw new Error('the relay needs a 32-byte secret');
-  // By phone, not by address: anyone can make many addresses for one token.
-  // Past minutes are dropped when the table is full; while every entry is
-  // this minute's, a new phone waits rather than anyone's count starting over.
-  const counts = new Map();
-  const tooMany = (token) => {
-    const minute = Math.floor(now() / 60_000);
-    const c = counts.get(token);
-    if (c && c.minute === minute) return ++c.n > PER_MINUTE;
-    if (!c && counts.size >= 50_000) {
-      for (const [k, v] of counts) if (v.minute !== minute) counts.delete(k);
-      if (counts.size >= 50_000) return true;
-    }
-    counts.set(token, { minute, n: 1 });
-    return false;
-  };
+  // Each address has its own share (a den knows only its own), and the phone
+  // a cap over all of them (anyone with its token can make more addresses).
+  const perAddress = limiter(PER_ADDRESS, now);
+  const perPhone = limiter(PER_PHONE, now);
   const reply = (res, status, body = null) => {
     res.writeHead(status, body ? { 'content-type': 'application/json' } : {});
     res.end(body ? JSON.stringify(body) : undefined);
@@ -151,7 +156,7 @@ export function createRelay({ secret, origin, send, now = () => Date.now() }) {
       const body = await read(req, MAX_BODY);
       if (!body) return reply(res, 413, { error: `a push here is at most ${MAX_BODY} bytes` });
       if (!body.length) return reply(res, 400, { error: 'an empty push' });
-      if (tooMany(to.token)) return reply(res, 429, { error: 'too many pushes to this phone' });
+      if (perAddress(w[1]) || perPhone(to.token)) return reply(res, 429, { error: 'too many pushes to this address' });
       const r = await send({ token: to.token, env: to.env, payload: apnsPayload(w[1], body) });
       if (r.status === 200) return reply(res, 201);
       // The app was deleted, or the token is not one APNs knows: the den drops the address.
