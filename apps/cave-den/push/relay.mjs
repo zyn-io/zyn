@@ -102,16 +102,20 @@ export function apnsSender({ keyPem, keyId, teamId, topic, base = null, now = ()
 /// The relay's HTTP handler. `send({token, env, payload})` → {status, reason}.
 export function createRelay({ secret, origin, send, now = () => Date.now() }) {
   if (!Buffer.isBuffer(secret) || secret.length !== 32) throw new Error('the relay needs a 32-byte secret');
+  // By phone, not by address: anyone can make many addresses for one token.
+  // Past minutes are dropped when the table is full; while every entry is
+  // this minute's, a new phone waits rather than anyone's count starting over.
   const counts = new Map();
-  const tooMany = (id) => {
+  const tooMany = (token) => {
     const minute = Math.floor(now() / 60_000);
-    const c = counts.get(id);
-    if (!c || c.minute !== minute) {
-      if (counts.size > 50_000) counts.clear();
-      counts.set(id, { minute, n: 1 });
-      return false;
+    const c = counts.get(token);
+    if (c && c.minute === minute) return ++c.n > PER_MINUTE;
+    if (!c && counts.size >= 50_000) {
+      for (const [k, v] of counts) if (v.minute !== minute) counts.delete(k);
+      if (counts.size >= 50_000) return true;
     }
-    return ++c.n > PER_MINUTE;
+    counts.set(token, { minute, n: 1 });
+    return false;
   };
   const reply = (res, status, body = null) => {
     res.writeHead(status, body ? { 'content-type': 'application/json' } : {});
@@ -125,7 +129,7 @@ export function createRelay({ secret, origin, send, now = () => Date.now() }) {
     req.on('error', () => resolve(null));
   });
 
-  return async (req, res) => {
+  const handle = async (req, res) => {
     const url = new URL(req.url, 'http://relay');
     if (req.method === 'GET' && url.pathname === '/health') return reply(res, 200, { ok: true });
 
@@ -147,7 +151,7 @@ export function createRelay({ secret, origin, send, now = () => Date.now() }) {
       const body = await read(req, MAX_BODY);
       if (!body) return reply(res, 413, { error: `a push here is at most ${MAX_BODY} bytes` });
       if (!body.length) return reply(res, 400, { error: 'an empty push' });
-      if (tooMany(w[1])) return reply(res, 429, { error: 'too many pushes to this address' });
+      if (tooMany(to.token)) return reply(res, 429, { error: 'too many pushes to this phone' });
       const r = await send({ token: to.token, env: to.env, payload: apnsPayload(w[1], body) });
       if (r.status === 200) return reply(res, 201);
       // The app was deleted, or the token is not one APNs knows: the den drops the address.
@@ -158,4 +162,7 @@ export function createRelay({ secret, origin, send, now = () => Date.now() }) {
 
     return reply(res, 404, { error: 'not here' });
   };
+
+  // Nothing a caller sends ends the process: a request it cannot take is refused.
+  return (req, res) => handle(req, res).catch(() => { if (!res.headersSent) reply(res, 400, { error: 'refused' }); else res.destroy(); });
 }

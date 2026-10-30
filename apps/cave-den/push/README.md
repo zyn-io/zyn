@@ -28,7 +28,7 @@ the phone. See THREAT_MODEL.md, Pushes.
 | `POST /w/<id>` | a den: an `aes128gcm` push of at most 2 KB → 201, or 404, 410, 413, 429, 502 |
 | `GET /health` | 200 |
 
-At most 30 pushes a minute to one address. The APNs alert is "Epeaky: New
+At most 30 pushes a minute to one phone (however many addresses it has). The APNs alert is "Epeaky: New
 message"; the app's notification service extension replaces it with the den's
 own words when it can open the push.
 

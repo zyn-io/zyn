@@ -66,9 +66,24 @@ test('refused: a bad registration, an address it did not make, a push not aes128
   assert.equal((await r.push('/elsewhere')).status, 404);
   for (let i = 0; i < 30; i++) assert.equal((await r.push(path)).status, 201);
   assert.equal((await r.push(path)).status, 429);
+  const another = new URL((await (await r.register({ token: TOKEN, env: 'sandbox' })).json()).endpoint).pathname;
+  assert.equal((await r.push(another)).status, 429, 'a new address for the same phone shares its limit');
   r.tick(60_000);
   assert.equal((await r.push(path)).status, 201, 'the next minute');
   assert.equal(r.sent.length, 31);
+  r.server.close();
+});
+
+test('a request it cannot parse is refused, and the relay goes on', async () => {
+  const r = await relay();
+  const { request } = await import('node:http');
+  const status = await new Promise((resolve) => {
+    const q = request({ host: '127.0.0.1', port: r.server.address().port, method: 'POST', path: '//[' }, (res) => resolve(res.statusCode));
+    q.on('error', () => resolve('error'));
+    q.end();
+  });
+  assert.ok(status === 400 || status === 404, `refused (${status})`);
+  assert.equal((await fetch(`${base(r.server)}/health`)).status, 200, 'and still answers');
   r.server.close();
 });
 
