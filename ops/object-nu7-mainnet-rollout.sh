@@ -218,6 +218,24 @@ echo "ZYN_CONFIRMATIONS $cur -> $(grep -E '^ZYN_CONFIRMATIONS=' "$env" | cut -d=
 REMOTE
 rollbacks+=("$seq_host: cp -p $seq_env.bak-$stamp $seq_env  (ZYN_CONFIRMATIONS; restart $seq_unit after)")
 install_on "$seq_host" "$seq_unit" "$seq_src"
+# install_on leaves a unit alone when it already runs this build (a re-run),
+# so the env change could sit unapplied: restart if the process predates the
+# file, then read the value the running process has.
+rsh "$seq_host" "$seq_unit" "$seq_env" <<'REMOTE'
+set -u
+unit=$1 env=$2
+want=$(grep -E '^ZYN_CONFIRMATIONS=' "$env" | cut -d= -f2)
+started=$(date -d "$(systemctl show -p ActiveEnterTimestamp --value "$unit")" +%s)
+if [ "$started" -lt "$(stat -c %Y "$env")" ]; then
+  echo "$unit started before $env changed; restarting it"
+  systemctl restart "$unit" && sleep 8
+fi
+systemctl is-active --quiet "$unit" || { echo "$unit is not active" >&2; exit 1; }
+pid=$(systemctl show -p MainPID --value "$unit")
+have=$(tr '\0' '\n' < "/proc/$pid/environ" | grep -E '^ZYN_CONFIRMATIONS=' | cut -d= -f2)
+[ "$have" = "$want" ] || { echo "$unit runs with ZYN_CONFIRMATIONS=$have, the file says $want" >&2; exit 1; }
+echo "$unit runs with ZYN_CONFIRMATIONS=$have"
+REMOTE
 rsh "$seq_host" "$seq_unit" <<<'sleep 20; journalctl -u "$1" -n 12 --no-pager -o cat'
 
 step "3/5 ZynScan $scan_unit and lightd $ld_unit"
