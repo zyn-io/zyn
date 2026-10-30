@@ -31,7 +31,8 @@ export function sealId(secret, token, env) {
 export function openId(secret, id) {
   try {
     const raw = Buffer.from(id, 'base64url');
-    if (raw.length < 12 + 16 + 10 || raw.length > 400) return null;
+    // One spelling an address: base64url decodes several strings to the same bytes.
+    if (raw.toString('base64url') !== id || raw.length < 12 + 16 + 10 || raw.length > 400) return null;
     const d = createDecipheriv('aes-256-gcm', secret, raw.subarray(0, 12));
     d.setAuthTag(raw.subarray(raw.length - 16));
     const j = JSON.parse(Buffer.concat([d.update(raw.subarray(12, raw.length - 16)), d.final()]).toString());
@@ -100,8 +101,10 @@ export function apnsSender({ keyPem, keyId, teamId, topic, base = null, now = ()
   return send;
 }
 
-/// At most `max` a minute for each key. A full table drops its oldest entry,
-/// so nobody is refused for want of room.
+/// At most `max` a minute for each key. A full table drops past minutes'
+/// entries, then (only if all are this minute's) its oldest: refusing
+/// newcomers instead would let anyone lock every new phone out, and getting
+/// round a phone's cap this way takes 50,000 other phones' tokens a minute.
 function limiter(max, now, size = 50_000) {
   const counts = new Map();
   return (key) => {
@@ -109,7 +112,10 @@ function limiter(max, now, size = 50_000) {
     const c = counts.get(key);
     if (c && c.minute === minute) return ++c.n > max;
     if (c) counts.delete(key);
-    else if (counts.size >= size) counts.delete(counts.keys().next().value);
+    else if (counts.size >= size) {
+      for (const [k, v] of counts) if (v.minute !== minute) counts.delete(k);
+      if (counts.size >= size) counts.delete(counts.keys().next().value);
+    }
     counts.set(key, { minute, n: 1 });
     return false;
   };

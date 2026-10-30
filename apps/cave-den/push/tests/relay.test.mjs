@@ -31,6 +31,10 @@ test('an address seals the token under the relay key: only this relay opens it, 
   raw[14] ^= 1;
   assert.equal(openId(k, raw.toString('base64url')), null);
   assert.equal(openId(k, 'short'), null);
+  // The same bytes spelled another way (base64url's spare low bits) are not the address.
+  const alt = id.slice(0, -1) + String.fromCharCode(id.charCodeAt(id.length - 1) ^ 1);
+  if (Buffer.from(alt, 'base64url').equals(Buffer.from(id, 'base64url'))) assert.equal(openId(k, alt), null);
+  assert.equal(openId(k, `${id}=`), null);
 });
 
 test("the app registers its token; a den's push goes to APNs unopened, as the alert and the sealed body", async () => {
