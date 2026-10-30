@@ -7195,3 +7195,15 @@ The user asked for one fixed narrative ("app engine for zcash, agent layer for z
 | 192.4 | **Reference products, internal only:** MagicBlock for the product (an operator-run app layer on another chain), sBTC for custody (the base chain cannot check the layer, so a threshold of signers holds the coin). Never "the MagicBlock of Zcash" in public: it calls itself a rollup | ✅ |
 | 192.5 | **Hardening follows the money, not the calendar:** anchoring stays on request (§164); outside custodian, outside replica and forced inclusion are tied to vault size. The thresholds are the user's | ⏸ |
 | 192.6 | **Site copy moved:** zyn-network.com title, hero, lede, og/description, and the two anchoring lines that still said "at most once a day" (mainnet has no timer; a quiet ledger goes without) | ✅ deployed 30 Oct |
+
+## §193 — NU7 on mainnet at 3,543,405 (30 Oct 2026)
+
+Zebra 7.0.0 on Contabo reports NU7 (`0x77190AD9`) pending at mainnet block 3,543,405, about 5 Nov. Our vendored `zcash_protocol` (§165) had NU7's testnet height only, so from that block the mainnet node's deposit scan would skip NU7 transactions, exits and anchors would refuse to sign, lightd would stall, and Nap could not send mainnet ZEC.
+
+| # | Decision | Status |
+|---|---|---|
+| 193.1 | **The stopgap gets mainnet's height**, `Some(3_543_405)`: the value in `zcash_protocol` 0.11.0 (final 21 Oct) and in Zebra 7.0.0; every other mainnet height already matches 0.11.0. Moving to 0.11 / `zcash_primitives` 0.31 itself (§165.6) is a separate change, after NU7 | ✅ built |
+| 193.2 | **Tested:** mainnet activation and the envelope a block either side; a payout built, proved, signed and read back at mainnet's first NU7 block; Nap's wallet core pays there and refuses a node that says NU7 a block early. Branch `nu7-mainnet` (from `live-fixes-mainnet`): all tests pass but the 2 known manifest ones | ✅ |
+| 193.3 | **Nap is rebuilt on what is live** (1b1d161, Nap for Chrome 0.4.6), not on `live-fixes`: the Zyn Pay wallet views after it were never deployed and Pay is not on mainnet. Branch `nu7-nap`: the height, the wasm, the relay fixes (LF-10, LF-15) and Nap for Chrome 0.4.7. 173 Nap tests and 10 wallet-core tests pass | ✅ built |
+| 193.4 | **Rollout before activation:** `ops/object-nu7-mainnet-rollout.sh` (in `zyn-nu7-wt`): preflight replay, mainnet node with `ZYN_CONFIRMATIONS` 12→36, ZynScan, lightd; then nap-web and the extension. Custodians need nothing (§156.4); testnet already runs NU7 | ⏳ user runs |
+| 193.5 | **Not decided here:** anything counted in Zcash blocks runs 3× faster after NU7 — ZCaveDAO's Zcash clock (§173) and Collection Z's notice and claim window (§156.7) | ⏳ the user's |
