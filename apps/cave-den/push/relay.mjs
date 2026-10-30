@@ -107,13 +107,18 @@ export function apnsSender({ keyPem, keyId, teamId, topic, base = null, now = ()
 /// round a phone's cap this way takes 50,000 other phones' tokens a minute.
 function limiter(max, now, size = 50_000) {
   const counts = new Map();
+  let swept = -1;
   return (key) => {
     const minute = Math.floor(now() / 60_000);
     const c = counts.get(key);
     if (c && c.minute === minute) return ++c.n > max;
     if (c) counts.delete(key);
     else if (counts.size >= size) {
-      for (const [k, v] of counts) if (v.minute !== minute) counts.delete(k);
+      // At most one sweep a minute: past it, the oldest goes, in constant time.
+      if (swept !== minute) {
+        swept = minute;
+        for (const [k, v] of counts) if (v.minute !== minute) counts.delete(k);
+      }
       if (counts.size >= size) counts.delete(counts.keys().next().value);
     }
     counts.set(key, { minute, n: 1 });
