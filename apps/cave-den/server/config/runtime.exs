@@ -83,6 +83,15 @@ if v = System.get_env("DEN_CASHBOARD") do
   config :den, cashboard: codes
 end
 
+# Push relays this den sends to besides the browsers' push services, comma
+# separated (Den.Push.relays/0): Epeaky's own by default, for its iPhone app;
+# "" for none.
+if v = System.get_env("DEN_PUSH_RELAYS") do
+  hosts = v |> String.split(",", trim: true) |> Enum.map(&String.trim/1)
+  Enum.all?(hosts, &Regex.match?(~r/\A[a-z0-9.-]+\z/, &1)) || raise "DEN_PUSH_RELAYS must be host names, comma separated"
+  config :den, push_relays: hosts
+end
+
 # Screen sharing in voice (Den.Voice.screen?/0, screen_bitrate/0).
 case System.get_env("DEN_SCREEN") do
   nil -> :ok
