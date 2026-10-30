@@ -18,6 +18,7 @@ defmodule DenWeb.ReportsTest do
   setup do
     Den.Rooms.seed()
     :ok = Mod.set_owner(@owner)
+    :ok = Den.Rooms.seat("general", @a)
     :ok
   end
 
@@ -54,7 +55,8 @@ defmodule DenWeb.ReportsTest do
       {%{"sender" => "m-not-a-key"}, "That is not a member's device."},
       {%{"sender" => @a}, "You cannot report your own message."},
       {%{"reason" => "  "}, "Say why, in up to 300 characters."},
-      {%{"room" => "nowhere"}, "There is no such channel."}
+      {%{"room" => "nowhere"}, "There is no such channel."},
+      {%{"room" => "news"}, "You can report messages only in rooms you are in."}
     ]
 
     for {change, said} <- bad do

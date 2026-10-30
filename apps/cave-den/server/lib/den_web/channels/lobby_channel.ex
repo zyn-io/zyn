@@ -293,6 +293,7 @@ defmodule DenWeb.LobbyChannel do
   defp said(:self, "report"), do: "You cannot report your own message."
   defp said(:reason, "report"), do: "Say why, in up to 300 characters."
   defp said(:words, _), do: "The message's words are too long to include."
+  defp said(:not_in_room, _), do: "You can report messages only in rooms you are in."
   defp said(:quota, "room"), do: "A device can open 3 rooms a day. Try again tomorrow."
   defp said(:quota, "private"), do: "A device can start 50 private rooms a day. Try again tomorrow."
   defp said(:quota, "claim"), do: "That is enough invitations for today. Try again tomorrow."

@@ -312,9 +312,20 @@ export function mountAdmin(den, el, ui) {
     try {
       const list = await den.reports();
       const where = (id) => esc(den.rooms.get(id)?.kind === 'private' ? 'a private room' : `# ${den.rooms.get(id)?.title || id}`);
+      // The words are the reporter's account: checked against this device's
+      // own copy of the message when it has one, from the sender's key.
+      const logs = {};
+      for (const r of list) if (!(r.room in logs)) logs[r.room] = await den.log(r.room).catch(() => []);
+      const check = (r) => {
+        const m = logs[r.room].find((x) => x.id === r.msg && x.key === r.sender);
+        const have = m && !m.deleted ? (m.text || m.file?.name || '') : null;
+        if (!r.words) return have === null ? '<small>Words not included, and the message is not on this device.</small>' : `<small>Words not included. On this device:</small><blockquote>${esc(have)}</blockquote>`;
+        if (have === null) return `<blockquote>${esc(r.words)}</blockquote><small>As the reporter gives them: the message is not on this device to check.</small>`;
+        return have === r.words ? `<blockquote>${esc(r.words)}</blockquote><small>Matches the message on this device.</small>` : `<blockquote>${esc(r.words)}</blockquote><small class="bad">Not what the message says on this device:</small><blockquote>${esc(have)}</blockquote>`;
+      };
       el('report-list').innerHTML = list.map((r) => `<li class="${r.done_at ? 'done' : ''}"><small>${when(r.at)} · ${where(r.room)}${r.done_at ? ` · done ${when(r.done_at)}` : ''}</small>
         <span>${mark(r.sender, 18)}<button type="button" class="linkish" data-open="${esc(r.sender)}">${whoHtml(r.sender)}</button></span>
-        <q>${esc(r.reason)}</q>${r.words ? `<blockquote>${esc(r.words)}</blockquote>` : '<small>Words not included.</small>'}
+        <q>${esc(r.reason)}</q>${check(r)}
         <small>Reported by ${whoHtml(r.reporter)}</small>${r.done_at ? '' : `<button type="button" class="mini" data-done="${esc(r.id)}">Done</button>`}</li>`).join('') || '<li class="none">No reports.</li>';
       el('report-list').querySelectorAll('[data-open]').forEach((b) => { b.onclick = () => member(b.dataset.open); });
       el('report-list').querySelectorAll('[data-done]').forEach((b) => { b.onclick = async () => { try { await den.reportDone(b.dataset.done); reports(); } catch (e) { fail(e); } }; });

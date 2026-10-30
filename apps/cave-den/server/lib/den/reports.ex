@@ -3,6 +3,9 @@ defmodule Den.Reports do
   A member reports a message to the den's moderators: the room, the
   message's id, its sender's device, a reason, and the message's words only
   if the reporter includes them (the den cannot read them otherwise). The
+  den checks that the reporter is in that room; it cannot check the words
+  or the sender (both are sealed), so a moderator's page checks the words
+  against its own copy of the message. The
   owner and those with Manage messages read the reports and mark them done;
   what they do about one is the den's moderation (delete, timeout, kick, ban).
   A device files at most #{20} a day.
@@ -27,6 +30,7 @@ defmodule Den.Reports do
          true <- reason != "" and String.length(reason) <= @reason_max || {:error, :reason},
          true <- is_nil(words) or (is_binary(words) and String.length(words) <= @words_max) || {:error, :words},
          %{} <- Rooms.get(room) || {:error, :room},
+         true <- reporter in Rooms.present(room) || {:error, :not_in_room},
          :ok <- Rooms.quota(reporter, "report", @per_day) do
       id = Base.encode16(:crypto.strong_rand_bytes(8), case: :lower)
       Repo.insert_all("abuse_reports", [%{id: id, room: room, msg: msg, sender: sender, reporter: reporter, reason: reason, words: words, made_at: Rooms.now()}])

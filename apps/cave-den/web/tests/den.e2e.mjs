@@ -725,9 +725,15 @@ await B.p.click('#ask [data-yes]');
 ok(await until(B.p, () => /Reported/.test(document.querySelector('#den-status')?.textContent || '') && !/Report check: rude words/.test(document.querySelector('#log')?.textContent || '') && /Message from a member you blocked/.test(document.querySelector('#log')?.textContent || ''), null, 10000), "B's report is sent, and A's messages are hidden on B's device");
 await A.p.click('#den-settings');
 await A.p.click('[data-tab=reports]');
-ok(await until(A.p, () => /Insults/.test(document.querySelector('#report-list')?.textContent || '') && /Report check: rude words/.test(document.querySelector('#report-list')?.textContent || ''), null, 10000), 'the owner reads the report, with the words B included');
-await A.p.click('#report-list [data-done]');
-ok(await until(A.p, () => !document.querySelector('#report-list [data-done]') && /done/.test(document.querySelector('#report-list')?.textContent || ''), null, 10000), 'and marks it done');
+ok(await until(A.p, () => /Insults/.test(document.querySelector('#report-list')?.textContent || '') && /Report check: rude words/.test(document.querySelector('#report-list')?.textContent || '') && /Matches the message on this device/.test(document.querySelector('#report-list')?.textContent || ''), null, 10000), "the owner reads the report, with the words B included, checked against the owner's own copy");
+// Words a reporter makes up are shown as not what the message says.
+const madeUp = await A.p.evaluate(async () => { const m = (await window.__den.log('general')).find((x) => /Report check/.test(x.text || '')); return { id: m.id, key: m.key }; });
+await B.p.evaluate(([m]) => window.__den.reportMessage('general', m, 'Made up', 'I never said this'), [madeUp]);
+await A.p.click('[data-tab=audit]');
+await A.p.click('[data-tab=reports]');
+ok(await until(A.p, () => /I never said this/.test(document.querySelector('#report-list')?.textContent || '') && /Not what the message says on this device/.test(document.querySelector('#report-list')?.textContent || ''), null, 10000), 'words a reporter made up are flagged against the real message');
+for (let i = 0; i < 2; i++) { await A.p.click('#report-list [data-done]'); await A.p.waitForTimeout(500); }
+ok(await until(A.p, () => !document.querySelector('#report-list [data-done]') && /done/.test(document.querySelector('#report-list')?.textContent || ''), null, 10000), 'and marks them done');
 await A.p.click('#settings [data-close]');
 if (await B.p.isHidden('#members')) await B.p.click('#room-meta');
 await B.p.click(`[data-member="${A.me.key}"]`);
