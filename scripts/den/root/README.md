@@ -214,6 +214,7 @@ count the whole den as one client.
 | `DEN_ASK_PER_HOUR` | requests to join per address an hour (default 5) |
 | `DEN_VOICE_PUBLIC_ONLY` | `1`: voice offers devices only public addresses |
 | `DEN_SCREEN` | `off`: no screen sharing in voice (default `on`) |
+| `DEN_APPLE_APP` | Epeaky's iPhone app as `TEAMID.io.infinityteam.epeaky`: the den serves `/.well-known/apple-app-site-association`, so its invite links open the app and its passkeys work there (only for a den the app lists) |
 | `DEN_PUSH_RELAYS` | push relays the den sends to besides the browsers' push services, comma separated (default `push.epeaky.zyn-network.com`, for Epeaky's iPhone app; `""` for none) |
 | `DEN_SCREEN_BITRATE` | bits a second one shared screen may use, 300000 to 8000000 (default 2500000); the den sends it to every viewer, so 2.5 Mbps to 49 viewers is about 120 Mbps up |
 | `POOL_SIZE` | database connections |

@@ -92,6 +92,14 @@ if v = System.get_env("DEN_PUSH_RELAYS") do
   config :den, push_relays: hosts
 end
 
+# Epeaky's iPhone app, as "TEAMID.io.infinityteam.epeaky": the den serves
+# /.well-known/apple-app-site-association so its invite links open the app
+# and its passkeys work there (the app must list this den's host too).
+if v = System.get_env("DEN_APPLE_APP") do
+  Regex.match?(~r/\A[A-Z0-9]{10}\.[A-Za-z0-9.-]+\z/, v) || raise "DEN_APPLE_APP must be TEAMID.bundle.id"
+  config :den, apple_app: v
+end
+
 # Screen sharing in voice (Den.Voice.screen?/0, screen_bitrate/0).
 case System.get_env("DEN_SCREEN") do
   nil -> :ok
