@@ -431,7 +431,7 @@ pub const NU7_BRANCH_ID: u32 = 0x7719_0AD9;
 
 /// This build must know NU7 (DECISIONS §165: the vendored zcash_protocol and
 /// `--cfg zcash_unstable="nu7"` in .cargo/config.toml). A build that lost the
-/// flag stops here instead of skipping NU7 transactions on testnet.
+/// flag stops here instead of skipping NU7 transactions.
 const _: fn() -> BranchId = || BranchId::Nu7;
 
 /// How many blocks now make the time one block made before NU7: 1, or 3 once
@@ -906,11 +906,27 @@ mod envelope_tests {
     }
 
     #[test]
-    fn nu7_is_refused_by_a_build_that_predates_it() {
-        let e = Envelope::next(Network::MainNetwork, 3_600_000, NU7_BRANCH_ID)
+    fn nu7_is_refused_where_this_build_does_not_have_it() {
+        // A node that says NU7 a block early: this build would sign NU6.3.
+        let e = Envelope::next(Network::MainNetwork, 3_543_403, NU7_BRANCH_ID)
             .unwrap_err()
             .to_string();
         assert!(e.contains("7719") && e.contains("NU7") && e.contains("Nothing was signed"), "{}", e);
+    }
+
+    #[test]
+    fn nu7_on_mainnet_from_its_activation_height() {
+        // zcash_protocol 0.11.0's mainnet height, and Zebra 7.0.0's.
+        let at = Network::MainNetwork.activation_height(NetworkUpgrade::Nu7).unwrap();
+        assert_eq!(u32::from(at), 3_543_405);
+        assert_eq!(BranchId::for_height(&Network::MainNetwork, at - 1), BranchId::Nu6_3);
+        assert_eq!(BranchId::for_height(&Network::MainNetwork, at), BranchId::Nu7);
+        let env = Envelope::next(Network::MainNetwork, 3_543_404, NU7_BRANCH_ID).unwrap();
+        assert_eq!(env.branch, BranchId::Nu7);
+        assert_eq!(u32::from(env.expiry), 3_543_405 + EXPIRY_DELTA_NU7);
+        assert!(Envelope::next(Network::MainNetwork, 3_543_403, NU6_3).is_ok());
+        assert!(Envelope::next(Network::MainNetwork, 3_543_404, NU6_3).is_err());
+        assert!(env.bundle_version_for(ValuePool::Ironwood).is_ok());
     }
 
     #[test]
@@ -922,8 +938,6 @@ mod envelope_tests {
         assert_eq!(u32::from(at), 4_465_026);
         assert_eq!(BranchId::for_height(&Network::TestNetwork, at - 1), BranchId::Nu6_3);
         assert_eq!(BranchId::for_height(&Network::TestNetwork, at), BranchId::Nu7);
-        // Mainnet has no NU7 height.
-        assert_eq!(Network::MainNetwork.activation_height(NetworkUpgrade::Nu7), None);
         // The tip just before: the next block is NU7's first, signed under it,
         // with NU7's longer expiry.
         let env = Envelope::next(Network::TestNetwork, 4_465_025, NU7_BRANCH_ID).unwrap();
@@ -1255,6 +1269,14 @@ mod tests {
     }
 
     #[test]
+    fn under_nu7_a_mainnet_payout_is_still_a_valid_transaction() {
+        // Mainnet's first NU7 block (DECISIONS §193).
+        let env = Envelope::at(Network::MainNetwork, 3_543_405);
+        assert_eq!(env.branch, BranchId::Nu7);
+        payout_round_trip_under(env);
+    }
+
+    #[test]
     fn too_few_custodians_is_said_as_such_not_as_a_bad_signature() {
         // 4 Oct 2026 on testnet: two of three custodians asleep, and every
         // anchor pass said "a signature did not authorise…".
@@ -1276,6 +1298,10 @@ mod tests {
     }
 
     fn payout_round_trip(height: u32) {
+        payout_round_trip_under(Envelope::testnet_at(height));
+    }
+
+    fn payout_round_trip_under(env: Envelope) {
         let keys: Vec<(Identifier, crate::ceremony::VaultKeys)> = Ceremony::new(2, 3)
             .unwrap()
             .run(&mut rand::rngs::OsRng)
@@ -1294,7 +1320,6 @@ mod tests {
         )
         .unwrap();
 
-        let env = Envelope::testnet_at(height);
         let sighash = payout.sighash(&env).unwrap();
         payout.finalize_io(sighash, rand::rngs::OsRng).unwrap();
         let pk = proving_key(env.bundle_version().unwrap());
