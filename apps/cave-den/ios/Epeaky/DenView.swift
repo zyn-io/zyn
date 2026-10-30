@@ -115,9 +115,10 @@ struct DenView: UIViewRepresentable {
             return nil
         }
 
-        /// The den's page may use the microphone (voice); nothing framed in it may.
+        /// The den's page may ask for the microphone (voice), and its person
+        /// says yes each time; nothing framed in it may ask.
         func webView(_ webView: WKWebView, requestMediaCapturePermissionFor origin: WKSecurityOrigin, initiatedByFrame frame: WKFrameInfo, type: WKMediaCaptureType) async -> WKPermissionDecision {
-            frame.isMainFrame && isDen(origin) && type == .microphone ? .grant : .deny
+            frame.isMainFrame && isDen(origin) && type == .microphone ? .prompt : .deny
         }
 
         func webViewWebContentProcessDidTerminate(_ webView: WKWebView) { webView.reload() }

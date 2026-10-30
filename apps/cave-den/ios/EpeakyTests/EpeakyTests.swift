@@ -68,3 +68,24 @@ final class WebPushTests: XCTestCase {
         XCTAssertNil(PushContent.opened(["s": "other", "w": DenPush.body.base64EncodedString()]) { $0 == sub.id ? sub : nil }, "an address this phone does not have")
     }
 }
+
+@MainActor
+final class LinkFromElsewhereTests: XCTestCase {
+    func testADenNotOpenedBeforeWaitsForAYes() {
+        let s = AppState.shared
+        s.open(url: URL(string: "epeaky://open?url=https%3A%2F%2Fnew-den.example.org")!)
+        XCTAssertEqual(s.asked?.host, "new-den.example.org", "asked, not opened")
+        XCTAssertNotEqual(s.current?.host, "new-den.example.org")
+        s.answer(false)
+        XCTAssertNil(s.asked)
+        XCTAssertNotEqual(s.current?.host, "new-den.example.org", "no means not opened")
+        s.open(url: URL(string: "epeaky://open?url=https%3A%2F%2Fnew-den.example.org")!)
+        s.answer(true)
+        XCTAssertEqual(s.current?.host, "new-den.example.org")
+        s.open(url: URL(string: "https://new-den.example.org/#invite=\(String(repeating: "cd", count: 32))")!)
+        XCTAssertNil(s.asked, "a den opened before opens straight away")
+        XCTAssertEqual(s.current?.fragment, "invite=\(String(repeating: "cd", count: 32))")
+        s.forget(DenLink(origin: URL(string: "https://new-den.example.org")!))
+        s.switchDen()
+    }
+}

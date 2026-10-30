@@ -12,6 +12,8 @@ final class AppState: ObservableObject {
     /// Bumped to load the den's page again (a push opening a room).
     @Published private(set) var loads = 0
     @Published var error: String?
+    /// A den a link from elsewhere asks to open, waiting for its person's yes.
+    @Published var asked: DenLink?
 
     private let store = UserDefaults.standard
 
@@ -53,13 +55,27 @@ final class AppState: ObservableObject {
         save()
     }
 
-    /// A universal link or epeaky://open?url=…
+    /// A universal link or epeaky://open?url=…, from anywhere: a den not
+    /// opened before waits for its person's yes (`asked`).
     func open(url: URL) {
+        var text = url.absoluteString
         if url.scheme == "epeaky" {
             guard let inner = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.first(where: { $0.name == "url" })?.value else { return }
-            return open(text: inner)
+            text = inner
         }
-        open(text: url.absoluteString)
+        #if DEBUG
+        let link = DenLink(text, allowLocal: true)
+        #else
+        let link = DenLink(text)
+        #endif
+        guard let link else { return }
+        if agreed && dens.contains(where: { $0.origin == link.origin }) { open(link) } else { asked = link }
+    }
+
+    func answer(_ yes: Bool) {
+        guard let link = asked else { return }
+        asked = nil
+        if yes { agree(); open(link) }
     }
 
     func openFromPush(origin: String, room: String?) {
