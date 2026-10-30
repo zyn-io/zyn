@@ -1076,7 +1076,7 @@ export function mountDen(den, el, me, apps = {}) {
       if (outcome === 'accepted') document.getElementById('install-app')?.remove();
     };
   });
-  if (!standalone && /iPhone|iPad|iPod/.test(navigator.userAgent)) {
+  if (!standalone && !app && /iPhone|iPad|iPod/.test(navigator.userAgent)) {
     foot.insertAdjacentHTML('beforeend', '<p class="push-note">On iPhone: Share, then Add to Home Screen. Installed, this device keeps its keys and gets notifications.</p>');
   }
 
