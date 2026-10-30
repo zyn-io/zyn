@@ -19,10 +19,10 @@ struct EpeakyApp: App {
             .preferredColorScheme(.dark)
             // An invite link to gen-epeaky (universal link), or epeaky://open?url=<a den's link>.
             .onOpenURL { state.open(url: $0) }
-            .alert("Open \(state.asked?.host ?? "this den")?", isPresented: Binding(get: { state.asked != nil }, set: { if !$0 { state.answer(false) } })) {
-                Button("Cancel", role: .cancel) { state.answer(false) }
-                Button("Open") { state.answer(true) }
-            } message: {
+            .alert("Open \(state.asked?.host ?? "this den")?", isPresented: Binding(get: { state.asked != nil }, set: { if !$0 { state.answer(false, for: state.asked) } }), presenting: state.asked) { link in
+                Button("Cancel", role: .cancel) { state.answer(false, for: link) }
+                Button("Open") { state.answer(true, for: link) }
+            } message: { _ in
                 Text(state.agreed ? "A link asks to open this den. Its host sees this device in it." : "A link asks to open this den. Its host sees this device in it. Opening it agrees to the terms: no objectionable content or abusive behaviour.")
             }
         }

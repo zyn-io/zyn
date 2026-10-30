@@ -69,11 +69,14 @@ final class AppState: ObservableObject {
         let link = DenLink(text)
         #endif
         guard let link else { return }
-        if agreed && dens.contains(where: { $0.origin == link.origin }) { open(link) } else { asked = link }
+        if agreed && dens.contains(where: { $0.origin == link.origin }) { open(link) }
+        // One question at a time: a link that comes while one waits is dropped.
+        else if asked == nil { asked = link }
     }
 
-    func answer(_ yes: Bool) {
-        guard let link = asked else { return }
+    /// The answer to the question shown for `link`, and only for it.
+    func answer(_ yes: Bool, for link: DenLink?) {
+        guard let link, link == asked else { return }
         asked = nil
         if yes { agree(); open(link) }
     }
