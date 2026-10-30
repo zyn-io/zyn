@@ -16,6 +16,23 @@ const ROUTES = { mainnet: 'zec', testnet: 'zec-testnet' };
 /// server refuses more than this too; refusing it here saves the trip.
 const MAX_BODY = 1 << 20;
 
+// An IPv6 visitor's /64, the block one subscriber holds: keyed by the full
+// address, each of them had 2^64 budgets (LF-15). IPv4 goes as it came; an
+// address this cannot read goes as it came too.
+export function clientKey(ip) {
+  const mapped = /^::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/i.exec(ip);
+  if (mapped) return mapped[1];
+  if (!ip.includes(':')) return ip;
+  const halves = ip.toLowerCase().split('::');
+  if (halves.length > 2) return ip;
+  const part = (s) => (s ? s.split(':') : []);
+  const [head, tail] = [part(halves[0]), part(halves[1])];
+  if (halves.length === 2 && head.length + tail.length > 7) return ip;
+  const groups = halves.length === 2 ? [...head, ...Array(8 - head.length - tail.length).fill('0'), ...tail] : head;
+  if (groups.length !== 8 || !groups.every((g) => /^[0-9a-f]{1,4}$/.test(g))) return ip;
+  return groups.slice(0, 4).map((g) => parseInt(g, 16).toString(16)).join(':') + '::/64';
+}
+
 // Who is asking, for the gateway's rate limit. Every request from here
 // reaches the gateway from a few Cloudflare addresses, so a limit keyed on
 // the connection is one budget shared by every Nap user. The visitor's own
@@ -26,7 +43,7 @@ function relayHeaders(request, env, contentType) {
   const client = request.headers.get('cf-connecting-ip');
   if (env.ZYN_RELAY_KEY && client) {
     headers['x-zyn-relay-key'] = env.ZYN_RELAY_KEY;
-    headers['x-zyn-client'] = client;
+    headers['x-zyn-client'] = clientKey(client);
   }
   return headers;
 }

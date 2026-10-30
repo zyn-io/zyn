@@ -501,7 +501,7 @@ impl Parameters for MainNetwork {
             NetworkUpgrade::Nu6_2 => Some(BlockHeight(3_364_600)),
             NetworkUpgrade::Nu6_3 => Some(BlockHeight(3_428_143)),
             #[cfg(zcash_unstable = "nu7")]
-            NetworkUpgrade::Nu7 => None,
+            NetworkUpgrade::Nu7 => Some(BlockHeight(3_543_405)),
         }
     }
 }
@@ -510,7 +510,7 @@ impl Parameters for MainNetwork {
 ///
 /// Zyn: vendored from 0.10.5 with NU7 given its real branch id (0x77190AD9,
 /// ZIP 259) and its public-testnet height (4,465,026, Zebra 7.0.0-rc.0), until
-/// zcash_protocol 0.11 is final. Mainnet has no NU7 height.
+/// zcash_protocol 0.11 is final. Mainnet's NU7 height, 3,543,405, is 0.11.0's and Zebra 7.0.0's (DECISIONS §193).
 #[derive(PartialEq, Eq, Copy, Clone, Debug)]
 pub struct TestNetwork;
 

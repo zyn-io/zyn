@@ -898,4 +898,20 @@ mod tests {
         assert!(silent.contains("did not say"), "{}", silent);
         assert!(w.confirm_sent().is_err());
     }
+
+    #[test]
+    fn a_mainnet_payment_at_nu7s_first_block_is_not_refused_on_the_branch() {
+        // Mainnet NU7 at 3,543,405 (DECISIONS §193). An empty wallet still
+        // cannot pay, but not because this build predates NU7.
+        let sk = spending_key_from_phrase(WORDS, "", Network::MainNetwork, 0).unwrap();
+        let mut w = Wallet::new(sk, Network::MainNetwork).unwrap();
+        let mut empty = vec![0u8; 32];
+        empty.extend_from_slice(&0u32.to_le_bytes());
+        w.seed(3_543_300, &empty, &empty).unwrap();
+        let own = w.address();
+        let e = w.build_payment(&own, 1000, "", 3_543_404, payout::NU7_BRANCH_ID).unwrap_err();
+        assert!(!e.contains("NU7") && !e.contains("consensus branch"), "{}", e);
+        let early = w.build_payment(&own, 1000, "", 3_543_403, payout::NU7_BRANCH_ID).unwrap_err();
+        assert!(early.contains("NU7") && early.contains("Nothing was signed"), "{}", early);
+    }
 }
