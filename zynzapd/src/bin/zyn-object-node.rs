@@ -1120,10 +1120,15 @@ fn backfill_marker() -> [u8; 32] {
 /// has a new frame hash — so until its window closed it would have passed.
 /// The journal holds every applied frame; reading it once closes that. If any
 /// file cannot be read the marker is not set and the next start tries again.
+///
+/// After that first pass, every start reads the journal's recent epochs again
+/// (RPC-7): the journal is fsynced on every intent and the index is not, so a
+/// crash between the two left the last applied frames out of the index, open
+/// to a replay inside their window. A frame's window is at most
+/// [`MAX_FRAME_WINDOW`] since the door caps it, so older epochs hold nothing
+/// still open that the full pass did not already record.
 fn backfill_act_keys(r: &mut zyn::replay::ReplayIndex, dir: &str, chain: u32, now_epoch: u64) {
-    if r.contains(&backfill_marker()) {
-        return;
-    }
+    let from_epoch = if r.contains(&backfill_marker()) { now_epoch.saturating_sub(MAX_FRAME_WINDOW) } else { 0 };
     let jdir = zyn::journal::dir_for(dir, chain);
     let Ok(entries) = std::fs::read_dir(&jdir) else {
         // No journal yet: nothing was ever applied here.
@@ -1135,7 +1140,10 @@ fn backfill_act_keys(r: &mut zyn::replay::ReplayIndex, dir: &str, chain: u32, no
     for entry in entries.flatten() {
         let name = entry.file_name();
         let Some(name) = name.to_str() else { continue };
-        if !(name.starts_with("epoch-") && name.ends_with(".intents")) {
+        let Some(epoch) = name.strip_prefix("epoch-").and_then(|n| n.strip_suffix(".intents")).and_then(|n| n.parse::<u64>().ok()) else {
+            continue;
+        };
+        if epoch < from_epoch {
             continue;
         }
         let Ok(file) = std::fs::read(entry.path())
@@ -2256,7 +2264,13 @@ fn handle(
                     refund_free(&charge);
                     return err("already applied: this exact authorization has been used");
                 }
-                let _ = r.save(std::path::Path::new(dir), chain);
+                // Nothing is applied that the index could forget (RPC-7): a
+                // save that fails stops the node, as a journal write does.
+                if let Err(e) = r.save(std::path::Path::new(dir), chain) {
+                    refund_free(&charge);
+                    halt(format!("cannot save the replay index: {e}"));
+                    return err("the node could not record this authorization; nothing was applied");
+                }
             }
             let receipts = apply_authorized(authorized, node, journal, pub_log, dir, chain);
             if !receipts.is_empty() && receipts.iter().all(ObjectVm::rejected) {
@@ -4957,6 +4971,35 @@ mod signed_door {
         assert!(idx.contains(&backfill_marker()));
         let saved = zyn::replay::ReplayIndex::load(&dir, CHAIN).unwrap();
         assert_eq!(saved, idx, "and the result is saved");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// RPC-7: an index saved before the last frames were applied (a crash
+    /// between the journal's fsync and the index's) catches up from the
+    /// journal at the next start, although the one-time backfill ran long ago;
+    /// epochs older than any open window are not read again.
+    #[test]
+    fn the_replay_index_catches_up_from_the_journal_after_a_lost_save() {
+        let dir = std::env::temp_dir().join(format!("zyn-catchup-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let d = dir.to_str().unwrap();
+        let key = SigningKey::from_bytes(&[11u8; 32]);
+        let recent = register_frame(&key, &key, 3_000);
+        let ancient = register_frame(&key, &key, 4_000);
+        {
+            let mut j = Journal::open(d, CHAIN).unwrap();
+            j.record(2_000, 1, &recent).unwrap();
+            j.record(10, 2, &ancient).unwrap();
+        }
+        let (k_recent, _) = zyn_vm::verify::committed_replay_key::<ObjectVm>(&recent).unwrap().unwrap();
+        let (k_ancient, _) = zyn_vm::verify::committed_replay_key::<ObjectVm>(&ancient).unwrap().unwrap();
+        // What the disk held: backfilled once, and saved before `recent`.
+        let mut idx = zyn::replay::ReplayIndex::default();
+        idx.fresh(backfill_marker(), u64::MAX);
+        backfill_act_keys(&mut idx, d, CHAIN, 2_100);
+        assert!(idx.contains(&k_recent), "the frame applied after the last save is remembered again");
+        assert!(!idx.contains(&k_ancient), "an epoch older than any window is not read again");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
