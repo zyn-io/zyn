@@ -74,10 +74,17 @@ rsh() {
 rcp() {
   local host=$1 src=$2 dst=$3
   if [[ $host == wsl:* ]]; then
+    # The upload lands in the ssh user's own profile, and is taken from
+    # there by name: a glob over C:\Users\* picked whichever sorted first,
+    # and C:\Users\Public (writable by every Windows user) sorts first.
+    # The install below also checks the bytes against the local build.
+    local win=${host#wsl:}
+    win=${win%@*}
     scp "${ssh_opts[@]}" "$src" "${host#wsl:}:zyn-hotfix-upload.bin"
-    rsh "$host" "$dst" <<'REMOTE'
+    rsh "$host" "$dst" "$win" <<'REMOTE'
 set -e
-src=$(ls /mnt/c/Users/*/zyn-hotfix-upload.bin | head -1)
+src="/mnt/c/Users/$2/zyn-hotfix-upload.bin"
+[ -f "$src" ] || { echo "no upload at $src" >&2; exit 1; }
 install -m755 "$src" "$1" && rm -f "$src"
 REMOTE
   else
@@ -93,7 +100,7 @@ REMOTE
 
 install_script() {
   cat <<'REMOTE'
-unit=$1 bin=$2 stamp=$3
+unit=$1 bin=$2 stamp=$3 want=$4
 bak=$bin.bak-$stamp
 new=$bin.new
 refuse() { echo "$*"; rm -f "$new"; exit 1; }
@@ -101,6 +108,9 @@ es=$(systemctl show -p ExecStart --value "$unit") || refuse "cannot read $unit"
 grep -qF "path=$bin " <<<"$es" || refuse "$unit does not run $bin; not touching it"
 [ ! -e "$bak" ] || refuse "$bak already exists; not overwriting it"
 [ -s "$new" ] || refuse "$new is missing or empty"
+# The bytes about to run as $unit are the ones built here, not whatever
+# reached $new on the way.
+[ "$(sha256sum "$new" | cut -d' ' -f1)" = "$want" ] || refuse "$new is not the binary that was sent (sha256 differs); not installing it"
 systemctl stop "$unit" || refuse "systemctl stop $unit failed; nothing was changed"
 made_bak=0 ok=0
 if cp -p "$bin" "$bak"; then
@@ -139,7 +149,7 @@ REMOTE
   echo "!! do not interrupt while $unit is replaced on $host (the host finishes or restores by itself)"
   rcp "$host" "$src" "$bin.new" || { echo "copy to $host failed; nothing was touched" >&2; return 1; }
   script=/root/.zyn-hotfix-install-$unit-$stamp.sh
-  { echo "cat > $script <<'INNER'"; install_script; echo "INNER"; echo "setsid nohup bash -c 'bash \"\$0\" \"\$@\"; echo \$? > \"\$0.rc\"' $script $unit $bin $stamp > $script.log 2>&1 < /dev/null &"; } | rsh "$host" \
+  { echo "cat > $script <<'INNER'"; install_script; echo "INNER"; echo "setsid nohup bash -c 'bash \"\$0\" \"\$@\"; echo \$? > \"\$0.rc\"' $script $unit $bin $stamp $want > $script.log 2>&1 < /dev/null &"; } | rsh "$host" \
     || { echo "could not start the install on $host" >&2; return 1; }
   rc=
   for i in $(seq 1 90); do
