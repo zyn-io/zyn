@@ -9,6 +9,7 @@ import { bridgeMemo, call, claimWaiting, loadBridged, loadWaiting, submitIntent 
 import * as btc from './bitcoin.js';
 import { solanaKey } from './solana.js';
 import { objectCall, withdrawIntent } from './object.js';
+import { zcashExitCommitment } from './zcash-address.js';
 
 const read = (k) => { try { return localStorage.getItem(k); } catch { return null; } };
 const write = (k, v) => { try { localStorage.setItem(k, v); } catch { /* this session only */ } };
@@ -198,13 +199,23 @@ export async function revealExits(config, identity) {
 
 /// ZEC.zy out to a Zcash address: commit to the address, burn, then reveal
 /// it to the vault. The bridge fee rides on top; the Zcash fee comes out.
+///
+/// The commitment is computed here, from the address the holder sees: the
+/// vault pays whoever reveals a match, so one the node computed could be a
+/// commitment to anyone (NAP-1). The node is still asked, and must agree: its
+/// parser is the custodians' own, so an address this file reads but they
+/// would not pay stops here instead of burning the ZEC.
 export async function withdrawZec(config, identity, held, address, amountText) {
   const raw = parseAmount(amountText);
   if (raw % 10_000_000_000n !== 0n) throw new Error('ZEC has eight decimal places');
   if (raw < 100_000n * 10_000_000_000n) throw new Error('Withdraw at least 0.001 ZEC — the Zcash fee comes out of it');
-  const salt = hex(crypto.getRandomValues(new Uint8Array(32)));
-  const { destination } = await objectCall(config.rpcUrl, 'zyn_exitCommitment', { address, salt });
-  if (!/^[0-9a-f]{64}$/.test(String(destination))) throw new Error('The node did not return a commitment');
+  const network = { u1: 'mainnet', utest1: 'testnet' }[config.zcashPrefix];
+  if (!network) throw new Error('This network has no Zcash vault');
+  const saltBytes = crypto.getRandomValues(new Uint8Array(32));
+  const salt = hex(saltBytes);
+  const destination = hex(zcashExitCommitment(address, saltBytes, network));
+  const answer = await objectCall(config.rpcUrl, 'zyn_exitCommitment', { address, salt });
+  if (String(answer?.destination) !== destination) throw new Error('The node\'s commitment for that address does not match this wallet\'s. Nothing was sent.');
   const market = await objectCall(config.rpcUrl, 'zyn_market');
   const fee = (raw * BigInt(Number(market?.fees?.bridge_bps) || 0)) / 10_000n;
   const zec = unhex(config.zecAsset, 32);
