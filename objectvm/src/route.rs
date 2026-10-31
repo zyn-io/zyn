@@ -355,7 +355,7 @@ impl ObjectVm {
         // Whether `kept` all meet their minimums, cleared on a copy with every
         // other route's first leg out of its batch.
         let fits = |vm: &ObjectVm, kept: &[bool]| -> bool {
-            let mut sim = vm.clone();
+            let mut sim = vm.route_sim();
             for (r, k) in routes.iter().zip(kept) {
                 if !k {
                     let leg = leg_id(&r.id, 0);
@@ -385,13 +385,40 @@ impl ObjectVm {
         self.clear_venues(&kept);
     }
 
+    /// The copy a route's admission is tried on: the market and supply,
+    /// which is everything clearing reads or writes, and none of the live
+    /// objects, nullifiers and accounts, which it never touches. Cloning the
+    /// whole ledger for every try made one epoch of refunded routes cost up
+    /// to 193 copies of every object at the seal, for nothing (VM-4).
+    pub(crate) fn route_sim(&self) -> ObjectVm {
+        ObjectVm {
+            chain_id: self.chain_id,
+            epoch: self.epoch,
+            seq: self.seq,
+            limits: self.limits,
+            parent_root: self.parent_root,
+            intent_acc: self.intent_acc,
+            epoch_intents: self.epoch_intents,
+            accounts: BTreeMap::new(),
+            commitments: zyn_vm::object::Commitments::new(),
+            nullifiers: zyn_vm::object::Nullifiers::new(),
+            live: BTreeMap::new(),
+            issued: self.issued.clone(),
+            viewing: BTreeMap::new(),
+            exits: Vec::new(),
+            deposits: BTreeSet::new(),
+            offers: BTreeMap::new(),
+            market: self.market.clone(),
+        }
+    }
+
     /// Routes as they settled before `ObjectVm::fair_batches` (history
     /// replays): drop every route that would miss its
     /// minimum (refunded whole), then clear the rest for real.
     fn settle_routed_legacy(&mut self) {
         let mut routes = std::mem::take(&mut self.market.routes);
         loop {
-            let mut sim = self.clone();
+            let mut sim = self.route_sim();
             let got = sim.clear_venues(&routes);
             let short: Vec<Hash> = routes.iter().filter(|r| got.get(&r.id).is_none_or(|g| *g < r.min_out)).map(|r| r.id).collect();
             if short.is_empty() {
@@ -487,5 +514,31 @@ impl ObjectVm {
             Hop::CurveSell { token } => (self.market.curves[token].token, self.market.curves[token].quote),
             Hop::CurveBuy { token } => (self.market.curves[token].quote, self.market.curves[token].token),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Limits;
+    use zyn_vm::object::Note;
+    use zyn_vm::spec::MicrochainVm;
+
+    /// VM-4: the copy admission runs on carries the market and supply whole
+    /// and no live object, so its cost does not grow with the ledger.
+    #[test]
+    fn a_route_is_tried_on_the_market_not_on_every_object() {
+        let mut vm = ObjectVm::genesis(7, Limits { max_io: 16 });
+        for i in 0..1_000u32 {
+            let mut nonce = [1u8; 32];
+            nonce[..4].copy_from_slice(&i.to_be_bytes());
+            let note = Note { asset: [0x0e; 32], amount: Fixed(1), owner: [2; 32], nonce };
+            vm.live.insert(zyn_vm::object::commitment(&note).unwrap(), note);
+        }
+        vm.issued.insert([0x0e; 32], Fixed(1_000));
+        vm.market.pol.insert([0x0e; 32], Fixed(5));
+        let sim = vm.route_sim();
+        assert!(sim.live.is_empty() && sim.commitments.is_empty() && sim.accounts.is_empty());
+        assert_eq!((&sim.market, &sim.issued, sim.epoch, sim.chain_id), (&vm.market, &vm.issued, vm.epoch, vm.chain_id));
     }
 }
