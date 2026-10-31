@@ -217,6 +217,12 @@ fn run(federated: bool) {
     // settler keeps none: what it can still do is exactly what a quorum of
     // custodians agrees to.
     let (held, custodians) = if federated {
+        // The settler signs its custody requests as the key in
+        // ZYN_CUSTODY_CLIENT_KEY; the daemons answer only that key.
+        let key_path = dir.join("custody-client.key");
+        let client = zyn_custody::custody_auth::ClientKey::generate(&mut rand::rngs::OsRng);
+        client.save_new(&key_path).unwrap();
+        std::env::set_var(zyn_custody::custody_auth::ENV_CLIENT_KEY, &key_path);
         let mut addrs = Vec::new();
         for (_, k) in &keys {
             let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -227,7 +233,8 @@ fn run(federated: bool) {
                 treasury: None,
                 bitcoin: None,
             }));
-            std::thread::spawn(move || zyn_custody::custody_net::serve(c, listener, now_secs));
+            let gate = zyn_custody::custody_auth::Gate::new(&[client.public()]).unwrap();
+            std::thread::spawn(move || zyn_custody::custody_net::serve(c, gate, listener, now_secs));
         }
         (Vec::new(), Some(addrs))
     } else {

@@ -1767,6 +1767,49 @@ no share.
 - **A custodian signs only what it committed to.** Round two must carry the
   same message round one committed the nonce to, on both vaults; a coordinator
   that swaps the message under a live nonce is refused (`WrongMessage`).
+- **Signed requests only (31 Oct 2026, CU-2).** A custodian answers only
+  requests signed by a coordinator key it was told to trust; everything else
+  is refused before it is decoded and the connection is closed. Before this,
+  any process on the coordinator's host could drive the loopback tunnel ports
+  to a quorum. Ed25519, not a shared secret: a custodian holds only public
+  keys, so taking one custodian host does not make the others answer.
+  - **Coordinator** (Contabo node; Hetzner testnet node, SOL/BTC bridges;
+    wherever `zyn-claim` / `zyn-team-vote` run):
+    `zyn-custodian keygen /etc/zyn/custody-client.key` once per host (writes
+    0600, refuses to overwrite, prints the public key), then
+    `ZYN_CUSTODY_CLIENT_KEY=/etc/zyn/custody-client.key` in the unit's env
+    file. The file must be 0600 and readable by the unit's user. Unset, the
+    process logs it once and sends unsigned requests, which new custodians
+    refuse.
+  - **Custodian** (mainnet: Hetzner `zyn-custodian-main`, the Air, WSL `zyn`
+    on Windows; treasury custodians; testnet daemons on Hetzner):
+    `ZYN_CUSTODY_COORDINATORS=<hex>[,<hex>…]` — every coordinator public key
+    it answers. Required: without it `zyn-custodian` refuses to start.
+  - **Replay:** each request carries the coordinator's clock and a random
+    nonce; a custodian refuses one more than 300 s from its own clock and any
+    nonce it has already seen. Keep NTP on every host — after the Windows
+    host sleeps, check the WSL clock (`date` in WSL against Windows; `sudo
+    hwclock -s` resets it). The refusal says "request time is N s from this
+    custodian's clock".
+  - **Slow or idle sockets:** a frame must arrive within 10 s, extended by
+    bytes actually received (64 KiB/s); at most 64 connections may wait
+    unproven, and a new connection evicts the oldest of them, so idle sockets
+    cannot keep the coordinator out. A connection that has sent a signed
+    request is never evicted.
+  - **Rollout — both sides in one window, signing pauses meanwhile:**
+    1. On each coordinator host, `keygen`; collect the public keys.
+    2. On each custodian host: `chmod 600` every `share-*.bin` (CU-4: a
+       readable share no longer loads), add `ZYN_CUSTODY_COORDINATORS`,
+       install the new `zyn-custodian`, restart.
+    3. Install the new coordinator binaries with `ZYN_CUSTODY_CLIENT_KEY`,
+       restart.
+    4. Check: `zyn-btc-bridge check` on testnet; on mainnet the next anchor or
+       exit signs (`anchors signed by …` and no `round one:` errors).
+    Mixed versions fail closed with a sentence: an old coordinator gets
+    "unsigned request refused … set ZYN_CUSTODY_CLIENT_KEY"; a new
+    coordinator talking to an old custodian logs "this custodian does not
+    understand signed requests — it runs a zyn-custodian older than this
+    coordinator".
 
 ## 4w. Keeping the signer set up (8 Sep 2026)
 

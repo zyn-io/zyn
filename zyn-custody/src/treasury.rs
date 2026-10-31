@@ -146,8 +146,27 @@ pub fn sign(
 /// The coordinator never sees a key — only commitments and signature shares,
 /// and neither reconstructs one. That is what lets an untrusted process drive
 /// a threshold signature.
+///
+/// Requests are signed as this process's coordinator key
+/// (`ZYN_CUSTODY_CLIENT_KEY`); custodians refuse unsigned ones.
 pub fn sign_across(
     custodians: &[String],
+    public: &PublicKeyPackage<ZynAccount>,
+    threshold: usize,
+    message: &[u8],
+    request_id: u64,
+) -> Result<([u8; 32], [u8; 64]), CeremonyError> {
+    let key = crate::custody_auth::client_from_env().map_err(|e| {
+        eprintln!("zyn-custody: {}: {}", crate::custody_auth::ENV_CLIENT_KEY, e);
+        CeremonyError::Crypto
+    })?;
+    sign_across_with(custodians, key.as_deref(), public, threshold, message, request_id)
+}
+
+/// [`sign_across`], signing requests as `key`.
+pub fn sign_across_with(
+    custodians: &[String],
+    key: Option<&crate::custody_auth::ClientKey>,
     public: &PublicKeyPackage<ZynAccount>,
     threshold: usize,
     message: &[u8],
@@ -158,7 +177,13 @@ pub fn sign_across(
     let r1 = net::encode_treasury_round1(request_id, message);
     let mut commitments = BTreeMap::new();
     for addr in custodians {
-        let Ok(reply) = net::ask(addr, &r1) else { continue };
+        let reply = match net::ask_with(addr, &r1, key) {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("zyn-custody: treasury round one: {}: {}", addr, e);
+                continue;
+            }
+        };
         if let Some((id, c)) = net::read_sol_commitments(&reply) {
             commitments.insert(id, c);
         }
@@ -174,7 +199,7 @@ pub fn sign_across(
     let r2 = net::encode_treasury_round2(request_id, &package).map_err(|_| CeremonyError::Crypto)?;
     let mut shares = BTreeMap::new();
     for addr in custodians {
-        let Ok(reply) = net::ask(addr, &r2) else { continue };
+        let Ok(reply) = net::ask_with(addr, &r2, key) else { continue };
         if let Some((id, share)) = net::read_sol_share(&reply) {
             if commitments.contains_key(&id) {
                 shares.insert(id, share);
@@ -206,6 +231,13 @@ mod tests {
         use crate::custody_net::{serve, Custodian};
         let t = Treasury::provision(2, 3).expect("provision");
         let public = t.shares.values().next().unwrap().public_package.clone();
+        let coordinator = crate::custody_auth::ClientKey::from_seed([0x33; 32]);
+        fn unix_now() -> u64 {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0)
+        }
 
         // One custodian per share, each on its own port, each holding one.
         let mut addrs = Vec::new();
@@ -219,12 +251,16 @@ mod tests {
                 bitcoin: None,
             };
             let shared = std::sync::Arc::new(std::sync::Mutex::new(c));
-            std::thread::spawn(move || serve(shared, listener, || 0));
+            let gate = crate::custody_auth::Gate::new(&[coordinator.public()]).unwrap();
+            std::thread::spawn(move || serve(shared, gate, listener, unix_now));
         }
         std::thread::sleep(std::time::Duration::from_millis(200));
 
         let msg = b"an intent payload";
-        let (group, sig) = sign_across(&addrs, &public, 2, msg, 1).expect("sign across");
+        let (group, sig) =
+            sign_across_with(&addrs, Some(&coordinator), &public, 2, msg, 1).expect("sign across");
+        // Without the coordinator key nothing is signed.
+        assert!(sign_across_with(&addrs, None, &public, 2, b"another", 2).is_err());
 
         assert_eq!(group, t.group_key);
         let vk = ed25519_dalek::VerifyingKey::from_bytes(&group).unwrap();

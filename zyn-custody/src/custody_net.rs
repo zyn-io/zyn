@@ -12,11 +12,13 @@
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::net::TcpStream;
+use std::sync::Arc;
 
 use frost_rerandomized::Randomizer;
 use reddsa::frost::redpallas::PallasBlake2b512;
 
 use crate::ceremony::{Identifier, IdentifierFor, Solana, Zcash};
+use crate::custody_auth::{ClientKey, Gate, OP_SIGNED};
 use crate::custodian::solana::Participant as SolParticipant;
 use crate::custodian::Participant;
 use crate::signing::{Quorum, SolanaQuorum};
@@ -424,6 +426,10 @@ impl RemoteBitcoinQuorum {
     pub fn new(custodians: Vec<String>) -> RemoteBitcoinQuorum {
         RemoteBitcoinQuorum { custodians: custodians.clone(), inner: RemoteQuorum::new(custodians) }
     }
+
+    pub fn with_key(custodians: Vec<String>, key: Option<Arc<ClientKey>>) -> RemoteBitcoinQuorum {
+        RemoteBitcoinQuorum { custodians: custodians.clone(), inner: RemoteQuorum::with_key(custodians, key) }
+    }
 }
 
 impl crate::bitcoin::BitcoinQuorum for RemoteBitcoinQuorum {
@@ -431,11 +437,12 @@ impl crate::bitcoin::BitcoinQuorum for RemoteBitcoinQuorum {
         let frame = encode_btc_round1(request_id, message, root);
         let mut out = BTreeMap::new();
         for addr in self.custodians.clone() {
-            match self.inner.call(&addr, &frame).ok().and_then(|b| read_btc_pair(&b, |x| crate::bitcoin::Commitments::deserialize(x).ok())) {
-                Some((id, c)) => {
+            match self.inner.call(&addr, &frame).map(|b| read_btc_pair(&b, |x| crate::bitcoin::Commitments::deserialize(x).ok())) {
+                Ok(Some((id, c))) => {
                     out.insert(id, c);
                 }
-                None => eprintln!("zyn-custody: {} did not answer bitcoin round one", addr),
+                Ok(None) => eprintln!("zyn-custody: {} answered bitcoin round one with something unreadable", addr),
+                Err(e) => eprintln!("zyn-custody: bitcoin round one: {}", e),
             }
         }
         out
@@ -504,46 +511,133 @@ pub fn read_sol_share(b: &[u8]) -> Option<(SolId, SolShare)> {
     Some((id, SolShare::deserialize(r.bytes()?).ok()?))
 }
 
+/// How long a custodian waits for a frame, and how many connections it
+/// holds before one has proved it is a coordinator.
+#[derive(Clone, Copy, Debug)]
+pub struct ServeLimits {
+    /// Time allowed for a frame (counted from the moment the custodian starts
+    /// waiting for it) before its bytes extend it.
+    pub frame_base: std::time::Duration,
+    /// Each byte received extends the deadline by `1 / min_bytes_per_sec` s,
+    /// so a large frame arriving at a real link's speed is never cut off and
+    /// a client trickling a byte at a time is.
+    pub min_bytes_per_sec: u64,
+    /// Connections that have not yet sent a signed request. Past this, a new
+    /// connection evicts the oldest of them, so idle or trickling sockets can
+    /// never keep the coordinator out.
+    pub max_unproven: usize,
+}
+
+impl Default for ServeLimits {
+    fn default() -> ServeLimits {
+        ServeLimits {
+            frame_base: std::time::Duration::from_secs(10),
+            min_bytes_per_sec: 64 << 10,
+            max_unproven: 64,
+        }
+    }
+}
+
+/// Connections that have not yet presented a signed request, oldest first.
+/// The handle is a clone of the socket, kept so it can be shut down.
+type Unproven = std::sync::Mutex<std::collections::VecDeque<(u64, TcpStream)>>;
+
 /// Serve a share on a socket until killed. One thread per connection; a
 /// connection may carry many requests (round one then round two).
 pub fn serve(
     participant: std::sync::Arc<std::sync::Mutex<Custodian>>,
+    gate: Gate,
     listener: std::net::TcpListener,
     now: fn() -> u64,
 ) {
-    let open = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    serve_with(participant, gate, listener, now, ServeLimits::default())
+}
+
+pub fn serve_with(
+    participant: std::sync::Arc<std::sync::Mutex<Custodian>>,
+    gate: Gate,
+    listener: std::net::TcpListener,
+    now: fn() -> u64,
+    limits: ServeLimits,
+) {
+    let gate = std::sync::Arc::new(std::sync::Mutex::new(gate));
+    let unproven: std::sync::Arc<Unproven> = Default::default();
+    let mut next_id = 0u64;
     for stream in listener.incoming() {
         let Ok(stream) = stream else { continue };
-        // A thread per connection, but not without end: past the bound a new
-        // connection is closed at once rather than given a thread to idle on.
-        if open.fetch_add(1, std::sync::atomic::Ordering::SeqCst) >= MAX_CONNECTIONS {
-            open.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
-            drop(stream);
-            continue;
+        let Ok(handle) = stream.try_clone() else { continue };
+        next_id += 1;
+        let id = next_id;
+        {
+            let Ok(mut q) = unproven.lock() else { return };
+            // The newcomer always gets in; the longest-waiting unproven
+            // connection makes room. A coordinator sends its signed frame
+            // the moment it connects, so it is never the longest waiting
+            // while junk sits idle.
+            while q.len() >= limits.max_unproven.max(1) {
+                if let Some((_, old)) = q.pop_front() {
+                    let _ = old.shutdown(std::net::Shutdown::Both);
+                }
+            }
+            q.push_back((id, handle));
         }
         let p = std::sync::Arc::clone(&participant);
-        let open = std::sync::Arc::clone(&open);
+        let g = std::sync::Arc::clone(&gate);
+        let u = std::sync::Arc::clone(&unproven);
         std::thread::spawn(move || {
-            let _ = serve_conn(&p, stream, now);
-            open.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            let _ = serve_conn(&p, &g, &u, id, stream, now, limits);
+            if let Ok(mut q) = u.lock() {
+                q.retain(|(i, _)| *i != id);
+            }
         });
     }
 }
 
-/// Connections a custodian serves at once. A coordinator opens one per call.
-const MAX_CONNECTIONS: usize = 128;
-
-fn read_frame(s: &mut TcpStream) -> std::io::Result<Option<Vec<u8>>> {
-    let mut len = [0u8; 4];
-    if s.read_exact(&mut len).is_err() {
+/// Read one frame against a deadline: `frame_base` from now, extended by the
+/// bytes actually received. The declared length is checked against
+/// [`MAX_FRAME`] and the buffer grows only as bytes arrive, so a large
+/// declared length costs nothing until it is sent.
+fn read_frame_by(s: &mut TcpStream, limits: &ServeLimits) -> std::io::Result<Option<Vec<u8>>> {
+    let start = std::time::Instant::now();
+    let rate = limits.min_bytes_per_sec.max(1);
+    let mut received: u64 = 0;
+    let deadline = |received: u64| {
+        start + limits.frame_base + std::time::Duration::from_micros(received.saturating_mul(1_000_000) / rate)
+    };
+    // Read into `buf` until it holds `want` bytes or the deadline passes.
+    let fill = |s: &mut TcpStream, buf: &mut Vec<u8>, want: usize, received: &mut u64| -> std::io::Result<bool> {
+        let mut chunk = [0u8; 16 << 10];
+        while buf.len() < want {
+            let left = deadline(*received).saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "frame deadline passed"));
+            }
+            s.set_read_timeout(Some(left))?;
+            let take = (want - buf.len()).min(chunk.len());
+            match s.read(&mut chunk[..take]) {
+                Ok(0) => return Ok(false),
+                Ok(k) => {
+                    buf.extend_from_slice(&chunk[..k]);
+                    *received += k as u64;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(true)
+    };
+    let mut len = Vec::with_capacity(4);
+    if !fill(s, &mut len, 4, &mut received)? {
         return Ok(None);
     }
-    let n = u32::from_be_bytes(len) as usize;
+    let n = u32::from_be_bytes(len[..4].try_into().expect("4 bytes")) as usize;
     if n == 0 || n > MAX_FRAME {
         return Ok(None);
     }
-    let mut buf = vec![0u8; n];
-    s.read_exact(&mut buf)?;
+    let mut buf = Vec::new();
+    if !fill(s, &mut buf, n, &mut received)? {
+        return Ok(None);
+    }
     Ok(Some(buf))
 }
 
@@ -558,19 +652,35 @@ fn write_frame(s: &mut TcpStream, status: u8, body: &[u8]) -> std::io::Result<()
 
 fn serve_conn(
     participant: &std::sync::Mutex<Custodian>,
+    gate: &std::sync::Mutex<Gate>,
+    unproven: &Unproven,
+    id: u64,
     mut s: TcpStream,
     now: fn() -> u64,
+    limits: ServeLimits,
 ) -> std::io::Result<()> {
-    // A coordinator writes its frame as soon as it connects; one that has
-    // said nothing for 30 s is holding a slot, not signing.
-    s.set_read_timeout(Some(std::time::Duration::from_secs(30)))?;
-    while let Some(frame) = read_frame(&mut s)? {
-        let reply = {
-            let mut p = participant
-                .lock()
-                .map_err(|_| std::io::Error::new(std::io::ErrorKind::Other, "poisoned"))?;
-            p.handle(&frame, now())
+    s.set_write_timeout(Some(limits.frame_base))?;
+    let poisoned = || std::io::Error::new(std::io::ErrorKind::Other, "poisoned");
+    while let Some(frame) = read_frame_by(&mut s, &limits)? {
+        // The door first: nothing unsigned reaches a share, not even the
+        // decoder, and nothing unsigned can open a request or fill the table.
+        let opened = gate.lock().map_err(|_| poisoned())?.open(&frame, now()).map(<[u8]>::to_vec);
+        let request = match opened {
+            Ok(request) => request,
+            Err(e) => {
+                // Said once, so an old coordinator's log names the cause,
+                // and then the connection is closed.
+                eprintln!("zyn-custodian: refused a request: {}", e);
+                let _ = write_frame(&mut s, STATUS_ERR, e.as_bytes());
+                return Ok(());
+            }
         };
+        // Proven: this connection is a coordinator's and is no longer one an
+        // unproven newcomer may evict.
+        if let Ok(mut q) = unproven.lock() {
+            q.retain(|(i, _)| *i != id);
+        }
+        let reply = participant.lock().map_err(|_| poisoned())?.handle(&request, now());
         match reply {
             Ok(body) => write_frame(&mut s, STATUS_OK, &body)?,
             Err(e) => write_frame(&mut s, STATUS_ERR, e.as_bytes())?,
@@ -587,24 +697,79 @@ fn serve_conn(
 pub struct RemoteQuorum {
     custodians: Vec<String>,
     timeout: std::time::Duration,
+    /// What requests are signed with; `Err` when `ZYN_CUSTODY_CLIENT_KEY`
+    /// names a file that cannot be used, which fails every call with the
+    /// reason rather than sending unsigned.
+    key: Result<Option<Arc<ClientKey>>, String>,
 }
 
 impl RemoteQuorum {
+    /// Signing as this process's coordinator key (`ZYN_CUSTODY_CLIENT_KEY`).
     pub fn new(custodians: Vec<String>) -> RemoteQuorum {
         RemoteQuorum {
             custodians,
             timeout: std::time::Duration::from_secs(30),
+            key: crate::custody_auth::client_from_env(),
+        }
+    }
+
+    /// Signing as `key`, or unsigned with `None`.
+    pub fn with_key(custodians: Vec<String>, key: Option<Arc<ClientKey>>) -> RemoteQuorum {
+        RemoteQuorum {
+            custodians,
+            timeout: std::time::Duration::from_secs(30),
+            key: Ok(key),
         }
     }
 
     fn call(&self, addr: &str, frame: &[u8]) -> Result<Vec<u8>, String> {
+        let key = self
+            .key
+            .as_ref()
+            .map_err(|e| format!("{}: {}: {}", addr, crate::custody_auth::ENV_CLIENT_KEY, e))?;
+        let sealed;
+        let frame = match key {
+            Some(k) => {
+                sealed = k.seal(frame, unix_now());
+                sealed.as_slice()
+            }
+            None => frame,
+        };
+        call_raw(addr, frame, self.timeout)
+    }
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// What a custodian's error means, when what was sent was a signed request
+/// and what came back is the error an older custodian gives for any op it
+/// does not know.
+fn explain(addr: &str, sent: &[u8], err: &str) -> String {
+    if sent.first() == Some(&OP_SIGNED) && err == "unknown op" {
+        format!(
+            "{}: this custodian does not understand signed requests — it runs a zyn-custodian older \
+             than this coordinator; update it",
+            addr
+        )
+    } else {
+        format!("{}: {}", addr, err)
+    }
+}
+
+fn call_raw(addr: &str, frame: &[u8], timeout: std::time::Duration) -> Result<Vec<u8>, String> {
+    {
         let mut s = TcpStream::connect_timeout(
             &addr.parse().map_err(|_| format!("bad address {}", addr))?,
-            self.timeout,
+            timeout,
         )
         .map_err(|e| format!("{}: {}", addr, e))?;
-        s.set_read_timeout(Some(self.timeout)).ok();
-        s.set_write_timeout(Some(self.timeout)).ok();
+        s.set_read_timeout(Some(timeout)).ok();
+        s.set_write_timeout(Some(timeout)).ok();
         s.write_all(&(frame.len() as u32).to_be_bytes())
             .and_then(|_| s.write_all(frame))
             .map_err(|e| format!("{}: {}", addr, e))?;
@@ -622,10 +787,10 @@ impl RemoteQuorum {
             .map_err(|_| format!("{}: truncated", addr))?;
         match body.first() {
             Some(&STATUS_OK) => Ok(body[1..].to_vec()),
-            _ => Err(format!(
-                "{}: {}",
+            _ => Err(explain(
                 addr,
-                String::from_utf8_lossy(body.get(1..).unwrap_or_default())
+                frame,
+                &String::from_utf8_lossy(body.get(1..).unwrap_or_default()),
             )),
         }
     }
@@ -642,19 +807,15 @@ impl Quorum for RemoteQuorum {
         let frame = encode_round1(request_id, sighash, alphas);
         let mut out = BTreeMap::new();
         for addr in self.custodians.clone() {
-            match self
-                .call(&addr, &frame)
-                .ok()
-                .and_then(|b| decode_commitments(&b))
-            {
-                Some((id, commitments)) if commitments.len() == alphas.len() => {
+            match self.call(&addr, &frame).map(|b| decode_commitments(&b)) {
+                Ok(Some((id, commitments))) if commitments.len() == alphas.len() => {
                     out.insert(id, commitments);
                 }
-                Some(_) => eprintln!(
+                Ok(_) => eprintln!(
                     "zyn-custody: {} answered round one with the wrong shape",
                     addr
                 ),
-                None => eprintln!("zyn-custody: {} did not answer round one", addr),
+                Err(e) => eprintln!("zyn-custody: round one: {}", e),
             }
         }
         out
@@ -702,6 +863,13 @@ impl RemoteSolanaQuorum {
             inner: RemoteQuorum::new(custodians),
         }
     }
+
+    pub fn with_key(custodians: Vec<String>, key: Option<Arc<ClientKey>>) -> RemoteSolanaQuorum {
+        RemoteSolanaQuorum {
+            custodians: custodians.clone(),
+            inner: RemoteQuorum::with_key(custodians, key),
+        }
+    }
 }
 
 impl SolanaQuorum for RemoteSolanaQuorum {
@@ -714,16 +882,12 @@ impl SolanaQuorum for RemoteSolanaQuorum {
         let frame = encode_sol_round1(request_id, message);
         let mut out = BTreeMap::new();
         for addr in self.custodians.clone() {
-            match self
-                .inner
-                .call(&addr, &frame)
-                .ok()
-                .and_then(|b| read_sol_commitments(&b))
-            {
-                Some((id, c)) => {
+            match self.inner.call(&addr, &frame).map(|b| read_sol_commitments(&b)) {
+                Ok(Some((id, c))) => {
                     out.insert(id, c);
                 }
-                None => eprintln!("zyn-custody: {} did not answer solana round one", addr),
+                Ok(None) => eprintln!("zyn-custody: {} answered solana round one with something unreadable", addr),
+                Err(e) => eprintln!("zyn-custody: solana round one: {}", e),
             }
         }
         out
@@ -947,11 +1111,12 @@ mod tests {
                 treasury: None,
                 bitcoin: None,
             }));
-            std::thread::spawn(move || serve(c, listener, || 0));
+            let gate = test_gate();
+            std::thread::spawn(move || serve(c, gate, listener, unix_now));
         }
 
         let message = b"one settlement, signed by machines that do not trust each other";
-        let mut q = RemoteSolanaQuorum::new(addrs);
+        let mut q = RemoteSolanaQuorum::with_key(addrs, Some(test_key()));
         let sig = custody::sign_with(&mut q, 2, &public, message, 0).unwrap();
         custody::verify(&custody::vault_address_of(&public), message, &sig).unwrap();
     }
@@ -971,12 +1136,156 @@ mod tests {
             let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             addrs.push(listener.local_addr().unwrap().to_string());
             let c = Arc::new(Mutex::new(Custodian { zcash: None, solana: None, treasury: None, bitcoin: Some(btc::participant::Participant::new(k)) }));
-            std::thread::spawn(move || serve(c, listener, || 0));
+            let gate = test_gate();
+            std::thread::spawn(move || serve(c, gate, listener, unix_now));
         }
-        let mut q = RemoteBitcoinQuorum::new(addrs);
+        let mut q = RemoteBitcoinQuorum::with_key(addrs, Some(test_key()));
         // sign_digest checks the aggregate against the tweaked output key.
         btc::sign_digest(&mut q, &public, 2, [5; 32], Some(btc::deposit_root(&[8; 32]))).unwrap();
         btc::sign_digest(&mut q, &public, 2, [6; 32], None).unwrap();
+    }
+
+    /// The coordinator key the loopback tests sign with, and a gate that
+    /// trusts it.
+    fn test_key() -> Arc<ClientKey> {
+        Arc::new(ClientKey::from_seed([0x5a; 32]))
+    }
+
+    fn test_gate() -> Gate {
+        Gate::new(&[test_key().public()]).unwrap()
+    }
+
+    /// A Zcash custodian on loopback, with a handle on its state.
+    fn zcash_daemon(limits: ServeLimits) -> (String, Arc<std::sync::Mutex<Custodian>>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let c = Arc::new(std::sync::Mutex::new(Custodian {
+            zcash: Some(one_zcash_share()),
+            solana: None,
+            treasury: None,
+            bitcoin: None,
+        }));
+        let served = Arc::clone(&c);
+        std::thread::spawn(move || serve_with(served, test_gate(), listener, unix_now, limits));
+        (addr, c)
+    }
+
+    fn open_requests(c: &std::sync::Mutex<Custodian>) -> usize {
+        c.lock().unwrap().zcash.as_ref().unwrap().open_requests()
+    }
+
+    /// Without the coordinator key, no request opens: a flood of unsigned
+    /// round ones leaves the table empty, and the coordinator's own request
+    /// is served after it.
+    #[test]
+    fn the_request_table_cannot_be_filled_without_the_key() {
+        let (addr, c) = zcash_daemon(ServeLimits::default());
+        let stranger = ClientKey::from_seed([0x11; 32]);
+        for rid in 0..(crate::custodian::MAX_OPEN_REQUESTS as u64 + 10) {
+            let frame = encode_round1(rid, [7u8; 32], &[alpha(1)]);
+            let err = ask_with(&addr, &frame, None).unwrap_err();
+            assert!(err.contains(crate::custody_auth::ENV_CLIENT_KEY), "{}", err);
+            let err = ask_with(&addr, &frame, Some(&stranger)).unwrap_err();
+            assert!(err.contains("does not trust"), "{}", err);
+        }
+        assert_eq!(open_requests(&c), 0);
+        let frame = encode_round1(1, [7u8; 32], &[alpha(1)]);
+        assert!(ask_with(&addr, &frame, Some(&test_key())).is_ok());
+        assert_eq!(open_requests(&c), 1);
+    }
+
+    /// A refused frame ends the connection: a stranger does not get to keep
+    /// trying on a socket it already holds.
+    #[test]
+    fn a_refused_frame_closes_the_connection() {
+        let (addr, _) = zcash_daemon(ServeLimits::default());
+        let mut s = TcpStream::connect(&addr).unwrap();
+        s.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+        let frame = encode_round1(1, [7u8; 32], &[alpha(1)]);
+        for _ in 0..2 {
+            let _ = s.write_all(&(frame.len() as u32).to_be_bytes());
+            let _ = s.write_all(&frame);
+        }
+        let mut len = [0u8; 4];
+        s.read_exact(&mut len).unwrap();
+        let mut body = vec![0u8; u32::from_be_bytes(len) as usize];
+        s.read_exact(&mut body).unwrap();
+        assert_eq!(body[0], STATUS_ERR);
+        // No second reply: the custodian hung up after the first refusal.
+        let mut rest = Vec::new();
+        assert!(matches!(s.read_to_end(&mut rest), Ok(_) | Err(_)));
+        assert!(rest.is_empty(), "a second frame on a refused connection was answered");
+    }
+
+    /// One byte at a time keeps nobody's slot: the frame has a deadline that
+    /// only bytes at a real link's speed extend.
+    #[test]
+    fn a_trickling_client_is_dropped_at_the_deadline() {
+        let (addr, _) = zcash_daemon(ServeLimits {
+            frame_base: std::time::Duration::from_millis(300),
+            min_bytes_per_sec: 1_000,
+            max_unproven: 64,
+        });
+        let mut s = TcpStream::connect(&addr).unwrap();
+        let start = std::time::Instant::now();
+        // Declares a large frame, then trickles.
+        let _ = s.write_all(&(1u32 << 20).to_be_bytes());
+        let mut dropped = false;
+        while start.elapsed() < std::time::Duration::from_secs(5) {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            if s.write_all(&[0u8]).is_err() {
+                dropped = true;
+                break;
+            }
+            s.set_read_timeout(Some(std::time::Duration::from_millis(1))).unwrap();
+            let mut b = [0u8; 1];
+            if let Ok(0) = s.read(&mut b) {
+                dropped = true;
+                break;
+            }
+        }
+        assert!(dropped, "a trickling client was still connected after 5 s");
+        assert!(start.elapsed() < std::time::Duration::from_secs(3), "{:?}", start.elapsed());
+    }
+
+    /// Idle sockets cannot keep the coordinator out: more junk connections
+    /// than the custodian holds unproven, all left open, and the coordinator
+    /// still signs.
+    #[test]
+    fn the_coordinator_gets_through_while_junk_connections_are_open() {
+        let (addr, c) = zcash_daemon(ServeLimits {
+            frame_base: std::time::Duration::from_secs(60),
+            min_bytes_per_sec: 64 << 10,
+            max_unproven: 8,
+        });
+        let junk: Vec<TcpStream> = (0..32).map(|_| TcpStream::connect(&addr).unwrap()).collect();
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let start = std::time::Instant::now();
+        let frame = encode_round1(1, [7u8; 32], &[alpha(1)]);
+        ask_with(&addr, &frame, Some(&test_key())).unwrap();
+        assert!(start.elapsed() < std::time::Duration::from_secs(5));
+        assert_eq!(open_requests(&c), 1);
+        drop(junk);
+    }
+
+    /// Rollout: a coordinator of this release talking to an older custodian
+    /// is told so, not shown "unknown op".
+    #[test]
+    fn an_old_custodian_is_named_as_old() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        std::thread::spawn(move || {
+            if let Ok((mut s, _)) = listener.accept() {
+                let mut len = [0u8; 4];
+                let _ = s.read_exact(&mut len);
+                let mut body = vec![0u8; u32::from_be_bytes(len) as usize];
+                let _ = s.read_exact(&mut body);
+                // What an older daemon says to op 0x80.
+                let _ = write_frame(&mut s, STATUS_ERR, b"unknown op");
+            }
+        });
+        let err = ask_with(&addr, &[OP_ROUND1], Some(&test_key())).unwrap_err();
+        assert!(err.contains("older than this coordinator"), "{}", err);
     }
 
     fn one_zcash_share() -> Participant {
@@ -1098,9 +1407,19 @@ mod tests {
     }
 }
 
-/// One request to a custodian, length-prefixed both ways.
+/// One request to a custodian, length-prefixed both ways, signed as this
+/// process's coordinator key (`ZYN_CUSTODY_CLIENT_KEY`).
 pub fn ask(addr: &str, frame: &[u8]) -> Result<Vec<u8>, String> {
+    let key = crate::custody_auth::client_from_env()
+        .map_err(|e| format!("{}: {}", crate::custody_auth::ENV_CLIENT_KEY, e))?;
+    ask_with(addr, frame, key.as_deref())
+}
+
+/// [`ask`], signing as `key` (or unsigned with `None`).
+pub fn ask_with(addr: &str, frame: &[u8], key: Option<&ClientKey>) -> Result<Vec<u8>, String> {
     use std::io::{Read, Write};
+    let sealed = key.map(|k| k.seal(frame, unix_now()));
+    let frame = sealed.as_deref().unwrap_or(frame);
     let mut s = std::net::TcpStream::connect(addr).map_err(|e| e.to_string())?;
     s.set_read_timeout(Some(std::time::Duration::from_secs(20))).ok();
     s.write_all(&(frame.len() as u32).to_be_bytes()).map_err(|e| e.to_string())?;
@@ -1117,7 +1436,7 @@ pub fn ask(addr: &str, frame: &[u8]) -> Result<Vec<u8>, String> {
     // makes every custodian error look like a malformed package.
     let (status, rest) = body.split_first().ok_or("empty reply")?;
     if *status != STATUS_OK {
-        return Err(String::from_utf8_lossy(rest).into_owned());
+        return Err(explain(addr, frame, &String::from_utf8_lossy(rest)));
     }
     Ok(rest.to_vec())
 }

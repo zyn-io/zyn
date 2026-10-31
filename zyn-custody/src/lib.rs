@@ -42,6 +42,7 @@ pub mod bitcoin;
 pub mod ceremony;
 pub mod compact;
 pub mod custodian;
+pub mod custody_auth;
 pub mod custody_net;
 pub mod dkg_net;
 pub mod evm;
