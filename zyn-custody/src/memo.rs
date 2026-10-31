@@ -371,7 +371,9 @@ pub fn decode_text(memo: &str) -> Result<AccountId, MemoError> {
         return Err(MemoError::UnknownVersion(version));
     }
     let hex = hex.strip_prefix(':').ok_or(MemoError::Malformed)?;
-    if hex.len() != 64 {
+    // ASCII first: the slicing below is by byte, and a sender's multi-byte
+    // character there would panic the scanner under its note-store locks.
+    if hex.len() != 64 || !hex.is_ascii() {
         return Err(MemoError::Malformed);
     }
     let mut out = [0u8; 32];
@@ -426,6 +428,23 @@ mod tests {
         // And is unpadded-tolerant, since wallets differ.
         let m = encode(&acct(7));
         assert_eq!(decode(&m[..MEMO_LEN]), Ok(acct(7)));
+    }
+
+    /// Anyone can send the vault a memo, and the scanner reads it under the
+    /// note-store locks: a multi-byte character where the hex should be must
+    /// be a malformed memo, never a panic that stops every deposit and exit.
+    #[test]
+    fn a_non_ascii_text_memo_is_malformed_not_a_panic() {
+        for hex in [
+            format!("€{}", "a".repeat(61)),
+            format!("{}é", "a".repeat(62)),
+            format!("a{}", "ü".repeat(31) + "a"),
+        ] {
+            assert_eq!(hex.len(), 64, "the attack needs 64 bytes after the colon");
+            let memo = format!("ZYN1:{hex}");
+            assert_eq!(decode_text(&memo), Err(MemoError::Malformed), "{memo}");
+            assert_eq!(decode(memo.as_bytes()), Err(MemoError::Malformed), "{memo}");
+        }
     }
 
     /// The common case by a wide margin, and it must never be a deposit.
