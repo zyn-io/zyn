@@ -208,7 +208,9 @@ fn serve(book_path: &std::path::Path) {
         public,
         custodians: custodians.clone(),
         threshold,
-        request: std::sync::atomic::AtomicU64::new(1),
+        // Random start, as payout.rs does: a restart within a custodian's
+        // request TTL must not reuse the ids the last run left open.
+        request: std::sync::atomic::AtomicU64::new(rand::random::<u64>() >> 1),
     });
 
     let listener = TcpListener::bind(&listen).unwrap_or_else(|e| {
