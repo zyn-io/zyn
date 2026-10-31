@@ -50,7 +50,16 @@
 //!   ZYN_RECEIPTS_EVM_NAME        the chain as a receipt names it                (Sepolia)
 //!   ZYN_RECEIPTS_KEYRING_PER_MIN keyring changes taken a minute, all callers         (30)
 //!   ZYN_RECEIPTS_KEYRING_MAX     keyring entries held at most                    (20000)
+//!   ZYN_RECEIPTS_NODE            the object node that forwards to this service; a
+//!                                new keyring entry needs an account registered on it
+//!                                (unset: not checked, and the service says so)
 //! ```
+//!
+//! The shared budget is for **new** entries only. An entry that exists is
+//! replaced or removed on its own account's budget, so a client flooding new
+//! entries cannot stop a holder changing theirs; an account holds at most
+//! `MAX_ENTRIES_PER_ACCOUNT`; and a new entry's account must be registered on
+//! the ledger, so every made-up key costs a ledger record first (audit AUX-3).
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -99,6 +108,14 @@ struct Evm {
     name: String,
 }
 
+/// Whether an account is registered on the ledger (by its ledger account id).
+type Registered = Box<dyn Fn(&[u8; 32]) -> Result<bool, String> + Send + Sync>;
+
+/// Wallets one account may link.
+const MAX_ENTRIES_PER_ACCOUNT: usize = 8;
+/// Changes an account may make to its own entries in a minute.
+const ACCOUNT_CHANGES_PER_MIN: u32 = 6;
+
 struct Service {
     agent: ureq::Agent,
     state: std::path::PathBuf,
@@ -108,6 +125,8 @@ struct Service {
     /// One mint at a time: the record of what is minted, and the EVM nonce.
     lock: Mutex<()>,
     keyring: Keyring,
+    /// Asked before a new keyring entry; `None` asks nobody.
+    registered: Option<Registered>,
 }
 
 /// The keyring: read from its file once, then served from memory. Before,
@@ -119,6 +138,8 @@ struct Keyring {
     entries: Mutex<serde_json::Map<String, Value>>,
     /// Changes taken in the current minute, and when that minute began.
     window: Mutex<(Instant, u32)>,
+    /// The same, per account, for changes to entries that exist.
+    accounts: Mutex<std::collections::HashMap<String, (Instant, u32)>>,
     per_minute: u32,
     max_entries: usize,
 }
@@ -133,7 +154,7 @@ impl Keyring {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => serde_json::Map::new(),
             Err(e) => return Err(format!("{}: {e}", path.display())),
         };
-        Ok(Keyring { path, entries: Mutex::new(entries), window: Mutex::new((Instant::now(), 0)), per_minute, max_entries })
+        Ok(Keyring { path, entries: Mutex::new(entries), window: Mutex::new((Instant::now(), 0)), accounts: Mutex::new(Default::default()), per_minute, max_entries })
     }
 
     fn get(&self, id: &str) -> Option<Value> {
@@ -158,10 +179,17 @@ impl Keyring {
         if unchanged {
             return Ok(());
         }
-        if blob.is_some() && before.is_none() && ring.len() >= self.max_entries {
-            return Err(format!("the keyring is full ({} entries); nothing was stored", self.max_entries));
+        if blob.is_some() && before.is_none() {
+            if ring.len() >= self.max_entries {
+                return Err(format!("the keyring is full ({} entries); nothing was stored", self.max_entries));
+            }
+            if ring.values().filter(|e| e["account"].as_str() == Some(account)).count() >= MAX_ENTRIES_PER_ACCOUNT {
+                return Err(format!("this account already links {MAX_ENTRIES_PER_ACCOUNT} wallets; unlink one first"));
+            }
+            self.spend()?;
+        } else {
+            self.spend_for(account)?;
         }
-        self.spend()?;
         match blob {
             Some(b) => ring.insert(id.to_string(), json!({ "account": account, "blob": b })),
             None => ring.remove(id),
@@ -185,6 +213,19 @@ impl Keyring {
         }
         if w.1 >= self.per_minute {
             return Err("the keyring is taking no more changes this minute; try again in a minute".into());
+        }
+        w.1 += 1;
+        Ok(())
+    }
+
+    /// One change out of `account`'s own budget this minute.
+    fn spend_for(&self, account: &str) -> Result<(), String> {
+        let mut all = self.accounts.lock().unwrap_or_else(|p| p.into_inner());
+        // Forget minutes that are over, so the map holds only the active.
+        all.retain(|_, w| w.0.elapsed() < Duration::from_secs(60));
+        let w = all.entry(account.to_string()).or_insert((Instant::now(), 0));
+        if w.1 >= ACCOUNT_CHANGES_PER_MIN {
+            return Err("this account has changed its links enough for this minute; try again in a minute".into());
         }
         w.1 += 1;
         Ok(())
@@ -261,7 +302,25 @@ fn service() -> Result<Service, String> {
         evm,
         lock: Mutex::new(()),
         keyring,
+        registered: registered_on(&env("ZYN_RECEIPTS_NODE", "")),
     })
+}
+
+/// Asks `node` whether an account has registered where it is paid: the
+/// same public `zyn_viewingKey` a payer asks. Empty `node` asks nobody.
+fn registered_on(node: &str) -> Option<Registered> {
+    if node.is_empty() {
+        eprintln!("zyn-receipts: ZYN_RECEIPTS_NODE is not set — new keyring entries are not checked against the ledger");
+        return None;
+    }
+    let node = node.to_string();
+    Some(Box::new(move |account: &[u8; 32]| {
+        match zynzapd::object_client::call(&node, "zyn_viewingKey", json!({ "account": hex(account) })) {
+            Ok(v) => Ok(v.get("viewing").is_some()),
+            Err(e) if e.contains("has not registered") => Ok(false),
+            Err(e) => Err(format!("cannot ask the ledger whether this account is registered ({e}); try again shortly")),
+        }
+    }))
 }
 
 impl Service {
@@ -321,6 +380,16 @@ impl Service {
                 let what = if put { keyring_put_digest(&id, &blob) } else { keyring_delete_digest(&id) };
                 let vk = ed25519_dalek::VerifyingKey::from_bytes(&account).map_err(|_| "account: not an ed25519 key")?;
                 vk.verify_strict(&what, &ed25519_dalek::Signature::from_bytes(&sig)).map_err(|_| "the account did not sign this")?;
+                // A new entry: its account must be one the ledger knows. Asked
+                // outside the keyring's lock, since it is a call to the node.
+                if put && self.keyring.get(&id).is_none() {
+                    if let Some(check) = &self.registered {
+                        let ledger = zyn_vm::auth::account_of(zyn_vm::auth::Scheme::Ed25519, &account);
+                        if !check(&ledger)? {
+                            return Err("that account is not registered on the ledger yet; open it first, then link".into());
+                        }
+                    }
+                }
                 self.keyring.change(&id, &hex(&account), put.then(|| hex(&blob)).as_deref())?;
                 Ok(json!({ "ok": true }))
             }
@@ -579,7 +648,73 @@ mod tests {
         let _ = std::fs::remove_dir_all(&state);
         std::fs::create_dir_all(&state).unwrap();
         let keyring = Keyring::open(state.join("keyring.json"), 1_000, 1_000).unwrap();
-        Service { agent: ureq::AgentBuilder::new().build(), state, uri: String::new(), sol: None, evm: None, lock: Mutex::new(()), keyring }
+        Service { agent: ureq::AgentBuilder::new().build(), state, uri: String::new(), sol: None, evm: None, lock: Mutex::new(()), keyring, registered: None }
+    }
+
+    fn delete_by(k: &ed25519_dalek::SigningKey, id: &str) -> Value {
+        use ed25519_dalek::Signer as _;
+        json!({ "method": "zyn_keyringDelete", "key": id, "account": hex(&k.verifying_key().to_bytes()), "signature": hex(&k.sign(&keyring_delete_digest(id)).to_bytes()) })
+    }
+
+    /// One client making fresh accounts could spend the whole minute's
+    /// budget, every minute (AUX-3). New entries still share it, but an
+    /// entry that exists answers to its own account's budget: nobody else
+    /// can stop a holder replacing or removing their own link.
+    #[test]
+    fn a_flood_of_new_entries_cannot_stop_an_account_changing_its_own() {
+        let mut s = svc("flood");
+        s.keyring.per_minute = 2;
+        let holder = ed25519_dalek::SigningKey::from_bytes(&[1; 32]);
+        let mine = "aa".repeat(32);
+        s.handle(&put_by(&holder, &mine, &[7u8; 72])).unwrap();
+        // The attacker takes what is left of the shared budget, and more.
+        for i in 0..5u8 {
+            let k = ed25519_dalek::SigningKey::from_bytes(&[100 + i; 32]);
+            let _ = s.handle(&put_by(&k, &format!("{:02x}", 0xb0 + i).repeat(32), &[1u8; 72]));
+        }
+        let k = ed25519_dalek::SigningKey::from_bytes(&[200; 32]);
+        assert!(s.handle(&put_by(&k, &"cc".repeat(32), &[1u8; 72])).unwrap_err().contains("no more changes this minute"));
+        // The holder still replaces and removes their own.
+        s.handle(&put_by(&holder, &mine, &[8u8; 72])).unwrap();
+        s.handle(&delete_by(&holder, &mine)).unwrap();
+        assert!(s.handle(&json!({ "method": "zyn_keyringGet", "key": mine })).unwrap().is_null());
+    }
+
+    /// An account links a handful of wallets, not a keyring's worth.
+    #[test]
+    fn an_account_holds_at_most_eight_entries() {
+        let s = svc("per-account");
+        let a = ed25519_dalek::SigningKey::from_bytes(&[1; 32]);
+        for i in 0..MAX_ENTRIES_PER_ACCOUNT as u8 {
+            s.handle(&put_by(&a, &format!("{i:02x}").repeat(32), &[7u8; 72])).unwrap();
+        }
+        let e = s.handle(&put_by(&a, &"ee".repeat(32), &[7u8; 72])).unwrap_err();
+        assert!(e.contains("already links 8 wallets"), "{e}");
+        // Another account is not affected, and the full one still replaces.
+        let b = ed25519_dalek::SigningKey::from_bytes(&[2; 32]);
+        s.handle(&put_by(&b, &"ee".repeat(32), &[7u8; 72])).unwrap();
+        s.handle(&put_by(&a, &"00".repeat(32), &[9u8; 72])).unwrap();
+    }
+
+    /// A new entry needs an account the ledger knows: every account Zyn Lend
+    /// opens registers where it is paid before it can link a wallet, so a
+    /// key made up for the purpose costs a ledger record first.
+    #[test]
+    fn an_unregistered_account_cannot_put() {
+        let mut s = svc("registered");
+        let known = ed25519_dalek::SigningKey::from_bytes(&[1; 32]);
+        let stranger = ed25519_dalek::SigningKey::from_bytes(&[2; 32]);
+        let known_account = zyn_vm::auth::account_of(zyn_vm::auth::Scheme::Ed25519, &known.verifying_key().to_bytes());
+        s.registered = Some(Box::new(move |a: &[u8; 32]| Ok(*a == known_account)));
+        let e = s.handle(&put_by(&stranger, &"aa".repeat(32), &[7u8; 72])).unwrap_err();
+        assert!(e.contains("not registered"), "{e}");
+        assert!(s.handle(&json!({ "method": "zyn_keyringGet", "key": "aa".repeat(32) })).unwrap().is_null());
+        s.handle(&put_by(&known, &"aa".repeat(32), &[7u8; 72])).unwrap();
+        // A ledger that cannot be asked is not taken as a yes.
+        s.registered = Some(Box::new(|_: &[u8; 32]| Err("node down".into())));
+        assert!(s.handle(&put_by(&known, &"bb".repeat(32), &[7u8; 72])).is_err());
+        // Changing an entry that exists does not ask.
+        s.handle(&put_by(&known, &"aa".repeat(32), &[8u8; 72])).unwrap();
     }
 
     /// The keyring stores ciphertext under an id, signed by the account; only
