@@ -9,7 +9,7 @@ import { bridgeMemo, call, claimWaiting, loadBridged, loadWaiting, submitIntent 
 import * as btc from './bitcoin.js';
 import { solanaKey } from './solana.js';
 import { objectCall, withdrawIntent } from './object.js';
-import { zcashExitCommitment } from './zcash-address.js';
+import { zcashDestination, zcashExitCommitment } from './zcash-address.js';
 
 const read = (k) => { try { return localStorage.getItem(k); } catch { return null; } };
 const write = (k, v) => { try { localStorage.setItem(k, v); } catch { /* this session only */ } };
@@ -180,6 +180,30 @@ export async function bridgeOutTo(config, identity, held, b, address, raw, bps) 
   await submitIntent(config, identity, withdrawIntent({ holder: identity.account, inputs, asset: unhex(b.asset, 32), amount: raw, destination, outputs: change }));
   await revealBridgeExits(config);
   return hex(destination);
+}
+
+// ---------------------------------------------------------------------------
+// ZEC into the vault: this account's deposit address.
+
+const depositPinKey = (config, accountHex) => `nap.depositAddress.v1.${config.chain}.${accountHex}`;
+
+/// The deposit address the node gave for an account, checked before it is
+/// shown or paid (NAP-2). It must be a unified address with an Orchard
+/// receiver on this network, and the same one this wallet saw for the account
+/// before: the vault derives it from the account by a fixed rule, so it never
+/// changes, and a node that starts answering with another address is one
+/// that would have the holder pay someone else. The first answer cannot be
+/// checked this way; that waits on the custodians signing the addresses they
+/// issue. A vault rotation would change every address: bump `v1` with it.
+export function pinDepositAddress(config, accountHex, address) {
+  const network = { u1: 'mainnet', utest1: 'testnet' }[config.zcashPrefix];
+  const a = String(address || '');
+  if (!network || zcashDestination(a, network)?.kind !== 2) throw new Error(`The node answered with an address that is not a ${config.zcash || 'Zcash'} deposit address`);
+  const key = depositPinKey(config, accountHex);
+  const seen = read(key);
+  if (seen && seen !== a) throw new Error('The node gave a different deposit address for this account than before. Do not pay it; tell the Zyn team.');
+  if (!seen) write(key, a);
+  return a;
 }
 
 // ---------------------------------------------------------------------------

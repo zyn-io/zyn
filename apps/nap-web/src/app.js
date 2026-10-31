@@ -1213,6 +1213,9 @@ const shownSymbol = (coin) => (coin.asset === config.zecAsset ? 'ZEC in apps' : 
 function openObjectSend(coin) {
   const current = generation;
   let reviewed = null;
+  // The holder chose to pay a Zcash address on Zcash, not the account Zyn
+  // says it belongs to (NAP-2).
+  let onZcash = false;
   const dialog = root.querySelector('#send-dialog');
   const isItem = coin.item;
   const isZec = coin.asset === config.zecAsset;
@@ -1230,7 +1233,7 @@ function openObjectSend(coin) {
       if (amount > coin.amount) throw new Error('More than this wallet holds');
       // Who this is, decided before anything is signed: a Zyn account, a
       // Zcash address that belongs to one, or a Zcash address outside Zyn.
-      const { to, external } = await resolveRecipient(config, identity, raw, { isZec, isItem });
+      const { to, external, via } = await resolveRecipient(config, identity, raw, { isZec, isItem, onZcash });
       if (generation !== current) return;
       const key = `${to || external}:${amount}`;
       if (!reviewed) {
@@ -1242,7 +1245,17 @@ function openObjectSend(coin) {
         button.disabled = false;
         error.textContent = external
           ? 'An outside Zcash address: this leaves Zyn as a withdrawal. The bridge fee is added and the Zcash network fee comes out of it.'
-          : `Paying account ${to.slice(0, 10)}…${to.slice(-6)} privately. Close to edit.`;
+          : via
+            ? `Zyn says ${via.slice(0, 12)}…${via.slice(-8)} is account ${to.slice(0, 10)}…${to.slice(-6)}'s address: paid privately on Zyn. Check it is who you mean. Close to edit.`
+            : `Paying account ${to.slice(0, 10)}…${to.slice(-6)} privately. Close to edit.`;
+        // The account behind an address is the node's word: ZEC can always
+        // go to the address itself instead, as a withdrawal.
+        if (via && isZec) {
+          const instead = document.createElement('button');
+          instead.type = 'button'; instead.className = 'quiet'; instead.textContent = 'Pay on Zcash instead';
+          instead.onclick = () => { onZcash = true; reviewed = null; instead.remove(); dialog.querySelector('form').requestSubmit(); };
+          button.after(instead);
+        }
         return;
       }
       if (key !== reviewed) throw new Error('Details changed; close and review again');

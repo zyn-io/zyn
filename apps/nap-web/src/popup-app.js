@@ -841,18 +841,24 @@ function review(opt, p) {
     ? 'Proving takes about half a minute. Keep this window open until it is sent — closing it cancels, and nothing leaves.'
     : p.route === 'withdraw'
       ? 'Leaves Zyn as a withdrawal: the bridge fee is added, the Zcash fee comes out of the amount, and the vault pays once two custodians sign.'
-      : `Paid privately on Zyn${p.viaAddress ? ' — that Zcash address belongs to a Zyn account' : ''}. Nothing on chain names either of you.`;
+      : `Paid privately on Zyn${p.viaAddress ? '. Zyn says that Zcash address is this account\'s; check it is who you mean' : ''}. Nothing on chain names either of you.`;
   const s = screen('Review', `
     <div class="big-amount"><b>${esc(p.amountText)}</b><span>${esc(opt.kind === 'item' ? opt.symbol : opt.symbol)}</span></div>
     <div class="review">
-      <span>To</span><b class="mono">${esc(short(p.to, 12, 10))}</b>
+      ${p.viaAddress
+    ? `<span>To</span><b class="mono">${esc(short(p.typed, 12, 10))}</b><span>Zyn account</span><b class="mono">${esc(short(p.to, 10, 6))}</b>`
+    : `<span>To</span><b class="mono">${esc(short(p.to, 12, 10))}</b>`}
       <span>Network</span><b>${esc(where)}</b>
       ${p.memo ? `<span>Memo</span><b>${esc(p.memo.slice(0, 80))}</b>` : ''}
       <span>From</span><b>Account ${identity.accountIndex + 1}</b>
     </div>
     <p class="hint">${esc(note)} It cannot be undone.</p>
-    <p class="hint" id="v-state" role="status"></p>`, '<button class="btn" id="v-go">Confirm and send</button><button class="btn ghost" id="v-cancel">Cancel</button>');
+    <p class="hint" id="v-state" role="status"></p>`, `<button class="btn" id="v-go">Confirm and send</button>${p.viaAddress && opt.isZec ? '<button class="btn ghost" id="v-zcash">Pay on Zcash instead</button>' : ''}<button class="btn ghost" id="v-cancel">Cancel</button>`);
   $('#v-cancel', s).onclick = () => pop.querySelectorAll('.screen').forEach((x) => x.remove());
+  // The account behind a Zcash address is the node's word (NAP-2): the
+  // holder can always pay the address itself, as a withdrawal.
+  const onZcash = $('#v-zcash', s);
+  if (onZcash) onZcash.onclick = () => { s.remove(); review(opt, { ...p, to: p.typed, route: 'withdraw', viaAddress: false }); };
   $('#v-go', s).onclick = async () => {
     const go = $('#v-go', s), state = $('#v-state', s);
     go.disabled = true; $('#v-cancel', s).disabled = true; $('#s-back', s).disabled = true;

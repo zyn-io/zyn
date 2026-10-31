@@ -1034,7 +1034,7 @@ export const METHODS = {
       if (key === 'zec') {
         const r = await ledger.call(ctx.config, 'zyn_depositAddress', { account: ctx.identity.accountHex });
         if (typeof r?.address !== 'string') throw bad('The node has no deposit address for this account yet');
-        return { key, address: r.address };
+        return { key, address: bridges.pinDepositAddress(ctx.config, ctx.identity.accountHex, r.address) };
       }
       const b = bridges.bridgesOf(ctx.config).find((x) => x.key === key);
       if (!b) throw bad(`No ${key.toUpperCase() || 'such'} bridge on this network`);
