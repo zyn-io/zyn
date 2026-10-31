@@ -516,9 +516,11 @@ impl ObjectVm {
     }
 
     /// Mint one item. `own` is set for an item unbacked credit paid for
-    /// (R-econ-1): it is not one of the `outstanding` items the floor is
-    /// shared between, and redeems for exactly `own`, the real ZEC that went
-    /// in for it.
+    /// (R-econ-1): it redeems for exactly `own`, the real ZEC that went in for
+    /// it, and is not one of the items the rest of the floor is shared
+    /// between. It is an item like any other everywhere else: `outstanding`
+    /// counts it, so it is a member, votes, and counts in a DAO's quorum base
+    /// (§172/§173: membership is holding an unspent item of the collection).
     fn mint_checked(&mut self, collection: &Address, serial: u32, out: &Output, c: Hash, own: Option<Fixed>) -> Result<Hash, &'static str> {
         let asset = item_asset(collection, serial);
         self.issue(asset, ITEM_UNIT)?;
@@ -527,13 +529,12 @@ impl ObjectVm {
         self.accounts.entry(out.note.owner).or_insert(0);
         self.market.items.insert(asset, ItemInfo { collection: *collection, serial });
         let t = *self.market.collections.get(collection).expect("minting for a registered collection");
-        let shares = if own.is_some() { 0 } else { 1 };
         if let Some(own) = own {
             self.market.credit_items.insert(asset, own);
         }
         self.market
             .collections
-            .insert(*collection, CollectionTerms { minted: t.minted + 1, outstanding: t.outstanding + shares, ..t });
+            .insert(*collection, CollectionTerms { minted: t.minted + 1, outstanding: t.outstanding + 1, ..t });
         Ok(c)
     }
 

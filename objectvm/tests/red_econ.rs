@@ -162,9 +162,10 @@ fn an_unbacked_credit_holder_redeems_no_real_zec() {
     let nonce = c.fresh();
     c.ok(Op::MintOpen { buyer: BOB, program: program::sale_mint(), collection: CAVE, serial: 1, proof: merkle_proof(&open, 1), item: bob_item, nonce, inputs: vec![], change: vec![] });
     assert_eq!(c.floor(), OPEN.0, "Bob added no ZEC");
-    // Fixed (R-econ-1): Bob's credit-paid item is not one the floor is
-    // shared between; it redeems for the real ZEC it brought, which is none.
-    assert_eq!(c.vm.market.collections[&CAVE].outstanding, 1);
+    // Bob's item is an item like any other (it counts in `outstanding`, which
+    // DAOs count), but not one the floor is shared between (R-econ-1): it
+    // redeems for the real ZEC it brought, which is none.
+    assert_eq!(c.vm.market.collections[&CAVE].outstanding, 2);
     assert_eq!(c.vm.market.credit_items.get(&item_asset(&CAVE, 1)), Some(&Fixed::ZERO));
     assert!(!c.vm.market.credits.held.contains_key(&credit_key(&CAVE, &BOB)), "credit spent");
 
@@ -285,4 +286,41 @@ fn the_open_mint_cap_binds_one_party() {
         minted <= 1,
         "RED R-econ-2: a 1-per-wallet cap let one party mint {minted} items via free accounts"
     );
+}
+
+/// R-econ-1 and governance: an item credit paid for is a member like any
+/// other (§172/§173: membership is holding an unspent item). It votes, and
+/// a strict proposal's quorum base, the items outstanding when its vote
+/// opens, counts it.
+#[test]
+fn a_credit_paid_item_votes_and_counts_in_the_quorum_base() {
+    let mut c = Chain::on(7);
+    c.mint(ALICE, 1);
+    c.ok(Op::RegisterCollection { program: program::register_collection(), asset: CAVE, creator: TREASURY, quote: ZEC, fee_bps: 0, cap: 12 });
+    c.ok(Op::SetSale { program: program::sale_open(), collection: CAVE, ticket_price: TICKET, claim_price: CLAIM, open_price: OPEN, treasury_bps: 0 });
+    c.ok(Op::CloseSale { program: program::sale_close(), collection: CAVE, zcash_height: 10, zcash_hash: [7; 32] });
+    c.ok(Op::SetOpenTerms { program: program::sale_open_mint(), collection: CAVE, listed_price: OPEN, cap: 20, unbacked_credit: true });
+    let secret = [0x5d; 32];
+    c.ok(Op::PostCredit { program: program::sale_vouchers(), collection: CAVE, burn: [3; 32], commitment: voucher_commitment(&BOB, &secret), amount: OPEN });
+    c.ok(Op::RedeemCredit { buyer: BOB, program: program::sale_claim(), collection: CAVE, secret });
+    let order = [0u32, 1];
+    let open: Vec<Hash> = order.iter().enumerate().map(|(i, s)| open_leaf(i as u32, *s)).collect();
+    c.ok(Op::PostOpenMint { program: program::sale_open_mint(), collection: CAVE, root: merkle_root(&open), count: 2 });
+    let alice_item = c.note(ALICE, item_asset(&CAVE, 0), ITEM_UNIT);
+    let alice_c = commitment(&alice_item.note).unwrap();
+    let (inputs, change) = c.fund(ALICE, OPEN.0);
+    let nonce = c.fresh();
+    c.ok(Op::MintOpen { buyer: ALICE, program: program::sale_mint(), collection: CAVE, serial: 0, proof: merkle_proof(&open, 0), item: alice_item, nonce, inputs, change });
+    let bob_item = c.note(BOB, item_asset(&CAVE, 1), ITEM_UNIT);
+    let bob_c = commitment(&bob_item.note).unwrap();
+    let nonce = c.fresh();
+    c.ok(Op::MintOpen { buyer: BOB, program: program::sale_mint(), collection: CAVE, serial: 1, proof: merkle_proof(&open, 1), item: bob_item, nonce, inputs: vec![], change: vec![] });
+
+    c.ok(Op::DaoClock { program: program::dao_configure(), height: 100, hash: [9; 32] });
+    c.ok(Op::SetDaoTerms { program: program::dao_configure(), collection: CAVE, backers: 1, window_blocks: 10, quorum_bps: 10_000 });
+    c.ok(Op::Propose { proposer: ALICE, program: program::dao(), collection: CAVE, item: alice_c, text: [4; 32], pay: None });
+    let p = &c.vm.market.daos[&CAVE].proposals[&1];
+    assert_eq!(p.terms.unwrap().base, 2, "both items are outstanding when the vote opens");
+    c.ok(Op::Vote { voter: BOB, program: program::dao(), collection: CAVE, proposal: 1, items: vec![bob_c], choice: objectvm::dao::YES });
+    assert_eq!(c.vm.market.daos[&CAVE].proposals[&1].yes.len(), 1, "the credit-paid item votes");
 }

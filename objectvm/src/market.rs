@@ -1974,20 +1974,28 @@ impl ObjectVm {
         // Items unbacked credit paid for (R-econ-1) redeem for the real ZEC
         // their payment put in, and the rest of the floor is shared by the
         // others alone. With none, this is the rule as it always was.
+        // Every item stays in `outstanding` (it is what DAOs count); the
+        // floor's shared part is split only between those credit did not
+        // pay for.
         let own: Vec<i128> = burned.iter().filter_map(|(_, _, a)| self.market.credit_items.get(a).map(|f| f.0)).collect();
-        let k = (burned.len() - own.len()) as u32;
-        if k > 0 && (terms.outstanding == 0 || k > terms.outstanding) {
+        let k = burned.len() as u32;
+        if terms.outstanding == 0 || k > terms.outstanding {
             return Err("the collection's supply does not cover that");
         }
-        let held_own = self
+        let (held_n, held_own) = self
             .market
             .credit_items
             .iter()
             .filter(|(a, _)| self.market.items.get(*a).map(|i| &i.collection) == Some(collection))
-            .try_fold(0i128, |t, (_, f)| t.checked_add(f.0))
+            .try_fold((0u32, 0i128), |(n, t), (_, f)| Some((n + 1, t.checked_add(f.0)?)))
             .ok_or("overflow")?;
+        let sharing = terms.outstanding.checked_sub(held_n).ok_or("the collection's supply does not cover that")?;
+        let k_shared = k - own.len() as u32;
+        if k_shared > sharing {
+            return Err("the collection's supply does not cover that");
+        }
         let shared = terms.floor.0.checked_sub(held_own).filter(|v| *v >= 0).ok_or("the floor does not cover what credit items hold in it")?;
-        let mut payout = if k == 0 { 0 } else { zyn_vm::fixed::mul_div(shared, k as i128, terms.outstanding as i128).ok_or("overflow")? };
+        let mut payout = if k_shared == 0 { 0 } else { zyn_vm::fixed::mul_div(shared, k_shared as i128, sharing as i128).ok_or("overflow")? };
         for o in &own {
             payout = payout.checked_add(*o).ok_or("overflow")?;
         }
