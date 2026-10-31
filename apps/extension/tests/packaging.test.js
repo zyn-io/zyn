@@ -28,7 +28,8 @@ test('the two builds differ only in how the background runs', () => {
 test('it asks for one host and no more than a wallet needs', () => {
   const m = json('dist/manifest.json');
   assert.deepEqual(m.host_permissions, [`${API}/*`]);
-  assert.deepEqual(m.permissions, ['storage']);
+  // alarms: the idle lock removes the keys at the deadline (NAP-10); no warning at install.
+  assert.deepEqual(m.permissions, ['storage', 'alarms']);
   assert.ok(!JSON.stringify(m).includes('8977'), 'no desktop app address');
   // The provider is offered to https pages and local development only.
   for (const cs of m.content_scripts) assert.ok(cs.matches.every((p) => p.startsWith('https://') || /^http:\/\/(localhost|127\.0\.0\.1)\//.test(p)), cs.matches.join());
