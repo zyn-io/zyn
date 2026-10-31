@@ -96,6 +96,18 @@ const teamRule = (z) => (z?.rule === 'weighted' ? `the team's account casts ${Nu
 
 /// This wallet's items of `collection`, as the DAO's member proofs: refused
 /// when it holds none, so a site learns only that this wallet is not a member.
+/// What a vote card says a proposal is: the chain holds only its text's
+/// SHA-256, so the words are shown only when the site hands them over and
+/// they hash to exactly that (NAP-6). Otherwise the card says it cannot show
+/// them, and the vote is marked danger: a site could describe proposal #N as
+/// anything.
+export function proposalText(hash, given) {
+  if (typeof given === 'string' && given && hex(sha256(new TextEncoder().encode(given))) === String(hash)) {
+    return { text: given, danger: false };
+  }
+  return { text: 'Nap cannot show this proposal\'s text. Read it on the DAO page before you vote.', danger: true };
+}
+
 async function daoItems(ctx, collection) {
   const h = await holdings(ctx);
   const mine = h.held.map((note) => ({ note, item: h.items.get(note.asset) })).filter((x) => x.item?.collection === collection && BigInt(x.note.amount) === mk.ITEM_UNIT);
@@ -1438,10 +1450,12 @@ export const METHODS = {
       const pays = prop.pay ? `${wadText(BigInt(prop.pay.amount))} ${await quoteName(ctx, prop.pay.asset)} to ${shortHex(prop.pay.to)}` : 'nothing';
       const word = { back: 'Back', yes: 'Vote yes on', no: 'Vote no on' }[p.choice];
       const zyn = prop.track === 'zyn';
+      const shown = proposalText(prop.text, p.text);
       return {
         title: `${word} ${zyn ? 'Zyn ' : ''}proposal #${id}`,
+        danger: shown.danger,
         rows: [
-          ['Text', `hash ${prop.text.slice(0, 16)}…`],
+          ['Text', shown.text],
           zyn ? ['Team vote', `${teamRule(dao.zyn)}; so far ${prop.team === 'none' || !prop.team ? 'not cast' : prop.team}`] : ['Treasury pays', pays],
           ['Items', `${mine.length} of yours, one vote each; any that voted before are skipped`],
         ],
