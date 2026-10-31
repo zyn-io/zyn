@@ -83,7 +83,7 @@ use zyn_vm::spec::MicrochainVm;
 use zyn_vm::{program, Fixed};
 use zynzapd::sol_pool;
 use zynzapd::squads;
-use zynzapd::sol_bridge::{as_pool_destination, base64, base64_encode, decode_deposit, decode_token_deposit, fixed_of, fixed_of_units, lamports_of, pool_address, pool_events, tx_ref, units_of, NETWORK_FEE};
+use zynzapd::sol_bridge::{as_pool_destination, base64, base64_encode, decode_deposit, decode_token_deposit, fixed_of, fixed_of_units, lamports_of, mark_stuck, payable_subset, pool_address, pool_events, signatures_since, stuck_exits, tx_ref, units_of, NETWORK_FEE};
 
 fn env(k: &str, d: &str) -> String {
     std::env::var(k).ok().filter(|v| !v.is_empty()).unwrap_or_else(|| d.to_string())
@@ -306,6 +306,34 @@ impl Bridge {
         Ok(r.get("receipts").and_then(Value::as_str).unwrap_or("").to_string())
     }
 
+    /// Every finalized signature for `address` since `until`, newest first,
+    /// every page of them (BR-6).
+    fn all_signatures(&self, address: &str, until: Option<&str>) -> Result<Vec<Value>, String> {
+        signatures_since(1000, |before| {
+            let mut opts = json!({ "commitment": "finalized", "limit": 1000 });
+            if let Some(u) = until {
+                opts["until"] = json!(u);
+            }
+            if let Some(b) = before {
+                opts["before"] = json!(b);
+            }
+            Ok(self.solana("getSignaturesForAddress", json!([address, opts]))?.as_array().cloned().unwrap_or_default())
+        }, |_| false)
+    }
+
+    /// A deposit the ledger refused: written down for a refund, and the pass
+    /// goes on. A refusal used to fail the pass before the cursor moved, so
+    /// one crafted transfer stopped every deposit and — since `once` ran
+    /// deposits first — every exit (BR-4).
+    fn refused(&self, sig: &str, what: &str, receipts: &str) {
+        let why: String = receipts.chars().take(160).collect();
+        eprintln!("zyn-sol-bridge: ALERT the ledger refused deposit {sig} ({what}) — {why}; listed in refused-deposits.jsonl, NOT credited");
+        use std::io::Write as _;
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(self.state.join("refused-deposits.jsonl")) {
+            let _ = writeln!(f, "{}", json!({ "signature": sig, "what": what, "why": why }));
+        }
+    }
+
     /// New deposits since each cursor: SOL into the vault, and each token
     /// into the vault's token account. Each is posted once; the chain refuses
     /// a reference it has seen, so re-reading history is harmless.
@@ -323,12 +351,7 @@ impl Bridge {
         for (lamports, pool) in &self.pools {
             let cursor = self.state.join(format!("pool-cursor-{pool}"));
             let until = std::fs::read_to_string(&cursor).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
-            let mut opts = json!({ "commitment": "finalized", "limit": 1000 });
-            if let Some(u) = &until {
-                opts["until"] = json!(u);
-            }
-            let rows = self.solana("getSignaturesForAddress", json!([pool, opts]))?;
-            let rows = rows.as_array().cloned().unwrap_or_default();
+            let rows = self.all_signatures(pool, until.as_deref())?;
             let newest = rows.first().and_then(|r| r["signature"].as_str()).map(String::from);
             for r in rows.iter().rev() {
                 let Some(sig) = r["signature"].as_str() else { continue };
@@ -347,7 +370,8 @@ impl Bridge {
                         continue;
                     }
                     if receipts.contains("Refused") {
-                        return Err(format!("{sig}: the ledger refused a private deposit — {}", receipts.chars().take(160).collect::<String>()));
+                        self.refused(sig, &format!("private {lamports} lamports"), &receipts);
+                        continue;
                     }
                     println!("in:  {sig} — private {lamports} lamports waiting for {}", hex(&code));
                 }
@@ -362,12 +386,7 @@ impl Bridge {
     fn deposits_at(&self, watched: &str, cursor_name: String, token: Option<usize>) -> Result<(), String> {
         let cursor = self.state.join(cursor_name);
         let until = std::fs::read_to_string(&cursor).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
-        let mut opts = json!({ "commitment": "finalized", "limit": 1000 });
-        if let Some(u) = &until {
-            opts["until"] = json!(u);
-        }
-        let rows = self.solana("getSignaturesForAddress", json!([watched, opts]))?;
-        let rows = rows.as_array().cloned().unwrap_or_default();
+        let rows = self.all_signatures(watched, until.as_deref())?;
         let newest = rows.first().and_then(|r| r["signature"].as_str()).map(String::from);
         for r in rows.iter().rev() {
             let Some(sig) = r["signature"].as_str() else { continue };
@@ -392,12 +411,28 @@ impl Bridge {
                 continue;
             }
             if receipts.contains("Refused") {
-                return Err(format!("{sig}: the ledger refused the deposit — {}", receipts.chars().take(160).collect::<String>()));
+                self.refused(sig, &what, &receipts);
+                continue;
             }
             println!("in:  {sig} — {what} waiting for {}", hex(&commitment));
         }
         if let Some(n) = newest {
             std::fs::write(&cursor, n).map_err(|e| format!("{}: {e}", cursor.display()))?;
+        }
+        Ok(())
+    }
+
+    fn stuck_path(&self) -> std::path::PathBuf {
+        self.state.join("stuck-exits.json")
+    }
+
+    /// Set aside the exits at `positions` of a batch as unpayable, said
+    /// loudly, so the rest of the queue moves (BR-5).
+    fn set_aside(&self, covers: &[u32], positions: &[usize], why: &str) -> Result<(), String> {
+        for &i in positions {
+            let Some(index) = covers.get(i) else { continue };
+            eprintln!("zyn-sol-bridge: ALERT exit {index} cannot be paid ({why}); set aside in {} — the others go", self.stuck_path().display());
+            mark_stuck(&self.stuck_path(), *index, why)?;
         }
         Ok(())
     }
@@ -478,10 +513,19 @@ impl Bridge {
         let mut covers = Vec::new();
         let mut private = Vec::new();
         let kinds: Vec<([u8; 32], Option<&Token>)> = std::iter::once((self.asset, None)).chain(self.tokens.iter().map(|t| (t.asset, Some(t)))).collect();
+        // Exits found unpayable before are left out until a human clears
+        // them, so they cannot hold the batch (BR-5).
+        let stuck = stuck_exits(&self.stuck_path());
+        if !stuck.is_empty() {
+            eprintln!("zyn-sol-bridge: {} exit(s) are set aside as unpayable — see {}", stuck.len(), self.stuck_path().display());
+        }
         for (asset, token) in kinds {
             let rows = zynzapd::object_client::call(&self.node, "zyn_bridgeExits", json!({ "token": self.token()?, "asset": hex(&asset) }))?;
             for r in rows.as_array().into_iter().flatten() {
                 let (Some(index), Some(to)) = (r["index"].as_u64(), r["to"].as_str()) else { continue };
+                if stuck.contains_key(&(index as u32)) {
+                    continue;
+                }
                 let amount = Fixed(r["amount"].as_str().and_then(|a| a.parse().ok()).unwrap_or(0));
                 let Some(to) = unhex(to) else { continue };
                 // A private exit names a note, not an address (§158.4).
@@ -500,6 +544,18 @@ impl Bridge {
                     eprintln!("zyn-sol-bridge: exit {index} is not a whole number of the asset's units; it waits");
                     continue;
                 };
+                // A token payout opens the recipient's token account if it
+                // has none, and the vault pays that rent — about 0.002 SOL a
+                // time, out of what backs SOL.zy, for as many dust exits as
+                // anyone cares to make (BR-12). It waits for the recipient
+                // to have one; anyone can open it for them.
+                if let Some((mint, _)) = payout.token {
+                    let ata = zyn_bridge::solana::associated_token_address(&to, &mint);
+                    if self.account(&base58_encode(&ata), "confirmed")?.is_none() {
+                        eprintln!("zyn-sol-bridge: exit {index} waits — its recipient has no token account for this mint, and the vault does not pay to open one");
+                        continue;
+                    }
+                }
                 payouts.push(payout);
                 covers.push(index as u32);
             }
@@ -533,11 +589,15 @@ impl Bridge {
         // A SOL exit pays the network fee, so lamports leaving the vault equal
         // what Zyn burned. A token-only payment's fee comes from the vault's
         // SOL buffer, which a plain top-up (no memo) keeps up.
-        if let Some(first) = group.iter_mut().find(|p| p.token.is_none()) {
-            if first.lamports <= NETWORK_FEE {
-                return Err(format!("an exit cannot cover the {NETWORK_FEE}-lamport network fee"));
+        if let Some(pos) = group.iter().position(|p| p.token.is_none()) {
+            if group[pos].lamports <= NETWORK_FEE {
+                // Set aside, not a reason to pay nobody (BR-5).
+                if covers.len() > pos {
+                    self.set_aside(&covers, &[pos], "it cannot cover the network fee")?;
+                }
+                return Ok(());
             }
-            first.lamports -= NETWORK_FEE;
+            group[pos].lamports -= NETWORK_FEE;
         }
         let mut quorum = RemoteSolanaQuorum::new(custodians.clone());
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
@@ -576,8 +636,19 @@ impl Bridge {
 
     /// The finalized transaction that executed a vault transaction, if any.
     fn executed_by(&self, transaction: &str) -> Result<Option<String>, String> {
-        let rows = self.solana("getSignaturesForAddress", json!([transaction, { "commitment": "finalized", "limit": 50 }]))?;
-        for r in rows.as_array().into_iter().flatten() {
+        // Every page, newest first: one page of 50 let anyone push the
+        // execution out of sight with 50 cheap transactions naming the
+        // account, and the batch was then never settled and nothing more was
+        // proposed (BR-7). A row does not say whether it is the execution, so
+        // all are listed; only successful ones are fetched below.
+        let rows = signatures_since(1000, |before| {
+            let mut opts = json!({ "commitment": "finalized", "limit": 1000 });
+            if let Some(b) = before {
+                opts["before"] = json!(b);
+            }
+            Ok(self.solana("getSignaturesForAddress", json!([transaction, opts]))?.as_array().cloned().unwrap_or_default())
+        }, |_| false)?;
+        for r in &rows {
             let Some(sig) = r["signature"].as_str() else { continue };
             if !r["err"].is_null() {
                 continue;
@@ -603,6 +674,19 @@ impl Bridge {
             }
         }
         Ok(ok)
+    }
+
+    /// Whether the vault could pay these payouts: `Err` only when nobody could
+    /// answer.
+    fn would_pay(&self, payer: &[u8; 32], payouts: &[zyn_bridge::solana::SolPayout]) -> Result<bool, String> {
+        let ixs = squads::payout_ixs(&self.vault_key, payouts)?;
+        let msg = sol_pool::message(payer, &ixs, &[0u8; 32]);
+        let signers = msg[0] as usize;
+        let mut tx = vec![signers as u8];
+        tx.extend(std::iter::repeat(0u8).take(64 * signers));
+        tx.extend_from_slice(&msg);
+        let r = self.solana("simulateTransaction", json!([base64_encode(&tx), { "encoding": "base64", "sigVerify": false, "replaceRecentBlockhash": true, "commitment": "confirmed" }]))?;
+        Ok(r["value"]["err"].is_null())
     }
 
     /// Run the payouts as the vault would, without signatures: owners are
@@ -740,6 +824,19 @@ impl Bridge {
         let index = ms.transaction_index + 1;
         payouts.truncate(SQUADS_BATCH);
         covers.truncate(payouts.len());
+        // A payout the vault could not make is set aside before anything is
+        // proposed, so it cannot hold up the exits behind it (BR-5).
+        if !covers.is_empty() {
+            let (keep, drop) = payable_subset(&payouts, |b| self.would_pay(&me, b))?;
+            if !drop.is_empty() {
+                self.set_aside(&covers, &drop, "the vault could not make this payout (simulation refused it)")?;
+                payouts = keep.iter().map(|i| payouts[*i]).collect();
+                covers = keep.iter().map(|i| covers[*i]).collect();
+            }
+            if payouts.is_empty() {
+                return Ok(());
+            }
+        }
         let bh = blockhash(&self.agent, &self.rpc_url)?;
         // The batch and its proposal go in one transaction; fewer payouts
         // until it fits.
@@ -862,8 +959,10 @@ impl Bridge {
     }
 
     fn once(&self) -> Result<(), String> {
-        self.deposits()?;
-        match self.custody {
+        // Exits are paid whatever the deposits did: a deposit pass that
+        // failed used to return before anything was paid (BR-4).
+        let deposits = self.deposits();
+        let paid = match self.custody {
             Custody::Squads { .. } => self.pay_squads(),
             Custody::Custodians { .. } => {
                 if !self.follow_up()? {
@@ -871,7 +970,8 @@ impl Bridge {
                 }
                 Ok(())
             }
-        }
+        };
+        deposits.and(paid)
     }
 }
 

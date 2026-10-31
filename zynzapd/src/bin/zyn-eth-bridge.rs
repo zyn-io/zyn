@@ -326,11 +326,16 @@ impl Bridge {
     /// registered, oldest first, batched: what one withdrawal pays.
     fn next_batch(&self) -> Result<(Vec<eth::Payout>, Vec<u64>), String> {
         let mut exits = Vec::new();
+        // Set aside as unpayable before (BR-5): left out until a human clears them.
+        let stuck = zynzapd::sol_bridge::stuck_exits(&self.state.join("stuck-exits.json"));
         for c in &self.assets {
             let v = self.vault_asset(c)?;
             let rows = zynzapd::object_client::call(&self.node, "zyn_bridgeExits", json!({ "token": self.token()?, "asset": hex(&c.zyn) }))?;
             for r in rows.as_array().into_iter().flatten() {
                 let (Some(index), Some(to)) = (r["index"].as_u64(), r["to"].as_str()) else { continue };
+                if stuck.contains_key(&(index as u32)) {
+                    continue;
+                }
                 let Some(amount) = r["amount"].as_str().and_then(|a| a.parse::<u128>().ok()).filter(|a| *a > 0) else { continue };
                 let Some(to) = unhex(to).and_then(|b| <[u8; 20]>::try_from(b).ok()) else { continue };
                 if !v.registered {
@@ -452,18 +457,41 @@ impl Bridge {
             return Ok(());
         }
 
-        let (payouts, covers) = self.next_batch()?;
+        let (mut payouts, mut covers) = self.next_batch()?;
         if payouts.is_empty() {
             return Ok(());
         }
         let nonce = self.vault_nonce()?;
         let epoch = zynzapd::object_client::call(&self.node, "zyn_status", json!({}))?["epoch"].as_u64().unwrap_or(0);
-        let data = eth::withdraw_as_signer_call(nonce, epoch, &payouts);
         let vault_hex = eth::checksummed(&self.vault);
         // Simulate it as the Safe first: owners are only asked to approve a
-        // payout the vault would accept (right nonce, enough funds, known asset).
-        self.eth("eth_call", json!([{ "from": safe_hex, "to": vault_hex, "data": format!("0x{}", hex(&data)) }, "latest"]))
-            .map_err(|e| format!("the payout would fail if the Safe executed it — not proposing: {e}"))?;
+        // payout the vault would accept (right nonce, enough funds, known
+        // asset). One payout the vault would revert on — a recipient that
+        // rejects ETH, a token that refuses the address — failed the batch
+        // on every pass and every exit behind it waited (BR-5): it is set
+        // aside and the others go.
+        let would_pay = |batch: &[eth::Payout]| -> Result<bool, String> {
+            let data = eth::withdraw_as_signer_call(nonce, epoch, batch);
+            match self.eth("eth_call", json!([{ "from": safe_hex, "to": vault_hex, "data": format!("0x{}", hex(&data)) }, "latest"])) {
+                Ok(_) => Ok(true),
+                Err(e) if e.to_ascii_lowercase().contains("revert") => Ok(false),
+                Err(e) => Err(e),
+            }
+        };
+        let (keep, drop) = zynzapd::sol_bridge::payable_subset(&payouts, would_pay)?;
+        if !drop.is_empty() {
+            let path = self.state.join("stuck-exits.json");
+            for &i in &drop {
+                eprintln!("zyn-eth-bridge: ALERT exit {} cannot be paid (the vault would revert); set aside in {} — the others go", covers[i], path.display());
+                zynzapd::sol_bridge::mark_stuck(&path, covers[i] as u32, "the vault would revert this payout")?;
+            }
+            payouts = keep.iter().map(|i| payouts[*i]).collect();
+            covers = keep.iter().map(|i| covers[*i]).collect();
+            if payouts.is_empty() {
+                return Ok(());
+            }
+        }
+        let data = eth::withdraw_as_signer_call(nonce, epoch, &payouts);
         // The Safe's next free nonce: past what is executed and what is queued.
         let onchain = self.safe_nonce()?;
         let queued = self
@@ -684,14 +712,14 @@ impl Bridge {
     }
 
     fn once(&self) -> Result<(), String> {
-        self.deposits()?;
-        if self.safe.is_some() {
-            return self.pay_safe();
-        }
-        if !self.follow_up()? {
-            self.pay()?;
-        }
-        Ok(())
+        // Exits are paid whatever the deposits did (BR-4).
+        let deposits = self.deposits();
+        let paid = if self.safe.is_some() {
+            self.pay_safe()
+        } else {
+            self.follow_up().and_then(|busy| if busy { Ok(()) } else { self.pay() })
+        };
+        deposits.and(paid)
     }
 }
 
