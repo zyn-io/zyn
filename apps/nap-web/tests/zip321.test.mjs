@@ -32,3 +32,15 @@ test('a request Nap writes is one it reads back', () => {
   assert.equal(r.message, 'Cave');
   assert.equal(zatoshiOf('0.00000001'), 1);
 });
+
+// NAP-7: other wallets and QR previews show the path's address; a request
+// whose `address=` names another would pay that one instead. Two
+// addresses is refused, whichever way round.
+test('a request with an address in the path and an address= parameter is refused', () => {
+  const A = 'utest1h6sfz7alnztp0vst6u0s8sxj9zhzrv5s7qjy5897qcdse75epp43x4uus90naxaea973q22nshuggyywujdj5zulckj2vppz85x2t407';
+  const B = 'tmAMWUnnjjpM7TDb81PykSxGJpThsw453ND';
+  assert.throws(() => parsePaymentRequest(`zcash:${A}?address=${B}&amount=1`), /names an address twice/);
+  assert.throws(() => parsePaymentRequest(`zcash:${A}?amount=1&address=${A}`), /names an address twice/);
+  assert.equal(parsePaymentRequest(`zcash:?address=${B}&amount=1`).address, B, 'the parameter alone is ZIP-321');
+  assert.equal(parsePaymentRequest(`zcash:${A}?amount=1`).address, A);
+});

@@ -51,7 +51,12 @@ export function parsePaymentRequest(uri) {
       if (seen.has(key)) throw new Error(`The request names ${key} twice`);
       seen.add(key);
       switch (key) {
-        case 'address': out.address = value; break;
+        // ZIP-321 puts the address in the path or in `address=`, not both:
+        // other wallets show the path's, and paying the other would pay
+        // someone the holder never saw (NAP-7).
+        case 'address':
+          if (path) throw new Error('The request names an address twice');
+          out.address = value; break;
         case 'amount': out.zatoshi = zatoshiOf(value); break;
         case 'memo': {
           const bytes = base64urlBytes(value);
