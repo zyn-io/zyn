@@ -33,6 +33,7 @@ import { deriveZecKeys, stopZec, ZecAccount } from './zec/client.js';
 import { ERR, METHODS, ProviderError, session } from './connect-ops.js';
 import { allowed, connectedTo, SCOPES, scopesOf, withConnection, withScope, without } from './connect-grants.js';
 import { endpoint, IN_EXTENSION } from './origin.js';
+import { approveGuard } from './approve-guard.js';
 import './styles.css';
 import './connect.css';
 
@@ -448,17 +449,40 @@ function show(inner, { keep = false } = {}) {
   const yes = root.querySelector('#yes');
   const no = root.querySelector('#no');
   if (yes) {
-    // Armed after a moment: a double click meant for the last screen must not
-    // land on this one's Approve.
-    yes.disabled = true;
-    setTimeout(() => { yes.disabled = false; }, 500);
-    yes.onclick = () => { void touchSession(); const a = answer; answer = null; a?.(true); };
+    // Armed after a moment, and only while this window has the holder's
+    // attention: a double click meant for the last screen, or for the site
+    // that just pulled this window in front, must not land on Approve.
+    guard.drawn();
+    syncYes();
+    yes.onclick = (event) => {
+      if (!guard.click({ keyboard: event.detail === 0 })) { syncYes(); return; }
+      void touchSession(); const a = answer; answer = null; a?.(true);
+    };
   }
   // A click on a card is the holder at the keyboard: the one thing in this
   // window, besides unlocking, that keeps the session from lapsing.
   if (no) no.onclick = () => { void touchSession(); const a = answer; answer = null; a?.(false); };
   root.querySelector('#disconnect')?.addEventListener('click', () => { forget(site); render(); });
 }
+
+// NAP-4: the site places this window and may focus it mid-gesture.
+const attentive = () => document.hasFocus() && document.visibilityState === 'visible';
+const guard = approveGuard({ focused: attentive });
+let rearm = null;
+/// Approve looks as armed as it is, and checks again when the wait is over.
+function syncYes() {
+  const yes = root.querySelector('#yes');
+  clearTimeout(rearm);
+  if (!yes) return;
+  yes.disabled = !guard.ready();
+  const wait = guard.wait();
+  if (yes.disabled && wait !== null && wait > 0) rearm = setTimeout(syncYes, wait + 10);
+}
+window.addEventListener('blur', () => { guard.blur(); syncYes(); });
+window.addEventListener('focus', () => { guard.focus(); syncYes(); });
+document.addEventListener('visibilitychange', () => { if (attentive()) guard.focus(); else guard.blur(); syncYes(); });
+window.addEventListener('pointermove', () => { if (!guard.ready()) { guard.move(); syncYes(); } }, true);
+window.addEventListener('pointerdown', (event) => guard.down({ pointerType: event.pointerType }), true);
 
 function frame(inner) {
   return `<div class="grain"></div><header class="cn-head"><span class="brand"><img src="/nap-mark.png" alt=""><span>Nap</span></span>${config ? `<span class="network"><i></i>${esc(config.network)}</span>` : ''}</header>
