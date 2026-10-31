@@ -1083,6 +1083,61 @@ pub fn faucet_open(chain_id: u32) -> bool {
     chain_id != 26460
 }
 
+/// The epoch from which a chain takes the rules of the 31 Oct 2026 audit:
+/// listings priced at most [`MAX_LISTING_PRICE`] (VM-1), a listed item's
+/// nullifier reserved to that item, through a cancel, until the item moves
+/// (VM-3), and note ciphertexts at most [`MAX_NOTE_CIPHERTEXT`] bytes (RPC-2).
+/// Each refuses something earlier rules applied, so the live chains take
+/// them at an epoch the operator picks after scanning their journals; until
+/// then `u64::MAX`, which is never. Every other chain has them from genesis.
+pub const MAINNET_HARDENING_FROM: u64 = u64::MAX;
+pub const TESTNET_HARDENING_FROM: u64 = u64::MAX;
+
+pub fn hardening_from(chain_id: u32) -> u64 {
+    match chain_id {
+        26460 => MAINNET_HARDENING_FROM,
+        212 => TESTNET_HARDENING_FROM,
+        _ => 0,
+    }
+}
+
+/// The highest price a listing may ask: 10^15 whole units of anything. Far
+/// above any real price, and far enough below `i128::MAX` that a price plus
+/// both sides' fees, or a floor plus its share of one, always fits.
+pub const MAX_LISTING_PRICE: i128 = 1_000_000_000_000_000 * zyn_vm::fixed::WAD;
+
+/// The longest note ciphertext a chain stores: a 128-byte padded plaintext
+/// and its 16-byte tag (`zyn_vm::note_enc`). Every honest wallet writes
+/// exactly this; anything longer is only weight on the published log.
+pub const MAX_NOTE_CIPHERTEXT: usize = zyn_vm::note_enc::PLAINTEXT_LEN + 16;
+
+impl ObjectVm {
+    /// Whether any note `intent` would create carries a ciphertext longer
+    /// than [`MAX_NOTE_CIPHERTEXT`]: the outputs a holder writes, and the
+    /// notes the operator's doors seal.
+    pub fn carries_long_ciphertext(intent: &Op) -> bool {
+        let long = |e: &EncryptedNote| e.ciphertext.len() > MAX_NOTE_CIPHERTEXT;
+        match intent {
+            Op::Deposit { enc, .. } | Op::DepositWithFee { enc, .. } | Op::MintItem { enc, .. } => long(enc),
+            _ => intent.created().iter().any(|o| long(&o.enc)),
+        }
+    }
+
+    /// Whether this epoch runs under `hardening_from`'s rules.
+    pub fn hardened(&self) -> bool {
+        self.epoch >= hardening_from(self.chain_id)
+    }
+
+    /// Whether `n` is a listed item's nullifier, reserved to an item other
+    /// than `c` (VM-3). A listing publishes the nullifier its sale will use;
+    /// without the reservation anyone could spend a note of their own under
+    /// it, and the listed item could then never be sold, and a wallet that
+    /// derives nullifiers would count the item as spent.
+    pub(crate) fn reserved_elsewhere(&self, c: &Hash, n: &Hash) -> bool {
+        self.hardened() && self.market.listings.iter().any(|(item, l)| &l.nullifier == n && item != c)
+    }
+}
+
 impl ObjectVm {
     /// Whether this epoch's batches settle by `fair_batches_from`'s rules.
     pub(crate) fn fair_batches(&self) -> bool {
@@ -1314,6 +1369,9 @@ impl ObjectVm {
                 return vec![Receipt::Refused("the same nullifier twice in one intent")];
             }
             nullifiers_here.push(*n);
+            if self.reserved_elsewhere(c, n) {
+                return vec![Receipt::Refused("a listed item's nullifier retires only that item")];
+            }
             // The encumbrance in one line: it is still yours, and you still
             // cannot spend it while it is listed (§132.1).
             if self.offers.contains_key(c) {
@@ -1433,6 +1491,9 @@ impl ObjectVm {
             return vec![Receipt::Refused("the same nullifier twice in one intent")];
         }
         nullifiers_here.push(*item_nullifier);
+        if self.reserved_elsewhere(item, item_nullifier) {
+            return vec![Receipt::Refused("a listed item's nullifier retires only that item")];
+        }
         if payment.len() as u32 > self.limits.max_io || outputs.len() as u32 > self.limits.max_io {
             return vec![Receipt::Refused("too many objects in one claim")];
         }
@@ -1464,6 +1525,9 @@ impl ObjectVm {
                 return vec![Receipt::Refused("the same nullifier twice in one intent")];
             }
             nullifiers_here.push(*n);
+            if self.reserved_elsewhere(c, n) {
+                return vec![Receipt::Refused("a listed item's nullifier retires only that item")];
+            }
             consumed.push(note);
         }
 
@@ -1550,7 +1614,14 @@ impl ObjectVm {
         }
         // Both sides' fees leave the traders for the pots, and a listed
         // item's proceeds leave them for the seller's claim.
-        let into_market = each.0 * 2 + if listing.is_some() { offer.price_amount.0 - each.0 } else { 0 };
+        // Checked, because the price is the seller's to choose: a listing at
+        // `i128::MAX` made this sum overflow, and with overflow checks on that
+        // was a panic under the node lock, before any payment was looked at
+        // (VM-1). A refusal is what it always should have been.
+        let proceeds = if listing.is_some() { offer.price_amount.0 - each.0 } else { 0 };
+        let Some(into_market) = each.0.checked_mul(2).and_then(|f| f.checked_add(proceeds)) else {
+            return vec![Receipt::Refused("fee overflow")];
+        };
         if into_market > 0 {
             let q = delta.entry(offer.price_asset).or_insert(0);
             *q = match q.checked_sub(into_market) {
@@ -1561,6 +1632,18 @@ impl ObjectVm {
         if delta.values().any(|d| *d != 0) {
             return vec![Receipt::Refused("value not conserved")];
         }
+        // The floor's new size, before anything moves, so an overflow is a
+        // refusal rather than a half-applied sale.
+        let split = match (&terms, each.0 > 0) {
+            (Some(t), true) => {
+                let (to_pol, to_floor, to_creator) = market::resale_split(Fixed(each.0.saturating_mul(2)));
+                let Some(floor) = t.floor.0.checked_add(to_floor.0) else {
+                    return vec![Receipt::Refused("fee overflow")];
+                };
+                Some((to_pol, Fixed(floor), to_creator))
+            }
+            _ => None,
+        };
 
         // Only now.
         self.offers.remove(item);
@@ -1578,12 +1661,9 @@ impl ObjectVm {
         }
         *self.accounts.entry(*buyer).or_insert(0) += 1;
         self.accounts.entry(offer.seller).or_insert(0);
-        if let (Some(t), Some(coll), true) = (terms, collection, each.0 > 0) {
-            let (to_pol, to_floor, to_creator) = market::resale_split(Fixed(each.0.saturating_mul(2)));
+        if let (Some(t), Some(coll), Some((to_pol, floor, to_creator))) = (terms, collection, split) {
             let _ = self.market.to_pol(t.quote, to_pol);
-            self.market
-                .collections
-                .insert(coll, market::CollectionTerms { floor: Fixed(t.floor.0 + to_floor.0), ..t });
+            self.market.collections.insert(coll, market::CollectionTerms { floor, ..t });
             self.pay_creator_share(&coll, &market::sale_fee_source(item), t.creator, t.quote, to_creator);
         }
         if let Some(l) = listing {
@@ -1670,6 +1750,9 @@ impl ObjectVm {
                 return vec![Receipt::Refused("the same nullifier twice in one intent")];
             }
             nullifiers_here.push(*n);
+            if self.reserved_elsewhere(c, n) {
+                return vec![Receipt::Refused("a listed item's nullifier retires only that item")];
+            }
             consumed.push(note);
         }
 
@@ -1855,6 +1938,12 @@ impl ObjectVm {
                 if price_amount.0 <= 0 {
                     return Err("a listing needs a price above nothing");
                 }
+                // And not one so large that the sums over it stop fitting
+                // (VM-1): the take refuses those now, but a listing nobody
+                // can take is only a trap for wallets that show it.
+                if self.hardened() && price_amount.0 > MAX_LISTING_PRICE {
+                    return Err("a listing's price is at most 10^15 whole units");
+                }
                 if *expires_at_epoch < self.epoch {
                     return Err("already expired");
                 }
@@ -1940,6 +2029,12 @@ impl MicrochainVm for ObjectVm {
         self.intent_acc = zyn_vm::fold_intent(self.intent_acc, seq, &Self::encode_intent(intent));
         self.epoch_intents += 1;
 
+        // A note's ciphertext is a sealed note, not storage (RPC-2): every
+        // honest wallet writes exactly `MAX_NOTE_CIPHERTEXT` bytes, and the
+        // published log keeps whatever an intent carries, forever.
+        if self.hardened() && Self::carries_long_ciphertext(intent) {
+            return vec![Receipt::Refused("a note's ciphertext is at most 144 bytes")];
+        }
         match intent {
             Op::Mint { .. } if !faucet_open(self.chain_id) => {
                 vec![Receipt::Refused("Mint is the devnet faucet; mainnet issues only against deposits")]
@@ -2073,6 +2168,13 @@ impl MicrochainVm for ObjectVm {
                         return vec![Receipt::Refused("list a collection's items with List")];
                     }
                 }
+                // An object whose nullifier a cancelled `List` published sells
+                // through `List` again, under that nullifier: an offer would
+                // let the buyer retire it under any other and the record
+                // would no longer describe the sale (VM-3).
+                if self.hardened() && self.market.listings.contains_key(item) {
+                    return vec![Receipt::Refused("that object was listed with List; list it with List again")];
+                }
                 if let Err(why) = self.list(seller, item, price_asset, price_amount, expires_at_epoch) {
                     return vec![Receipt::Refused(why)];
                 }
@@ -2089,7 +2191,12 @@ impl MicrochainVm for ObjectVm {
                 match self.offers.get(item) {
                     Some(o) if &o.seller == seller => {
                         self.offers.remove(item);
-                        self.market.listings.remove(item);
+                        // The listing published the item's nullifier, and a
+                        // cancel cannot unpublish it: the record stays as the
+                        // item's reservation until the item moves (VM-3).
+                        if !self.hardened() {
+                            self.market.listings.remove(item);
+                        }
                         vec![Receipt::Delisted { item: *item }]
                     }
                     Some(_) => vec![Receipt::Refused("not the seller's listing")],
@@ -2297,8 +2404,13 @@ impl MicrochainVm for ObjectVm {
                 if self.nullifiers.contains(item_nullifier) || *item_nullifier == [0u8; 32] {
                     return vec![Receipt::Refused("that nullifier is spent")];
                 }
+                if self.reserved_elsewhere(item, item_nullifier) {
+                    return vec![Receipt::Refused("a listed item's nullifier retires only that item")];
+                }
                 let source = market::listing_source(seller, nonce);
-                if self.market.listings.values().any(|l| l.source == source)
+                // The item's own record, kept from a cancel, is replaced, not
+                // a clash (and before VM-3 no such record existed).
+                if self.market.listings.iter().any(|(c, l)| l.source == source && c != item)
                     || self.market.claims.contains_key(&market::claim_id(&source, 0))
                 {
                     return vec![Receipt::Refused("that nonce is in use; list with a fresh one")];
@@ -2591,6 +2703,12 @@ impl MicrochainVm for ObjectVm {
                 self.apply_lend_insure(donor, asset, *amount, inputs, change)
             }),
             Op::Seal => {
+                // A cancelled listing's record lasts while its item does
+                // (VM-3); once the item has moved, its nullifier names nothing.
+                if self.hardened() {
+                    let (live, offers) = (&self.live, &self.offers);
+                    self.market.listings.retain(|c, _| offers.contains_key(c) || live.contains_key(c));
+                }
                 // Batches clear and sales settle inside the epoch they belong
                 // to, so the root this seal commits already includes them.
                 self.settle_market();

@@ -1458,6 +1458,9 @@ impl ObjectVm {
                 return Err("the same nullifier twice in one intent");
             }
             nullifiers_here.push(*n);
+            if self.reserved_elsewhere(c, n) {
+                return Err("a listed item's nullifier retires only that item");
+            }
             let e = delta.entry(note.asset).or_insert(0);
             *e = e.checked_add(note.amount.0).ok_or("input overflow")?;
         }
@@ -1936,6 +1939,9 @@ impl ObjectVm {
                 return Err("the same nullifier twice in one intent");
             }
             nullifiers_here.push(*n);
+            if self.reserved_elsewhere(c, n) {
+                return Err("a listed item's nullifier retires only that item");
+            }
             burned.push((*c, *n, note.asset));
         }
         let k = burned.len() as u32;

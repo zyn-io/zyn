@@ -91,26 +91,177 @@ fn state_path(dir: &str, chain: u32) -> std::path::PathBuf {
 
 /// Holder intents one account may have sequenced in one epoch.
 const PER_ACCOUNT_PER_EPOCH: u32 = 12;
-static ADMITTED: Mutex<(u64, Vec<([u8; 32], u32)>)> = Mutex::new((0, Vec::new()));
+/// Searched on every submit, so a map rather than a list a flood of fresh
+/// keys would make long (RPC-3).
+static ADMITTED: Mutex<(u64, std::collections::BTreeMap<[u8; 32], u32>)> = Mutex::new((0, std::collections::BTreeMap::new()));
 
 /// Count this intent against its signers' share of the epoch; why not, if not.
 fn admit(epoch: u64, signers: &[[u8; 32]]) -> Option<&'static str> {
     let mut g = ADMITTED.lock().unwrap();
     if g.0 != epoch {
-        *g = (epoch, Vec::new());
+        *g = (epoch, std::collections::BTreeMap::new());
+    }
+    if signers.iter().any(|s| g.1.get(s).is_some_and(|n| *n >= PER_ACCOUNT_PER_EPOCH)) {
+        return Some("this account has sent its share of this epoch's intents; try again next epoch");
     }
     for s in signers {
-        if g.1.iter().any(|(a, n)| a == s && *n >= PER_ACCOUNT_PER_EPOCH) {
-            return Some("this account has sent its share of this epoch's intents; try again next epoch");
-        }
-    }
-    for s in signers {
-        match g.1.iter_mut().find(|(a, _)| a == s) {
-            Some((_, n)) => *n += 1,
-            None => g.1.push((*s, 1)),
-        }
+        *g.1.entry(*s).or_insert(0) += 1;
     }
     None
+}
+
+/// The longest a holder's frame may stay valid, in epochs (RPC-3): six hours
+/// at 15-second epochs. Nap signs for 100. A frame valid for ever kept its
+/// replay entry for ever, and could be held back and applied at any time.
+const MAX_FRAME_WINDOW: u64 = 1_440;
+
+/// Intents per epoch the door takes that cost nothing and leave state behind
+/// for good: a registration, or a launch or curve that puts nothing up (RPC-3,
+/// VM-5). Fewer than an epoch's 64, so fresh keys alone can never seal an
+/// epoch early, and the state they add grows at most this much per epoch.
+/// Inclusion, not consensus.
+const FREE_PER_EPOCH: u32 = 32;
+/// Of those, what one client may take in an epoch, so a single sender cannot
+/// spend everyone's budget. A client is the visitor the Nap relay vouches for
+/// with `ZYN_RELAY_KEY`, else the connection's address.
+const FREE_PER_CLIENT: u32 = 4;
+/// Beside the budget, not out of it: an account with a deposit waiting for it
+/// registering its first viewing key. That account has money held for it, so
+/// a flood of free intents must never keep it from claiming it.
+const FIRST_REGISTER_LANE: u32 = 8;
+
+/// One epoch's free intents at one node: in all, by client, and in the lane.
+#[derive(Default)]
+struct FreeBudget {
+    epoch: u64,
+    used: u32,
+    lane: u32,
+    by_client: std::collections::BTreeMap<String, u32>,
+}
+
+/// Per node (its directory), so test rigs in one process do not share it.
+static FREE_ADMITTED: Mutex<std::collections::BTreeMap<String, FreeBudget>> = Mutex::new(std::collections::BTreeMap::new());
+
+/// Accounts with a deposit held for them until they register, as the bridge
+/// pass last recorded them.
+static PENDING_ACCOUNTS: Mutex<std::collections::BTreeSet<[u8; 32]>> = Mutex::new(std::collections::BTreeSet::new());
+
+fn costs_nothing(op: &Op) -> bool {
+    matches!(op, Op::Register { .. } | Op::CreateLaunch { .. })
+        || matches!(op, Op::CreateCurve { inputs, .. } if inputs.is_empty())
+}
+
+/// What a free intent was charged to, so a later refusal can give it back.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum FreeCharge {
+    /// Not a free intent: nothing was charged.
+    Nothing,
+    Budget { dir: String, epoch: u64, client: String },
+    Lane { dir: String, epoch: u64 },
+}
+
+/// Charge a free intent to this epoch's budget, once every other check on it
+/// has passed. `first_register` is a Register for an account not yet
+/// registered that has a deposit waiting.
+fn charge_free(dir: &str, epoch: u64, client: &str, op: &Op, first_register: bool) -> Result<FreeCharge, &'static str> {
+    if !costs_nothing(op) {
+        return Ok(FreeCharge::Nothing);
+    }
+    let mut g = FREE_ADMITTED.lock().unwrap();
+    let b = g.entry(dir.to_string()).or_default();
+    if b.epoch != epoch {
+        *b = FreeBudget { epoch, ..FreeBudget::default() };
+    }
+    if first_register && b.lane < FIRST_REGISTER_LANE {
+        b.lane += 1;
+        return Ok(FreeCharge::Lane { dir: dir.to_string(), epoch });
+    }
+    let mine = b.by_client.get(client).copied().unwrap_or(0);
+    if mine >= FREE_PER_CLIENT {
+        return Err("this client has sent its share of this epoch's registrations and launches; try again next epoch");
+    }
+    if b.used >= FREE_PER_EPOCH {
+        return Err("this epoch has taken all the registrations and launches it can; try again next epoch");
+    }
+    b.used += 1;
+    b.by_client.insert(client.to_string(), mine + 1);
+    Ok(FreeCharge::Budget { dir: dir.to_string(), epoch, client: client.to_string() })
+}
+
+/// Give back what [`charge_free`] took, for an intent that was then refused.
+fn refund_free(charge: &FreeCharge) {
+    let mut g = FREE_ADMITTED.lock().unwrap();
+    match charge {
+        FreeCharge::Nothing => {}
+        FreeCharge::Budget { dir, epoch, client } => {
+            if let Some(b) = g.get_mut(dir).filter(|b| b.epoch == *epoch) {
+                b.used = b.used.saturating_sub(1);
+                if let Some(n) = b.by_client.get_mut(client) {
+                    *n = n.saturating_sub(1);
+                }
+            }
+        }
+        FreeCharge::Lane { dir, epoch } => {
+            if let Some(b) = g.get_mut(dir).filter(|b| b.epoch == *epoch) {
+                b.lane = b.lane.saturating_sub(1);
+            }
+        }
+    }
+}
+
+/// Who a request is from, for the free budget: the visitor the Nap relay
+/// names in `x-zyn-client`, when the request carries the relay's key, else
+/// the connection's address (an IPv6 address by its /64). `head` is the
+/// request's headers, lower-cased.
+fn client_of(head: &str, peer: Option<std::net::IpAddr>, relay_key: Option<&str>) -> String {
+    let header = |name: &str| {
+        head.lines().find_map(|l| l.strip_prefix(name).and_then(|r| r.strip_prefix(':')).map(|v| v.trim().to_string()))
+    };
+    if let (Some(want), Some(given), Some(client)) = (relay_key, header("x-zyn-relay-key"), header("x-zyn-client")) {
+        if !client.is_empty() && client.len() <= 64 && token_matches(&given, &want.to_lowercase()) {
+            return format!("relay:{client}");
+        }
+    }
+    match peer {
+        Some(std::net::IpAddr::V6(v6)) => {
+            let g = v6.segments();
+            format!("ip:{:x}:{:x}:{:x}:{:x}::/64", g[0], g[1], g[2], g[3])
+        }
+        Some(ip) => format!("ip:{ip}"),
+        None => "ip:unknown".to_string(),
+    }
+}
+
+/// The relay's key, from `ZYN_RELAY_KEY`; unset means no relay is trusted.
+fn relay_key() -> Option<&'static str> {
+    static KEY: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    KEY.get_or_init(|| std::env::var("ZYN_RELAY_KEY").ok().filter(|k| !k.trim().is_empty()).map(|k| k.trim().to_string())).as_deref()
+}
+
+/// What the holders' door refuses before anything is counted or journalled
+/// (inclusion, not consensus: replicas never see these). Each is something
+/// the VM applies, or applied before `hardening_from`, that no honest wallet
+/// sends and that costs the node or the chain for good.
+fn door_refusal(vm: &ObjectVm, op: &Op, expiry: u64) -> Option<&'static str> {
+    if expiry > vm.epoch.saturating_add(MAX_FRAME_WINDOW) {
+        return Some("a frame may be valid for at most 1,440 epochs; sign it again with a nearer expiry");
+    }
+    // RPC-2: a note's ciphertext is a sealed note, and the published log
+    // keeps whatever it is sent.
+    if ObjectVm::carries_long_ciphertext(op) {
+        return Some("a note's ciphertext is at most 144 bytes");
+    }
+    match op {
+        // RPC-1 / VM-1: no price that the sums over it cannot carry.
+        Op::List { price_amount, .. } | Op::PlaceOffer { price_amount, .. } if price_amount.0 > objectvm::MAX_LISTING_PRICE => {
+            Some("a listing's price is at most 10^15 whole units")
+        }
+        // RPC-3: a registration that changes nothing is only an intent.
+        Op::Register { account, viewing, .. } if vm.viewing.get(account) == Some(viewing) => {
+            Some("that viewing key is already registered for this account")
+        }
+        _ => None,
+    }
 }
 
 /// Why the node stopped taking intents, if it has (audit, 6 Oct 2026). A write
@@ -131,6 +282,41 @@ fn halt(reason: String) {
 
 fn halted() -> Option<String> {
     HALT.get().and_then(|h| h.lock().unwrap().clone())
+}
+
+/// Which of the node's shared locks a panicking thread left poisoned, if any.
+///
+/// A panic while one is held leaves it poisoned, and every later `lock()`
+/// then fails: before, each thread that touched it died on its `unwrap()` and
+/// the process stayed up doing nothing, so nothing restarted it (RPC-1). The
+/// state may be half-applied when that happens, so it is never unpoisoned
+/// and carried on with: [`watch_locks`] stops the process loudly instead, and
+/// the restart rebuilds from the saved state and the journal. The real fix is
+/// that apply and the handlers do not panic on what holders send; this is
+/// the guarantee that if one ever does, the node says so and comes back.
+fn poisoned(node: &Mutex<Node<ObjectVm>>, journal: &Mutex<Journal>, pub_log: &Mutex<Published>) -> Option<&'static str> {
+    if node.is_poisoned() {
+        Some("the node lock")
+    } else if journal.is_poisoned() {
+        Some("the journal lock")
+    } else if pub_log.is_poisoned() {
+        Some("the published log's lock")
+    } else {
+        None
+    }
+}
+
+/// Check the shared locks once a second; exit non-zero on a poisoned one, so
+/// the service manager restarts the node rather than leaving a hung process.
+fn watch_locks(node: Arc<Mutex<Node<ObjectVm>>>, journal: Arc<Mutex<Journal>>, pub_log: Arc<Mutex<Published>>) {
+    std::thread::spawn(move || loop {
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        if let Some(which) = poisoned(&node, &journal, &pub_log) {
+            halt(format!("a thread panicked while holding {which}"));
+            eprintln!("zyn-object-node: exiting so the node restarts from its saved state and journal");
+            std::process::exit(70);
+        }
+    });
 }
 
 /// After a seal: the books must balance, or the node stops.
@@ -721,6 +907,26 @@ static ISSUED: std::sync::OnceLock<(AddressRegister, std::path::PathBuf)> = std:
 /// Deposit codes being watched, as `network commitment` lines (§154).
 static WATCHED: std::sync::OnceLock<Mutex<std::collections::HashSet<String>>> = std::sync::OnceLock::new();
 
+/// New deposit watches one client may add in a day (RPC-6). The list is open
+/// and capped at 200,000, so without a share per client one sender could fill
+/// it and every later depositor's address would go unwatched.
+const WATCHES_PER_CLIENT_PER_DAY: u32 = 32;
+static WATCH_QUOTA: Mutex<(u64, std::collections::BTreeMap<String, u32>)> = Mutex::new((0, std::collections::BTreeMap::new()));
+
+/// Take one of `client`'s watches for `day`, or say why not.
+fn take_watch(client: &str, day: u64) -> Result<(), &'static str> {
+    let mut g = WATCH_QUOTA.lock().unwrap();
+    if g.0 != day {
+        *g = (day, std::collections::BTreeMap::new());
+    }
+    let n = g.1.entry(client.to_string()).or_insert(0);
+    if *n >= WATCHES_PER_CLIENT_PER_DAY {
+        return Err("this client has asked for as many deposit addresses as it may today; try again tomorrow");
+    }
+    *n += 1;
+    Ok(())
+}
+
 /// Zatoshi the vault holds for other people. Kept current by the anchoring
 /// loop, read by the anchor builder, which refuses a fee that would dip into it.
 static BACKING_FLOOR: std::sync::OnceLock<std::sync::Arc<std::sync::atomic::AtomicU64>> = std::sync::OnceLock::new();
@@ -823,21 +1029,39 @@ fn load_issued(register: &AddressRegister, path: &std::path::Path) -> usize {
     n
 }
 
-/// Remember that `account` was given an address, once.
-fn remember_issued(account: &zyn_vm::spec::AccountId) {
+/// Addresses handed out to accounts that have not registered, at most: past
+/// this, an unregistered account is asked to register first (RPC-5). The
+/// method is open, and every address it remembers is a line on disk and an
+/// entry the scanner checks, for good; registered accounts are bounded by the
+/// door's registration budget and are always remembered.
+const MAX_HANDED_OUT: usize = 200_000;
+
+/// Remember that `account` was given an address, once. False when the
+/// register is full and the account has not registered.
+fn remember_issued(account: &zyn_vm::spec::AccountId, registered: bool) -> bool {
     let Some((register, path)) = ISSUED.get() else {
-        return;
+        return true;
     };
+    remember_in(register, path, account, registered, MAX_HANDED_OUT)
+}
+
+fn remember_in(register: &AddressRegister, path: &std::path::Path, account: &zyn_vm::spec::AccountId, registered: bool, cap: usize) -> bool {
     let index = *zyn_custody::shielded::deposit_index(account).as_bytes();
-    let mut map = register.lock().unwrap();
+    let Ok(mut map) = register.lock() else {
+        return false;
+    };
     if map.get(&index) == Some(account) {
-        return;
+        return true;
+    }
+    if !registered && map.len() >= cap {
+        return false;
     }
     map.insert(index, *account);
     use std::io::Write as _;
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
         let _ = writeln!(f, "{}", hex(account));
     }
+    true
 }
 
 /// The zatoshi the vault holds for others: issued ZEC.zy, exits owed, and
@@ -896,10 +1120,15 @@ fn backfill_marker() -> [u8; 32] {
 /// has a new frame hash — so until its window closed it would have passed.
 /// The journal holds every applied frame; reading it once closes that. If any
 /// file cannot be read the marker is not set and the next start tries again.
+///
+/// After that first pass, every start reads the journal's recent epochs again
+/// (RPC-7): the journal is fsynced on every intent and the index is not, so a
+/// crash between the two left the last applied frames out of the index, open
+/// to a replay inside their window. A frame's window is at most
+/// [`MAX_FRAME_WINDOW`] since the door caps it, so older epochs hold nothing
+/// still open that the full pass did not already record.
 fn backfill_act_keys(r: &mut zyn::replay::ReplayIndex, dir: &str, chain: u32, now_epoch: u64) {
-    if r.contains(&backfill_marker()) {
-        return;
-    }
+    let from_epoch = if r.contains(&backfill_marker()) { now_epoch.saturating_sub(MAX_FRAME_WINDOW) } else { 0 };
     let jdir = zyn::journal::dir_for(dir, chain);
     let Ok(entries) = std::fs::read_dir(&jdir) else {
         // No journal yet: nothing was ever applied here.
@@ -911,7 +1140,10 @@ fn backfill_act_keys(r: &mut zyn::replay::ReplayIndex, dir: &str, chain: u32, no
     for entry in entries.flatten() {
         let name = entry.file_name();
         let Some(name) = name.to_str() else { continue };
-        if !(name.starts_with("epoch-") && name.ends_with(".intents")) {
+        let Some(epoch) = name.strip_prefix("epoch-").and_then(|n| n.strip_suffix(".intents")).and_then(|n| n.parse::<u64>().ok()) else {
+            continue;
+        };
+        if epoch < from_epoch {
             continue;
         }
         let Ok(file) = std::fs::read(entry.path())
@@ -1088,6 +1320,7 @@ fn handle(
         zyn_custody::shielded::VaultKeys,
         zcash_protocol::consensus::NetworkType,
     )>,
+    client: &str,
 ) -> String {
     let method = field(body, "method").unwrap_or_default();
     match method.as_str() {
@@ -1144,7 +1377,7 @@ fn handle(
                         .unwrap_or(zyn_vm::Fixed::ZERO);
                     let listing = vm.market.listings.get(item);
                     format!(
-                        "{{\"item\":\"{}\",\"asset\":\"{}\",\"collection\":\"{}\",\"serial\":{},\"price_asset\":\"{}\",\"price\":\"{}\",\"price_raw\":\"{}\",\"fee_raw\":\"{}\",\"pay_raw\":\"{}\",\"nullifier\":\"{}\",\"expires_at_epoch\":{}}}",
+                        "{{\"item\":\"{}\",\"asset\":\"{}\",\"collection\":\"{}\",\"serial\":{},\"price_asset\":\"{}\",\"price\":\"{}\",\"price_raw\":\"{}\",\"fee_raw\":\"{}\",\"pay_raw\":{},\"nullifier\":\"{}\",\"expires_at_epoch\":{}}}",
                         hex(item),
                         hex(&asset),
                         info.map(|i| hex(&i.collection)).unwrap_or_default(),
@@ -1153,7 +1386,10 @@ fn handle(
                         o.price_amount,
                         o.price_amount.0,
                         fee.0,
-                        o.price_amount.0 + fee.0,
+                        // Checked: the price is the seller's to choose, and a
+                        // sum that overflowed here panicked holding the node
+                        // lock, which stopped every thread after it (RPC-1).
+                        o.price_amount.0.checked_add(fee.0).map_or("null".to_string(), |t| format!("\"{t}\"")),
                         listing.map(|l| hex(&l.nullifier)).unwrap_or_default(),
                         o.expires_at_epoch
                     )
@@ -1661,6 +1897,9 @@ fn handle(
                 if w.len() >= 200_000 {
                     return err("the deposit watch list is full; try again later");
                 }
+                if let Err(why) = take_watch(client, now_secs() / 86_400) {
+                    return err(why);
+                }
                 use std::io::Write as _;
                 let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) else {
                     return err("cannot record the watch");
@@ -1834,7 +2073,9 @@ fn handle(
                 let n = node.lock().unwrap();
                 n.state().viewing.contains_key(&account)
             };
-            remember_issued(&account);
+            if !remember_issued(&account, registered) {
+                return err("this vault has handed out as many addresses to unregistered accounts as it keeps; register a viewing key first, then ask again");
+            }
             format!(
                 "{{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{{\"address\":\"{}\",\"registered\":{},\"note\":\"{}\"}}}}",
                 keys.0.deposit_address(&account, keys.1),
@@ -1967,6 +2208,13 @@ fn handle(
                     return err(&why);
                 }
             }
+            let refusal = {
+                let n = node.lock().unwrap();
+                door_refusal(n.state(), authorized.intent(), expiry)
+            };
+            if let Some(why) = refusal {
+                return err(why);
+            }
             // Inclusion, not consensus (audit, 6 Oct 2026): an order refunded at
             // the seal costs nothing, so one account could fill a curve's,
             // pool's or the routes' batch with dust every epoch. The
@@ -1989,6 +2237,20 @@ fn handle(
                     return err("lending waits: the lending clock has not moved for five minutes; try again shortly");
                 }
             }
+            // The free budget is charged last, once every check above has
+            // passed, and given back if the replay index or the VM refuses:
+            // a refused frame must not spend a slot someone else needed.
+            let first_register = match authorized.intent() {
+                Op::Register { account, .. } => {
+                    !node.lock().unwrap().state().viewing.contains_key(account)
+                        && PENDING_ACCOUNTS.lock().map(|p| p.contains(account)).unwrap_or(false)
+                }
+                _ => false,
+            };
+            let charge = match charge_free(dir, epoch_now, client, authorized.intent(), first_register) {
+                Ok(c) => c,
+                Err(why) => return err(why),
+            };
             if let Some(r) = REPLAY.get() {
                 let mut r = r.lock().unwrap();
                 r.prune(epoch_now);
@@ -1999,11 +2261,21 @@ fn handle(
                 let fresh_frame = r.fresh(frame_key(&frame), expiry);
                 let fresh_act = r.fresh(act_key, expiry);
                 if !fresh_frame || !fresh_act {
+                    refund_free(&charge);
                     return err("already applied: this exact authorization has been used");
                 }
-                let _ = r.save(std::path::Path::new(dir), chain);
+                // Nothing is applied that the index could forget (RPC-7): a
+                // save that fails stops the node, as a journal write does.
+                if let Err(e) = r.save(std::path::Path::new(dir), chain) {
+                    refund_free(&charge);
+                    halt(format!("cannot save the replay index: {e}"));
+                    return err("the node could not record this authorization; nothing was applied");
+                }
             }
             let receipts = apply_authorized(authorized, node, journal, pub_log, dir, chain);
+            if !receipts.is_empty() && receipts.iter().all(ObjectVm::rejected) {
+                refund_free(&charge);
+            }
             format!(
                 "{{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{{\"receipts\":\"{}\"}}}}",
                 escape(&format!("{receipts:?}"))
@@ -2437,6 +2709,9 @@ fn bridge_pass(
     // crash it must be the list of what is owed: a cursor that is behind
     // costs a rescan, and the VM refuses the duplicate credit anyway.
     let _ = std::fs::write(bridge_pending_path(dir, chain), bridge.pending.encode());
+    if let Ok(mut p) = PENDING_ACCOUNTS.lock() {
+        *p = bridge.pending.debts().iter().map(|d| d.account).collect();
+    }
     PENDING_ZAT.store(
         bridge
             .pending
@@ -2720,11 +2995,12 @@ fn serve(mut s: TcpStream, node: Arc<Mutex<Node<ObjectVm>>>, journal: Arc<Mutex<
             }
             if buf.len() >= pos + 4 + want {
                 let body = String::from_utf8_lossy(&buf[pos + 4..pos + 4 + want]).to_string();
+                let client = client_of(&head, s.peer_addr().ok().map(|a| a.ip()), relay_key());
                 let out = with_request_id(
                     &body,
                     handle(
                         &body, &node, &journal, anchoring, &pub_log, &dir, chain,
-                        da_dir.as_deref(), &sync, vault.as_ref(),
+                        da_dir.as_deref(), &sync, vault.as_ref(), &client,
                     ),
                 );
                 let _ = s.write_all(
@@ -3255,6 +3531,7 @@ fn main() {
         }
     }
     let pub_log = Arc::new(Mutex::new(load_published(&dir, chain)));
+    watch_locks(Arc::clone(&node), Arc::clone(&journal), Arc::clone(&pub_log));
     {
         let p = pub_log.lock().unwrap();
         if !p.outputs.is_empty() {
@@ -4423,7 +4700,7 @@ mod signed_door {
             );
             let out = handle(
                 &body, &self.node, &self.journal, false, &self.pub_log, &self.dir, CHAIN, None,
-                &self.sync, None,
+                &self.sync, None, "ip:127.0.0.1",
             );
             serde_json::from_str(&out).expect("the door answers JSON")
         }
@@ -4485,6 +4762,151 @@ mod signed_door {
         assert!(v.get("error").is_none(), "a valid signature must apply: {v}");
         assert!(v["result"]["receipts"].as_str().unwrap().contains("Registered"), "{v}");
         assert_eq!(r.node.lock().unwrap().state().viewing.len(), 1);
+    }
+
+    /// RPC-5: an open method cannot grow the address register without bound;
+    /// past the cap only registered accounts are remembered.
+    #[test]
+    fn the_address_register_keeps_strangers_only_up_to_its_cap() {
+        let r = rig("handed-out");
+        let path = std::path::Path::new(&r.dir).join("issued");
+        let register: AddressRegister = Arc::new(Mutex::new(std::collections::BTreeMap::new()));
+        for i in 0..3u8 {
+            assert!(remember_in(&register, &path, &[i; 32], false, 3));
+        }
+        assert!(!remember_in(&register, &path, &[9; 32], false, 3), "a fourth stranger is not kept");
+        assert!(remember_in(&register, &path, &[0; 32], false, 3), "one already kept is still known");
+        assert!(remember_in(&register, &path, &[10; 32], true, 3), "a registered account always is");
+        assert_eq!(register.lock().unwrap().len(), 4);
+        assert_eq!(std::fs::read_to_string(&path).unwrap().lines().count(), 4);
+    }
+
+    /// RPC-6: one client adds at most its share of deposit watches a day;
+    /// another client, or the next day, is unaffected.
+    #[test]
+    fn one_client_cannot_fill_the_deposit_watch_list() {
+        for _ in 0..WATCHES_PER_CLIENT_PER_DAY {
+            assert!(take_watch("ip:watcher", 9).is_ok());
+        }
+        assert!(take_watch("ip:watcher", 9).is_err());
+        assert!(take_watch("relay:other", 9).is_ok());
+        assert!(take_watch("ip:watcher", 10).is_ok(), "a new day");
+    }
+
+    /// The catch-all: a panic while the node lock is held is seen, so the
+    /// watchdog can stop the process instead of leaving it hung.
+    #[test]
+    fn a_panic_holding_the_node_lock_is_seen() {
+        let r = rig("poison");
+        assert_eq!(poisoned(&r.node, &r.journal, &r.pub_log), None);
+        let node = Arc::clone(&r.node);
+        let _ = std::thread::spawn(move || {
+            let _g = node.lock().unwrap();
+            panic!("a handler bug");
+        })
+        .join();
+        assert_eq!(poisoned(&r.node, &r.journal, &r.pub_log), Some("the node lock"));
+    }
+
+    /// RPC-3: a frame signed to stay valid for ever is refused at the door;
+    /// one within the window opens it.
+    #[test]
+    fn a_frame_valid_past_the_window_is_refused() {
+        let r = rig("window");
+        let key = SigningKey::from_bytes(&[17u8; 32]);
+        let v = r.submit(&register_frame(&key, &key, u64::MAX));
+        assert!(v["error"]["message"].as_str().unwrap_or_default().contains("at most 1,440 epochs"), "{v}");
+        assert!(r.submit(&register_frame(&key, &key, MAX_FRAME_WINDOW)).get("error").is_none());
+    }
+
+    /// RPC-3: registering the key an account already has is only an intent,
+    /// so the door does not take it.
+    #[test]
+    fn a_registration_that_changes_nothing_is_refused() {
+        let r = rig("noop-register");
+        let key = SigningKey::from_bytes(&[18u8; 32]);
+        assert!(r.submit(&register_frame(&key, &key, 500)).get("error").is_none());
+        let v = r.submit(&register_frame(&key, &key, 501));
+        assert!(v["error"]["message"].as_str().unwrap_or_default().contains("already registered"), "{v}");
+    }
+
+    fn free_used(dir: &str) -> (u64, u32, u32) {
+        FREE_ADMITTED.lock().unwrap().get(dir).map(|b| (b.epoch, b.used, b.lane)).unwrap_or_default()
+    }
+
+    /// RPC-3: intents that cost nothing and leave state behind get at most
+    /// `FREE_PER_EPOCH` an epoch, fewer than seal one, and one client at most
+    /// `FREE_PER_CLIENT` of them; an account with a deposit waiting has its
+    /// own lane for its first registration; the next epoch starts afresh.
+    #[test]
+    fn free_intents_are_capped_per_epoch_and_per_client() {
+        let register = Op::Register { account: [1; 32], program: zyn_vm::program::register_viewing_key(), viewing: [2; 32] };
+        let dir = "free-budget-test";
+        for i in 0..FREE_PER_CLIENT {
+            assert!(charge_free(dir, 5, "ip:a", &register, false).is_ok(), "free intent {i}");
+        }
+        let one = charge_free(dir, 5, "ip:a", &register, false);
+        assert!(one.is_err_and(|w| w.contains("this client")), "one client is capped");
+        assert!(charge_free(dir, 5, "relay:b", &register, false).is_ok(), "another still gets through");
+        for c in 0..(FREE_PER_EPOCH - FREE_PER_CLIENT - 1) {
+            assert!(charge_free(dir, 5, &format!("relay:c{}", c / FREE_PER_CLIENT), &register, false).is_ok());
+        }
+        let all = charge_free(dir, 5, "relay:z", &register, false);
+        assert!(all.is_err_and(|w| w.contains("this epoch")), "the epoch's budget is spent");
+        for _ in 0..FIRST_REGISTER_LANE {
+            assert!(matches!(charge_free(dir, 5, "relay:z", &register, true), Ok(FreeCharge::Lane { .. })), "a waiting deposit's account still registers");
+        }
+        assert!(charge_free(dir, 5, "relay:z", &register, true).is_err(), "the lane has a size too");
+        assert!(charge_free(dir, 6, "ip:a", &register, false).is_ok(), "a new epoch, a new budget");
+        let spend = Op::Spend { spender: [1; 32], program: zyn_vm::program::private_transfer(), inputs: vec![], outputs: vec![] };
+        assert_eq!(charge_free(dir, 6, "ip:a", &spend, false), Ok(FreeCharge::Nothing), "only free intents count");
+        assert!(FREE_PER_EPOCH < 64);
+    }
+
+    /// RPC-3: a free frame the replay index or the VM refuses gives its slot
+    /// back, so refused or replayed frames cannot drain the budget.
+    #[test]
+    fn refused_or_replayed_free_frames_spend_no_budget() {
+        let r = rig("free-refund");
+        // Refused by the VM: a zero viewing key.
+        let key = SigningKey::from_bytes(&[0x51u8; 32]);
+        let account = zyn_vm::auth::account_of(zyn_vm::auth::Scheme::Ed25519, key.verifying_key().as_bytes());
+        let intent = Op::Register { account, program: zyn_vm::program::register_viewing_key(), viewing: [0; 32] };
+        let auth = Authorization { chain_id: CHAIN, vm_id: zyn_vm::zvm::vm_id::<ObjectVm>(), valid_until_epoch: 1_000 };
+        let cred = Credential::Ed25519 { key: key.verifying_key().to_bytes(), signature: key.sign(&signing_payload::<ObjectVm>(&auth, &intent)).to_bytes() };
+        let a = authorize_intent::<ObjectVm>(&[cred], &auth, intent, r.node.lock().unwrap().state()).unwrap();
+        let v = r.submit(&encode_authorized::<ObjectVm>(&a));
+        assert!(v["result"]["receipts"].as_str().unwrap_or_default().contains("Refused"), "{v}");
+        assert_eq!(free_used(&r.dir).1, 0, "a refused registration gave its slot back");
+
+        // Applied once, then replayed.
+        let key = SigningKey::from_bytes(&[0x52u8; 32]);
+        let frame = register_frame(&key, &key, 1_000);
+        assert!(r.submit(&frame).get("error").is_none());
+        let after = free_used(&r.dir);
+        assert_eq!(after.1, 1);
+        assert!(r.submit(&frame)["error"]["message"].as_str().unwrap().contains("already applied"));
+        assert_eq!(free_used(&r.dir), after, "a replay is refused before it is charged");
+
+        let mut charge = charge_free("refund-unit", 1, "ip:x", &Op::Register { account: [3; 32], program: zyn_vm::program::register_viewing_key(), viewing: [4; 32] }, false).unwrap();
+        refund_free(&charge);
+        assert_eq!(free_used("refund-unit").1, 0);
+        charge = FreeCharge::Nothing;
+        refund_free(&charge);
+    }
+
+    /// Who a request is from: the relay's visitor only with the relay's
+    /// key, else the connection (an IPv6 address by its /64).
+    #[test]
+    fn the_client_is_the_relays_visitor_only_with_the_relays_key() {
+        let key = "ab".repeat(32);
+        let head = format!("post / http/1.1\r\nx-zyn-relay-key: {key}\r\nx-zyn-client: 203.0.113.0/24\r\n").to_lowercase();
+        let peer: Option<std::net::IpAddr> = "127.0.0.1".parse().ok();
+        assert_eq!(client_of(&head, peer, Some(&key)), "relay:203.0.113.0/24");
+        assert_eq!(client_of(&head, peer, Some(&"cd".repeat(32))), "ip:127.0.0.1", "a wrong key is not the relay");
+        assert_eq!(client_of(&head, peer, None), "ip:127.0.0.1", "no key configured, no relay trusted");
+        let v6: Option<std::net::IpAddr> = "2001:db8:1:2:3:4:5:6".parse().ok();
+        assert_eq!(client_of("", v6, None), "ip:2001:db8:1:2::/64");
     }
 
     #[test]
@@ -4549,6 +4971,35 @@ mod signed_door {
         assert!(idx.contains(&backfill_marker()));
         let saved = zyn::replay::ReplayIndex::load(&dir, CHAIN).unwrap();
         assert_eq!(saved, idx, "and the result is saved");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// RPC-7: an index saved before the last frames were applied (a crash
+    /// between the journal's fsync and the index's) catches up from the
+    /// journal at the next start, although the one-time backfill ran long ago;
+    /// epochs older than any open window are not read again.
+    #[test]
+    fn the_replay_index_catches_up_from_the_journal_after_a_lost_save() {
+        let dir = std::env::temp_dir().join(format!("zyn-catchup-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let d = dir.to_str().unwrap();
+        let key = SigningKey::from_bytes(&[11u8; 32]);
+        let recent = register_frame(&key, &key, 3_000);
+        let ancient = register_frame(&key, &key, 4_000);
+        {
+            let mut j = Journal::open(d, CHAIN).unwrap();
+            j.record(2_000, 1, &recent).unwrap();
+            j.record(10, 2, &ancient).unwrap();
+        }
+        let (k_recent, _) = zyn_vm::verify::committed_replay_key::<ObjectVm>(&recent).unwrap().unwrap();
+        let (k_ancient, _) = zyn_vm::verify::committed_replay_key::<ObjectVm>(&ancient).unwrap().unwrap();
+        // What the disk held: backfilled once, and saved before `recent`.
+        let mut idx = zyn::replay::ReplayIndex::default();
+        idx.fresh(backfill_marker(), u64::MAX);
+        backfill_act_keys(&mut idx, d, CHAIN, 2_100);
+        assert!(idx.contains(&k_recent), "the frame applied after the last save is remembered again");
+        assert!(!idx.contains(&k_ancient), "an epoch older than any window is not read again");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -4696,7 +5147,7 @@ mod market_door {
         fn call(&self, body: &str) -> serde_json::Value {
             let out = handle(
                 body, &self.node, &self.journal, false, &self.pub_log, &self.dir, CHAIN, None,
-                &self.sync, None,
+                &self.sync, None, "ip:127.0.0.1",
             );
             serde_json::from_str(&out).expect("JSON")
         }
@@ -5006,5 +5457,107 @@ mod market_door {
         assert!(v["error"]["message"].as_str().unwrap_or_default().contains("ETH is reserved"), "{v}");
         let v = r.signed(&key, curve("MOON"));
         assert!(!v.to_string().contains("reserved"), "{v}");
+    }
+
+    /// An item of Cave (100 bps a side) minted to `a`, and its commitment.
+    fn cave_item(r: &Rig, a: [u8; 32]) -> ([u8; 32], [u8; 32]) {
+        const CAVE: [u8; 32] = [0xCA; 32];
+        r.operator(Op::RegisterCollection {
+            program: zyn_vm::program::register_collection(),
+            asset: CAVE,
+            creator: [0x7E; 32],
+            quote: ZEC,
+            fee_bps: 100,
+            cap: 10,
+        });
+        let mint = {
+            let n = r.node.lock().unwrap();
+            objectvm::primary::mint_item(n.state(), CAVE, 4, a, [0x44; 32], zyn_vm::note_enc::StaticSecret::from([5; 32])).unwrap()
+        };
+        r.operator(mint);
+        let asset = market::item_asset(&CAVE, 4);
+        (r.live(&a, asset)[0].0, asset)
+    }
+
+    fn authorized(r: &Rig, key: &SigningKey, intent: Op) -> zyn_vm::verify::Authorized<Op> {
+        let auth = Authorization { chain_id: CHAIN, vm_id: zyn_vm::zvm::vm_id::<ObjectVm>(), valid_until_epoch: 1_000 };
+        let cred = Credential::Ed25519 {
+            key: key.verifying_key().to_bytes(),
+            signature: key.sign(&signing_payload::<ObjectVm>(&auth, &intent)).to_bytes(),
+        };
+        let n = r.node.lock().unwrap();
+        authorize_intent::<ObjectVm>(&[cred], &auth, intent, n.state()).expect("authorizes")
+    }
+
+    /// RPC-1 / VM-1: a listing at `i128::MAX` already in the state (chain
+    /// 212 took such listings before the cap) neither breaks `zyn_offers`
+    /// nor, when taken with no payment, the apply path; the node lock is
+    /// never poisoned, and the door refuses a new one.
+    #[test]
+    fn a_listing_at_the_largest_price_poisons_nothing() {
+        let r = rig("max-price");
+        let alice = SigningKey::from_bytes(&[41u8; 32]);
+        let mallory = SigningKey::from_bytes(&[42u8; 32]);
+        let (a, m) = (account(&alice), account(&mallory));
+        let view = zyn_vm::note_enc::viewing_public(&zyn_vm::note_enc::StaticSecret::from([1; 32]));
+        let v = r.signed(&alice, Op::Register { account: a, program: zyn_vm::program::register_viewing_key(), viewing: view });
+        assert!(v.get("error").is_none(), "{v}");
+        let (item, asset) = cave_item(&r, a);
+        let nf = zyn_vm::object::nullifier(&[1; 32], &item);
+        let list = |price: i128| Op::List {
+            seller: a,
+            program: zyn_vm::program::place_offer(),
+            item,
+            item_nullifier: nf,
+            price_asset: ZEC,
+            price_amount: Fixed(price),
+            expires_at_epoch: 1_000,
+            nonce: [0x61; 32],
+        };
+        let v = r.signed(&alice, list(i128::MAX));
+        assert!(v["error"]["message"].as_str().unwrap_or_default().contains("at most 10^15"), "the door refuses it: {v}");
+
+        // Straight into the node, as history put one there.
+        let auth = authorized(&r, &alice, list(i128::MAX));
+        let step = r.node.lock().unwrap().submit(auth, 0);
+        assert!(!step.receipts.iter().any(ObjectVm::rejected), "{:?}", step.receipts);
+
+        let offers = r.call("{\"method\":\"zyn_offers\"}");
+        assert!(offers["result"]["offers"][0]["pay_raw"].is_null(), "an unrepresentable total is null: {offers}");
+        assert!(!r.node.is_poisoned());
+
+        let v = r.signed(&mallory, Op::TakeOffer {
+            buyer: m,
+            program: zyn_vm::program::take_offer(),
+            item,
+            item_nullifier: nf,
+            payment: vec![],
+            outputs: vec![output(m, asset, market::ITEM_UNIT, 0x91)],
+        });
+        assert!(v["result"]["receipts"].as_str().unwrap_or_default().contains("fee overflow"), "{v}");
+        assert!(!r.node.is_poisoned());
+        assert_eq!(r.live(&a, asset).len(), 1, "the item stays Alice's");
+    }
+
+    /// RPC-2: the door takes no note whose ciphertext is longer than a
+    /// sealed note, even on a chain whose VM has not taken that rule yet.
+    #[test]
+    fn the_door_refuses_a_ciphertext_longer_than_a_sealed_note() {
+        let r = rig("long-ciphertext");
+        let bob = SigningKey::from_bytes(&[43u8; 32]);
+        let b = account(&bob);
+        r.operator(Op::Mint { asset: ZEC, amount: Fixed::whole(1), owner: b, nonce: [7; 32] });
+        let (c, _) = r.live(&b, ZEC)[0];
+        let mut out = output(b, ZEC, Fixed::whole(1), 0x92);
+        assert_eq!(out.enc.ciphertext.len(), objectvm::MAX_NOTE_CIPHERTEXT);
+        out.enc.ciphertext = vec![1; 120_000];
+        let v = r.signed(&bob, Op::Spend {
+            spender: b,
+            program: zyn_vm::program::private_transfer(),
+            inputs: vec![(c, zyn_vm::object::nullifier(&[3; 32], &c))],
+            outputs: vec![out],
+        });
+        assert!(v["error"]["message"].as_str().unwrap_or_default().contains("at most 144 bytes"), "{v}");
+        assert_eq!(r.live(&b, ZEC).len(), 1, "nothing was applied");
     }
 }

@@ -108,8 +108,13 @@ impl ReplayIndex {
     }
 
     pub fn save(&self, dir: &Path, chain_id: u32) -> Result<(), String> {
+        // Synced before the rename, so a crash cannot leave the new name on
+        // contents that never reached the disk (RPC-7).
+        use std::io::Write as _;
         let tmp = dir.join(format!(".replay-{}.tmp", chain_id));
-        std::fs::write(&tmp, self.encode()).map_err(|e| e.to_string())?;
+        let mut f = std::fs::File::create(&tmp).map_err(|e| e.to_string())?;
+        f.write_all(&self.encode()).map_err(|e| e.to_string())?;
+        f.sync_all().map_err(|e| e.to_string())?;
         std::fs::rename(&tmp, Self::path(dir, chain_id)).map_err(|e| e.to_string())
     }
 }
