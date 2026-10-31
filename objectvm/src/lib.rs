@@ -1076,6 +1076,29 @@ pub fn fair_batches_from(chain_id: u32) -> u64 {
     }
 }
 
+/// The smallest ZEC exit, in zatoshi. A Zcash payment's fee is shared by the
+/// exits it carries (ZIP-317: 5,000 zat a logical action), and one too small
+/// to pay its share used to stop every exit behind it (VM-2). Fixed here so
+/// a fee change elsewhere cannot move it.
+pub const MIN_ZEC_EXIT_ZAT: i128 = 50_000;
+
+/// From which epoch `Withdraw` holds exits to [`ObjectVm::exit_refusal`] —
+/// whole base units of the asset, and at least [`MIN_ZEC_EXIT_ZAT`] of ZEC.
+/// Live journals may hold a withdrawal that breaks either rule, so each live
+/// chain takes the rule at an epoch chosen at rollout after a journal scan;
+/// `u64::MAX` is "not yet". The node's door applies the same rule today,
+/// which is not consensus and closes the hole for new withdrawals.
+pub const MAINNET_EXIT_RULES_FROM: u64 = u64::MAX;
+pub const TESTNET_EXIT_RULES_FROM: u64 = u64::MAX;
+
+pub fn exit_rules_from(chain_id: u32) -> u64 {
+    match chain_id {
+        26460 => MAINNET_EXIT_RULES_FROM,
+        212 => TESTNET_EXIT_RULES_FROM,
+        _ => 0,
+    }
+}
+
 /// Whether `Op::Mint`, the devnet faucet, issues on this chain. Not on
 /// mainnet 26460, which issues only against deposits (LF-9); no record there
 /// was ever a Mint, so closing it from genesis moves no root.
@@ -1630,6 +1653,11 @@ impl ObjectVm {
         if *destination == [0u8; 32] {
             return vec![Receipt::Refused("a withdrawal needs a destination")];
         }
+        if self.epoch >= exit_rules_from(self.chain_id) {
+            if let Some(why) = self.exit_refusal(asset, *amount) {
+                return vec![Receipt::Refused(why)];
+            }
+        }
         // Pool shares and launched tokens were made here and nothing in the
         // vault backs them. Letting one "leave" would record a debt in an
         // asset the vault does not hold.
@@ -1824,6 +1852,26 @@ impl ObjectVm {
 }
 
 impl ObjectVm {
+    /// Why an exit of `amount` of `asset` cannot be paid, if it cannot.
+    ///
+    /// A bridged asset leaves in whole units of its origin (a lamport, a wei,
+    /// a token's smallest unit); anything else that leaves is ZEC, in whole
+    /// zatoshi and at least [`MIN_ZEC_EXIT_ZAT`]. An exit that broke either
+    /// was burned here and then waited forever at the settler (BR-15), or —
+    /// below the fee — stopped every exit behind it (VM-2).
+    pub fn exit_refusal(&self, asset: &Address, amount: Fixed) -> Option<&'static str> {
+        const ZAT: i128 = 10_000_000_000;
+        match self.market.bridged.get(asset) {
+            Some(origin) => {
+                let unit = 10i128.checked_pow(18u32.saturating_sub(origin.decimals as u32)).unwrap_or(i128::MAX);
+                (amount.0 % unit != 0).then_some("an exit must be a whole number of the asset's smallest unit")
+            }
+            None if amount.0 % ZAT != 0 => Some("a ZEC exit must be a whole number of zatoshi"),
+            None if amount.0 < MIN_ZEC_EXIT_ZAT * ZAT => Some("a ZEC exit must be at least 0.0005 ZEC"),
+            None => None,
+        }
+    }
+
     /// The checks and the encumbrance every listing shares.
     fn list(
         &mut self,

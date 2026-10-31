@@ -140,6 +140,46 @@ pub fn settled(index: u32, txid: Hash) -> objectvm::Op {
     }
 }
 
+/// The most exits one Zcash payment carries, alone or riding an anchor. The
+/// queue was unbounded: enough revealed exits made a transaction too large
+/// to send, and a fee no exit could pay, and every exit waited (BR-3).
+pub const MAX_EXITS_PER_PAYMENT: usize = 8;
+
+/// The exits one payment takes: the oldest payable ones, at most
+/// [`MAX_EXITS_PER_PAYMENT`].
+pub fn next_batch(exits: &[objectvm::PendingExit], asset: &Hash, reveals: &[Reveal]) -> Vec<Payable> {
+    let mut ready = payable_from(exits, asset, reveals).0;
+    ready.truncate(MAX_EXITS_PER_PAYMENT);
+    ready
+}
+
+/// Split `fee` over the payments it pays for: `fee / n` each, the remainder
+/// on the first — no exit pays for the others (VM-2). `Ok` is what each
+/// payment sends after its share; `Err` lists the payments (by position)
+/// that cannot cover their share, to be left out and the rest priced again.
+pub fn share_fee(amounts: &[u64], fee: u64) -> Result<Vec<u64>, Vec<usize>> {
+    let n = amounts.len() as u64;
+    if n == 0 {
+        return Ok(Vec::new());
+    }
+    let each = fee / n;
+    let first = each + fee % n;
+    let mut bad = Vec::new();
+    let mut net = Vec::with_capacity(amounts.len());
+    for (i, a) in amounts.iter().enumerate() {
+        let share = if i == 0 { first } else { each };
+        match a.checked_sub(share).filter(|v| *v > 0) {
+            Some(v) => net.push(v),
+            None => bad.push(i),
+        }
+    }
+    if bad.is_empty() {
+        Ok(net)
+    } else {
+        Err(bad)
+    }
+}
+
 /// `Fixed` for a whole number of zatoshi.
 pub fn from_zatoshi(z: u64) -> Fixed {
     Fixed(z as i128 * ZAT)
@@ -281,8 +321,7 @@ impl ExitSettler {
         if !self.inflight.is_empty() {
             return Vec::new();
         }
-        payable_from(exits, &self.asset, &self.reveals)
-            .0
+        next_batch(exits, &self.asset, &self.reveals)
             .into_iter()
             .map(|r| crate::anchor::Rider { to: r.to, zatoshi: r.zatoshi, index: r.index })
             .collect()
@@ -368,7 +407,8 @@ impl ExitSettler {
 
     /// Build, sign and broadcast one payment covering what can be paid.
     fn pay_next(&mut self, exits: &[objectvm::PendingExit]) -> Result<(), String> {
-        let (ready, blocked) = payable_from(exits, &self.asset, &self.reveals);
+        let (_, blocked) = payable_from(exits, &self.asset, &self.reveals);
+        let ready = next_batch(exits, &self.asset, &self.reveals);
         if !blocked.is_empty() && !self.warned {
             eprintln!(
                 "zyn-object-node: {} exit(s) cannot be paid yet: {:?}",
@@ -395,7 +435,7 @@ impl ExitSettler {
             let Ok(version) = env.bundle_version_for(pool) else {
                 continue;
             };
-            let (mut pay, cov): (Vec<Payment>, Vec<u32>) =
+            let (mut pay, mut cov): (Vec<Payment>, Vec<u32>) =
                 if version.default_flags().cross_address_enabled() {
                     (
                         ready.iter().map(|r| Payment::new(r.to, r.zatoshi)).collect(),
@@ -416,21 +456,48 @@ impl ExitSettler {
                 .of(pool)
                 .lock()
                 .map_err(|_| "note store poisoned".to_string())?;
-            // Build once to learn the fee, then take it from the first payout
-            // so what leaves the vault equals what the ledger burned. Charging
-            // it to the vault instead would drift the balance below issuance,
-            // and the next solvency check would refuse.
-            let probe = match payout::build(
-                &store, &self.fvk, ovk.clone(), &pay, change_to, version, rand::rngs::OsRng,
-            ) {
-                Ok(p) => p,
-                Err(payout::PayoutError::Notes(_)) => continue,
-                Err(e) => return Err(format!("cannot build payout: {e}")),
+            // Build once to learn the fee, then take it from the exits it
+            // pays for — each its own share — so what leaves the vault equals
+            // what the ledger burned. Charging it to the vault instead would
+            // drift the balance below issuance, and the next solvency check
+            // would refuse. An exit that cannot cover its share is left out
+            // of this payment and said, never allowed to stop the others
+            // (VM-2, BR-3): one dust exit used to block every exit and
+            // every anchor carrying them.
+            let probe = loop {
+                let probe = match payout::build(
+                    &store, &self.fvk, ovk.clone(), &pay, change_to, version, rand::rngs::OsRng,
+                ) {
+                    Ok(p) => p,
+                    Err(payout::PayoutError::Notes(_)) => break None,
+                    Err(e) => return Err(format!("cannot build payout: {e}")),
+                };
+                let amounts: Vec<u64> = pay.iter().map(|p| p.zatoshi).collect();
+                match share_fee(&amounts, probe.fee) {
+                    Ok(net) => {
+                        for (p, n) in pay.iter_mut().zip(net) {
+                            p.zatoshi = n;
+                        }
+                        break Some(probe);
+                    }
+                    Err(bad) => {
+                        for &i in bad.iter().rev() {
+                            eprintln!(
+                                "zyn-object-node: exit {} ({} zat) cannot cover its share of the {} zat network fee; left out of this payment",
+                                cov[i], pay[i].zatoshi, probe.fee
+                            );
+                            pay.remove(i);
+                            cov.remove(i);
+                        }
+                        if pay.is_empty() {
+                            break None;
+                        }
+                    }
+                }
             };
-            if pay[0].zatoshi <= probe.fee {
-                return Err("the first exit cannot cover the network fee".into());
+            if probe.is_none() {
+                continue;
             }
-            pay[0].zatoshi -= probe.fee;
             match payout::build(
                 &store, &self.fvk, ovk.clone(), &pay, change_to, version, rand::rngs::OsRng,
             ) {
@@ -626,6 +693,47 @@ mod tests {
 
     /// The ordinary path: a holder reveals the preimage, the exit becomes
     /// payable, and the amount converts to whole zatoshi.
+    /// VM-2 / BR-3: the fee is shared, so a dust exit at the head of the
+    /// queue is left out instead of failing the payment for everyone, and
+    /// nobody pays for the others.
+    #[test]
+    fn a_dust_first_exit_does_not_block_the_batch() {
+        // 10,000 zat then 1 ZEC, against a 15,000 zat fee: it used to fail
+        // the payment ("the first exit cannot cover the network fee").
+        assert_eq!(share_fee(&[10_000, 100_000_000], 15_000), Ok(vec![2_500, 99_992_500]));
+        // 3,000 zat cannot cover even its share: it alone is left out.
+        assert_eq!(share_fee(&[3_000, 100_000_000], 15_000), Err(vec![0]));
+        // Priced again without it, the 1 ZEC exit pays its own fee.
+        assert_eq!(share_fee(&[100_000_000], 10_000), Ok(vec![99_990_000]));
+    }
+
+    #[test]
+    fn each_exit_pays_its_own_share_of_the_fee() {
+        // 15,001 over three: 5,000 each, the odd zatoshi on the first.
+        assert_eq!(share_fee(&[100_000, 100_000, 100_000], 15_001), Ok(vec![94_999, 95_000, 95_000]));
+        // An exit that would be left with nothing cannot cover its share.
+        assert_eq!(share_fee(&[5_000, 100_000], 10_000), Err(vec![0]));
+        assert_eq!(share_fee(&[], 10_000), Ok(vec![]));
+    }
+
+    /// The queue is unbounded; one payment is not.
+    #[test]
+    fn a_payment_carries_at_most_eight_exits() {
+        let exits: Vec<PendingExit> = (0..20).map(|i| pending(ZEC, 1, [i as u8; 32])).collect();
+        let reveals: Vec<Reveal> = (0..20u8).map(|i| reveal(i, i)).collect();
+        let exits: Vec<PendingExit> = exits
+            .into_iter()
+            .zip(&reveals)
+            .map(|(mut e, r)| {
+                e.destination = crate::settle::zcash_commitment(&r.address, &r.salt);
+                e
+            })
+            .collect();
+        assert_eq!(payable_from(&exits, &ZEC, &reveals).0.len(), 20);
+        let batch = next_batch(&exits, &ZEC, &reveals);
+        assert_eq!(batch.iter().map(|p| p.index).collect::<Vec<_>>(), (0..8).collect::<Vec<u32>>(), "the oldest eight");
+    }
+
     #[test]
     fn a_revealed_exit_is_payable() {
         let r = reveal(0xAA, 0x01);

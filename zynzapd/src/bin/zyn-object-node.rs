@@ -1967,6 +1967,17 @@ fn handle(
                     return err(&why);
                 }
             }
+            // Inclusion, not consensus (VM-2, BR-15): an exit the settler
+            // cannot pay — a fraction of the asset's unit, or ZEC too small
+            // to pay its share of the network fee — is turned away here,
+            // before anything is burned. The VM takes the same rule at
+            // `exit_rules_from(chain)`; this door applies it now.
+            if let Op::Withdraw { asset, amount, .. } = authorized.intent() {
+                let why = node.lock().unwrap().state().exit_refusal(asset, *amount);
+                if let Some(why) = why {
+                    return err(why);
+                }
+            }
             // Inclusion, not consensus (audit, 6 Oct 2026): an order refunded at
             // the seal costs nothing, so one account could fill a curve's,
             // pool's or the routes' batch with dust every epoch. The

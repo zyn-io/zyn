@@ -347,38 +347,61 @@ impl Builder for ZcashBuilder {
         let version = env.bundle_version_for(pool).map_err(|e| e.to_string())?;
         // Exits this bundle can pay: any address where the version allows
         // crossing pools, else transparent ones only (as the exit settler).
-        let riders: Vec<Rider> = riders
+        let mut riders: Vec<Rider> = riders
             .iter()
             .filter(|r| version.default_flags().cross_address_enabled() || matches!(r.to, Destination::Transparent(_)))
+            .take(crate::object_exit::MAX_EXITS_PER_PAYMENT)
             .copied()
             .collect();
-        // With riders the fee comes out of the first exit, as it would if the
-        // exit went alone; only a standalone anchor spends the vault's own
-        // money, and only from its fee reserve.
+        // With riders the fee comes out of the exits, each its share, as it
+        // would if they went alone; only a standalone anchor spends the
+        // vault's own money, and only from its fee reserve.
         if riders.is_empty() {
             self.reserve()?;
         }
         self.tree_matches_node(pool)?;
-        let mut payments: Vec<Payment> = riders.iter().map(|r| Payment::new(r.to, r.zatoshi)).collect();
-        payments.push(payment);
-        let mut payout = {
+        let mut payout = loop {
+            let mut payments: Vec<Payment> = riders.iter().map(|r| Payment::new(r.to, r.zatoshi)).collect();
+            payments.push(payment);
             let store = self
                 .notes
                 .of(pool)
                 .lock()
                 .map_err(|_| "note store poisoned".to_string())?;
             if !riders.is_empty() {
-                // Build once to learn the fee, then take it from the first
-                // payout, so what leaves the vault is what the ledger burned.
+                // Build once to learn the fee, then take each rider's share,
+                // so what leaves the vault is what the ledger burned. A rider
+                // that cannot cover its share stays behind, said; it no longer
+                // stops the anchor and every other exit with it (VM-2, BR-3).
                 let probe = payout::build(&store, &self.fvk, ovk.clone(), &payments, to, version, rand::rngs::OsRng)
                     .map_err(|e| format!("cannot build the anchor with its exits: {e}"))?;
-                if payments[0].zatoshi <= probe.fee {
-                    return Err("the first exit cannot cover the network fee".into());
+                let amounts: Vec<u64> = payments[..riders.len()].iter().map(|p| p.zatoshi).collect();
+                match crate::object_exit::share_fee(&amounts, probe.fee) {
+                    Ok(net) => {
+                        for (p, n) in payments.iter_mut().zip(net) {
+                            p.zatoshi = n;
+                        }
+                    }
+                    Err(bad) => {
+                        for &i in bad.iter().rev() {
+                            eprintln!(
+                                "zynzapd: exit {} ({} zat) cannot cover its share of the {} zat network fee; the anchor goes without it",
+                                riders[i].index, riders[i].zatoshi, probe.fee
+                            );
+                            riders.remove(i);
+                        }
+                        if riders.is_empty() {
+                            // Alone, the anchor pays from the reserve — asked
+                            // with the store released, since it reads it.
+                            drop(store);
+                            self.reserve()?;
+                        }
+                        continue;
+                    }
                 }
-                payments[0].zatoshi -= probe.fee;
             }
             match payout::build(&store, &self.fvk, ovk.clone(), &payments, to, version, rand::rngs::OsRng) {
-                Ok(p) => p,
+                Ok(p) => break p,
                 Err(payout::PayoutError::Notes(_)) => {
                     return Err("waiting for a spendable Ironwood note (the last anchor's change is still confirming, or the vault needs a top-up)".into())
                 }
