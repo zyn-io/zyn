@@ -30,6 +30,11 @@ use crate::signing::{SigningError, SigningSession};
 /// released. Signing is seconds; this is generous and still bounded.
 pub const REQUEST_TTL_SECS: u64 = 300;
 
+/// How many requests one share may hold open at once. A coordinator has one
+/// or two in flight; the bound is what stops a flood of round ones from
+/// holding nonces until the custodian runs out of memory.
+pub const MAX_OPEN_REQUESTS: usize = 64;
+
 struct Live {
     sighash: [u8; 32],
     alphas: Vec<Randomizer<PallasBlake2b512>>,
@@ -59,6 +64,8 @@ pub enum CustodyError {
     /// one committed to. A coordinator that swapped the message under a
     /// committed nonce is either broken or attacking; either way, refuse.
     WrongMessage,
+    /// [`MAX_OPEN_REQUESTS`] are already waiting for round two.
+    TooManyOpen,
     Crypto,
 }
 
@@ -94,6 +101,9 @@ impl Participant {
         self.drop_expired(now);
         if self.live.contains_key(&request_id) {
             return Err(CustodyError::AlreadyOpen);
+        }
+        if self.live.len() >= MAX_OPEN_REQUESTS {
+            return Err(CustodyError::TooManyOpen);
         }
         let id = self.id();
         let mut sessions = Vec::with_capacity(alphas.len());
@@ -282,7 +292,7 @@ pub mod solana {
     use crate::ceremony::{IdentifierFor, Solana, ThresholdKeys};
     use crate::signing::Session;
 
-    use super::{CustodyError, REQUEST_TTL_SECS};
+    use super::{CustodyError, MAX_OPEN_REQUESTS, REQUEST_TTL_SECS};
 
     pub type Id = IdentifierFor<Solana>;
     pub type Keys = ThresholdKeys<Solana>;
@@ -322,6 +332,9 @@ pub mod solana {
             self.drop_expired(now);
             if self.live.contains_key(&request_id) {
                 return Err(CustodyError::AlreadyOpen);
+            }
+            if self.live.len() >= MAX_OPEN_REQUESTS {
+                return Err(CustodyError::TooManyOpen);
             }
             let s = Session::begin(self.id(), &self.keys, rng);
             let commitments = s.commitments();

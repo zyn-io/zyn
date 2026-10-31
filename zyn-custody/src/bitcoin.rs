@@ -98,7 +98,7 @@ pub fn vault_address(public: &PublicPackage, network: Network) -> Result<Address
 
 pub mod participant {
     use super::*;
-    use crate::custodian::{CustodyError, REQUEST_TTL_SECS};
+    use crate::custodian::{CustodyError, MAX_OPEN_REQUESTS, REQUEST_TTL_SECS};
 
     struct Live {
         message: Vec<u8>,
@@ -135,6 +135,9 @@ pub mod participant {
             self.drop_expired(now);
             if self.live.contains_key(&request_id) {
                 return Err(CustodyError::AlreadyOpen);
+            }
+            if self.live.len() >= MAX_OPEN_REQUESTS {
+                return Err(CustodyError::TooManyOpen);
             }
             let s = Session::begin(self.id(), &self.keys, rng);
             let c = s.commitments();

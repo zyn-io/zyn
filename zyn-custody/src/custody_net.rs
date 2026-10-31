@@ -45,6 +45,16 @@ pub const OP_BTC_ROUND2: u8 = 8;
 pub const STATUS_OK: u8 = 0;
 pub const STATUS_ERR: u8 = 1;
 const MAX_FRAME: usize = 4 << 20;
+/// The most actions one Zcash request may sign for. A v5 transaction is at
+/// most 2 MB and an Orchard action with its share of the proof is over 3 KB,
+/// so no transaction the network accepts has more than about 650; this bound
+/// is above every real bundle and far below what a forged count would ask
+/// the allocator for.
+pub const MAX_ACTIONS: usize = 1024;
+/// The longest message a Solana, treasury or Bitcoin request may sign. A
+/// Solana transaction is at most 1,232 bytes, a Bitcoin sighash 32, a Zyn
+/// intent frame a few hundred.
+pub const MAX_MESSAGE: usize = 64 << 10;
 
 type Commitments = frost_core::round1::SigningCommitments<Zcash>;
 type Package = frost_core::SigningPackage<Zcash>;
@@ -157,6 +167,9 @@ fn decode_commitments(b: &[u8]) -> Option<(Identifier, Vec<Commitments>)> {
     let mut r = Reader::new(b);
     let id = Identifier::deserialize(r.bytes()?).ok()?;
     let n = r.u32()?;
+    if n > MAX_ACTIONS {
+        return None;
+    }
     let mut out = Vec::with_capacity(n);
     for _ in 0..n {
         out.push(Commitments::deserialize(r.bytes()?).ok()?);
@@ -168,6 +181,9 @@ fn decode_shares(b: &[u8]) -> Option<(Identifier, Vec<Share>)> {
     let mut r = Reader::new(b);
     let id = Identifier::deserialize(r.bytes()?).ok()?;
     let n = r.u32()?;
+    if n > MAX_ACTIONS {
+        return None;
+    }
     let mut out = Vec::with_capacity(n);
     for _ in 0..n {
         out.push(Share::deserialize(r.bytes()?).ok()?);
@@ -195,7 +211,7 @@ fn zcash_op(
         OP_ROUND1 => {
             let request_id = r.u64().ok_or("request id")?;
             let sighash: [u8; 32] = r.bytes().and_then(|b| b.try_into().ok()).ok_or("sighash")?;
-            let n = r.u32().ok_or("count")?;
+            let n = actions(r)?;
             let mut alphas = Vec::with_capacity(n);
             for _ in 0..n {
                 let a: [u8; 32] = r.bytes().and_then(|b| b.try_into().ok()).ok_or("alpha")?;
@@ -208,7 +224,7 @@ fn zcash_op(
         }
         OP_ROUND2 => {
             let request_id = r.u64().ok_or("request id")?;
-            let n = r.u32().ok_or("count")?;
+            let n = actions(r)?;
             let mut packages = Vec::with_capacity(n);
             for _ in 0..n {
                 packages.push(
@@ -225,6 +241,25 @@ fn zcash_op(
     }
 }
 
+/// An action count from the wire, refused above [`MAX_ACTIONS`] before
+/// anything is allocated for it.
+fn actions(r: &mut Reader) -> Result<usize, String> {
+    let n = r.u32().ok_or("count")?;
+    if n > MAX_ACTIONS {
+        return Err(format!("{} actions is more than the {} a request may carry", n, MAX_ACTIONS));
+    }
+    Ok(n)
+}
+
+/// A message to sign, refused above [`MAX_MESSAGE`].
+fn message<'a>(r: &mut Reader<'a>) -> Result<&'a [u8], String> {
+    let m = r.bytes().ok_or("message")?;
+    if m.len() > MAX_MESSAGE {
+        return Err(format!("a {}-byte message is longer than the {} a request may sign", m.len(), MAX_MESSAGE));
+    }
+    Ok(m)
+}
+
 fn solana_op(
     participant: &mut SolParticipant,
     op: u8,
@@ -234,7 +269,7 @@ fn solana_op(
     match op {
         OP_SOL_ROUND1 => {
             let request_id = r.u64().ok_or("request id")?;
-            let message = r.bytes().ok_or("message")?.to_vec();
+            let message = message(r)?.to_vec();
             let c = participant
                 .round1(request_id, message, now, &mut rand::rngs::OsRng)
                 .map_err(|e| format!("{:?}", e))?;
@@ -332,7 +367,7 @@ fn bitcoin_op(participant: &mut crate::bitcoin::participant::Participant, op: u8
     match op {
         OP_BTC_ROUND1 => {
             let request_id = r.u64().ok_or("request id")?;
-            let message = r.bytes().ok_or("message")?.to_vec();
+            let message = message(r)?.to_vec();
             let root = match r.bytes().ok_or("root")? {
                 [] => None,
                 b => Some(<[u8; 32]>::try_from(b).map_err(|_| "root is 32 bytes or empty".to_string())?),
@@ -476,14 +511,27 @@ pub fn serve(
     listener: std::net::TcpListener,
     now: fn() -> u64,
 ) {
+    let open = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     for stream in listener.incoming() {
         let Ok(stream) = stream else { continue };
+        // A thread per connection, but not without end: past the bound a new
+        // connection is closed at once rather than given a thread to idle on.
+        if open.fetch_add(1, std::sync::atomic::Ordering::SeqCst) >= MAX_CONNECTIONS {
+            open.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            drop(stream);
+            continue;
+        }
         let p = std::sync::Arc::clone(&participant);
+        let open = std::sync::Arc::clone(&open);
         std::thread::spawn(move || {
             let _ = serve_conn(&p, stream, now);
+            open.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
         });
     }
 }
+
+/// Connections a custodian serves at once. A coordinator opens one per call.
+const MAX_CONNECTIONS: usize = 128;
 
 fn read_frame(s: &mut TcpStream) -> std::io::Result<Option<Vec<u8>>> {
     let mut len = [0u8; 4];
@@ -513,7 +561,9 @@ fn serve_conn(
     mut s: TcpStream,
     now: fn() -> u64,
 ) -> std::io::Result<()> {
-    s.set_read_timeout(Some(std::time::Duration::from_secs(120)))?;
+    // A coordinator writes its frame as soon as it connects; one that has
+    // said nothing for 30 s is holding a slot, not signing.
+    s.set_read_timeout(Some(std::time::Duration::from_secs(30)))?;
     while let Some(frame) = read_frame(&mut s)? {
         let reply = {
             let mut p = participant
@@ -561,7 +611,13 @@ impl RemoteQuorum {
         let mut len = [0u8; 4];
         s.read_exact(&mut len)
             .map_err(|_| format!("{}: no reply", addr))?;
-        let mut body = vec![0u8; u32::from_be_bytes(len) as usize];
+        let n = u32::from_be_bytes(len) as usize;
+        // Bounded before allocating: the far end may not be a custodian at
+        // all (a dropped tunnel's port is anyone's to bind).
+        if n > MAX_FRAME {
+            return Err(format!("{}: reply too large ({} bytes)", addr, n));
+        }
+        let mut body = vec![0u8; n];
         s.read_exact(&mut body)
             .map_err(|_| format!("{}: truncated", addr))?;
         match body.first() {
@@ -921,6 +977,107 @@ mod tests {
         // sign_digest checks the aggregate against the tweaked output key.
         btc::sign_digest(&mut q, &public, 2, [5; 32], Some(btc::deposit_root(&[8; 32]))).unwrap();
         btc::sign_digest(&mut q, &public, 2, [6; 32], None).unwrap();
+    }
+
+    fn one_zcash_share() -> Participant {
+        Participant::new(
+            Ceremony::new(2, 2)
+                .unwrap()
+                .run(&mut rand::rngs::OsRng)
+                .unwrap()
+                .into_iter()
+                .map(|(_, k)| k)
+                .next()
+                .unwrap(),
+        )
+    }
+
+    /// A count on the wire is a claim, not a size to allocate. Four billion
+    /// commitments from a custodian (or from whoever took its tunnel port)
+    /// used to be a `with_capacity` the allocator refuses, which aborts the
+    /// sequencer that is coordinating.
+    #[test]
+    fn a_reply_claiming_four_billion_commitments_is_an_error() {
+        let id = one_zcash_share().id();
+        let mut reply = Vec::new();
+        put_bytes(&mut reply, id.serialize().as_ref());
+        reply.extend_from_slice(&u32::MAX.to_be_bytes());
+        assert!(decode_commitments(&reply).is_none());
+        assert!(decode_shares(&reply).is_none());
+    }
+
+    #[test]
+    fn a_round_one_with_a_huge_alpha_count_is_refused() {
+        let mut d = one_zcash_share();
+        let mut frame = vec![OP_ROUND1];
+        frame.extend_from_slice(&1u64.to_be_bytes());
+        put_bytes(&mut frame, &[0u8; 32]);
+        frame.extend_from_slice(&u32::MAX.to_be_bytes());
+        let err = handle(&mut d, &frame, 0).unwrap_err();
+        assert!(err.contains("actions"), "{}", err);
+        let mut frame = vec![OP_ROUND2];
+        frame.extend_from_slice(&1u64.to_be_bytes());
+        frame.extend_from_slice(&u32::MAX.to_be_bytes());
+        let err = handle(&mut d, &frame, 0).unwrap_err();
+        assert!(err.contains("actions"), "{}", err);
+        assert_eq!(d.open_requests(), 0);
+    }
+
+    /// The coordinator bounds a reply before allocating for it, as the
+    /// custodian bounds a request.
+    #[test]
+    fn a_reply_longer_than_max_frame_is_refused() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        std::thread::spawn(move || {
+            if let Ok((mut s, _)) = listener.accept() {
+                let mut len = [0u8; 4];
+                let _ = s.read_exact(&mut len);
+                let mut body = vec![0u8; u32::from_be_bytes(len) as usize];
+                let _ = s.read_exact(&mut body);
+                let _ = s.write_all(&0xFFFF_FFF0u32.to_be_bytes());
+            }
+        });
+        let err = RemoteQuorum::new(vec![addr.clone()])
+            .call(&addr, &[OP_ROUND1])
+            .unwrap_err();
+        assert!(err.contains("too large"), "{}", err);
+    }
+
+    /// Open requests hold nonces in memory until round two or the TTL. A
+    /// bound on them is what keeps a flood of round ones from exhausting the
+    /// custodian's memory.
+    #[test]
+    fn open_requests_are_capped() {
+        let mut d = one_zcash_share();
+        for rid in 0..crate::custodian::MAX_OPEN_REQUESTS as u64 {
+            handle(&mut d, &encode_round1(rid, [7u8; 32], &[alpha(1)]), 0).unwrap();
+        }
+        let err = handle(&mut d, &encode_round1(9_999, [7u8; 32], &[alpha(1)]), 0).unwrap_err();
+        assert!(err.contains("TooManyOpen"), "{}", err);
+        // Once the abandoned ones expire, a new request is served again.
+        let later = crate::custodian::REQUEST_TTL_SECS + 1;
+        assert!(handle(&mut d, &encode_round1(9_999, [7u8; 32], &[alpha(1)]), later).is_ok());
+    }
+
+    #[test]
+    fn a_solana_message_longer_than_any_transaction_is_refused() {
+        use crate::solana::custody;
+        let k = custody::ceremony(2, 2, &mut rand::rngs::OsRng)
+            .unwrap()
+            .into_values()
+            .next()
+            .unwrap();
+        let mut d = Custodian {
+            zcash: None,
+            solana: Some(SolParticipant::new(k)),
+            treasury: None,
+            bitcoin: None,
+        };
+        let big = vec![0u8; MAX_MESSAGE + 1];
+        let err = d.handle(&encode_sol_round1(1, &big), 0).unwrap_err();
+        assert!(err.contains("message"), "{}", err);
+        assert!(d.handle(&encode_sol_round1(2, &big[..MAX_MESSAGE]), 0).is_ok());
     }
 
     #[test]
