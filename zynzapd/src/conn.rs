@@ -88,6 +88,52 @@ impl Deadline {
     }
 }
 
+/// A deadline for a body whose length the client declared: `base` from the
+/// start, extended only as bytes actually arrive (by their time at
+/// `MIN_BYTES_PER_SEC`). Declaring a large body and trickling it buys
+/// nothing past `base`, and the buffer grows with what came, not with what
+/// was promised.
+pub struct Progress {
+    start: Instant,
+    base: Duration,
+    received: u64,
+}
+
+impl Progress {
+    pub fn new(base: Duration) -> Progress {
+        Progress { start: Instant::now(), base, received: 0 }
+    }
+
+    fn deadline(&self) -> Deadline {
+        let earned = Duration::from_millis(self.received.saturating_mul(1000) / MIN_BYTES_PER_SEC);
+        Deadline(self.start + self.base + earned)
+    }
+
+    /// One `read`, by the deadline as it stands.
+    pub fn read(&mut self, s: &mut TcpStream, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.deadline().read(s, buf)?;
+        self.received += n as u64;
+        Ok(n)
+    }
+
+    /// Exactly `n` bytes, appended to `into` as they arrive.
+    pub fn read_into(&mut self, s: &mut TcpStream, into: &mut Vec<u8>, n: usize) -> std::io::Result<()> {
+        let mut chunk = [0u8; 16 << 10];
+        let mut left = n;
+        while left > 0 {
+            let want = left.min(chunk.len());
+            match self.read(s, &mut chunk[..want])? {
+                0 => return Err(std::io::ErrorKind::UnexpectedEof.into()),
+                got => {
+                    into.extend_from_slice(&chunk[..got]);
+                    left -= got;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Connections allowed at once: in total, and per peer.
 pub struct Gate {
     max_total: usize,
@@ -223,6 +269,31 @@ mod tests {
         .join();
         assert_eq!(g.held(), 0);
         assert!(g.admit(ip("203.0.113.7")).is_ok());
+    }
+
+    /// A body declared large and trickled is given its base time, not the
+    /// time its declared size would earn.
+    #[test]
+    fn a_declared_size_buys_no_time_that_was_not_sent() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let mut c = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            for _ in 0..40 {
+                if c.write_all(b"x").is_err() {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        });
+        let (mut s, _) = l.accept().unwrap();
+        let start = Instant::now();
+        let mut body = Vec::new();
+        // "64 MiB coming" would have earned over an hour at the minimum rate.
+        let e = Progress::new(Duration::from_millis(700)).read_into(&mut s, &mut body, 64 << 20).unwrap_err();
+        assert!(matches!(e.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock), "{e:?}");
+        assert!(start.elapsed() < Duration::from_millis(1500), "{:?}", start.elapsed());
+        assert!(body.len() < 64, "the buffer holds what came, not what was promised");
     }
 
     /// A trickle that would beat any per-read timeout still meets the deadline.

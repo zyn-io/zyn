@@ -29,7 +29,7 @@ use zcash_protocol::consensus::{Network, NetworkUpgrade, Parameters};
 use zyn_custody::compact::CompactBlock;
 use zyn_custody::lightd::*;
 use zyn_custody::zebra::{Network as ZebraNet, Zebra};
-use zynzapd::conn::{Deadline, Gate};
+use zynzapd::conn::{Deadline, Gate, Progress};
 
 struct Server {
     zebra: Zebra,
@@ -40,9 +40,11 @@ struct Server {
     /// One fetch per height at a time, striped: a second request for a block
     /// being fetched waits for it and then reads the cache.
     fetching: Vec<Mutex<()>>,
-    /// How long a request may take to arrive, and its reply to leave, on
-    /// top of its size at `conn::MIN_BYTES_PER_SEC` (`REQUEST_DEADLINE`).
+    /// How long a request may take to arrive (more only as its bytes do),
+    /// and its reply to leave on top of its size (`REQUEST_DEADLINE`).
     deadline: Duration,
+    /// How long a TCP connection may wait between requests (`IDLE_DEADLINE`).
+    idle: Duration,
 }
 
 /// Connections served at once, per door. Above it a client is told the
@@ -191,33 +193,56 @@ impl Server {
             blocks_busy: AtomicUsize::new(0),
             fetching: (0..FETCH_STRIPES).map(|_| Mutex::new(())).collect(),
             deadline: REQUEST_DEADLINE,
+            idle: IDLE_DEADLINE,
         }
     }
 }
 
-/// The largest request frame the TCP door reads.
-const TCP_MAX_FRAME: usize = 4 << 20;
+/// The largest request frame the TCP door reads: the largest valid request
+/// is a SEND, and it gets the HTTP door's limit.
+const TCP_MAX_FRAME: usize = HTTP_MAX_BODY;
+/// Between requests on one TCP connection.
+const IDLE_DEADLINE: Duration = Duration::from_secs(10);
+/// One TCP connection serves at most this many requests, for at most this
+/// long; then it is closed and the wallet opens another. Without it a
+/// client could hold a place for ever by asking for INFO now and then.
+const MAX_REQUESTS_PER_CONNECTION: usize = 1000;
+const MAX_CONNECTION_LIFETIME: Duration = Duration::from_secs(600);
 
 fn handle(s: &Server, mut stream: TcpStream) -> std::io::Result<()> {
-    loop {
-        // The next request's length, then its body, each by a deadline.
+    let opened = std::time::Instant::now();
+    for _ in 0..MAX_REQUESTS_PER_CONNECTION {
+        if opened.elapsed() >= MAX_CONNECTION_LIFETIME {
+            break;
+        }
+        // The next request's length within the idle deadline; its body by
+        // a deadline that grows only with the bytes that arrive.
         let mut len = [0u8; 4];
-        if Deadline::after(s.deadline).read_exact(&mut stream, &mut len).is_err() {
+        if Deadline::after(s.idle).read_exact(&mut stream, &mut len).is_err() {
             return Ok(());
         }
         let n = u32::from_be_bytes(len) as usize;
         if n > TCP_MAX_FRAME {
             return Ok(());
         }
-        let mut req = vec![0u8; n];
-        if Deadline::for_bytes(s.deadline, n as u64).read_exact(&mut stream, &mut req).is_err() {
+        let mut req = Vec::new();
+        if Progress::new(s.deadline).read_into(&mut stream, &mut req, n).is_err() {
             return Ok(());
         }
-        let reply = dispatch(s, &req);
+        // A request that does not decode is answered once and the
+        // connection closed: a client sending rubbish gets nothing more.
+        let (reply, close) = match Request::decode(&req) {
+            Ok(r) => (dispatch_request(s, r), false),
+            Err(e) => (reply::err(e), true),
+        };
         let by = Deadline::for_bytes(s.deadline, reply.len() as u64);
         by.write_all(&mut stream, &(reply.len() as u32).to_be_bytes())?;
         by.write_all(&mut stream, &reply)?;
+        if close {
+            return Ok(());
+        }
     }
+    Ok(())
 }
 
 /// The largest request body the HTTP door reads. A SEND carries a whole
@@ -297,25 +322,24 @@ fn handle_http(s: &Server, mut stream: TcpStream) -> std::io::Result<()> {
     if head.length > HTTP_MAX_BODY {
         return respond(&mut stream, "413 Payload Too Large", b"");
     }
-    let by = Deadline::for_bytes(s.deadline, head.length as u64);
     let mut body = buf[split + 4..].to_vec();
-    while body.len() < head.length {
-        let n = by.read(&mut stream, &mut chunk)?;
-        if n == 0 {
-            return Ok(());
-        }
-        body.extend_from_slice(&chunk[..n]);
-    }
     body.truncate(head.length);
+    let left = head.length - body.len();
+    if Progress::new(s.deadline).read_into(&mut stream, &mut body, left).is_err() {
+        return Ok(());
+    }
     let reply = dispatch(s, &body);
     respond_by(&mut stream, Deadline::for_bytes(s.deadline, reply.len() as u64), "200 OK", &reply)
 }
 
 fn dispatch(s: &Server, req: &[u8]) -> Vec<u8> {
-    let request = match Request::decode(req) {
-        Ok(r) => r,
-        Err(e) => return reply::err(e),
-    };
+    match Request::decode(req) {
+        Ok(r) => dispatch_request(s, r),
+        Err(e) => reply::err(e),
+    }
+}
+
+fn dispatch_request(s: &Server, request: Request) -> Vec<u8> {
     match request {
         Request::Info => {
             let ci = match s.zebra.chain_info() {
@@ -651,6 +675,94 @@ mod tests {
             assert!(dropped, "http={http}: the trickle was never cut off");
             assert!(took >= Duration::from_millis(700) && took < Duration::from_secs(4), "http={http}: {took:?}");
         }
+    }
+
+    /// A server on a free port whose Zebra is never reached, with short
+    /// deadlines for the tests.
+    fn short_server(http: bool) -> u16 {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let zebra = Zebra::connect_reader("127.0.0.1", 1, None, ZebraNet::Testnet).unwrap();
+        let mut server = Server::new(zebra, Network::TestNetwork, tmp(&format!("short-{port}")));
+        server.deadline = Duration::from_millis(800);
+        server.idle = Duration::from_millis(800);
+        let s = Arc::new(server);
+        std::thread::spawn(move || {
+            if http {
+                accept_loop(l, s, handle_http, |_| {})
+            } else {
+                accept_loop(l, s, handle, |_| {})
+            }
+        });
+        port
+    }
+
+    /// Whether the server has closed `c`, without waiting.
+    fn closed(c: &mut TcpStream) -> bool {
+        use std::io::Read;
+        c.set_nonblocking(true).unwrap();
+        let mut one = [0u8; 1];
+        let r = match c.read(&mut one) {
+            Ok(0) => true,
+            Ok(_) => false,
+            Err(e) => e.kind() != std::io::ErrorKind::WouldBlock,
+        };
+        c.set_nonblocking(false).unwrap();
+        r
+    }
+
+    /// Declaring the largest frame and sending a byte a second used to buy
+    /// the time the declared size earned. The body's deadline now grows
+    /// only with what arrives: dropped at the base deadline, on both doors.
+    #[test]
+    fn a_large_declared_frame_trickled_is_dropped_at_the_base_deadline() {
+        use std::io::Write;
+        for http in [false, true] {
+            let port = short_server(http);
+            let mut c = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            if http {
+                c.write_all(format!("POST / HTTP/1.1\r\nContent-Length: {}\r\n\r\n", HTTP_MAX_BODY).as_bytes()).unwrap();
+            } else {
+                c.write_all(&(TCP_MAX_FRAME as u32).to_be_bytes()).unwrap();
+            }
+            let start = std::time::Instant::now();
+            let mut dropped = false;
+            for _ in 0..40 {
+                if c.write_all(&[OP_SEND]).is_err() || closed(&mut c) {
+                    dropped = true;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            let took = start.elapsed();
+            assert!(dropped, "http={http}: never cut off");
+            assert!(took < Duration::from_millis(2000), "http={http}: {took:?}");
+        }
+    }
+
+    /// A request that does not decode is answered and the connection closed,
+    /// so rubbish cannot keep resetting a connection's deadline.
+    #[test]
+    fn a_client_sending_bad_frames_is_disconnected() {
+        use std::io::Write;
+        let port = short_server(false);
+        let mut c = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        c.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        c.write_all(&[0, 0, 0, 1, 0xEE]).unwrap();
+        let f = read_frame(&mut c, 1 << 16).unwrap();
+        assert!(matches!(unwrap_reply(&f), Err(zyn_custody::lightd::LightError::Server(m)) if m == "unknown op"));
+        // The next bad frame finds the connection gone.
+        let _ = c.write_all(&[0, 0, 0, 1, 0xEE]);
+        assert!(read_frame(&mut c, 1 << 16).is_err(), "the connection was closed after the first");
+    }
+
+    /// Between requests a connection waits only the idle deadline.
+    #[test]
+    fn an_idle_connection_is_closed_at_the_idle_deadline() {
+        let port = short_server(false);
+        let mut c = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        std::thread::sleep(Duration::from_millis(1300));
+        assert!(closed(&mut c));
     }
 
     #[test]

@@ -562,7 +562,7 @@ pub mod http {
     use std::sync::Arc;
     use std::time::Duration;
 
-    use crate::conn::{Deadline, Gate};
+    use crate::conn::{Deadline, Gate, Progress};
 
     const MAX_BODY: usize = 64 << 20;
     /// Requests answered at once; the next one is told to come back.
@@ -739,18 +739,15 @@ pub mod http {
                 if content_length > MAX_BODY {
                     return respond(&mut s, by, 413, "Payload Too Large", b"");
                 }
-                let by = Deadline::for_bytes(opts.head_deadline, content_length as u64);
+                // The body's time grows with what arrives, not with what its
+                // Content-Length promised; so does its buffer.
                 let mut body = buf[head_end..].to_vec();
-                while body.len() < content_length {
-                    let n = by.read(&mut s, &mut chunk)?;
-                    if n == 0 {
-                        break;
-                    }
-                    body.extend_from_slice(&chunk[..n]);
+                body.truncate(content_length);
+                let left = content_length - body.len();
+                if Progress::new(opts.head_deadline).read_into(&mut s, &mut body, left).is_err() {
+                    return respond(&mut s, Deadline::after(Duration::from_secs(2)), 400, "Bad Request", b"short body");
                 }
-                if body.len() != content_length {
-                    return respond(&mut s, by, 400, "Bad Request", b"short body");
-                }
+                let by = Deadline::after(opts.head_deadline);
                 if !allowed(&rel_text, &body, opts) {
                     return respond(&mut s, by, 422, "Unprocessable Entity", b"this file carries ownership and is not sealed");
                 }
