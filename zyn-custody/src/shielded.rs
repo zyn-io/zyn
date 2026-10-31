@@ -599,13 +599,11 @@ pub fn classify_addressed(
 /// change. Whether it is then credited, held, or attributed later does not
 /// move it.
 ///
-/// It is also where every credit made so far landed. Before BR-8 every
-/// output carried the txid, the ledger kept the first one applied — the
-/// lowest-index deposit of the transaction — and a transaction with any
-/// unattributable output was credited not at all. Candidates and deposits
-/// differ only for an operator top-up sharing a transaction with a deposit
-/// and sitting below it, which top-ups (sent from the operator's own wallet
-/// in their own transactions) do not do.
+/// Before BR-8 every output carried the txid, and the ledger kept the first
+/// one applied — the lowest-index *deposit* of the transaction. Candidates
+/// and deposits can differ (an operator top-up below a deposit in one
+/// transaction), so this rule starts at a height per chain and every
+/// transaction below it keeps the old one (see [`classify_held_at`]).
 pub fn first_candidate(scanned: &Scanned, spends_ours: bool) -> Option<u32> {
     scanned.actions.iter().position(|a| {
         if a.ours.is_none() || a.anchor || a.cave_payment.is_some() {
@@ -666,14 +664,31 @@ pub fn classify_held(
     height: u64,
     handed_out: &BTreeMap<[u8; 11], AccountId>,
 ) -> (Vec<ObservedDeposit>, Vec<Unattributed>) {
+    classify_held_at(scanned, spends_ours, attributed, txid, height, handed_out, 0)
+}
+
+/// [`classify_held`], choosing the reference rule by height: from
+/// `stable_refs_from` on, the bare txid goes to the transaction's
+/// [first candidate](first_candidate); below it, to its first credited
+/// output, exactly as every credit made before BR-8 was referenced. The
+/// node sets the height per chain (`object_ingress::output_refs_from`); a
+/// [`Scanner`] that is not told uses the old rule everywhere.
+pub fn classify_held_at(
+    scanned: &Scanned,
+    spends_ours: bool,
+    attributed: Option<AccountId>,
+    txid: [u8; 32],
+    height: u64,
+    handed_out: &BTreeMap<[u8; 11], AccountId>,
+    stable_refs_from: u64,
+) -> (Vec<ObservedDeposit>, Vec<Unattributed>) {
     let mut out: Vec<ObservedDeposit> = Vec::new();
     let mut held = Vec::new();
-    // Each output's reference, from the transaction alone (see `output_ref`).
-    let first = first_candidate(scanned, spends_ours);
-    let push = |out: &mut Vec<ObservedDeposit>, action: u32, mut d: ObservedDeposit| {
-        if first != Some(action) {
-            d.txid = output_ref(&txid, action);
-        }
+    // Each deposit with the action it came from; references are given once
+    // every output has been classified.
+    let mut credited: Vec<u32> = Vec::new();
+    let mut push = |out: &mut Vec<ObservedDeposit>, action: u32, d: ObservedDeposit| {
+        credited.push(action);
         out.push(d);
     };
     for (i, a) in scanned.actions.iter().enumerate() {
@@ -729,6 +744,16 @@ pub fn classify_held(
                 asset: None,
             }),
             (None, false, None) => held.push(hold("no Zyn memo and no issued address")),
+        }
+    }
+    let first = if height >= stable_refs_from {
+        first_candidate(scanned, spends_ours)
+    } else {
+        credited.first().copied()
+    };
+    for (d, action) in out.iter_mut().zip(&credited) {
+        if first != Some(*action) {
+            d.txid = output_ref(&txid, *action);
         }
     }
     (out, held)
@@ -876,6 +901,10 @@ pub struct Scanner {
     /// Nothing here is trusted — it says which account to credit, and a
     /// verifier rederives the index from that account and checks the note.
     addresses: Arc<Mutex<BTreeMap<[u8; 11], AccountId>>>,
+    /// From this height, a transaction's bare-txid output is its first
+    /// candidate; below it, its first credited output (see
+    /// [`classify_held_at`]). `u64::MAX` until told: the old rule.
+    stable_refs_from: u64,
 }
 
 /// Run `scan`; if it panics, say so and run `quarantined` instead. See
@@ -1001,7 +1030,15 @@ impl Scanner {
             attributions: BTreeMap::new(),
             addresses: Arc::new(Mutex::new(BTreeMap::new())),
             tree_lag: 0,
+            stable_refs_from: u64::MAX,
         }
+    }
+
+    /// The height the stable reference rule starts at (see
+    /// [`classify_held_at`]).
+    pub fn with_stable_refs_from(mut self, height: u64) -> Scanner {
+        self.stable_refs_from = height;
+        self
     }
 
     /// Scan one transaction, surviving a panic in the scan itself.
@@ -1114,13 +1151,14 @@ impl Scanner {
                     None => false,
                 };
                 let handed_out = self.addresses.lock().map(|m| m.clone()).unwrap_or_default();
-                let (deposits, h) = classify_held(
+                let (deposits, h) = classify_held_at(
                     &scanned,
                     spends_ours,
                     self.attributions.get(&txid).copied(),
                     txid,
                     height,
                     &handed_out,
+                    self.stable_refs_from,
                 );
                 found.extend(deposits);
                 held.extend(h);
@@ -1403,13 +1441,14 @@ impl Scanner {
                 }
                 // What cannot be attributed is held — the note still goes in
                 // the store below — and the walk carries on (BR-2).
-                let (d, h) = classify_held(
+                let (d, h) = classify_held_at(
                     &scanned,
                     spends_ours,
                     self.attributions.get(&txid).copied(),
                     txid,
                     height,
                     &handed_out,
+                    self.stable_refs_from,
                 );
                 deposits.extend(d);
                 held.extend(h);
@@ -1769,6 +1808,39 @@ mod roundtrip {
         assert_eq!(everyone[1], (Fixed(20_000 * ZAT), output_ref(&txid, 2)));
         // Bob's reference is the same whether or not Alice's address was issued.
         assert_eq!(only_bob.iter().find(|r| r.0 == Fixed(20_000 * ZAT)), everyone.iter().find(|r| r.0 == Fixed(20_000 * ZAT)));
+    }
+
+    /// Below the stable rule's height a transaction keeps exactly the
+    /// reference its credit was made under before BR-8: the bare txid on the
+    /// first credited output. Here an operator top-up (memo-less, attributed
+    /// to nobody) sits below Alice's deposit — the one shape where the two
+    /// rules disagree.
+    #[test]
+    fn a_historical_transaction_keeps_the_references_it_was_credited_under() {
+        let alice = [0xA1; 32];
+        let ia = *deposit_index(&alice).as_bytes();
+        let handed_out = BTreeMap::from([(ia, alice)]);
+        let mut scanned = Scanned::default();
+        scanned.actions.push(ours(1_000_000, Some(VAULT_INDEX))); // top-up
+        scanned.actions.push(ours(20_000, Some(ia)));
+        scanned.actions.push(ours(30_000, Some(ia)));
+        let txid = [0x7A; 32];
+        let topup = Some([0u8; 32]);
+        // What the code before BR-8 credited: Alice's first output, under the txid.
+        let before = classify_addressed(&scanned, false, topup, txid, 100, &handed_out).unwrap();
+        assert_eq!(before[0].amount, Fixed(20_000 * ZAT));
+
+        let (old_rule, _) = classify_held_at(&scanned, false, topup, txid, 100, &handed_out, 101);
+        assert_eq!(old_rule[0].txid, txid, "the credit already on the ledger keeps its reference");
+        assert_eq!(old_rule[1].txid, output_ref(&txid, 2), "the output the ledger refused gets its own");
+        // From the height on, the first candidate (the top-up) holds the txid
+        // and both of Alice's outputs get their own.
+        let (new_rule, _) = classify_held_at(&scanned, false, topup, txid, 101, &handed_out, 101);
+        assert_eq!(new_rule[0].txid, output_ref(&txid, 1));
+        assert_eq!(new_rule[1].txid, output_ref(&txid, 2));
+        // A scanner nobody told keeps the old rule.
+        let s = Scanner::new(VaultKeys::from_spending_key([7u8; 32]).unwrap(), 1, 10);
+        assert_eq!(s.stable_refs_from, u64::MAX);
     }
 
     /// A memo-less note from a stranger at the vault's own address is held,

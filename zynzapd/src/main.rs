@@ -722,12 +722,15 @@ fn run() -> Result<(), String> {
                     match scanner.sync_notes(&zebra, target) {
                         Ok(step) => {
                             synced = step.to;
-                            // A memo-less deposit is held in the tree; the live
-                            // scan refuses its range every pass until it is
-                            // attributed. Not a reason to refuse to start.
-                            for h in &step.held {
-                                eprintln!("zynzapd: ALERT note tree catch-up held shielded funds ({:?}) at {} in {} that carry no Zyn memo ({}) — attribute them (ZYN_ZEBRA_ATTRIBUTIONS) and restart", h.amount, h.height, h.txid.iter().map(|b| format!("{:02x}", b)).collect::<String>(), h.why);
-                            }
+                            // A note nobody can be credited for is held — kept in
+                            // the tree, written down, announced — and the walk
+                            // goes on (BR-2).
+                            crate::alert::held_notes::<alert::Webhook>(
+                                None,
+                                cfg.chain_id,
+                                &std::path::Path::new(&cfg.data_dir).join(format!("chain-{}.unattributed", cfg.chain_id)),
+                                &step.held,
+                            );
                         }
                         Err(e) => return Err(format!("note tree catch-up: {:?}", e)),
                     }

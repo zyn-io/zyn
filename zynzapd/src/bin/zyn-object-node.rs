@@ -3031,6 +3031,7 @@ fn build_anchoring(chain: u32, dir: &str) -> Option<Anchoring> {
     let step: u64 = env("ZYN_SCAN_STEP", "25").parse().unwrap_or(25).max(1);
     let _ = VAULT_NOTES.set(notes.clone());
     let scanner = zyn_custody::shielded::Scanner::new(keys.clone(), from_height, step)
+        .with_stable_refs_from(zynzapd::object_ingress::output_refs_from(chain))
         .with_notes(notes.clone())
         .with_attributions(attributions.clone())
         // Without this the scanner has no idea an account's own deposit
