@@ -372,7 +372,11 @@ pub struct Market {
     pub open_terms: BTreeMap<Address, crate::sale::OpenTerms>,
     /// Items unbacked sale credit paid for (R-econ-1), by asset, with the
     /// real quote their payment put into the floor: what each redeems for.
-    /// They are not among their collection's `outstanding`.
+    /// They count in their collection's `outstanding` like any item (DAOs
+    /// count it); only the floor's shared part is split without them.
+    /// Filled only from `hardening_from`, at mint: an item minted before the
+    /// gate is never here, whatever paid for it, and keeps sharing the floor
+    /// exactly as it did, so the gate moves no holder's share.
     pub credit_items: BTreeMap<Address, Fixed>,
     /// Collections' DAOs (§172), by collection.
     pub daos: BTreeMap<Address, crate::dao::Dao>,

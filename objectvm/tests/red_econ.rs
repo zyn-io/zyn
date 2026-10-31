@@ -324,3 +324,71 @@ fn a_credit_paid_item_votes_and_counts_in_the_quorum_base() {
     c.ok(Op::Vote { voter: BOB, program: program::dao(), collection: CAVE, proposal: 1, items: vec![bob_c], choice: objectvm::dao::YES });
     assert_eq!(c.vm.market.daos[&CAVE].proposals[&1].yes.len(), 1, "the credit-paid item votes");
 }
+
+/// R-econ-1 across the gate: items minted before `hardening_from`, credit-
+/// paid or not, are ordinary items in the state (nothing recorded which were
+/// credit-paid), so the gate opening moves no holder's floor share; only a
+/// credit mint after it is held to the real ZEC it brought.
+///
+/// The gate is crossed by moving the same state from chain 212 (gate not
+/// yet set) to chain 7 (gate from genesis): `hardened()` flips and nothing
+/// else in the state changes.
+#[test]
+fn crossing_the_gate_moves_no_holders_floor_share() {
+    let mut c = Chain::on(212);
+    c.mint(ALICE, 1);
+    c.ok(Op::RegisterCollection { program: program::register_collection(), asset: CAVE, creator: TREASURY, quote: ZEC, fee_bps: 0, cap: 12 });
+    c.ok(Op::SetSale { program: program::sale_open(), collection: CAVE, ticket_price: TICKET, claim_price: CLAIM, open_price: OPEN, treasury_bps: 0 });
+    c.ok(Op::CloseSale { program: program::sale_close(), collection: CAVE, zcash_height: 10, zcash_hash: [7; 32] });
+    c.ok(Op::SetOpenTerms { program: program::sale_open_mint(), collection: CAVE, listed_price: OPEN, cap: 20, unbacked_credit: true });
+    for (burn, secret) in [([5; 32], [0x61; 32]), ([6; 32], [0x62; 32])] {
+        c.ok(Op::PostCredit { program: program::sale_vouchers(), collection: CAVE, burn, commitment: voucher_commitment(&BOB, &secret), amount: OPEN });
+        c.ok(Op::RedeemCredit { buyer: BOB, program: program::sale_claim(), collection: CAVE, secret });
+    }
+    let order = [0u32, 1, 2];
+    let open: Vec<Hash> = order.iter().enumerate().map(|(i, s)| open_leaf(i as u32, *s)).collect();
+    c.ok(Op::PostOpenMint { program: program::sale_open_mint(), collection: CAVE, root: merkle_root(&open), count: 3 });
+    // Before the gate: Alice in ZEC, Bob with credit.
+    let alice_item = c.note(ALICE, item_asset(&CAVE, 0), ITEM_UNIT);
+    let alice_c = commitment(&alice_item.note).unwrap();
+    let (inputs, change) = c.fund(ALICE, OPEN.0);
+    let nonce = c.fresh();
+    c.ok(Op::MintOpen { buyer: ALICE, program: program::sale_mint(), collection: CAVE, serial: 0, proof: merkle_proof(&open, 0), item: alice_item, nonce, inputs, change });
+    let bob_item = c.note(BOB, item_asset(&CAVE, 1), ITEM_UNIT);
+    let bob_c = commitment(&bob_item.note).unwrap();
+    let nonce = c.fresh();
+    c.ok(Op::MintOpen { buyer: BOB, program: program::sale_mint(), collection: CAVE, serial: 1, proof: merkle_proof(&open, 1), item: bob_item, nonce, inputs: vec![], change: vec![] });
+    assert!(c.vm.market.credit_items.is_empty(), "nothing is recorded before the gate");
+
+    let redeem = |c: &mut Chain, who: AccountId, item: Hash| -> i128 {
+        let r = c.ok(Op::Redeem { holder: who, program: program::redeem_item(), asset: CAVE, inputs: vec![(item, nullifier(&[who[0]; 32], &item))] });
+        let Receipt::Redeemed { paid, .. } = r else { panic!("{r:?}") };
+        paid.0
+    };
+    let mut before = Chain { vm: c.vm.clone(), seq: c.seq, salt: c.salt };
+    let share_alice = redeem(&mut before.clone_chain(), ALICE, alice_c);
+    let share_bob = redeem(&mut before, BOB, bob_c);
+
+    // The gate opens.
+    c.vm.chain_id = 7;
+    assert!(c.vm.hardened());
+    assert_eq!(redeem(&mut c.clone_chain(), ALICE, alice_c), share_alice, "Alice's share is what it was");
+    assert_eq!(redeem(&mut c.clone_chain(), BOB, bob_c), share_bob, "and so is Bob's pre-gate item's");
+    assert_eq!(share_alice, OPEN.0 / 2);
+
+    // A credit mint after the gate is held to its real ZEC (none), and the
+    // pre-gate holders' shares do not move for it.
+    let late = c.note(BOB, item_asset(&CAVE, 2), ITEM_UNIT);
+    let late_c = commitment(&late.note).unwrap();
+    let nonce = c.fresh();
+    c.ok(Op::MintOpen { buyer: BOB, program: program::sale_mint(), collection: CAVE, serial: 2, proof: merkle_proof(&open, 2), item: late, nonce, inputs: vec![], change: vec![] });
+    assert_eq!(c.vm.market.collections[&CAVE].outstanding, 3);
+    assert_eq!(redeem(&mut c.clone_chain(), ALICE, alice_c), share_alice, "the late credit item takes nothing from Alice");
+    assert_eq!(redeem(&mut c, BOB, late_c), 0);
+}
+
+impl Chain {
+    fn clone_chain(&self) -> Chain {
+        Chain { vm: self.vm.clone(), seq: self.seq, salt: self.salt }
+    }
+}
