@@ -545,27 +545,87 @@ impl Publisher {
 
 /// A static file server small enough to read in one sitting: `GET` any file
 /// under the root, `PUT` any file with the token. What a mirror is.
+///
+/// Two things it will not do, whoever asks. It will not serve or accept a
+/// file that carries ownership (`dacrypt::is_confidential`) unless that file
+/// is sealed: the mirror is the last place a plaintext journal can be stopped
+/// before it is public, and on 31 Oct one host still held 2,469 of them from
+/// before sealing began (audit AUX-2). And it will not let strangers hold it
+/// open: at most `MAX_IN_FLIGHT` requests at once, every read and write timed
+/// out, files streamed rather than read whole (AUX-6).
 pub mod http {
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};
     use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
+    use std::time::Duration;
 
     const MAX_BODY: usize = 64 << 20;
+    /// Requests answered at once; the next one is told to come back.
+    pub const MAX_IN_FLIGHT: usize = 64;
+    const IO_TIMEOUT: Duration = Duration::from_secs(30);
 
+    /// How a mirror runs.
+    #[derive(Clone, Debug, Default)]
+    pub struct Options {
+        /// Bearer token for `PUT`; `None` is a read-only mirror.
+        pub put_token: Option<String>,
+        /// Serve and accept confidential files that are not sealed. Only for a
+        /// devnet that publishes without a `ZYN_DA_KEY`; never for a chain
+        /// with holders.
+        pub allow_plaintext: bool,
+    }
+
+    /// A strict mirror: confidential files only when sealed.
     pub fn serve(root: PathBuf, listener: TcpListener, put_token: Option<String>) {
-        let cfg = Arc::new((root, put_token));
+        serve_with(root, listener, Options { put_token, allow_plaintext: false })
+    }
+
+    pub fn serve_with(root: PathBuf, listener: TcpListener, opts: Options) {
+        let cfg = Arc::new((root, opts));
+        let busy = Arc::new(AtomicUsize::new(0));
         for stream in listener.incoming() {
-            let Ok(stream) = stream else { continue };
+            let mut stream = match stream {
+                Ok(s) => s,
+                // Out of file descriptors (or any accept failure) leaves the
+                // connection in the queue, so retrying at once spins a core.
+                Err(_) => {
+                    std::thread::sleep(Duration::from_millis(100));
+                    continue;
+                }
+            };
+            if busy.fetch_add(1, Ordering::SeqCst) >= MAX_IN_FLIGHT {
+                busy.fetch_sub(1, Ordering::SeqCst);
+                let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+                let _ = respond(&mut stream, 503, "Service Unavailable", b"busy");
+                continue;
+            }
             let cfg = Arc::clone(&cfg);
+            let slot = Slot(Arc::clone(&busy));
             std::thread::spawn(move || {
-                let _ = handle(&cfg.0, cfg.1.as_deref(), stream);
+                let _slot = slot;
+                let _ = handle(&cfg.0, &cfg.1, stream);
             });
         }
     }
 
+    /// A request's place among the `MAX_IN_FLIGHT`, given back however the
+    /// request ends.
+    struct Slot(Arc<AtomicUsize>);
+
+    impl Drop for Slot {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    fn head(s: &mut TcpStream, code: u16, reason: &str, len: u64) -> std::io::Result<()> {
+        write!(s, "HTTP/1.1 {} {}\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", code, reason, len)
+    }
+
     fn respond(s: &mut TcpStream, code: u16, reason: &str, body: &[u8]) -> std::io::Result<()> {
-        write!(s, "HTTP/1.1 {} {}\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", code, reason, body.len())?;
+        head(s, code, reason, body.len() as u64)?;
         s.write_all(body)?;
         s.flush()
     }
@@ -583,8 +643,25 @@ pub mod http {
         Some(PathBuf::from(rel))
     }
 
-    fn handle(root: &Path, token: Option<&str>, mut s: TcpStream) -> std::io::Result<()> {
-        s.set_read_timeout(Some(std::time::Duration::from_secs(30)))?;
+    /// Whether a file at `rel` beginning with `prefix` may leave or enter.
+    fn allowed(rel: &str, prefix: &[u8], opts: &Options) -> bool {
+        opts.allow_plaintext
+            || !crate::dacrypt::is_confidential(rel)
+            || crate::dacrypt::is_sealed(prefix)
+    }
+
+    /// Token comparison that takes the same time wherever the two differ:
+    /// both sides are hashed first, so length leaks nothing either.
+    fn token_ok(given: Option<&str>, token: &str) -> bool {
+        use sha2::{Digest, Sha256};
+        let want = Sha256::digest(format!("Bearer {}", token).as_bytes());
+        let got = Sha256::digest(given.unwrap_or("").as_bytes());
+        want.iter().zip(got.iter()).fold(0u8, |d, (a, b)| d | (a ^ b)) == 0
+    }
+
+    fn handle(root: &Path, opts: &Options, mut s: TcpStream) -> std::io::Result<()> {
+        s.set_read_timeout(Some(IO_TIMEOUT))?;
+        s.set_write_timeout(Some(IO_TIMEOUT))?;
         // Read the head up to the blank line.
         let mut buf = Vec::new();
         let mut chunk = [0u8; 4096];
@@ -601,8 +678,8 @@ pub mod http {
                 return respond(&mut s, 431, "Header Too Large", b"");
             }
         };
-        let head = String::from_utf8_lossy(&buf[..head_end]).to_string();
-        let mut lines = head.lines();
+        let text = String::from_utf8_lossy(&buf[..head_end]).to_string();
+        let mut lines = text.lines();
         let request = lines.next().unwrap_or("");
         let mut parts = request.split_whitespace();
         let method = parts.next().unwrap_or("");
@@ -621,16 +698,35 @@ pub mod http {
         let Some(rel) = safe(target.split('?').next().unwrap_or("")) else {
             return respond(&mut s, 400, "Bad Request", b"path");
         };
+        let rel_text = rel.to_string_lossy().to_string();
         match method {
-            "GET" | "HEAD" => match std::fs::read(root.join(&rel)) {
-                Ok(b) => respond(&mut s, 200, "OK", if method == "HEAD" { &[] } else { &b }),
-                Err(_) => respond(&mut s, 404, "Not Found", b""),
-            },
+            "GET" | "HEAD" => {
+                let Ok(mut f) = std::fs::File::open(root.join(&rel)) else {
+                    return respond(&mut s, 404, "Not Found", b"");
+                };
+                let len = match f.metadata() {
+                    Ok(m) if m.is_file() => m.len(),
+                    _ => return respond(&mut s, 404, "Not Found", b""),
+                };
+                let mut prefix = vec![0u8; crate::dacrypt::SEALED_MAGIC.len().min(len as usize)];
+                f.read_exact(&mut prefix)?;
+                if !allowed(&rel_text, &prefix, opts) {
+                    // Not 403: a plaintext journal is, as far as anyone
+                    // outside is concerned, not here.
+                    return respond(&mut s, 404, "Not Found", b"");
+                }
+                head(&mut s, 200, "OK", len)?;
+                if method == "GET" {
+                    s.write_all(&prefix)?;
+                    std::io::copy(&mut f, &mut s)?;
+                }
+                s.flush()
+            }
             "PUT" => {
-                let Some(t) = token else {
+                let Some(t) = opts.put_token.as_deref() else {
                     return respond(&mut s, 405, "Method Not Allowed", b"read-only mirror");
                 };
-                if auth.as_deref() != Some(&format!("Bearer {}", t)) {
+                if !token_ok(auth.as_deref(), t) {
                     return respond(&mut s, 401, "Unauthorized", b"");
                 }
                 if content_length > MAX_BODY {
@@ -646,6 +742,9 @@ pub mod http {
                 }
                 if body.len() != content_length {
                     return respond(&mut s, 400, "Bad Request", b"short body");
+                }
+                if !allowed(&rel_text, &body, opts) {
+                    return respond(&mut s, 422, "Unprocessable Entity", b"this file carries ownership and is not sealed");
                 }
                 match super::write_atomic(&root.join(&rel), &body) {
                     Ok(()) => respond(&mut s, 201, "Created", b""),
@@ -887,7 +986,11 @@ mod tests {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let md = mirror_dir.clone();
-        std::thread::spawn(move || http::serve(md, listener, Some("tok".into())));
+        // This bundle is published without a key, as a devnet does, so its
+        // mirror has to be told plaintext is fine; the strict default is
+        // pinned in `mirror_never_serves_or_accepts_a_plaintext_confidential_file`.
+        let opts = http::Options { put_token: Some("tok".into()), allow_plaintext: true };
+        std::thread::spawn(move || http::serve_with(md, listener, opts));
 
         let root = tmp("seq");
         let b = bundle();
@@ -953,6 +1056,101 @@ mod tests {
         assert!(down.poll_once().is_err());
         assert_eq!(down.pending_len(), 5);
         assert_eq!(down.failures, 1);
+    }
+
+    /// A raw request, so status lines come back exactly as the server wrote them.
+    fn raw(port: u16, request: &[u8]) -> Vec<u8> {
+        use std::io::Write;
+        let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        s.set_read_timeout(Some(std::time::Duration::from_secs(10))).unwrap();
+        s.write_all(request).unwrap();
+        let mut reply = Vec::new();
+        let _ = s.read_to_end(&mut reply);
+        reply
+    }
+
+    fn put_raw(port: u16, rel: &str, body: &[u8]) -> Vec<u8> {
+        let mut req = format!("PUT /{rel} HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer tok\r\nContent-Length: {}\r\n\r\n", body.len()).into_bytes();
+        req.extend_from_slice(body);
+        raw(port, &req)
+    }
+
+    /// The mirror is the last place a plaintext journal can be stopped before
+    /// it is public: Hetzner's held 2,469 from before sealing began (AUX-2).
+    /// A file that carries ownership goes out, and comes in, only sealed;
+    /// the public commitments go either way as they are.
+    #[test]
+    fn mirror_never_serves_or_accepts_a_plaintext_confidential_file() {
+        let dir = tmp("strict");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let d = dir.clone();
+        std::thread::spawn(move || http::serve(d, listener, Some("tok".into())));
+
+        // Already on disk, from before: not served.
+        let journal = "chain-26460-amm-retired-20260922/9/intents/epoch-9.intents";
+        fs::create_dir_all(dir.join(journal).parent().unwrap()).unwrap();
+        fs::write(dir.join(journal), b"ZYNJRNL1 alice holds 40 ZEC").unwrap();
+        let got = raw(port, format!("GET /{journal} HTTP/1.1\r\nHost: x\r\n\r\n").as_bytes());
+        assert!(got.starts_with(b"HTTP/1.1 404"), "{}", String::from_utf8_lossy(&got));
+        assert!(!String::from_utf8_lossy(&got).contains("alice"));
+        let got = raw(port, format!("HEAD /{journal} HTTP/1.1\r\nHost: x\r\n\r\n").as_bytes());
+        assert!(got.starts_with(b"HTTP/1.1 404"), "HEAD says it is not here either");
+
+        // Pushed now in plaintext: refused, and not written.
+        let fresh = "chain-4/9/intents/epoch-9.intents";
+        let got = put_raw(port, fresh, b"ZYNJRNL1 bob holds 3 ZEC");
+        assert!(got.starts_with(b"HTTP/1.1 422"), "{}", String::from_utf8_lossy(&got));
+        assert!(!dir.join(fresh).exists());
+
+        // Sealed: taken and served back byte for byte.
+        let sealed = crate::dacrypt::seal(&KEY, 4, fresh, b"ZYNJRNL1 bob holds 3 ZEC").unwrap();
+        assert!(put_raw(port, fresh, &sealed).starts_with(b"HTTP/1.1 201"));
+        let got = raw(port, format!("GET /{fresh} HTTP/1.1\r\nHost: x\r\n\r\n").as_bytes());
+        assert!(got.starts_with(b"HTTP/1.1 200"));
+        assert!(got.ends_with(&sealed), "the sealed file comes back whole");
+
+        // A public commitment is public: plaintext is what it is.
+        assert!(put_raw(port, "chain-4/9/anchor.bin", b"anchor").starts_with(b"HTTP/1.1 201"));
+        let got = raw(port, b"GET /chain-4/9/anchor.bin HTTP/1.1\r\nHost: x\r\n\r\n");
+        assert!(got.starts_with(b"HTTP/1.1 200") && got.ends_with(b"anchor"));
+        // An empty confidential file (what a failed seal produces) is not sealed.
+        fs::write(dir.join("chain-4/9/snapshot"), b"").unwrap();
+        assert!(raw(port, b"GET /chain-4/9/snapshot HTTP/1.1\r\nHost: x\r\n\r\n").starts_with(b"HTTP/1.1 404"));
+    }
+
+    /// Strangers cannot hold a mirror open: past `MAX_IN_FLIGHT` requests at
+    /// once the next is answered busy rather than given a thread (AUX-6).
+    #[test]
+    fn mirror_answers_busy_beyond_in_flight() {
+        let dir = tmp("busy");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || http::serve(dir, listener, None));
+        // Connections that say nothing hold their place until they time out.
+        let idle: Vec<_> = (0..http::MAX_IN_FLIGHT)
+            .map(|_| std::net::TcpStream::connect(("127.0.0.1", port)).unwrap())
+            .collect();
+        let mut got = Vec::new();
+        for _ in 0..50 {
+            got = raw(port, b"GET /chain-4/index HTTP/1.1\r\nHost: x\r\n\r\n");
+            if got.starts_with(b"HTTP/1.1 503") {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(got.starts_with(b"HTTP/1.1 503"), "{}", String::from_utf8_lossy(&got));
+        drop(idle);
+        // Places come back when their connections end.
+        let mut back = false;
+        for _ in 0..100 {
+            if raw(port, b"GET /chain-4/index HTTP/1.1\r\nHost: x\r\n\r\n").starts_with(b"HTTP/1.1 404") {
+                back = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(back, "the mirror serves again once the idle clients leave");
     }
 
 
