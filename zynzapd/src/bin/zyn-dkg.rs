@@ -63,12 +63,15 @@ fn main() {
             if let Some(fvk) =
                 zyn_custody::ceremony::orchard_viewing_key(group, [0u8; 32], [0u8; 32])
             {
-                let _ = std::fs::write(
-                    out.join("viewing.hex"),
+                // The viewing key reads every deposit and exit: owner-only,
+                // like the share beside it.
+                let _ = zyn_custody::shares::write_private(
+                    &out.join("viewing.hex"),
                     fvk.to_bytes()
                         .iter()
                         .map(|b| format!("{:02x}", b))
-                        .collect::<String>(),
+                        .collect::<String>()
+                        .as_bytes(),
                 );
             }
             eprintln!("zyn-dkg: share written to {} — vault address is the group's; this box holds one share of {}", out.display(), participants);

@@ -89,7 +89,8 @@ fn main() {
                 .iter()
                 .map(|b| format!("{:02x}", b))
                 .collect();
-            std::fs::write(dir.join("viewing.hex"), &hex).expect("write viewing key");
+            zyn_custody::shares::write_private(&dir.join("viewing.hex"), hex.as_bytes())
+                .expect("write viewing key");
             // The address is encoded for whichever chain this ceremony is
             // for. A vault born for mainnet that printed a testnet address
             // would be funded on the wrong chain, or not at all — and the
