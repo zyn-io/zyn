@@ -83,13 +83,14 @@ export async function wordsFor(config, signature) {
 /// A change's number, 8 bytes big-endian, as the keyring signs it.
 const seqBytes = (n) => { const b = new Uint8Array(8); new DataView(b.buffer).setBigUint64(0, BigInt(n)); return b; };
 
-/// The number the next change to the entry at `id` must carry: one past the
-/// entry's own (a removed entry keeps its number). Every change is numbered
-/// under its signature, so an old request cannot be replayed to undo a newer
-/// one (audit AUX-3).
-async function nextSeq(config, id) {
-  const entry = await call(keyring(config), 'zyn_keyringGet', { key: id });
-  return Number(entry?.seq || 0) + 1;
+/// The number the account's next keyring change must carry: one past its
+/// last, as the keyring says. Every change is numbered under its signature,
+/// so an old request cannot be replayed to undo a newer one (audit AUX-3).
+async function nextSeq(config, id, identity) {
+  const entry = await call(keyring(config), 'zyn_keyringGet', { key: id, account: hexOf(identity.publicKey) });
+  const next = Number(entry?.next);
+  if (!Number.isSafeInteger(next) || next < 1) throw new Error('The Zyn keyring is out of date; try again shortly');
+  return next;
 }
 
 /// Seal `words` (the open account's) for the wallet that made `signature`,
@@ -99,7 +100,7 @@ export async function link(config, identity, words, signature) {
   const sealed = xchacha20poly1305(wrapKey(signature), nonce).encrypt(mnemonicToEntropy(words, wordlist));
   const blob = new Uint8Array([...nonce, ...sealed]);
   const id = keyringId(signature);
-  const seq = await nextSeq(config, id);
+  const seq = await nextSeq(config, id, identity);
   const digest = sha256(new Uint8Array([...te.encode('zyn-keyring.put.v2'), ...bytesOf(id), ...seqBytes(seq), ...blob]));
   await call(keyring(config), 'zyn_keyringPut', { key: id, seq, blob: hexOf(blob), account: hexOf(identity.publicKey), signature: hexOf(ed.sign(digest, identity.secretKey)) });
 }
@@ -107,7 +108,7 @@ export async function link(config, identity, words, signature) {
 /// Undo `link` for the wallet that made `signature`.
 export async function unlink(config, identity, signature) {
   const id = keyringId(signature);
-  const seq = await nextSeq(config, id);
+  const seq = await nextSeq(config, id, identity);
   const digest = sha256(new Uint8Array([...te.encode('zyn-keyring.delete.v2'), ...bytesOf(id), ...seqBytes(seq)]));
   await call(keyring(config), 'zyn_keyringDelete', { key: id, seq, account: hexOf(identity.publicKey), signature: hexOf(ed.sign(digest, identity.secretKey)) });
 }

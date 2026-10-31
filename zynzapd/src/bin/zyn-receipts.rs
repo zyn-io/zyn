@@ -58,12 +58,13 @@
 //!
 //! Audit AUX-3: one client used to be able to spend a budget every caller
 //! shared, and fill the keyring for good. Now every change is charged to its
-//! own account only (6 a minute); the file is rewritten at most every 5 s
-//! however many changes arrive (`Keyring::flush_if_due`); an account links at
-//! most `MAX_ENTRIES_PER_ACCOUNT` wallets; a new entry's account must be
+//! own account only (6 a minute); each is one fsynced line in a write-ahead
+//! log before its reply, and the snapshot is rewritten at most every 30 s
+//! however many changes arrive (`Keyring::compact_if_due`); an account links
+//! at most `MAX_ENTRIES_PER_ACCOUNT` wallets; a new entry's account must be
 //! registered on the ledger, so every made-up key costs a ledger record
-//! first; and every change is numbered (`seq`) under its signature, so an old
-//! request cannot be replayed to undo a newer one.
+//! first; and every change carries its account's next number (`seq`) under
+//! its signature, so an old request cannot be replayed to undo a newer one.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -119,8 +120,10 @@ type Registered = Box<dyn Fn(&[u8; 32]) -> Result<bool, String> + Send + Sync>;
 const MAX_ENTRIES_PER_ACCOUNT: usize = 8;
 /// Changes an account may make to its own entries in a minute.
 const ACCOUNT_CHANGES_PER_MIN: u32 = 6;
-/// How often, at most, a changed keyring is written to disk.
-const KEYRING_FLUSH_EVERY: Duration = Duration::from_secs(5);
+/// How often the keyring's snapshot is rewritten (and its log truncated)
+/// when it has changed; sooner once the log has `COMPACT_AFTER_LINES`.
+const KEYRING_COMPACT_EVERY: Duration = Duration::from_secs(30);
+const COMPACT_AFTER_LINES: u64 = 10_000;
 
 struct Service {
     agent: ureq::Agent,
@@ -135,38 +138,59 @@ struct Service {
     registered: Option<Registered>,
 }
 
-/// The keyring: read from its file once, then served from memory. Before,
-/// every request read and parsed the whole file, and a change rewrote it
-/// under the mint's lock, so one slow mint held up every wallet's sign-in
-/// (audit, 9 Oct 2026).
+/// The keyring: served from memory, kept on disk as a snapshot
+/// (`keyring.json`) plus a write-ahead log (`keyring.log`).
 ///
-/// A change applies in memory at once and marks the keyring dirty; the file
-/// is rewritten by [`Keyring::flush_if_due`] at most once every
-/// `flush_every`, and on shutdown. However many requests arrive, the disk
-/// sees a bounded number of rewrites, so no budget shared between accounts
-/// is needed to protect it — and none that one client can fill stands in
-/// anybody else's way (audit AUX-3 and its review).
+/// Every accepted change is one line appended to the log and fsynced before
+/// the reply, so an acknowledged link or unlink survives a crash. Every
+/// `compact_every` (and on shutdown, after requests stop being accepted)
+/// the snapshot is rewritten, fsynced, and the log truncated; startup reads
+/// the snapshot and replays the log. However many requests arrive, the disk
+/// sees one small append each and a bounded number of rewrites, so no budget
+/// shared between accounts is needed to protect it (audit AUX-3 and its
+/// review).
 ///
-/// Every entry carries `seq`, the number of the last change applied to it,
-/// and a removed entry stays as a tombstone with its `seq`. A change names
-/// the next number and its signature covers it, so an old signed put or
-/// delete cannot be replayed to undo a newer one.
+/// Every account has one counter, the number of its last change. A change
+/// names the next number and its signature covers it, so an old signed put
+/// or delete cannot be replayed to undo a newer one; and since the counter
+/// lives with the account, not with the link, a removed link is really
+/// removed.
 struct Keyring {
     path: std::path::PathBuf,
-    entries: Mutex<serde_json::Map<String, Value>>,
+    state: Mutex<Ring>,
     /// Each account's changes in its current minute.
-    accounts: Mutex<std::collections::HashMap<String, (Instant, u32)>>,
+    accounts_window: Mutex<std::collections::HashMap<String, (Instant, u32)>>,
     /// New entries taken this minute, all callers: only where no ledger is
     /// asked (`Create::Budget`), as a fallback for a service without one.
     window: Mutex<(Instant, u32)>,
     per_minute: u32,
+    /// Changes one account may make in a minute.
+    account_per_minute: u32,
+    /// Live links held at most.
     max_entries: usize,
-    /// Changed in memory since the file was last written.
-    dirty: std::sync::atomic::AtomicBool,
-    last_flush: Mutex<Instant>,
-    flush_every: Duration,
-    /// Times the file has been written, for the record and the tests.
-    rewrites: std::sync::atomic::AtomicU64,
+    /// Accounts with a counter, held at most. Each needed a registered
+    /// ledger account and a first link to get here.
+    max_accounts: usize,
+    last_compact: Mutex<Instant>,
+    compact_every: Duration,
+    /// fsync each log line before the reply. Off only in a test that makes
+    /// twenty thousand changes to count records, not to test the disk.
+    durable: bool,
+    /// Snapshots written, for the record and the tests.
+    compactions: std::sync::atomic::AtomicU64,
+}
+
+/// What the keyring holds, and the log it appends to.
+struct Ring {
+    /// id → {account, blob}: live links only.
+    entries: serde_json::Map<String, Value>,
+    /// account → the number of its last change.
+    counters: std::collections::BTreeMap<String, u64>,
+    log: std::fs::File,
+    /// Lines in the log since the last snapshot.
+    logged: u64,
+    /// No more changes: the service is stopping.
+    closed: bool,
 }
 
 /// Whether a change may create an entry that has no record yet.
@@ -181,91 +205,159 @@ enum Create {
     No,
 }
 
+fn log_path(path: &std::path::Path) -> std::path::PathBuf {
+    path.with_extension("log")
+}
+
+/// Apply one log line to `entries` and `counters`. Lines are written only
+/// after a change is checked, so replay applies them as they are.
+fn replay_line(entries: &mut serde_json::Map<String, Value>, counters: &mut std::collections::BTreeMap<String, u64>, line: &Value) {
+    let (Some(id), Some(account), Some(seq)) = (line["id"].as_str(), line["account"].as_str(), line["seq"].as_u64()) else { return };
+    match line["blob"].as_str() {
+        Some(b) => entries.insert(id.to_string(), json!({ "account": account, "blob": b })),
+        None => entries.remove(id),
+    };
+    counters.insert(account.to_string(), seq);
+}
+
 impl Keyring {
-    /// The keyring at `path`; none there is an empty one. A file that does
-    /// not read as one is refused: taken as empty, the next change would
-    /// have written every other entry away.
+    /// The keyring at `path` (and its log beside it); none there is an empty
+    /// one. A snapshot that does not read as a keyring is refused: taken as
+    /// empty, the next compaction would have written every entry away. The
+    /// snapshot from before counters (a flat `id → entry` map) is read as
+    /// entries with no counters; a torn last log line (a crash mid-append,
+    /// never acknowledged) is dropped.
     fn open(path: std::path::PathBuf, per_minute: u32, max_entries: usize) -> Result<Keyring, String> {
-        let entries = match std::fs::read(&path) {
-            Ok(b) => serde_json::from_slice(&b).map_err(|e| format!("{}: not a keyring ({e}); move it aside to start empty", path.display()))?,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => serde_json::Map::new(),
+        let (mut entries, mut counters) = match std::fs::read(&path) {
+            Ok(b) => {
+                let v: serde_json::Map<String, Value> = serde_json::from_slice(&b).map_err(|e| format!("{}: not a keyring ({e}); move it aside to start empty", path.display()))?;
+                match (v.get("entries").and_then(Value::as_object), v.get("counters").and_then(Value::as_object)) {
+                    (Some(e), Some(c)) => (e.clone(), c.iter().filter_map(|(k, n)| Some((k.clone(), n.as_u64()?))).collect()),
+                    _ => (v, Default::default()),
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Default::default(),
             Err(e) => return Err(format!("{}: {e}", path.display())),
         };
+        let lp = log_path(&path);
+        let mut logged = 0;
+        if let Ok(text) = std::fs::read_to_string(&lp) {
+            for l in text.lines() {
+                if let Ok(v) = serde_json::from_str::<Value>(l) {
+                    replay_line(&mut entries, &mut counters, &v);
+                    logged += 1;
+                }
+            }
+        }
+        let log = std::fs::OpenOptions::new().create(true).append(true).open(&lp).map_err(|e| format!("{}: {e}", lp.display()))?;
         Ok(Keyring {
             path,
-            entries: Mutex::new(entries),
-            accounts: Mutex::new(Default::default()),
+            state: Mutex::new(Ring { entries, counters, log, logged, closed: false }),
+            accounts_window: Mutex::new(Default::default()),
             window: Mutex::new((Instant::now(), 0)),
             per_minute,
+            account_per_minute: ACCOUNT_CHANGES_PER_MIN,
             max_entries,
-            dirty: Default::default(),
-            last_flush: Mutex::new(Instant::now()),
-            flush_every: KEYRING_FLUSH_EVERY,
-            rewrites: Default::default(),
+            max_accounts: max_entries.saturating_mul(2),
+            last_compact: Mutex::new(Instant::now()),
+            compact_every: KEYRING_COMPACT_EVERY,
+            durable: true,
+            compactions: Default::default(),
         })
     }
 
-    /// What a wallet reads: its blob and the entry's number; a removed entry
-    /// only its number (so the next link can follow it); none, nothing.
-    fn get(&self, id: &str) -> Option<Value> {
-        let ring = self.entries.lock().unwrap_or_else(|p| p.into_inner());
-        let e = ring.get(id)?;
-        let seq = e["seq"].as_u64().unwrap_or(0);
-        Some(match e.get("blob").filter(|b| !b.is_null()) {
-            Some(b) => json!({ "blob": b, "seq": seq }),
-            None => json!({ "seq": seq }),
-        })
+    fn ring(&self) -> std::sync::MutexGuard<'_, Ring> {
+        self.state.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// What a wallet reads: the blob at `id`, if linked; and with `account`,
+    /// the number that account's next change must carry.
+    fn get(&self, id: &str, account: Option<&str>) -> Value {
+        let ring = self.ring();
+        let mut out = match ring.entries.get(id) {
+            Some(e) => json!({ "blob": e["blob"] }),
+            None => Value::Null,
+        };
+        if let Some(a) = account {
+            let next = ring.counters.get(a).copied().unwrap_or(0) + 1;
+            if out.is_null() {
+                out = json!({});
+            }
+            out["next"] = json!(next);
+        }
+        out
     }
 
     fn exists(&self, id: &str) -> bool {
-        self.entries.lock().unwrap_or_else(|p| p.into_inner()).get(id).is_some_and(|e| e.get("blob").is_some_and(|b| !b.is_null()))
+        self.ring().entries.contains_key(id)
     }
 
     /// Store (`Some(blob)`) or remove (`None`) the entry at `id` for
-    /// `account`, whose signature over `seq` the caller has checked. `seq` is
-    /// `None` for an unnumbered (v1) put, taken only where `id` has never
-    /// had a record. Whether the entry is new is decided here, under the
-    /// lock: `create` is what the caller established before it.
+    /// `account`, whose signature over `seq` the caller has checked. `seq`
+    /// is `None` for an unnumbered (v1) put, taken only as an account's very
+    /// first change to a link that does not exist. Whether the entry is new
+    /// is decided here, under the lock; `create` is what the caller
+    /// established before it. Returns once the change is on disk.
     fn change(&self, id: &str, account: &str, blob: Option<&str>, seq: Option<u64>, create: Create) -> Result<(), String> {
-        let mut ring = self.entries.lock().unwrap_or_else(|p| p.into_inner());
-        let before = ring.get(id).cloned();
-        let live = before.as_ref().filter(|e| e.get("blob").is_some_and(|b| !b.is_null()));
-        if let Some(e) = live {
+        let mut ring = self.ring();
+        if ring.closed {
+            return Err("the keyring is stopping; try again in a moment".into());
+        }
+        let before = ring.entries.get(id).cloned();
+        if let Some(e) = &before {
             if e["account"].as_str() != Some(account) {
                 return Err("that wallet is linked to another account; unlink it there first".into());
             }
         }
-        let stored = before.as_ref().and_then(|e| e["seq"].as_u64()).unwrap_or(0);
+        let known = ring.counters.get(account).copied();
+        let stored = known.unwrap_or(0);
         let next = match seq {
             Some(n) if n == stored + 1 => n,
-            Some(n) if n <= stored => return Err(format!("that request is out of date (the link is at {stored}); read it and sign again")),
-            Some(_) => return Err(format!("that request skips ahead (the link is at {stored}); read it and sign again")),
-            // Unnumbered: only a first-ever put, which nothing older can undo.
-            None if blob.is_some() && before.is_none() => 1,
+            Some(n) if n <= stored => return Err(format!("that request is out of date (this account is at {stored}); read it and sign again")),
+            Some(_) => return Err(format!("that request skips ahead (this account is at {stored}); read it and sign again")),
+            // Unnumbered: only an account's first change, a new link, which
+            // nothing older can undo.
+            None if blob.is_some() && before.is_none() && known.is_none() => 1,
             None => return Err("this change needs a numbered request (seq); update the app and try again".into()),
         };
         // Nothing to remove: not an error, and nothing changes.
-        if blob.is_none() && live.is_none() {
+        if blob.is_none() && before.is_none() {
             return Ok(());
         }
-        if blob.is_some() && live.is_none() {
-            match create {
-                Create::No => return Err("that link changed while this was being checked; try again".into()),
-                Create::Ledger | Create::Budget => {}
+        let new_link = blob.is_some() && before.is_none();
+        if new_link {
+            if create == Create::No {
+                return Err("that link changed while this was being checked; try again".into());
             }
-            if before.is_none() && ring.len() >= self.max_entries {
+            if ring.entries.len() >= self.max_entries {
                 return Err(format!("the keyring is full ({} entries); nothing was stored", self.max_entries));
             }
-            if ring.values().filter(|e| e["account"].as_str() == Some(account) && e.get("blob").is_some_and(|b| !b.is_null())).count() >= MAX_ENTRIES_PER_ACCOUNT {
+            if known.is_none() && ring.counters.len() >= self.max_accounts {
+                return Err(format!("the keyring holds {} accounts already; nothing was stored", self.max_accounts));
+            }
+            if ring.entries.values().filter(|e| e["account"].as_str() == Some(account)).count() >= MAX_ENTRIES_PER_ACCOUNT {
                 return Err(format!("this account already links {MAX_ENTRIES_PER_ACCOUNT} wallets; unlink one first"));
             }
         }
-        self.spend_for(account, blob.is_some() && live.is_none() && create == Create::Budget)?;
-        ring.insert(id.to_string(), match blob {
-            Some(b) => json!({ "account": account, "blob": b, "seq": next }),
-            None => json!({ "account": account, "seq": next }),
-        });
-        self.dirty.store(true, Ordering::SeqCst);
+        self.spend_for(account, new_link && create == Create::Budget)?;
+        // On disk before it is in memory, and before the reply.
+        let line = match blob {
+            Some(b) => json!({ "id": id, "account": account, "blob": b, "seq": next }),
+            None => json!({ "id": id, "account": account, "seq": next }),
+        };
+        {
+            use std::io::Write as _;
+            let mut text = line.to_string();
+            text.push('\n');
+            let durable = self.durable;
+            ring.log
+                .write_all(text.as_bytes())
+                .and_then(|_| if durable { ring.log.sync_data() } else { Ok(()) })
+                .map_err(|e| format!("the keyring could not be written ({e}); nothing was changed"))?;
+        }
+        ring.logged += 1;
+        let Ring { entries, counters, .. } = &mut *ring;
+        replay_line(entries, counters, &line);
         Ok(())
     }
 
@@ -273,11 +365,11 @@ impl Keyring {
     /// entry no ledger vouched for — out of the shared new-entry budget too;
     /// both or neither. Removing a link never touches a shared budget.
     fn spend_for(&self, account: &str, shared: bool) -> Result<(), String> {
-        let mut all = self.accounts.lock().unwrap_or_else(|p| p.into_inner());
+        let mut all = self.accounts_window.lock().unwrap_or_else(|p| p.into_inner());
         // Forget minutes that are over, so the map holds only the active.
         all.retain(|_, w| w.0.elapsed() < Duration::from_secs(60));
         let w = all.entry(account.to_string()).or_insert((Instant::now(), 0));
-        if w.1 >= ACCOUNT_CHANGES_PER_MIN {
+        if w.1 >= self.account_per_minute {
             return Err("this account has changed its links enough for this minute; try again in a minute".into());
         }
         if shared {
@@ -294,44 +386,60 @@ impl Keyring {
         Ok(())
     }
 
-    /// Write the file if it has changed and `flush_every` has passed since
-    /// the last write. True when it wrote.
-    fn flush_if_due(&self) -> Result<bool, String> {
-        if !self.dirty.load(Ordering::SeqCst) {
+    /// Compact if the log has lines and `compact_every` has passed, or the
+    /// log has grown past `COMPACT_AFTER_LINES`. True when it compacted.
+    fn compact_if_due(&self) -> Result<bool, String> {
+        let logged = self.ring().logged;
+        if logged == 0 {
             return Ok(false);
         }
-        let mut last = self.last_flush.lock().unwrap_or_else(|p| p.into_inner());
-        if last.elapsed() < self.flush_every {
+        let mut last = self.last_compact.lock().unwrap_or_else(|p| p.into_inner());
+        if last.elapsed() < self.compact_every && logged < COMPACT_AFTER_LINES {
             return Ok(false);
         }
         *last = Instant::now();
         drop(last);
-        self.flush().map(|_| true)
+        self.compact().map(|_| true)
     }
 
-    /// Write the file now if it has changed (on shutdown, and when due).
-    /// A failed write leaves it dirty, to be tried again.
-    fn flush(&self) -> Result<(), String> {
-        if !self.dirty.swap(false, Ordering::SeqCst) {
+    /// Write the snapshot, fsync it, rename it over the old one, then
+    /// truncate the log — under the lock, so no change lands in between.
+    /// A failure leaves the log as it was, and so every change still on disk.
+    fn compact(&self) -> Result<(), String> {
+        let mut ring = self.ring();
+        if ring.logged == 0 {
             return Ok(());
         }
-        let snapshot = self.entries.lock().unwrap_or_else(|p| p.into_inner()).clone();
-        self.save(&snapshot).inspect_err(|_| self.dirty.store(true, Ordering::SeqCst))?;
-        self.rewrites.fetch_add(1, Ordering::SeqCst);
+        let snapshot = json!({ "entries": ring.entries, "counters": ring.counters });
+        self.save(&snapshot)?;
+        ring.log.set_len(0).and_then(|_| ring.log.sync_all()).map_err(|e| format!("{}: {e}", log_path(&self.path).display()))?;
+        ring.logged = 0;
+        self.compactions.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
 
-    /// The whole keyring to a file beside it, flushed to disk, then renamed
-    /// over it: a crash leaves the old file or the new, never half of one.
-    fn save(&self, ring: &serde_json::Map<String, Value>) -> Result<(), String> {
+    /// Take no more changes, then compact: what shutdown does.
+    fn close(&self) -> Result<(), String> {
+        self.ring().closed = true;
+        self.compact()
+    }
+
+    /// The snapshot to a file beside it, flushed to disk, then renamed over
+    /// it: a crash leaves the old file or the new, never half of one.
+    fn save(&self, snapshot: &Value) -> Result<(), String> {
         use std::io::Write as _;
         let tmp = self.path.with_extension("tmp");
         let write = || -> std::io::Result<()> {
             let mut f = std::fs::File::create(&tmp)?;
-            serde_json::to_writer(&mut f, ring)?;
+            serde_json::to_writer(&mut f, snapshot)?;
             f.flush()?;
             f.sync_all()?;
-            std::fs::rename(&tmp, &self.path)
+            std::fs::rename(&tmp, &self.path)?;
+            // The rename itself, on disk: before the log is truncated.
+            if let Some(dir) = self.path.parent() {
+                std::fs::File::open(dir)?.sync_all()?;
+            }
+            Ok(())
         };
         write().map_err(|e| format!("{}: {e}", self.path.display()))
     }
@@ -457,9 +565,15 @@ impl Service {
                 println!("receipt: {key} → {out}");
                 Ok(out)
             }
+            // With `account` (the account's public key, hex), also the number
+            // its next change must carry.
             "zyn_keyringGet" => {
                 let id = keyring_id(body)?;
-                Ok(self.keyring.get(&id).unwrap_or(Value::Null))
+                let account = match body.get("account").and_then(Value::as_str) {
+                    None => None,
+                    Some(a) => Some(unhex(a).filter(|b| b.len() == 32).map(|b| hex(&b)).ok_or("account: the account's 32-byte public key, hex")?),
+                };
+                Ok(self.keyring.get(&id, account.as_deref()))
             }
             "zyn_keyringPut" | "zyn_keyringDelete" => {
                 let id = keyring_id(body)?;
@@ -467,8 +581,9 @@ impl Service {
                 let sig: [u8; 64] = body["signature"].as_str().and_then(unhex).and_then(|b| b.try_into().ok()).ok_or("signature: 64 bytes of hex")?;
                 let put = body["method"] == "zyn_keyringPut";
                 let blob = if put { body["blob"].as_str().and_then(unhex).filter(|b| (40..=512).contains(&b.len())).ok_or("blob: 40 to 512 bytes of hex")? } else { Vec::new() };
-                // Numbered (v2) when `seq` is given; the unnumbered form is
-                // taken only for a first-ever put (see `Keyring::change`).
+                // Numbered (v2) when `seq` is given: the account's next
+                // number. The unnumbered (v1) form is taken only as an
+                // account's first change (see `Keyring::change`).
                 let seq = match body.get("seq") {
                     None | Some(Value::Null) => None,
                     Some(v) => Some(v.as_u64().ok_or("seq: a whole number")?),
@@ -616,10 +731,10 @@ fn keyring_id(body: &Value) -> Result<String, String> {
     body["key"].as_str().filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())).map(|s| s.to_ascii_lowercase()).ok_or_else(|| "key: 32 bytes of hex".to_string())
 }
 
-/// What an account signs to store `blob` under `id` as change number `seq`
-/// (`zyn-keyring.put.v2` ‖ id ‖ seq, 8 bytes big-endian ‖ blob, hashed).
-/// The number is what makes an old signature useless once a newer change
-/// is in.
+/// What an account signs to store `blob` under `id` as its change number
+/// `seq` (`zyn-keyring.put.v2` ‖ id ‖ seq, 8 bytes big-endian ‖ blob,
+/// hashed). The number is the account's, one past its last change: what
+/// makes an old signature useless once a newer change is in.
 fn keyring_put_digest_v2(id: &str, seq: u64, blob: &[u8]) -> [u8; 32] {
     use sha2::Digest as _;
     let mut h = sha2::Sha256::new();
@@ -630,7 +745,7 @@ fn keyring_put_digest_v2(id: &str, seq: u64, blob: &[u8]) -> [u8; 32] {
     h.finalize().into()
 }
 
-/// What an account signs to remove the entry at `id` as change number `seq`.
+/// What an account signs to remove the entry at `id` as its change number `seq`.
 fn keyring_delete_digest_v2(id: &str, seq: u64) -> [u8; 32] {
     use sha2::Digest as _;
     let mut h = sha2::Sha256::new();
@@ -691,22 +806,23 @@ fn serve(svc: Service, at: &str) {
     // answered one after another, so a mint (or a client that sent its body
     // slowly) held up every keyring read behind it (audit, 9 Oct 2026).
     let svc = Arc::new(svc);
-    // The keyring's writer: changes are in memory at once, on disk within
-    // KEYRING_FLUSH_EVERY, and on SIGTERM/SIGINT before the process goes.
+    // The keyring's compactor: every change is already in its log; this
+    // rewrites the snapshot now and then, and on SIGTERM/SIGINT closes the
+    // keyring to changes before the last one.
     install_signal_handlers();
     {
         let svc = svc.clone();
         std::thread::spawn(move || loop {
             std::thread::sleep(Duration::from_millis(200));
             if STOPPING.load(Ordering::SeqCst) {
-                match svc.keyring.flush() {
-                    Ok(()) => eprintln!("zyn-receipts: keyring written; stopping"),
-                    Err(e) => eprintln!("zyn-receipts: KEYRING NOT WRITTEN on stop: {e}"),
+                match svc.keyring.close() {
+                    Ok(()) => eprintln!("zyn-receipts: keyring compacted; stopping"),
+                    Err(e) => eprintln!("zyn-receipts: keyring not compacted on stop ({e}); its log holds every change"),
                 }
                 std::process::exit(0);
             }
-            if let Err(e) = svc.keyring.flush_if_due() {
-                eprintln!("zyn-receipts: keyring write failed, will retry: {e}");
+            if let Err(e) = svc.keyring.compact_if_due() {
+                eprintln!("zyn-receipts: keyring compaction failed, will retry (the log holds every change): {e}");
             }
         });
     }
@@ -838,6 +954,11 @@ mod tests {
         s.handle(&json!({ "method": "zyn_keyringGet", "key": id })).unwrap()
     }
 
+    /// The number `k`'s next change must carry, as a wallet reads it.
+    fn next(s: &Service, k: &ed25519_dalek::SigningKey) -> u64 {
+        s.handle(&json!({ "method": "zyn_keyringGet", "key": "00".repeat(32), "account": hex(&k.verifying_key().to_bytes()) })).unwrap()["next"].as_u64().unwrap()
+    }
+
     /// The keyring stores ciphertext under an id, signed by the account; only
     /// that account replaces or removes it; anyone with the id reads it.
     #[test]
@@ -852,16 +973,17 @@ mod tests {
         forged["account"] = json!(hex(&b.verifying_key().to_bytes()));
         assert!(s.handle(&forged).is_err());
         s.handle(&put_by(&a, &id, &blob)).unwrap();
-        assert_eq!(get(&s, &id), json!({ "blob": hex(&blob), "seq": 1 }));
+        assert_eq!(get(&s, &id), json!({ "blob": hex(&blob) }));
+        assert_eq!(next(&s, &a), 2);
         // Another account cannot take it over.
-        assert!(s.handle(&put_n(&b, &id, 2, &[9u8; 72])).unwrap_err().contains("another account"));
-        // Its own account replaces it, then removes it.
+        assert!(s.handle(&put_n(&b, &id, 1, &[9u8; 72])).unwrap_err().contains("another account"));
+        // Its own account replaces it, then removes it — really removes it.
         s.handle(&put_n(&a, &id, 2, &[8u8; 72])).unwrap();
         s.handle(&delete_n(&a, &id, 3)).unwrap();
-        assert_eq!(get(&s, &id), json!({ "seq": 3 }), "a removed link keeps only its number");
-        // Unlinked, the wallet may be linked to another account, numbered on.
-        s.handle(&put_n(&b, &id, 4, &[9u8; 72])).unwrap();
-        assert_eq!(get(&s, &id)["seq"], 4);
+        assert!(get(&s, &id).is_null());
+        // Unlinked, the wallet may be linked to another account.
+        s.handle(&put_by(&b, &id, &[9u8; 72])).unwrap();
+        assert_eq!(get(&s, &id)["blob"], json!(hex(&[9u8; 72])));
     }
 
     /// A personal_sign signature recovers to the address that made it.
@@ -878,7 +1000,8 @@ mod tests {
 
     /// A signed request said what it did once. Replayed later — to put back
     /// a link its holder removed, or remove one they made again — it is
-    /// refused, numbered or not (AUX-3 review).
+    /// refused, numbered or not, though the removed link left no record
+    /// (AUX-3 review).
     #[test]
     fn a_replayed_old_signature_is_refused() {
         let s = svc("replay");
@@ -895,7 +1018,7 @@ mod tests {
         assert!(e.contains("out of date"), "{e}");
         let e = s.handle(&first).unwrap_err();
         assert!(e.contains("numbered request"), "{e}");
-        assert_eq!(get(&s, &id), json!({ "seq": 3 }), "still unlinked");
+        assert!(get(&s, &id).is_null(), "still unlinked");
         // Linked again; the old unlink cannot undo that.
         s.handle(&put_n(&a, &id, 4, &[9u8; 72])).unwrap();
         assert!(s.handle(&unlink).unwrap_err().contains("out of date"));
@@ -907,31 +1030,83 @@ mod tests {
         assert!(s.handle(&moved).unwrap_err().contains("did not sign"));
     }
 
-    /// However many accounts change their links at once, the file is
-    /// written at most once per `flush_every`: the disk is bounded by time,
-    /// not by a budget anyone could fill (AUX-3 review).
+    /// However many accounts change their links at once, the snapshot is
+    /// written at most once per `compact_every`: each change costs one log
+    /// line, and the rewrites are bounded by time, not by a budget anyone
+    /// could fill (AUX-3 review).
     #[test]
     fn many_accounts_changing_links_in_one_second_cause_at_most_one_rewrite() {
         let s = svc("coalesce");
-        let path = s.state.join("keyring.json");
-        // As if the last write were long ago: the first flush is due at once.
-        *s.keyring.last_flush.lock().unwrap() = Instant::now() - Duration::from_secs(60);
+        // As if the last compaction were long ago: the first is due at once.
+        *s.keyring.last_compact.lock().unwrap() = Instant::now() - Duration::from_secs(60);
         let start = Instant::now();
         for i in 0..50u8 {
             s.handle(&put_by(&key(10 + i), &format!("{:02x}", i).repeat(32), &[7u8; 72])).unwrap();
-            s.keyring.flush_if_due().unwrap();
+            s.keyring.compact_if_due().unwrap();
         }
         assert!(start.elapsed() < Duration::from_secs(1));
-        assert_eq!(s.keyring.rewrites.load(Ordering::SeqCst), 1, "fifty changes, one write");
-        // Every change is served from memory at once, and reaches disk on flush.
-        assert_eq!(get(&s, &"31".repeat(32))["seq"], 1);
-        s.keyring.flush().unwrap();
-        let on_disk: serde_json::Map<String, Value> = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-        assert_eq!(on_disk.len(), 50);
-        assert_eq!(s.keyring.rewrites.load(Ordering::SeqCst), 2);
-        // Nothing changed, nothing written.
-        s.keyring.flush().unwrap();
-        assert_eq!(s.keyring.rewrites.load(Ordering::SeqCst), 2);
+        assert_eq!(s.keyring.compactions.load(Ordering::SeqCst), 1, "fifty changes, one snapshot");
+        assert_eq!(get(&s, &"31".repeat(32))["blob"], json!(hex(&[7u8; 72])));
+        // Nothing logged since, nothing written.
+        s.keyring.compact().unwrap();
+        s.keyring.compact().unwrap();
+        assert_eq!(s.keyring.compactions.load(Ordering::SeqCst), 2);
+    }
+
+    /// An unlink is on disk before its reply: a crash right after it (no
+    /// compaction, the process simply gone) and a restart still find it
+    /// unlinked, and the account's number where it was.
+    #[test]
+    fn an_unlink_survives_a_crash_right_after_its_reply() {
+        let s = svc("crash");
+        let path = s.state.join("keyring.json");
+        let a = key(1);
+        let id = "ab".repeat(32);
+        s.handle(&put_by(&a, &id, &[7u8; 72])).unwrap();
+        s.keyring.compact().unwrap();
+        s.handle(&delete_n(&a, &id, 2)).unwrap();
+        // The crash: everything in memory gone, no compaction.
+        drop(s);
+        let again = Keyring::open(path.clone(), 1_000, 1_000).unwrap();
+        assert!(again.get(&id, None).is_null(), "the unlink was kept");
+        assert_eq!(again.get(&id, Some(&hex(&a.verifying_key().to_bytes())))["next"], 3);
+        // A line torn by a crash mid-append (never acknowledged) is dropped.
+        use std::io::Write as _;
+        std::fs::OpenOptions::new().append(true).open(log_path(&path)).unwrap().write_all(b"{\"id\":\"cd").unwrap();
+        drop(again);
+        assert!(Keyring::open(path, 1_000, 1_000).unwrap().get(&id, None).is_null());
+    }
+
+    /// Linking and unlinking one wallet ten thousand times leaves one
+    /// account counter, no link records, and a snapshot and log of bounded
+    /// size: nothing is kept per change.
+    #[test]
+    fn deleting_and_relinking_ten_thousand_times_stays_bounded() {
+        let mut s = svc("churn");
+        s.keyring.account_per_minute = u32::MAX;
+        s.keyring.compact_every = Duration::from_secs(3600);
+        s.keyring.durable = false;
+        let path = s.state.join("keyring.json");
+        let a = key(1);
+        let id = "ab".repeat(32);
+        s.handle(&put_by(&a, &id, &[7u8; 72])).unwrap();
+        let mut n = 1;
+        for _ in 0..10_000 {
+            n += 1;
+            s.keyring.change(&id, &hex(&a.verifying_key().to_bytes()), None, Some(n), Create::Ledger).unwrap();
+            n += 1;
+            s.keyring.change(&id, &hex(&a.verifying_key().to_bytes()), Some(&hex(&[7u8; 72])), Some(n), Create::Ledger).unwrap();
+            s.keyring.compact_if_due().unwrap();
+        }
+        let ring = s.keyring.ring();
+        assert_eq!(ring.entries.len(), 1);
+        assert_eq!(ring.counters.len(), 1);
+        assert_eq!(ring.counters[&hex(&a.verifying_key().to_bytes())], n);
+        assert!(ring.logged < COMPACT_AFTER_LINES, "the log is compacted as it grows");
+        drop(ring);
+        s.keyring.compact().unwrap();
+        assert!(std::fs::metadata(&path).unwrap().len() < 4096, "one link, one counter");
+        assert_eq!(std::fs::metadata(log_path(&path)).unwrap().len(), 0);
     }
 
     /// Every account has its own budget: one at its limit, or a flood of new
@@ -973,7 +1148,7 @@ mod tests {
         let e = s.handle(&put_n(&a, &id, ACCOUNT_CHANGES_PER_MIN as u64 + 1, &[0u8; 72])).unwrap_err();
         assert!(e.contains("enough for this minute"), "{e}");
         // A new minute, a new budget.
-        s.keyring.accounts.lock().unwrap().values_mut().for_each(|w| w.0 = Instant::now() - Duration::from_secs(61));
+        s.keyring.accounts_window.lock().unwrap().values_mut().for_each(|w| w.0 = Instant::now() - Duration::from_secs(61));
         s.handle(&put_n(&a, &id, ACCOUNT_CHANGES_PER_MIN as u64 + 1, &[0u8; 72])).unwrap();
     }
 
@@ -986,34 +1161,29 @@ mod tests {
         let a = key(1);
         let (x, y, z) = ("aa".repeat(32), "bb".repeat(32), "cc".repeat(32));
         s.handle(&put_by(&a, &x, &[7u8; 72])).unwrap();
-        s.handle(&put_by(&a, &y, &[7u8; 72])).unwrap();
-        assert!(s.handle(&put_by(&a, &z, &[7u8; 72])).unwrap_err().contains("the keyring is full (2 entries)"));
-        s.handle(&put_n(&a, &x, 2, &[8u8; 72])).unwrap();
-        s.handle(&delete_n(&a, &y, 2)).unwrap();
-        // A removed entry is still a record (its number must outlive it), and
-        // linking it again needs no new room.
-        s.handle(&put_n(&a, &y, 3, &[7u8; 72])).unwrap();
+        s.handle(&put_n(&a, &y, 2, &[7u8; 72])).unwrap();
+        assert!(s.handle(&put_n(&a, &z, 3, &[7u8; 72])).unwrap_err().contains("the keyring is full (2 entries)"));
+        s.handle(&put_n(&a, &x, 3, &[8u8; 72])).unwrap();
+        s.handle(&delete_n(&a, &y, 4)).unwrap();
+        // Only live links count: a removed one makes room.
+        s.handle(&put_n(&a, &z, 5, &[7u8; 72])).unwrap();
     }
 
     /// An account links a handful of wallets, not a keyring's worth.
     #[test]
     fn an_account_holds_at_most_eight_entries() {
         let mut s = svc("per-account");
-        s.keyring.accounts.lock().unwrap().clear();
+        s.keyring.account_per_minute = u32::MAX;
         let a = key(1);
-        for i in 0..MAX_ENTRIES_PER_ACCOUNT as u8 {
-            if i == ACCOUNT_CHANGES_PER_MIN as u8 {
-                s.keyring.accounts.lock().unwrap().clear();
-            }
-            s.handle(&put_by(&a, &format!("{i:02x}").repeat(32), &[7u8; 72])).unwrap();
+        s.handle(&put_by(&a, &"00".repeat(32), &[7u8; 72])).unwrap();
+        for i in 1..MAX_ENTRIES_PER_ACCOUNT as u8 {
+            s.handle(&put_n(&a, &format!("{i:02x}").repeat(32), i as u64 + 1, &[7u8; 72])).unwrap();
         }
-        s.keyring.accounts.lock().unwrap().clear();
-        let e = s.handle(&put_by(&a, &"ee".repeat(32), &[7u8; 72])).unwrap_err();
+        let e = s.handle(&put_n(&a, &"ee".repeat(32), next(&s, &a), &[7u8; 72])).unwrap_err();
         assert!(e.contains("already links 8 wallets"), "{e}");
         // Another account is not affected, and the full one still replaces.
         s.handle(&put_by(&key(2), &"ee".repeat(32), &[7u8; 72])).unwrap();
-        s.handle(&put_n(&a, &"00".repeat(32), 2, &[9u8; 72])).unwrap();
-        s.keyring.max_entries = 1_000;
+        s.handle(&put_n(&a, &"00".repeat(32), next(&s, &a), &[9u8; 72])).unwrap();
     }
 
     /// A new entry needs an account the ledger knows: every account Zyn Lend
@@ -1036,6 +1206,24 @@ mod tests {
         s.handle(&put_n(&known, &"aa".repeat(32), 2, &[8u8; 72])).unwrap();
     }
 
+    /// Wallets made before numbering (v1) and keyrings written before
+    /// counters still read; such a link's first change needs the new app.
+    #[test]
+    fn a_keyring_from_before_counters_still_reads() {
+        let s = svc("old-format");
+        let path = s.state.join("keyring.json");
+        let id = "ab".repeat(32);
+        let a = key(1);
+        std::fs::write(&path, json!({ &id: { "account": hex(&a.verifying_key().to_bytes()), "blob": hex(&[7u8; 72]) } }).to_string()).unwrap();
+        let mut s = s;
+        s.keyring = Keyring::open(path, 1_000, 1_000).unwrap();
+        assert_eq!(get(&s, &id)["blob"], json!(hex(&[7u8; 72])));
+        // The old app's unnumbered put on an existing link is refused...
+        assert!(s.handle(&put_by(&a, &id, &[8u8; 72])).unwrap_err().contains("numbered request"));
+        // ...the new app's numbered one goes through.
+        s.handle(&put_n(&a, &id, 1, &[8u8; 72])).unwrap();
+    }
+
     /// The race the ledger check opens: a put sees the entry, so it skips
     /// the check; the entry is removed; the put then writes. It must not
     /// create the entry it never checked. Played in that order here.
@@ -1050,32 +1238,34 @@ mod tests {
         let e = s.keyring.change(&id, &a, Some(&hex(&[8u8; 72])), Some(3), Create::No).unwrap_err();
         assert!(e.contains("changed while this was being checked"), "{e}");
         assert!(!s.keyring.exists(&id));
+        // And a keyring that is stopping takes nothing.
+        s.keyring.close().unwrap();
+        assert!(s.keyring.change(&id, &a, Some(&hex(&[8u8; 72])), Some(3), Create::Ledger).unwrap_err().contains("stopping"));
     }
 
-    /// Reads come from memory and write nothing; a flush replaces the file
-    /// whole, leaves no temporary file, and reads back after a restart. A
-    /// file that is not a keyring stops the service rather than being taken
-    /// as empty and overwritten.
+    /// Reads come from memory and write nothing; a change is one log line;
+    /// a compaction replaces the snapshot whole, leaves no temporary file,
+    /// empties the log, and reads back after a restart. A snapshot that is
+    /// not a keyring stops the service rather than being taken as empty.
     #[test]
     fn the_keyring_file_is_written_whole_on_changes_only() {
         let s = svc("file");
         let path = s.state.join("keyring.json");
         let id = "ab".repeat(32);
         assert!(get(&s, &id).is_null());
-        s.keyring.flush().unwrap();
+        s.keyring.compact().unwrap();
         assert!(!path.exists(), "a read wrote nothing");
+        assert_eq!(std::fs::metadata(log_path(&path)).unwrap().len(), 0);
         s.handle(&put_by(&key(1), &id, &[7u8; 72])).unwrap();
-        s.keyring.flush().unwrap();
+        assert_eq!(std::fs::read_to_string(log_path(&path)).unwrap().lines().count(), 1, "one line per change");
+        s.keyring.compact().unwrap();
         assert!(!path.with_extension("tmp").exists());
-        let on_disk: serde_json::Map<String, Value> = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-        assert_eq!(on_disk[&id]["blob"], json!(hex(&[7u8; 72])));
-        std::fs::remove_file(&path).unwrap();
-        assert_eq!(get(&s, &id)["blob"], json!(hex(&[7u8; 72])), "served from memory");
-        s.keyring.flush().unwrap();
-        assert!(!path.exists(), "and the read did not write it back");
-        std::fs::write(&path, serde_json::to_vec(&on_disk).unwrap()).unwrap();
+        assert_eq!(std::fs::metadata(log_path(&path)).unwrap().len(), 0);
+        let on_disk: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(on_disk["entries"][&id]["blob"], json!(hex(&[7u8; 72])));
         let again = Keyring::open(path.clone(), 1, 1).unwrap();
-        assert_eq!(again.get(&id).unwrap()["blob"], json!(hex(&[7u8; 72])));
+        assert_eq!(again.get(&id, None)["blob"], json!(hex(&[7u8; 72])));
+        drop(again);
         std::fs::write(&path, b"{ half a keyr").unwrap();
         assert!(Keyring::open(path, 1, 1).err().unwrap().contains("not a keyring"));
     }
