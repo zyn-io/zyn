@@ -2215,6 +2215,17 @@ fn handle(
             if let Some(why) = refusal {
                 return err(why);
             }
+            // Inclusion, not consensus (VM-2, BR-15): an exit the settler
+            // cannot pay — a fraction of the asset's unit, or ZEC too small
+            // to pay its share of the network fee — is turned away here,
+            // before anything is burned. The VM takes the same rule at
+            // `exit_rules_from(chain)`; this door applies it now.
+            if let Op::Withdraw { asset, amount, .. } = authorized.intent() {
+                let why = node.lock().unwrap().state().exit_refusal(asset, *amount);
+                if let Some(why) = why {
+                    return err(why);
+                }
+            }
             // Inclusion, not consensus (audit, 6 Oct 2026): an order refunded at
             // the seal costs nothing, so one account could fill a curve's,
             // pool's or the routes' batch with dust every epoch. The
@@ -2366,6 +2377,22 @@ fn bridge_cursor_path(dir: &str, chain: u32) -> std::path::PathBuf {
 
 fn bridge_pending_path(dir: &str, chain: u32) -> std::path::PathBuf {
     std::path::Path::new(dir).join(format!("chain-{chain}.pending"))
+}
+
+/// Write down and announce the notes the vault holds and could not credit to
+/// anyone (BR-2) — `chain-<id>.unattributed`, an ALERT line, and the
+/// `ZYN_ALERT_URL` webhook when one is set. Every scan result carries its
+/// held notes; every one goes through here.
+fn record_held(dir: &str, chain: u32, held: &[zyn_custody::shielded::Unattributed]) {
+    if held.is_empty() {
+        return;
+    }
+    let path = std::path::Path::new(dir).join(format!("chain-{chain}.unattributed"));
+    let mut hook = std::env::var("ZYN_ALERT_URL")
+        .ok()
+        .filter(|u| !u.is_empty())
+        .map(|u| zynzapd::alert::Webhook::new(&u));
+    zynzapd::alert::held_notes(hook.as_mut(), chain, &path, held);
 }
 
 /// Bridge passes run back to back before the tip is read again.
@@ -2581,9 +2608,12 @@ fn bridge_pass(
     // range a debt could have been in, and the watcher's actions do not carry
     // per-deposit heights.
     let from = bridge.watcher.scanned_to().saturating_add(1);
-    let observed = scanner
+    let zyn_custody::shielded::Seen { observed, held } = scanner
         .observe(zebra, from)
         .map_err(|e| format!("scan failed: {e:?}"))?;
+    // Held, not credited, and not a reason to stop (BR-2): written down and
+    // announced before anything else in the pass can fail.
+    record_held(dir, chain, &held);
     // `poll` moves the watcher on — its height, the txids it has reported,
     // its credit index — before anything here decides whether to credit. A
     // pass refused below must put all of that back, or the deposit it refused
@@ -3277,6 +3307,7 @@ fn build_anchoring(chain: u32, dir: &str) -> Option<Anchoring> {
     let step: u64 = env("ZYN_SCAN_STEP", "25").parse().unwrap_or(25).max(1);
     let _ = VAULT_NOTES.set(notes.clone());
     let scanner = zyn_custody::shielded::Scanner::new(keys.clone(), from_height, step)
+        .with_stable_refs_from(zynzapd::object_ingress::output_refs_from(chain))
         .with_notes(notes.clone())
         .with_attributions(attributions.clone())
         // Without this the scanner has no idea an account's own deposit
@@ -3983,33 +4014,15 @@ fn main() {
             }
             while synced < target {
                 match scanner.sync_notes(&zebra, target) {
-                    Ok(h) => {
-                        synced = h;
+                    Ok(step) => {
+                        synced = step.to;
                         save_note_trees(&dir2, chain, &notes);
+                        record_held(&dir2, chain, &step.held);
                         if let Ok(mut g) = sync_writer.lock() {
                             g.synced_to = synced;
                             g.error.clear();
                         }
                         eprintln!("zyn-object-node: note trees synced to {synced} of {target}");
-                    }
-                    Err(zyn_custody::shielded::ScanRangeError::Unattributable {
-                        txid,
-                        height,
-                        amount,
-                    }) => {
-                        let txid_hex: String =
-                            txid.iter().map(|b| format!("{:02x}", b)).collect();
-                        eprintln!(
-                            "zyn-object-node: note tree catch-up stopped at {height}: {amount:?} \
-                             in {txid_hex} carries no Zyn memo — add it to ZYN_ATTRIBUTIONS \
-                             (the all-zero account means a vault top-up crediting nobody)"
-                        );
-                        if let Ok(mut g) = sync_writer.lock() {
-                            g.error = format!(
-                                "stopped at {height}: {txid_hex} carries no Zyn memo — add it to ZYN_ATTRIBUTIONS"
-                            );
-                        }
-                        break;
                     }
                     Err(e) => {
                         eprintln!("zyn-object-node: note tree catch-up stopped: {e:?}");

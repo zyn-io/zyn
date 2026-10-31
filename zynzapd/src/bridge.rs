@@ -772,22 +772,24 @@ impl Bridge {
                     Box::new(zebra.observe(addresses, from).map_err(|e| e.to_string())?)
                 }
                 Source::Shielded(scanner) => {
-                    let obs = scanner.observe(zebra, from).map_err(|e| match e {
+                    let seen = scanner.observe(zebra, from).map_err(|e| match e {
                         ScanRangeError::Rpc(e) => e.to_string(),
-                        // Loud, and fatal to the pass. Crediting the rest would
-                        // attest backing that includes money nobody can claim.
-                        ScanRangeError::Unattributable {
-                            txid,
-                            height,
-                            amount,
-                        } => format!(
-                            "shielded funds at height {} carry no Zyn memo ({:?}) in {} — \
-                             a human has to decide who they belong to",
-                            height,
-                            amount,
-                            txid.iter().map(|b| format!("{:02x}", b)).collect::<String>()
-                        ),
                     })?;
+                    // Held, written down and announced; the rest is credited
+                    // and the pass goes on. This file serves only the retired
+                    // account chain (`zynzapd`, main.rs) — nothing live on
+                    // 26460 or 212 runs it — but no copy of the old halt
+                    // survives: it let anyone stop the bridge with one
+                    // memo-less note (BR-2). A held note is not credited, so it
+                    // is in no attested liability either: the attestation sums
+                    // only the deposits credited.
+                    crate::alert::held_notes::<crate::alert::Webhook>(
+                        None,
+                        self.chain_id,
+                        &self.dir.join(format!("chain-{}.unattributed", self.chain_id)),
+                        &seen.held,
+                    );
+                    let obs = seen.observed;
                     forced = obs.forced().to_vec();
                     forced_tip = obs.tip();
                     Box::new(obs)

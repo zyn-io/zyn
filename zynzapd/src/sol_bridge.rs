@@ -79,6 +79,83 @@ pub fn decode_deposit(tx: &Value, vault: &str) -> Option<(u64, Hash)> {
     Some((lamports, commitment?))
 }
 
+/// Every row `getSignaturesForAddress` has newer than the cursor, newest
+/// first. `page(before)` asks for one page (`limit` rows, newest first,
+/// `until` the cursor, before `before`). One page used to be all that was
+/// read: with more than a page of signatures between two passes, the older
+/// ones — real deposits among them — were never returned, and the cursor
+/// jumped past them (BR-6). Stops early once `found` says enough was seen.
+pub fn signatures_since(
+    limit: usize,
+    mut page: impl FnMut(Option<&str>) -> Result<Vec<Value>, String>,
+    found: impl Fn(&[Value]) -> bool,
+) -> Result<Vec<Value>, String> {
+    let mut all: Vec<Value> = Vec::new();
+    loop {
+        let before = all.last().and_then(|r| r["signature"].as_str()).map(String::from);
+        let rows = page(before.as_deref())?;
+        let n = rows.len();
+        all.extend(rows);
+        if n < limit || found(&all) {
+            return Ok(all);
+        }
+    }
+}
+
+/// The payouts of a batch that would succeed, by position: all of them if
+/// the batch does, else each one that does alone (and together). `ok`
+/// simulates a batch — `Ok(false)` is a refusal, `Err` is that nobody could
+/// answer, which stops the pass rather than blame a payout for it. One
+/// payout that could not succeed — a sub-rent transfer to a new account, a
+/// recipient that rejects ETH — failed the whole batch on every pass, and
+/// every exit behind it waited (BR-5).
+pub fn payable_subset<T: Clone>(
+    items: &[T],
+    mut ok: impl FnMut(&[T]) -> Result<bool, String>,
+) -> Result<(Vec<usize>, Vec<usize>), String> {
+    if items.is_empty() || ok(items)? {
+        return Ok(((0..items.len()).collect(), Vec::new()));
+    }
+    let (mut keep, mut drop) = (Vec::new(), Vec::new());
+    for (i, it) in items.iter().enumerate() {
+        if ok(std::slice::from_ref(it))? {
+            keep.push(i);
+        } else {
+            drop.push(i);
+        }
+    }
+    // Each alone is not all together: if those still fail, take the first.
+    if keep.len() > 1 {
+        let together: Vec<T> = keep.iter().map(|i| items[*i].clone()).collect();
+        if !ok(&together)? {
+            let first = keep.remove(0);
+            drop.extend(keep);
+            drop.sort_unstable();
+            keep = vec![first];
+        }
+    }
+    Ok((keep, drop))
+}
+
+/// Exits a bridge has found it cannot pay, kept in `<state>/stuck-exits.json`
+/// (`{"<exit index>": "<why>"}`) so they are left out of every later batch
+/// instead of blocking it. A human deletes an entry to try it again.
+pub fn stuck_exits(path: &std::path::Path) -> std::collections::BTreeMap<u32, String> {
+    std::fs::read(path)
+        .ok()
+        .and_then(|b| serde_json::from_slice::<std::collections::BTreeMap<String, String>>(&b).ok())
+        .map(|m| m.into_iter().filter_map(|(k, v)| Some((k.parse().ok()?, v))).collect())
+        .unwrap_or_default()
+}
+
+/// Add `index` to the stuck list with its reason.
+pub fn mark_stuck(path: &std::path::Path, index: u32, why: &str) -> Result<(), String> {
+    let mut m = stuck_exits(path);
+    m.insert(index, why.to_string());
+    let out: std::collections::BTreeMap<String, String> = m.into_iter().map(|(k, v)| (k.to_string(), v)).collect();
+    std::fs::write(path, serde_json::to_vec_pretty(&out).map_err(|e| e.to_string())?).map_err(|e| format!("{}: {e}", path.display()))
+}
+
 /// One token's units in `Fixed` (18 decimals), for a mint with `decimals`.
 pub fn fixed_of_units(units: u64, decimals: u8) -> Option<Fixed> {
     let scale = 10i128.checked_pow(18u32.checked_sub(decimals as u32)?)?;
@@ -179,6 +256,68 @@ mod tests {
         assert_eq!(decode_token_deposit(&tx(json!([checked("ATA1", "OTHER", "5"), memo(&c)])), "ATA1", "MINT1"), None, "another mint");
         assert_eq!(decode_token_deposit(&tx(json!([checked("ATA2", "MINT1", "5"), memo(&c)])), "ATA1", "MINT1"), None, "another account");
         assert_eq!(decode_token_deposit(&tx(json!([checked("ATA1", "MINT1", "5")])), "ATA1", "MINT1"), None, "no code, no deposit");
+    }
+
+    #[test]
+    fn a_zero_commitment_is_a_top_up() {
+        let tx = tx(json!([transfer(VAULT, 1), memo(&format!("zyn:{}", "0".repeat(64)))]));
+        assert_eq!(decode_deposit(&tx, VAULT), None, "BR-4: it would stop the bridge, and it names nobody");
+    }
+
+    /// BR-6: more signatures than one page since the cursor are all read.
+    #[test]
+    fn deposits_page_until_the_cursor() {
+        let sigs: Vec<Value> = (0..2_500).rev().map(|i| json!({ "signature": format!("s{i}") })).collect();
+        let mut asked = Vec::new();
+        let got = signatures_since(1000, |before| {
+            asked.push(before.map(String::from));
+            let start = before.map_or(0, |b| sigs.iter().position(|r| r["signature"] == b).unwrap() + 1);
+            Ok(sigs[start..(start + 1000).min(sigs.len())].to_vec())
+        }, |_| false)
+        .unwrap();
+        assert_eq!(got.len(), 2_500, "every signature since the cursor");
+        assert_eq!(got.first().unwrap()["signature"], "s2499");
+        assert_eq!(got.last().unwrap()["signature"], "s0");
+        assert_eq!(asked, vec![None, Some("s1500".into()), Some("s500".into())]);
+    }
+
+    /// BR-7: the execution is found behind any number of later signatures,
+    /// and the reading stops once it is.
+    #[test]
+    fn the_execution_is_found_behind_sixty_later_signatures() {
+        let sigs: Vec<Value> = (0..200).rev().map(|i| json!({ "signature": format!("s{i}"), "exec": i == 139 })).collect();
+        let mut pages = 0;
+        let got = signatures_since(50, |before| {
+            pages += 1;
+            let start = before.map_or(0, |b| sigs.iter().position(|r| r["signature"] == b).unwrap() + 1);
+            Ok(sigs[start..(start + 50).min(sigs.len())].to_vec())
+        }, |rows| rows.iter().any(|r| r["exec"] == true))
+        .unwrap();
+        assert!(got.iter().any(|r| r["exec"] == true));
+        assert_eq!(pages, 2, "read only as far as needed");
+    }
+
+    /// BR-5: a payout that would fail is left out; the rest go.
+    #[test]
+    fn a_payout_that_fails_simulation_is_left_out() {
+        let bad = |b: &[u32]| Ok::<_, String>(!b.contains(&7));
+        assert_eq!(payable_subset(&[1, 7, 3], bad).unwrap(), (vec![0, 2], vec![1]));
+        assert_eq!(payable_subset(&[1, 3], bad).unwrap(), (vec![0, 1], vec![]));
+        // Fine alone, failing together (the vault can afford one): the first goes.
+        let one = |b: &[u32]| Ok::<_, String>(b.len() == 1);
+        assert_eq!(payable_subset(&[1, 2, 3], one).unwrap(), (vec![0], vec![1, 2]));
+        // Nobody could answer: the pass stops, nobody is blamed.
+        assert!(payable_subset(&[1, 2], |_: &[u32]| Err("rpc down".to_string())).is_err());
+    }
+
+    #[test]
+    fn a_stuck_exit_is_remembered_until_a_human_clears_it() {
+        let p = std::env::temp_dir().join(format!("zyn-stuck-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&p);
+        assert!(stuck_exits(&p).is_empty());
+        mark_stuck(&p, 12, "the payouts would fail").unwrap();
+        assert_eq!(stuck_exits(&p).get(&12).map(String::as_str), Some("the payouts would fail"));
+        let _ = std::fs::remove_file(&p);
     }
 
     #[test]

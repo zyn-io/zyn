@@ -61,6 +61,25 @@ use zyn_vm::note_enc::StaticSecret;
 use zyn_vm::spec::AccountId;
 use zyn_vm::Fixed;
 
+/// The Zcash height from which a deposit's reference follows the stable rule
+/// (`zyn_custody::shielded::first_candidate`): the bare txid for the
+/// transaction's first candidate output, `output_ref` for every other. Below
+/// it, the bare txid stays on the first *credited* output, which is how every
+/// credit already on the ledger was referenced (BR-8). Set at rollout to a
+/// height above the bridge cursor on that chain; `u64::MAX` is "not yet".
+pub const MAINNET_OUTPUT_REFS_FROM: u64 = u64::MAX;
+pub const TESTNET_OUTPUT_REFS_FROM: u64 = u64::MAX;
+
+/// [`MAINNET_OUTPUT_REFS_FROM`] / [`TESTNET_OUTPUT_REFS_FROM`] by Zyn chain;
+/// a chain with no history takes the stable rule from genesis.
+pub fn output_refs_from(chain_id: u32) -> u64 {
+    match chain_id {
+        26460 => MAINNET_OUTPUT_REFS_FROM,
+        212 => TESTNET_OUTPUT_REFS_FROM,
+        _ => 0,
+    }
+}
+
 /// Finds the nonce a deposit's object commits to.
 const NONCE_SALT: &[u8] = b"zyn.ingress.nonce.v1";
 const NONCE_INFO: &[u8] = b"nonce";

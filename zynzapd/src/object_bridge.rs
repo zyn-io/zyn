@@ -22,9 +22,11 @@
 //!
 //! So the balance is taken from the note stores, which hold the vault's
 //! unspent notes and therefore account for both deposits and the anchors that
-//! spent them. The attestation is still checked, as a floor: it cannot prove
-//! solvency, but a range whose own deposits exceed what the vault holds is
-//! incoherent and worth refusing.
+//! spent them. The attestation is not used as a floor either: a range sums
+//! deposits credited long ago and since withdrawn, so after a rewind it
+//! exceeds what the vault holds without anything being wrong (BR-9). What is
+//! checked instead is that what is issued *plus this pass's new credits* is
+//! inside the vault.
 //!
 //! This module is that gate, and it is separate from the node so it can be
 //! tested without a Zcash node, a socket or a disk. The node does the I/O; the
@@ -115,17 +117,32 @@ pub fn decide(
         };
     }
 
+    // What this pass would newly issue must be inside the vault too. Not the
+    // range's attestation: that sums every deposit in the range, including
+    // ones credited long ago and since withdrawn, and a restart that rewinds
+    // over them read as insolvency and stopped every deposit for good (BR-9).
+    let issued = vm.issued.get(&zec).copied().unwrap_or(Fixed::ZERO);
+    let fresh = planned.iter().try_fold(issued.0, |sum, p| match p {
+        Planned::Submit(op) => match &**op {
+            objectvm::Op::Deposit { amount, .. } => sum.checked_add(amount.0),
+            objectvm::Op::DepositWithFee { gross, .. } => sum.checked_add(gross.0),
+            _ => Some(sum),
+        },
+        _ => Some(sum),
+    });
+    match fresh {
+        Some(after) if after <= vault.0 => {}
+        _ => {
+            return Pass::Insolvent {
+                asset: None,
+                observed: vault,
+                issued,
+            };
+        }
+    }
+
     for p in &planned {
         match p {
-            // A range that says it received more than the vault holds is
-            // incoherent: those deposits are inside that balance.
-            Planned::Attestation { asset: None, observed } if observed.0 > vault.0 => {
-                return Pass::Insolvent {
-                    asset: None,
-                    observed: *observed,
-                    issued: vm.issued.get(&zec).copied().unwrap_or(Fixed::ZERO),
-                };
-            }
             // An asset this bridge does not custody. Its backing cannot be
             // checked from here, and issuing against backing nothing verified
             // is the one thing this gate exists to prevent, so refuse rather
@@ -342,9 +359,8 @@ mod tests {
         }
     }
 
-    /// The attestation is still a floor. A range claiming to have received
-    /// more than the vault holds is incoherent — those deposits are inside
-    /// that balance — and is refused.
+    /// New credits that would take what is issued past what the vault holds
+    /// are refused: those deposits should be inside that balance.
     #[test]
     fn a_range_claiming_more_than_the_vault_holds_is_refused() {
         let vm = vm_with_alice_registered();
@@ -358,6 +374,38 @@ mod tests {
             decide(&vm, SEED, ZEC, &actions, Fixed::whole(2)),
             Pass::Insolvent { .. }
         ));
+    }
+
+    /// BR-9: after a restart rewinds the bridge over deposits long since
+    /// credited and withdrawn, the range "attests" to more than the vault now
+    /// holds. That is history, not a hole: nothing new is being issued. It
+    /// used to read as insolvency and stop every deposit for good.
+    #[test]
+    fn a_rescan_over_spent_deposits_is_not_insolvency() {
+        let mut vm = vm_with_alice_registered();
+        let op = objectvm::ingress::credit(
+            &vm,
+            ZEC,
+            Fixed::whole(10),
+            ALICE,
+            [0x01; 32],
+            [0x02; 32],
+            StaticSecret::from([0x03; 32]),
+        )
+        .unwrap();
+        vm.apply(2, &op);
+        // Nine of it has since left for Zcash: the vault holds 1, the ledger 1.
+        vm.issued.insert(ZEC, Fixed::whole(1));
+        let actions = vec![
+            WatcherAction::Attest {
+                observed: Fixed::whole(10),
+            },
+            credit(10, 0x01),
+        ];
+        assert_eq!(
+            decide(&vm, SEED, ZEC, &actions, Fixed::whole(1)),
+            Pass::Apply(vec![Decided::AlreadyCredited { txid: [0x01; 32] }])
+        );
     }
 
     /// An asset this bridge does not custody cannot have its backing checked

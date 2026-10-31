@@ -140,6 +140,46 @@ pub fn settled(index: u32, txid: Hash) -> objectvm::Op {
     }
 }
 
+/// The most exits one Zcash payment carries, alone or riding an anchor. The
+/// queue was unbounded: enough revealed exits made a transaction too large
+/// to send, and a fee no exit could pay, and every exit waited (BR-3).
+pub const MAX_EXITS_PER_PAYMENT: usize = 8;
+
+/// The exits one payment takes: the oldest payable ones, at most
+/// [`MAX_EXITS_PER_PAYMENT`].
+pub fn next_batch(exits: &[objectvm::PendingExit], asset: &Hash, reveals: &[Reveal]) -> Vec<Payable> {
+    let mut ready = payable_from(exits, asset, reveals).0;
+    ready.truncate(MAX_EXITS_PER_PAYMENT);
+    ready
+}
+
+/// Split `fee` over the payments it pays for: `fee / n` each, the remainder
+/// on the first — no exit pays for the others (VM-2). `Ok` is what each
+/// payment sends after its share; `Err` lists the payments (by position)
+/// that cannot cover their share, to be left out and the rest priced again.
+pub fn share_fee(amounts: &[u64], fee: u64) -> Result<Vec<u64>, Vec<usize>> {
+    let n = amounts.len() as u64;
+    if n == 0 {
+        return Ok(Vec::new());
+    }
+    let each = fee / n;
+    let first = each + fee % n;
+    let mut bad = Vec::new();
+    let mut net = Vec::with_capacity(amounts.len());
+    for (i, a) in amounts.iter().enumerate() {
+        let share = if i == 0 { first } else { each };
+        match a.checked_sub(share).filter(|v| *v > 0) {
+            Some(v) => net.push(v),
+            None => bad.push(i),
+        }
+    }
+    if bad.is_empty() {
+        Ok(net)
+    } else {
+        Err(bad)
+    }
+}
+
 /// `Fixed` for a whole number of zatoshi.
 pub fn from_zatoshi(z: u64) -> Fixed {
     Fixed(z as i128 * ZAT)
@@ -171,21 +211,30 @@ pub struct InFlight {
     pub txid: String,
     /// Ledger indices this transaction paid.
     pub covers: Vec<u32>,
+    /// For a payment this settler sent itself: what it needs to send it again
+    /// and to know when it can no longer land. `None` for a payment carried
+    /// by an anchor, whose own ledger does both.
+    pub sent: Option<Sent>,
 }
 
-/// `<txid> <index>,<index>,…` per line.
+/// A payment's own transaction, kept until it is settled.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Sent {
+    /// The last height it can be mined at.
+    pub expiry: u64,
+    /// The signed transaction, hex.
+    pub raw: String,
+}
+
+/// `<txid> <index>,<index>,… [<expiry> <raw hex>]` per line.
 fn encode_inflight(v: &[InFlight]) -> String {
     v.iter()
         .map(|f| {
-            format!(
-                "{} {}\n",
-                f.txid,
-                f.covers
-                    .iter()
-                    .map(|i| i.to_string())
-                    .collect::<Vec<_>>()
-                    .join(",")
-            )
+            let covers = f.covers.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(",");
+            match &f.sent {
+                Some(s) => format!("{} {} {} {}\n", f.txid, covers, s.expiry, s.raw),
+                None => format!("{} {}\n", f.txid, covers),
+            }
         })
         .collect()
 }
@@ -201,7 +250,12 @@ fn decode_inflight(s: &str) -> Vec<InFlight> {
                 .filter(|x| !x.is_empty())
                 .map(|x| x.parse().ok())
                 .collect::<Option<Vec<u32>>>()?;
-            Some(InFlight { txid, covers })
+            let sent = match (f.next(), f.next()) {
+                (None, None) => None,
+                (Some(e), Some(raw)) => Some(Sent { expiry: e.parse().ok()?, raw: raw.to_string() }),
+                _ => return None,
+            };
+            Some(InFlight { txid, covers, sent })
         })
         .collect()
 }
@@ -281,8 +335,7 @@ impl ExitSettler {
         if !self.inflight.is_empty() {
             return Vec::new();
         }
-        payable_from(exits, &self.asset, &self.reveals)
-            .0
+        next_batch(exits, &self.asset, &self.reveals)
             .into_iter()
             .map(|r| crate::anchor::Rider { to: r.to, zatoshi: r.zatoshi, index: r.index })
             .collect()
@@ -297,8 +350,10 @@ impl ExitSettler {
     /// own payment, so the ledger records them once Zcash buries it.
     pub fn carried(&mut self, txid: String, covers: Vec<u32>) {
         eprintln!("zyn-object-node: exit payment {txid} rides on the anchor, {} exit(s)", covers.len());
-        self.inflight.push(InFlight { txid, covers });
-        self.save();
+        self.inflight.push(InFlight { txid, covers, sent: None });
+        if let Err(e) = self.save() {
+            eprintln!("zyn-object-node: EXIT RECORD NOT WRITTEN: {e} — an anchor carries exits this node may pay again after a restart");
+        }
     }
 
     /// Anchor transactions that can no longer land: exits one carried are
@@ -308,7 +363,9 @@ impl ExitSettler {
         self.inflight.retain(|f| !txids.contains(&f.txid));
         if self.inflight.len() != before {
             eprintln!("zyn-object-node: {} exit payment(s) were on an anchor that can no longer land; paying them again", before - self.inflight.len());
-            self.save();
+            if let Err(e) = self.save() {
+                eprintln!("zyn-object-node: exit record not written: {e}");
+            }
         }
     }
 
@@ -318,8 +375,13 @@ impl ExitSettler {
         }
     }
 
-    fn save(&self) {
-        let _ = std::fs::write(&self.path, encode_inflight(&self.inflight));
+    /// Written whole and renamed into place, and an error is an error: a
+    /// record that silently failed to save is a payment made twice (BR-11).
+    fn save(&self) -> Result<(), String> {
+        let tmp = self.path.with_extension("tmp");
+        std::fs::write(&tmp, encode_inflight(&self.inflight))
+            .and_then(|_| std::fs::rename(&tmp, &self.path))
+            .map_err(|e| format!("{}: {e}", self.path.display()))
     }
 
     /// One pass. Returns the intents to apply.
@@ -356,19 +418,29 @@ impl ExitSettler {
     /// a restart in between never leaves an exit owed that Zcash has paid.
     fn follow_up(&mut self, exits: &[objectvm::PendingExit]) -> Result<Vec<objectvm::Op>, String> {
         let zebra = &self.zebra;
-        let (keep, out) = follow(&self.inflight, exits, self.confirmations, |txid| {
+        let tip = zebra.block_count().map_err(|e| e.to_string())?;
+        let f = follow(&self.inflight, exits, self.confirmations, tip, |txid| {
             zebra.confirmations(txid).map_err(|e| e.to_string())
         })?;
-        if keep.len() != self.inflight.len() {
-            self.inflight = keep;
-            self.save();
+        for raw in &f.rebroadcast {
+            // Refused is fine: already in the mempool, or never to land —
+            // the expiry decides which, not this answer.
+            let _ = zebra.send_raw_transaction(raw);
         }
-        Ok(out)
+        for txid in &f.released {
+            eprintln!("zyn-object-node: exit payment {txid} expired unseen; its exits are payable again");
+        }
+        if f.keep.len() != self.inflight.len() {
+            self.inflight = f.keep;
+            self.save()?;
+        }
+        Ok(f.settle)
     }
 
     /// Build, sign and broadcast one payment covering what can be paid.
     fn pay_next(&mut self, exits: &[objectvm::PendingExit]) -> Result<(), String> {
-        let (ready, blocked) = payable_from(exits, &self.asset, &self.reveals);
+        let (_, blocked) = payable_from(exits, &self.asset, &self.reveals);
+        let ready = next_batch(exits, &self.asset, &self.reveals);
         if !blocked.is_empty() && !self.warned {
             eprintln!(
                 "zyn-object-node: {} exit(s) cannot be paid yet: {:?}",
@@ -395,7 +467,7 @@ impl ExitSettler {
             let Ok(version) = env.bundle_version_for(pool) else {
                 continue;
             };
-            let (mut pay, cov): (Vec<Payment>, Vec<u32>) =
+            let (mut pay, mut cov): (Vec<Payment>, Vec<u32>) =
                 if version.default_flags().cross_address_enabled() {
                     (
                         ready.iter().map(|r| Payment::new(r.to, r.zatoshi)).collect(),
@@ -416,21 +488,48 @@ impl ExitSettler {
                 .of(pool)
                 .lock()
                 .map_err(|_| "note store poisoned".to_string())?;
-            // Build once to learn the fee, then take it from the first payout
-            // so what leaves the vault equals what the ledger burned. Charging
-            // it to the vault instead would drift the balance below issuance,
-            // and the next solvency check would refuse.
-            let probe = match payout::build(
-                &store, &self.fvk, ovk.clone(), &pay, change_to, version, rand::rngs::OsRng,
-            ) {
-                Ok(p) => p,
-                Err(payout::PayoutError::Notes(_)) => continue,
-                Err(e) => return Err(format!("cannot build payout: {e}")),
+            // Build once to learn the fee, then take it from the exits it
+            // pays for — each its own share — so what leaves the vault equals
+            // what the ledger burned. Charging it to the vault instead would
+            // drift the balance below issuance, and the next solvency check
+            // would refuse. An exit that cannot cover its share is left out
+            // of this payment and said, never allowed to stop the others
+            // (VM-2, BR-3): one dust exit used to block every exit and
+            // every anchor carrying them.
+            let probe = loop {
+                let probe = match payout::build(
+                    &store, &self.fvk, ovk.clone(), &pay, change_to, version, rand::rngs::OsRng,
+                ) {
+                    Ok(p) => p,
+                    Err(payout::PayoutError::Notes(_)) => break None,
+                    Err(e) => return Err(format!("cannot build payout: {e}")),
+                };
+                let amounts: Vec<u64> = pay.iter().map(|p| p.zatoshi).collect();
+                match share_fee(&amounts, probe.fee) {
+                    Ok(net) => {
+                        for (p, n) in pay.iter_mut().zip(net) {
+                            p.zatoshi = n;
+                        }
+                        break Some(probe);
+                    }
+                    Err(bad) => {
+                        for &i in bad.iter().rev() {
+                            eprintln!(
+                                "zyn-object-node: exit {} ({} zat) cannot cover its share of the {} zat network fee; left out of this payment",
+                                cov[i], pay[i].zatoshi, probe.fee
+                            );
+                            pay.remove(i);
+                            cov.remove(i);
+                        }
+                        if pay.is_empty() {
+                            break None;
+                        }
+                    }
+                }
             };
-            if pay[0].zatoshi <= probe.fee {
-                return Err("the first exit cannot cover the network fee".into());
+            if probe.is_none() {
+                continue;
             }
-            pay[0].zatoshi -= probe.fee;
             match payout::build(
                 &store, &self.fvk, ovk.clone(), &pay, change_to, version, rand::rngs::OsRng,
             ) {
@@ -477,18 +576,25 @@ impl ExitSettler {
         let sealed = built
             .extract(sighash, &env, rand::rngs::OsRng)
             .map_err(|e| e.to_string())?;
-        let txid = self
-            .zebra
-            .send_raw_transaction(&sealed.hex())
-            .map_err(|e| e.to_string())?;
+        let txid = sealed.txid_hex();
 
-        // Written down **before** it is reported. A broadcast this node
-        // forgets is a payment it will make twice.
+        // Written down **before** it is sent, with what it takes to send it
+        // again: a broadcast this node forgets — a crash in between, a write
+        // that failed — is a payment it will make twice (BR-11). Not written,
+        // not sent.
         self.inflight.push(InFlight {
             txid: txid.clone(),
             covers: covers.clone(),
+            sent: Some(Sent { expiry: u64::from(u32::from(env.expiry)), raw: sealed.hex() }),
         });
-        self.save();
+        if let Err(e) = self.save() {
+            self.inflight.pop();
+            return Err(format!("exit payment not sent: its record could not be written ({e})"));
+        }
+        if let Err(e) = self.zebra.send_raw_transaction(&sealed.hex()) {
+            // Kept in flight: sent again each pass until it lands or expires.
+            eprintln!("zyn-object-node: exit payment {txid} broadcast deferred: {e}");
+        }
         eprintln!(
             "zyn-object-node: exit payment {txid} broadcast from {:?}, {} exit(s), fee {fee} zat",
             version.circuit_version(),
@@ -498,19 +604,38 @@ impl ExitSettler {
     }
 }
 
+/// What one look at the payments in flight decided.
+#[derive(Debug, Default)]
+pub struct Followed {
+    /// Still to follow.
+    pub keep: Vec<InFlight>,
+    /// Settlements to record.
+    pub settle: Vec<objectvm::Op>,
+    /// Transactions to send again: unseen, and still able to land.
+    pub rebroadcast: Vec<String>,
+    /// Payments released because they can no longer land; their exits are
+    /// payable again.
+    pub released: Vec<String>,
+}
+
 /// The payments still to follow, and the settlements to record: a payment
 /// leaves only once the ledger shows every exit it covers as paid, and a
 /// buried one offers its open exits' settlements on every pass until then.
+/// One of this settler's own that Zcash has not seen is sent again while it
+/// can land, and released once `tip` is past its expiry by the confirmation
+/// depth — when no reorganisation can bring it back.
 pub fn follow(
     inflight: &[InFlight],
     exits: &[objectvm::PendingExit],
     confirmations: u64,
+    tip: u64,
     depth_of: impl Fn(&str) -> Result<Option<u64>, String>,
-) -> Result<(Vec<InFlight>, Vec<objectvm::Op>), String> {
+) -> Result<Followed, String> {
     let recorded = |i: &u32| exits.get(*i as usize).is_some_and(|e| e.paid_by.is_some());
-    let keep: Vec<InFlight> = inflight.iter().filter(|f| !f.covers.iter().all(recorded)).cloned().collect();
-    let mut out = Vec::new();
-    for f in &keep {
+    let open: Vec<InFlight> = inflight.iter().filter(|f| !f.covers.iter().all(recorded)).cloned().collect();
+    let mut done = Followed::default();
+    let out = &mut done.settle;
+    for f in &open {
         match depth_of(&f.txid)? {
             Some(depth) if depth >= confirmations => {
                 let Some(txid) = unhex32(&f.txid) else {
@@ -522,11 +647,21 @@ pub fn follow(
                 }
                 eprintln!("zyn-object-node: exit payment {} confirmed at depth {depth}, {} exit(s) to record", f.txid, open.len());
             }
-            // Still shallow, or not in the chain yet. Neither is an error.
-            _ => {}
+            Some(_) => {} // seen, not deep enough
+            None => match &f.sent {
+                Some(sent) if tip > sent.expiry.saturating_add(confirmations) => {
+                    done.released.push(f.txid.clone());
+                    continue;
+                }
+                Some(sent) if tip <= sent.expiry => done.rebroadcast.push(sent.raw.clone()),
+                // Carried by an anchor (its ledger releases it), or just past
+                // expiry: wait.
+                _ => {}
+            },
         }
+        done.keep.push(f.clone());
     }
-    Ok((keep, out))
+    Ok(done)
 }
 
 fn unhex_bytes(s: &str) -> Option<Vec<u8>> {
@@ -626,6 +761,47 @@ mod tests {
 
     /// The ordinary path: a holder reveals the preimage, the exit becomes
     /// payable, and the amount converts to whole zatoshi.
+    /// VM-2 / BR-3: the fee is shared, so a dust exit at the head of the
+    /// queue is left out instead of failing the payment for everyone, and
+    /// nobody pays for the others.
+    #[test]
+    fn a_dust_first_exit_does_not_block_the_batch() {
+        // 10,000 zat then 1 ZEC, against a 15,000 zat fee: it used to fail
+        // the payment ("the first exit cannot cover the network fee").
+        assert_eq!(share_fee(&[10_000, 100_000_000], 15_000), Ok(vec![2_500, 99_992_500]));
+        // 3,000 zat cannot cover even its share: it alone is left out.
+        assert_eq!(share_fee(&[3_000, 100_000_000], 15_000), Err(vec![0]));
+        // Priced again without it, the 1 ZEC exit pays its own fee.
+        assert_eq!(share_fee(&[100_000_000], 10_000), Ok(vec![99_990_000]));
+    }
+
+    #[test]
+    fn each_exit_pays_its_own_share_of_the_fee() {
+        // 15,001 over three: 5,000 each, the odd zatoshi on the first.
+        assert_eq!(share_fee(&[100_000, 100_000, 100_000], 15_001), Ok(vec![94_999, 95_000, 95_000]));
+        // An exit that would be left with nothing cannot cover its share.
+        assert_eq!(share_fee(&[5_000, 100_000], 10_000), Err(vec![0]));
+        assert_eq!(share_fee(&[], 10_000), Ok(vec![]));
+    }
+
+    /// The queue is unbounded; one payment is not.
+    #[test]
+    fn a_payment_carries_at_most_eight_exits() {
+        let exits: Vec<PendingExit> = (0..20).map(|i| pending(ZEC, 1, [i as u8; 32])).collect();
+        let reveals: Vec<Reveal> = (0..20u8).map(|i| reveal(i, i)).collect();
+        let exits: Vec<PendingExit> = exits
+            .into_iter()
+            .zip(&reveals)
+            .map(|(mut e, r)| {
+                e.destination = crate::settle::zcash_commitment(&r.address, &r.salt);
+                e
+            })
+            .collect();
+        assert_eq!(payable_from(&exits, &ZEC, &reveals).0.len(), 20);
+        let batch = next_batch(&exits, &ZEC, &reveals);
+        assert_eq!(batch.iter().map(|p| p.index).collect::<Vec<_>>(), (0..8).collect::<Vec<u32>>(), "the oldest eight");
+    }
+
     #[test]
     fn a_revealed_exit_is_payable() {
         let r = reveal(0xAA, 0x01);
@@ -758,13 +934,46 @@ mod inflight_tests {
             InFlight {
                 txid: "ab".repeat(32),
                 covers: vec![0, 3, 7],
+                sent: None,
             },
             InFlight {
                 txid: "cd".repeat(32),
                 covers: vec![11],
+                sent: Some(Sent { expiry: 3_600_040, raw: "0500beef".into() }),
             },
         ];
         assert_eq!(decode_inflight(&encode_inflight(&v)), v);
+        // A file written before BR-11 still reads.
+        assert_eq!(decode_inflight(&format!("{} 0,3,7\n", "ab".repeat(32))), v[..1].to_vec());
+    }
+
+    /// BR-11: a payment of this settler's that Zcash never takes is sent
+    /// again while it can still land, and released — its exits payable again
+    /// — only once it can no longer land: past its expiry height, with the
+    /// confirmation depth on top so no reorganisation can bring it back.
+    /// It used to stay in flight for ever, and no exit and no anchor moved.
+    #[test]
+    fn an_expired_unseen_exit_payment_is_released() {
+        let tx = "ab".repeat(32);
+        let flight = vec![InFlight { txid: tx.clone(), covers: vec![0], sent: Some(Sent { expiry: 1_000, raw: "00ff".into() }) }];
+        let owed = vec![objectvm::PendingExit { asset: [0x7a; 32], amount: from_zatoshi(3), destination: [1; 32], since_epoch: 1, paid_by: None }];
+        let unseen = |_: &str| Ok(None);
+        let f = follow(&flight, &owed, 3, 990, unseen).unwrap();
+        assert_eq!(f.keep, flight, "still able to land: kept");
+        assert_eq!(f.rebroadcast, vec!["00ff".to_string()], "and sent again");
+        let f = follow(&flight, &owed, 3, 1_002, unseen).unwrap();
+        assert_eq!(f.keep, flight, "just past expiry: a reorganisation could still bring it back");
+        assert!(f.rebroadcast.is_empty());
+        let f = follow(&flight, &owed, 3, 1_004, unseen).unwrap();
+        assert!(f.keep.is_empty(), "gone for good: its exits are payable again");
+        assert_eq!(f.released, vec![tx.clone()]);
+        // Seen, however shallow, is never released.
+        let f = follow(&flight, &owed, 3, 5_000, |_: &str| Ok(Some(1))).unwrap();
+        assert_eq!(f.keep, flight);
+        // A payment carried by an anchor has no expiry here: the anchor's own
+        // ledger releases it (`dropped`), never this.
+        let carried = vec![InFlight { txid: tx, covers: vec![0], sent: None }];
+        assert_eq!(follow(&carried, &owed, 3, 5_000, unseen).unwrap().keep, carried);
     }
 
     /// A truncated or corrupt line is dropped rather than guessed: a half-read
@@ -801,25 +1010,25 @@ mod inflight_tests {
     #[test]
     fn a_confirmed_payment_is_followed_until_the_ledger_records_it() {
         let tx = "ab".repeat(32);
-        let flight = vec![InFlight { txid: tx.clone(), covers: vec![0] }];
+        let flight = vec![InFlight { txid: tx.clone(), covers: vec![0], sent: None }];
         let owed = vec![objectvm::PendingExit { asset: [0x7a; 32], amount: from_zatoshi(3), destination: [1; 32], since_epoch: 1, paid_by: None }];
         let deep = |_: &str| Ok(Some(10));
 
         // Shallow: kept, nothing to record.
-        let (keep, ops) = follow(&flight, &owed, 3, |_: &str| Ok(Some(1))).unwrap();
-        assert_eq!((keep.len(), ops.len()), (1, 0));
+        let f = follow(&flight, &owed, 3, 100, |_: &str| Ok(Some(1))).unwrap();
+        assert_eq!((f.keep.len(), f.settle.len()), (1, 0));
         // Buried: the settlement is offered, and the payment is still kept —
         // the ledger has not recorded it yet.
-        let (keep, ops) = follow(&flight, &owed, 3, deep).unwrap();
-        assert_eq!(keep, flight, "kept until recorded, so nothing pays the exit again");
-        assert_eq!(ops, vec![settled(0, [0xAB; 32])]);
+        let f = follow(&flight, &owed, 3, 100, deep).unwrap();
+        assert_eq!(f.keep, flight, "kept until recorded, so nothing pays the exit again");
+        assert_eq!(f.settle, vec![settled(0, [0xAB; 32])]);
         // Offered again on a later pass (a failed pass or a restart in between).
-        assert_eq!(follow(&flight, &owed, 3, deep).unwrap().1.len(), 1);
+        assert_eq!(follow(&flight, &owed, 3, 100, deep).unwrap().settle.len(), 1);
         // Recorded: it leaves, and nothing more is offered.
         let mut paid = owed.clone();
         paid[0].paid_by = Some([0xAB; 32]);
-        let (keep, ops) = follow(&flight, &paid, 3, deep).unwrap();
-        assert!(keep.is_empty() && ops.is_empty());
+        let f = follow(&flight, &paid, 3, 100, deep).unwrap();
+        assert!(f.keep.is_empty() && f.settle.is_empty());
     }
 }
 

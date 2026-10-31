@@ -50,6 +50,11 @@ pub fn tickets_for(amount: u64, per_ticket: u64) -> u32 {
 
 /// The commitment in a memo of the form `zyn:<64 hex>`. A memo program may
 /// prefix nothing or whitespace; anything else is not ours.
+///
+/// The all-zero commitment names nobody and the ledger refuses it; read as a
+/// deposit it stopped the SOL bridge for good, because a refused deposit
+/// failed the pass and the cursor never moved past it (BR-4). It is not a
+/// commitment: a transfer carrying it is a top-up.
 pub fn memo_commitment(memo: &str) -> Option<Hash> {
     let rest = memo.trim().strip_prefix("zyn:")?.trim();
     if rest.len() != 64 {
@@ -59,7 +64,7 @@ pub fn memo_commitment(memo: &str) -> Option<Hash> {
     for (i, b) in out.iter_mut().enumerate() {
         *b = u8::from_str_radix(rest.get(i * 2..i * 2 + 2)?, 16).ok()?;
     }
-    Some(out)
+    (out != [0u8; 32]).then_some(out)
 }
 
 fn instructions(tx: &Value) -> Vec<&Value> {
@@ -201,6 +206,7 @@ mod tests {
         assert_eq!(tickets_for(u64::MAX, 1), 20);
         assert_eq!(tickets_for(5, 0), 0);
         assert_eq!(memo_commitment("zyn:zz"), None);
+        assert_eq!(memo_commitment(&format!("zyn:{}", "0".repeat(64))), None, "the zero commitment names nobody");
         assert_ne!(burn_id("a"), burn_id("b"));
     }
 

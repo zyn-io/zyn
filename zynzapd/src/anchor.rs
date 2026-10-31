@@ -293,9 +293,21 @@ impl ZcashBuilder {
             if appended == node_count { "same count — different order, or a reorganised block" } else { "COUNT MISMATCH — a block fed twice or skipped" },
             to
         );
-        self.scanner
+        let (_, _, _, held) = self
+            .scanner
             .reseed(&self.zebra, pool, to)
             .map_err(|e| format!("re-seeding the {:?} tree failed: {:?}", pool, e))?;
+        // Notes the first walk already held and listed; a re-walk only meets
+        // them again. Said, so a reseed that finds a new one is not silent.
+        for h in &held {
+            eprintln!(
+                "zynzapd: re-seeding met a held note: {} zat at {} in {} — {}",
+                h.amount.0 / 10_000_000_000,
+                h.height,
+                h.txid.iter().rev().map(|b| format!("{b:02x}")).collect::<String>(),
+                h.why
+            );
+        }
         let store = self
             .notes
             .of(pool)
@@ -335,38 +347,61 @@ impl Builder for ZcashBuilder {
         let version = env.bundle_version_for(pool).map_err(|e| e.to_string())?;
         // Exits this bundle can pay: any address where the version allows
         // crossing pools, else transparent ones only (as the exit settler).
-        let riders: Vec<Rider> = riders
+        let mut riders: Vec<Rider> = riders
             .iter()
             .filter(|r| version.default_flags().cross_address_enabled() || matches!(r.to, Destination::Transparent(_)))
+            .take(crate::object_exit::MAX_EXITS_PER_PAYMENT)
             .copied()
             .collect();
-        // With riders the fee comes out of the first exit, as it would if the
-        // exit went alone; only a standalone anchor spends the vault's own
-        // money, and only from its fee reserve.
+        // With riders the fee comes out of the exits, each its share, as it
+        // would if they went alone; only a standalone anchor spends the
+        // vault's own money, and only from its fee reserve.
         if riders.is_empty() {
             self.reserve()?;
         }
         self.tree_matches_node(pool)?;
-        let mut payments: Vec<Payment> = riders.iter().map(|r| Payment::new(r.to, r.zatoshi)).collect();
-        payments.push(payment);
-        let mut payout = {
+        let mut payout = loop {
+            let mut payments: Vec<Payment> = riders.iter().map(|r| Payment::new(r.to, r.zatoshi)).collect();
+            payments.push(payment);
             let store = self
                 .notes
                 .of(pool)
                 .lock()
                 .map_err(|_| "note store poisoned".to_string())?;
             if !riders.is_empty() {
-                // Build once to learn the fee, then take it from the first
-                // payout, so what leaves the vault is what the ledger burned.
+                // Build once to learn the fee, then take each rider's share,
+                // so what leaves the vault is what the ledger burned. A rider
+                // that cannot cover its share stays behind, said; it no longer
+                // stops the anchor and every other exit with it (VM-2, BR-3).
                 let probe = payout::build(&store, &self.fvk, ovk.clone(), &payments, to, version, rand::rngs::OsRng)
                     .map_err(|e| format!("cannot build the anchor with its exits: {e}"))?;
-                if payments[0].zatoshi <= probe.fee {
-                    return Err("the first exit cannot cover the network fee".into());
+                let amounts: Vec<u64> = payments[..riders.len()].iter().map(|p| p.zatoshi).collect();
+                match crate::object_exit::share_fee(&amounts, probe.fee) {
+                    Ok(net) => {
+                        for (p, n) in payments.iter_mut().zip(net) {
+                            p.zatoshi = n;
+                        }
+                    }
+                    Err(bad) => {
+                        for &i in bad.iter().rev() {
+                            eprintln!(
+                                "zynzapd: exit {} ({} zat) cannot cover its share of the {} zat network fee; the anchor goes without it",
+                                riders[i].index, riders[i].zatoshi, probe.fee
+                            );
+                            riders.remove(i);
+                        }
+                        if riders.is_empty() {
+                            // Alone, the anchor pays from the reserve — asked
+                            // with the store released, since it reads it.
+                            drop(store);
+                            self.reserve()?;
+                        }
+                        continue;
+                    }
                 }
-                payments[0].zatoshi -= probe.fee;
             }
             match payout::build(&store, &self.fvk, ovk.clone(), &payments, to, version, rand::rngs::OsRng) {
-                Ok(p) => p,
+                Ok(p) => break p,
                 Err(payout::PayoutError::Notes(_)) => {
                     return Err("waiting for a spendable Ironwood note (the last anchor's change is still confirming, or the vault needs a top-up)".into())
                 }
@@ -963,7 +998,15 @@ impl<C: Chain, B: Builder> AnchorSettler<C, B> {
                         .map(|b| format!("{:02x}", b))
                         .collect();
                     if let Err(e) = self.chain.broadcast(&hex_tx) {
-                        if is_consensus_refusal(&e) {
+                        // A transaction mined between the lookup above and
+                        // this rebroadcast is refused as "consensus" too (its
+                        // nullifiers are spent). Abandoned on that answer
+                        // alone, the exits it carried were paid again
+                        // (BR-14): ask once more before believing it.
+                        let seen_now = matches!(self.chain.confirmations(&id), Ok(Some(_)));
+                        if is_consensus_refusal(&e) && seen_now {
+                            eprintln!("zynzapd: anchor {} refused on rebroadcast but is on chain; followed", id);
+                        } else if is_consensus_refusal(&e) {
                             // The chain will never take it: its witness names
                             // a root the chain does not have. Waiting for the
                             // expiry would only delay the rebuild.
@@ -1160,6 +1203,9 @@ mod tests {
         broadcasts: Vec<String>,
         /// What `broadcast` answers instead of accepting.
         refuse: Option<String>,
+        /// The transaction is mined while `broadcast` refuses it — the race
+        /// between "the node does not know it" and the rebroadcast (BR-14).
+        mined_on_refusal: Option<(String, u64)>,
     }
     #[derive(Clone, Default)]
     struct FakeChain(Rc<RefCell<FakeChainState>>);
@@ -1171,8 +1217,13 @@ mod tests {
             Ok(self.0.borrow().depth.get(txid).copied())
         }
         fn broadcast(&self, hex: &str) -> Result<String, String> {
-            if let Some(r) = &self.0.borrow().refuse {
-                return Err(r.clone());
+            let refused = self.0.borrow().refuse.clone();
+            if let Some(r) = refused {
+                let mined = self.0.borrow_mut().mined_on_refusal.take();
+                if let Some((txid, depth)) = mined {
+                    self.0.borrow_mut().depth.insert(txid, depth);
+                }
+                return Err(r);
             }
             self.0.borrow_mut().broadcasts.push(hex.to_string());
             Ok(format!("tx{}", self.0.borrow().broadcasts.len()))
@@ -1805,6 +1856,28 @@ mod tests {
         chain.0.borrow_mut().refuse = Some("node refused: mempool full".into());
         assert_eq!(s.poll_once(&shared, 3).unwrap(), None);
         assert_eq!(s.in_flight().unwrap().id, second.id, "still in flight");
+    }
+
+    /// BR-14: the node did not know the anchor, the rebroadcast came back
+    /// "consensus" — because it had just been mined (its nullifiers are
+    /// spent). Abandoned on that answer alone, its exits were paid again.
+    /// It is looked up once more first.
+    #[test]
+    fn a_consensus_refusal_of_a_transaction_just_mined_is_not_abandoned() {
+        let dir = tmp("consensus-race");
+        let chain = FakeChain::default();
+        chain.0.borrow_mut().tip = 100;
+        let mut s = AnchorSettler::new(chain.clone(), FakeBuilder::default(), 10, &dir, 1).unwrap();
+        let shared = node();
+        s.poll_once(&shared, 0).unwrap();
+        let first = s.in_flight().unwrap().clone();
+        chain.0.borrow_mut().refuse = Some(
+            "node refused: transaction did not pass consensus validation: duplicate nullifier".into(),
+        );
+        chain.0.borrow_mut().mined_on_refusal = Some((first.id.clone(), 1));
+        assert_eq!(s.poll_once(&shared, 1).unwrap(), None);
+        assert_eq!(s.ledger().entries[0].status, Status::Broadcast, "seen on chain: followed, not abandoned");
+        assert!(s.take_dropped().is_empty(), "no exit it carried is released");
     }
 
     #[test]
