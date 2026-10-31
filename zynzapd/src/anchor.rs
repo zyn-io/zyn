@@ -293,9 +293,21 @@ impl ZcashBuilder {
             if appended == node_count { "same count — different order, or a reorganised block" } else { "COUNT MISMATCH — a block fed twice or skipped" },
             to
         );
-        self.scanner
+        let (_, _, _, held) = self
+            .scanner
             .reseed(&self.zebra, pool, to)
             .map_err(|e| format!("re-seeding the {:?} tree failed: {:?}", pool, e))?;
+        // Notes the first walk already held and listed; a re-walk only meets
+        // them again. Said, so a reseed that finds a new one is not silent.
+        for h in &held {
+            eprintln!(
+                "zynzapd: re-seeding met a held note: {} zat at {} in {} — {}",
+                h.amount.0 / 10_000_000_000,
+                h.height,
+                h.txid.iter().rev().map(|b| format!("{b:02x}")).collect::<String>(),
+                h.why
+            );
+        }
         let store = self
             .notes
             .of(pool)

@@ -720,17 +720,14 @@ fn run() -> Result<(), String> {
                 let mut synced = scanner.notes().and_then(|n| n.synced_to()).unwrap_or(0);
                 while synced < target {
                     match scanner.sync_notes(&zebra, target) {
-                        Ok(h) => synced = h,
-                        // A memo-less deposit stops the tree here, and the live
-                        // scan will say so every pass until it is attributed.
-                        // Not a reason to refuse to start.
-                        Err(zyn_custody::shielded::ScanRangeError::Unattributable {
-                            txid,
-                            height,
-                            amount,
-                        }) => {
-                            eprintln!("zynzapd: note tree catch-up stopped at {}: shielded funds ({:?}) in {} carry no Zyn memo — attribute them (ZYN_ZEBRA_ATTRIBUTIONS) and restart", height, amount, txid.iter().map(|b| format!("{:02x}", b)).collect::<String>());
-                            break;
+                        Ok(step) => {
+                            synced = step.to;
+                            // A memo-less deposit is held in the tree; the live
+                            // scan refuses its range every pass until it is
+                            // attributed. Not a reason to refuse to start.
+                            for h in &step.held {
+                                eprintln!("zynzapd: ALERT note tree catch-up held shielded funds ({:?}) at {} in {} that carry no Zyn memo ({}) — attribute them (ZYN_ZEBRA_ATTRIBUTIONS) and restart", h.amount, h.height, h.txid.iter().map(|b| format!("{:02x}", b)).collect::<String>(), h.why);
+                            }
                         }
                         Err(e) => return Err(format!("note tree catch-up: {:?}", e)),
                     }

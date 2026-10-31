@@ -177,9 +177,98 @@ impl<S: Sink> Alerter<S> {
     }
 }
 
+/// Notes the vault holds and could not credit to anyone (BR-2): a
+/// memo-less note at no issued address, a malformed Cave memo, a transaction
+/// whose memos could not be read. The scan has moved past them; this is how
+/// a human learns, and the file is what they refund or attribute from.
+///
+/// Each note is written to `path` once — `<txid> <height> <action> <zatoshi>
+/// <why>`, the txid as Zcash displays it — however often the scan reads its
+/// block again, and each new one is an `ALERT` line in the journal and a
+/// message to the sink. Returns the lines it added.
+pub fn held_notes<S: Sink>(
+    sink: Option<&mut S>,
+    chain_id: u32,
+    path: &std::path::Path,
+    held: &[zyn_custody::shielded::Unattributed],
+) -> Vec<String> {
+    if held.is_empty() {
+        return Vec::new();
+    }
+    let known = std::fs::read_to_string(path).unwrap_or_default();
+    let mut have: std::collections::BTreeSet<String> =
+        known.lines().map(|l| l.splitn(4, ' ').take(3).collect::<Vec<_>>().join(" ")).collect();
+    let mut added = Vec::new();
+    for h in held {
+        let txid: String = h.txid.iter().rev().map(|b| format!("{b:02x}")).collect();
+        let key = format!("{txid} {} {}", h.height, h.action);
+        if !have.insert(key.clone()) {
+            continue;
+        }
+        let zat = h.amount.0 / 10_000_000_000;
+        added.push(format!("{key} {zat} {}", h.why));
+    }
+    if added.is_empty() {
+        return added;
+    }
+    use std::io::Write as _;
+    match std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        Ok(mut f) => {
+            for l in &added {
+                if let Err(e) = writeln!(f, "{l}") {
+                    eprintln!("zynzapd: ALERT could not write {}: {e}", path.display());
+                }
+            }
+        }
+        Err(e) => eprintln!("zynzapd: ALERT could not open {}: {e}", path.display()),
+    }
+    let text = format!(
+        "zyn chain {chain_id} — the vault HOLDS {} note(s) it cannot credit to anyone; listed in {} for a human: {}",
+        added.len(),
+        path.display(),
+        added.join("; ")
+    );
+    eprintln!("zynzapd: ALERT {text}");
+    if let Some(s) = sink {
+        let mut fields = BTreeMap::new();
+        fields.insert("component", "vault scan".to_string());
+        fields.insert("state", "HELD".to_string());
+        fields.insert("detail", added.join("; "));
+        fields.insert("chain", chain_id.to_string());
+        s.send(&text, &fields);
+    }
+    added
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A held note reaches the file and the alert, once, however many times
+    /// the scan hands it over.
+    #[test]
+    fn a_held_note_is_written_down_and_announced_once() {
+        let path = std::env::temp_dir().join(format!("zyn-held-{}.txt", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let note = zyn_custody::shielded::Unattributed {
+            txid: [0xAB; 32],
+            height: 3_550_000,
+            action: 1,
+            amount: zyn_vm::Fixed(12_345 * 10_000_000_000),
+            why: "a malformed Cave payment memo",
+        };
+        let mut sink = Captured::default();
+        let added = held_notes(Some(&mut sink), 26460, &path, &[note]);
+        let line = format!("{} 3550000 1 12345 a malformed Cave payment memo", "ab".repeat(32));
+        assert_eq!(added, vec![line.clone()]);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), format!("{line}\n"));
+        assert_eq!(sink.0.len(), 1);
+        assert!(sink.0[0].contains("HOLDS 1 note") && sink.0[0].contains("12345"), "{}", sink.0[0]);
+        // Read again by the next pass: nothing new to say.
+        assert!(held_notes(Some(&mut sink), 26460, &path, &[note]).is_empty());
+        assert_eq!(sink.0.len(), 1);
+        let _ = std::fs::remove_file(&path);
+    }
 
     #[derive(Default)]
     struct Captured(Vec<String>);

@@ -587,14 +587,48 @@ pub fn classify_addressed(
     }
 }
 
-/// The reference a deposit is credited under, for the `action`-th action of
-/// `txid` when it is not the transaction's first deposit.
+/// The one output of a transaction that is credited under the bare txid.
 ///
-/// The ledger credits a reference once. With the txid as every output's
-/// reference, a second output of one transaction — an exchange paying two
-/// holders at once — was refused and its ZEC was owed to nobody (BR-8). The
-/// first deposit of a transaction keeps the txid, so nothing credited so far
-/// changes reference and a rescan cannot credit it again.
+/// It must be a fact of the transaction, never of the pass that reads it: a
+/// reference that depended on what else was credited alongside — an output
+/// held this pass and attributed the next, a register that has issued more
+/// addresses, a replica that has issued none — would credit one output under
+/// two references. So a *candidate* is decided from the chain alone: a note
+/// of ours that is not an anchor or publication, not a valid Cave payment,
+/// and, at the vault's own address, neither a top-up memo nor memo-less
+/// change. Whether it is then credited, held, or attributed later does not
+/// move it.
+///
+/// It is also where every credit made so far landed. Before BR-8 every
+/// output carried the txid, the ledger kept the first one applied — the
+/// lowest-index deposit of the transaction — and a transaction with any
+/// unattributable output was credited not at all. Candidates and deposits
+/// differ only for an operator top-up sharing a transaction with a deposit
+/// and sitting below it, which top-ups (sent from the operator's own wallet
+/// in their own transactions) do not do.
+pub fn first_candidate(scanned: &Scanned, spends_ours: bool) -> Option<u32> {
+    scanned.actions.iter().position(|a| {
+        if a.ours.is_none() || a.anchor || a.cave_payment.is_some() {
+            return false;
+        }
+        if a.quarantined || a.cave_reserved {
+            return true;
+        }
+        match a.to_index {
+            Some(i) if i != VAULT_INDEX => true,
+            _ => match a.account {
+                Some(acct) => acct != [0u8; 32],
+                None => !spends_ours,
+            },
+        }
+    }).map(|i| i as u32)
+}
+
+/// The reference of an output that is not its transaction's first candidate
+/// (see [`first_candidate`]). The ledger credits a reference once; with the
+/// txid as every output's reference a second output of one transaction — an
+/// exchange paying two holders at once — was refused and its ZEC was owed to
+/// nobody (BR-8).
 pub fn output_ref(txid: &[u8; 32], action: u32) -> [u8; 32] {
     use sha2::{Digest, Sha256};
     let mut h = Sha256::new();
@@ -634,9 +668,10 @@ pub fn classify_held(
 ) -> (Vec<ObservedDeposit>, Vec<Unattributed>) {
     let mut out: Vec<ObservedDeposit> = Vec::new();
     let mut held = Vec::new();
-    // Every deposit after the transaction's first gets its own reference.
+    // Each output's reference, from the transaction alone (see `output_ref`).
+    let first = first_candidate(scanned, spends_ours);
     let push = |out: &mut Vec<ObservedDeposit>, action: u32, mut d: ObservedDeposit| {
-        if !out.is_empty() {
+        if first != Some(action) {
             d.txid = output_ref(&txid, action);
         }
         out.push(d);
@@ -841,12 +876,6 @@ pub struct Scanner {
     /// Nothing here is trusted — it says which account to credit, and a
     /// verifier rederives the index from that account and checks the note.
     addresses: Arc<Mutex<BTreeMap<[u8; 11], AccountId>>>,
-    /// Notes the vault holds and could not attribute, by (txid, action),
-    /// until the caller takes them to write down (see [`Self::take_held`]).
-    held: Mutex<BTreeMap<([u8; 32], u32), Unattributed>>,
-    /// The ones already handed out, so a block read twice — by the tree walk
-    /// and again by the deposit pass — is listed once.
-    held_seen: Mutex<std::collections::BTreeSet<([u8; 32], u32)>>,
 }
 
 /// Run `scan`; if it panics, say so and run `quarantined` instead. See
@@ -902,19 +931,26 @@ impl PoolStores {
 #[derive(Debug)]
 pub enum ScanRangeError {
     Rpc(crate::zebra::RpcError),
-    /// Shielded funds arrived that we can see and cannot attribute.
-    ///
-    /// Fatal to the pass on purpose. Crediting the rest and moving on would
-    /// leave the vault holding money whose owner nobody recorded, and the
-    /// backing attestation that follows would be wrong by exactly that amount.
-    Unattributable {
-        /// Which transaction. Without it the operator is told a deposit
-        /// somewhere in a block cannot be credited and left to find it by
-        /// elimination — which is exactly as slow as it sounds.
-        txid: [u8; 32],
-        height: u64,
-        amount: Fixed,
-    },
+    // There is no "unattributable" error any more: such a note is held and
+    // returned beside the result ([`Observed`](crate::zebra::Observed)'s
+    // pass in [`Scanner::observe`], [`Synced::held`]), so a caller cannot
+    // finish a pass without being handed it (BR-2).
+}
+
+/// How far [`Scanner::sync_notes`] walked, and what it held on the way.
+#[must_use = "held notes are money nobody has been credited for: record them"]
+#[derive(Debug, Default)]
+pub struct Synced {
+    pub to: u64,
+    pub held: Vec<Unattributed>,
+}
+
+/// What [`Scanner::observe`] saw: the snapshot the watcher reads, and the
+/// notes it held because nobody can be credited for them.
+#[must_use = "held notes are money nobody has been credited for: record them"]
+pub struct Seen {
+    pub observed: crate::zebra::Observed,
+    pub held: Vec<Unattributed>,
 }
 
 impl From<crate::zebra::RpcError> for ScanRangeError {
@@ -965,28 +1001,6 @@ impl Scanner {
             attributions: BTreeMap::new(),
             addresses: Arc::new(Mutex::new(BTreeMap::new())),
             tree_lag: 0,
-            held: Mutex::new(BTreeMap::new()),
-            held_seen: Mutex::new(std::collections::BTreeSet::new()),
-        }
-    }
-
-    /// The notes held since the last call, each once: money in the vault
-    /// that nobody can be credited for. The caller writes them down for a
-    /// human; the scan has already moved past them.
-    pub fn take_held(&self) -> Vec<Unattributed> {
-        let Ok(mut held) = self.held.lock() else { return Vec::new() };
-        std::mem::take(&mut *held).into_values().collect()
-    }
-
-    fn hold(&self, items: Vec<Unattributed>) {
-        if items.is_empty() {
-            return;
-        }
-        let (Ok(mut held), Ok(mut seen)) = (self.held.lock(), self.held_seen.lock()) else { return };
-        for h in items {
-            if seen.insert((h.txid, h.action)) {
-                held.insert((h.txid, h.action), h);
-            }
         }
     }
 
@@ -1031,15 +1045,16 @@ impl Scanner {
         &self,
         zebra: &crate::zebra::Zebra,
         from: u64,
-    ) -> Result<crate::zebra::Observed, ScanRangeError> {
+    ) -> Result<Seen, ScanRangeError> {
         let chain_tip = zebra.block_count()?;
         let start = from.max(self.from_height);
         let end = chain_tip.min(start.saturating_add(self.max_blocks).saturating_sub(1));
         if end < start {
-            return Ok(crate::zebra::Observed::new(chain_tip.min(end), Vec::new()));
+            return Ok(Seen { observed: crate::zebra::Observed::new(chain_tip.min(end), Vec::new()), held: Vec::new() });
         }
 
         let mut found = Vec::new();
+        let mut held = Vec::new();
         let mut forced = Vec::new();
         // The trees first, and **contiguously**: from where they stopped to
         // the ceiling the lag allows, whatever range the deposit scan wants.
@@ -1060,8 +1075,9 @@ impl Scanner {
                 tree_ceiling.min(tree_from.saturating_add(self.max_blocks).saturating_sub(1));
             if tree_from <= tree_to {
                 for height in tree_from..=tree_to {
-                    let (d, f) = self.feed_block(zebra, store, height)?;
+                    let (d, f, h) = self.feed_block(zebra, store, height)?;
                     found.extend(d);
+                    held.extend(h);
                     forced.extend(f);
                 }
                 fed = Some((tree_from, tree_to));
@@ -1098,7 +1114,7 @@ impl Scanner {
                     None => false,
                 };
                 let handed_out = self.addresses.lock().map(|m| m.clone()).unwrap_or_default();
-                let (deposits, held) = classify_held(
+                let (deposits, h) = classify_held(
                     &scanned,
                     spends_ours,
                     self.attributions.get(&txid).copied(),
@@ -1107,13 +1123,13 @@ impl Scanner {
                     &handed_out,
                 );
                 found.extend(deposits);
-                self.hold(held);
+                held.extend(h);
                 forced.extend(scanned.forced);
             }
         }
         let mut observed = crate::zebra::Observed::new(end, found);
         observed.set_forced(forced);
-        Ok(observed)
+        Ok(Seen { observed, held })
     }
 
     /// Forced intents between `from` and `to` inclusive, in chain order. What
@@ -1232,9 +1248,9 @@ impl Scanner {
         zebra: &crate::zebra::Zebra,
         pool: ValuePool,
         to: u64,
-    ) -> Result<(u64, u64, u64), ScanRangeError> {
+    ) -> Result<(u64, u64, u64, Vec<Unattributed>), ScanRangeError> {
         let Some(stores) = &self.notes else {
-            return Ok((0, 0, 0));
+            return Ok((0, 0, 0, Vec::new()));
         };
         let seed_height = self.from_height.saturating_sub(1);
         let store = stores.of(pool);
@@ -1274,10 +1290,13 @@ impl Scanner {
             }
         }
         let mut synced = seed_height;
+        let mut held = Vec::new();
         while synced < to {
-            synced = self.sync_notes(zebra, to)?;
+            let step = self.sync_notes(zebra, to)?;
+            synced = step.to;
+            held.extend(step.held);
         }
-        Ok((old_appended, node_count, old_at))
+        Ok((old_appended, node_count, old_at, held))
     }
 
     /// Feed the tree, and only the tree, from where it is up to `to`.
@@ -1286,9 +1305,9 @@ impl Scanner {
     /// the tree needs every commitment from the vault's frontier onward, so
     /// this walks the gap without crediting anything. Bounded like `observe`;
     /// call until it reports `to`.
-    pub fn sync_notes(&self, zebra: &crate::zebra::Zebra, to: u64) -> Result<u64, ScanRangeError> {
+    pub fn sync_notes(&self, zebra: &crate::zebra::Zebra, to: u64) -> Result<Synced, ScanRangeError> {
         let Some(store) = &self.notes else {
-            return Ok(to);
+            return Ok(Synced { to, held: Vec::new() });
         };
         let start = store
             .synced_to()
@@ -1297,12 +1316,13 @@ impl Scanner {
             .max(self.from_height);
         let end = to.min(start.saturating_add(self.max_blocks).saturating_sub(1));
         if end < start {
-            return Ok(to.min(start.saturating_sub(1)));
+            return Ok(Synced { to: to.min(start.saturating_sub(1)), held: Vec::new() });
         }
+        let mut held = Vec::new();
         for height in start..=end {
-            self.feed_block(zebra, store, height)?;
+            held.extend(self.feed_block(zebra, store, height)?.2);
         }
-        Ok(end)
+        Ok(Synced { to: end, held })
     }
 
     /// Append every commitment in one block, all or nothing.
@@ -1311,7 +1331,7 @@ impl Scanner {
         zebra: &crate::zebra::Zebra,
         stores: &PoolStores,
         height: u64,
-    ) -> Result<(Vec<ObservedDeposit>, Vec<ForcedSighting>), ScanRangeError> {
+    ) -> Result<(Vec<ObservedDeposit>, Vec<ForcedSighting>, Vec<Unattributed>), ScanRangeError> {
         let poisoned =
             || ScanRangeError::Rpc(crate::zebra::RpcError::Malformed("note store poisoned"));
         let done = |o: &NoteStore, i: &NoteStore| match (o.synced_to(), i.synced_to()) {
@@ -1322,7 +1342,7 @@ impl Scanner {
             let o = stores.orchard.lock().map_err(|_| poisoned())?;
             let i = stores.ironwood.lock().map_err(|_| poisoned())?;
             if done(&o, &i) {
-                return Ok((Vec::new(), Vec::new())); // already in
+                return Ok((Vec::new(), Vec::new(), Vec::new())); // already in
             }
         }
         // Read and decrypt the whole block — every memo decoded — before
@@ -1354,7 +1374,7 @@ impl Scanner {
         let mut o = stores.orchard.lock().map_err(|_| poisoned())?;
         let mut i = stores.ironwood.lock().map_err(|_| poisoned())?;
         if done(&o, &i) {
-            return Ok((Vec::new(), Vec::new())); // fed while we were reading
+            return Ok((Vec::new(), Vec::new(), Vec::new())); // fed while we were reading
         }
         o.begin_block(height);
         i.begin_block(height);
@@ -1411,9 +1431,7 @@ impl Scanner {
             Ok(d) => {
                 o.finish_block(height);
                 i.finish_block(height);
-                drop((o, i));
-                self.hold(held);
-                Ok(d)
+                Ok((d.0, d.1, held))
             }
             Err(e) => {
                 o.rewind();
@@ -1693,6 +1711,64 @@ mod roundtrip {
         // The account chain's path keeps the txid for every credit.
         let old = classify_addressed(&scanned, false, None, txid, 7, &handed_out).unwrap();
         assert!(old.iter().all(|d| d.txid == txid));
+    }
+
+    /// The reference of each output depends only on the transaction, never
+    /// on what else was credited in the same pass. Here the first output is
+    /// held in one pass and attributed in a later one: the second output's
+    /// reference must not move, or it is credited twice.
+    #[test]
+    fn a_held_then_attributed_output_does_not_move_its_neighbours_reference() {
+        let bob = [0xB0; 32];
+        let ib = *deposit_index(&bob).as_bytes();
+        let handed_out = BTreeMap::from([(ib, bob)]);
+        let mut scanned = Scanned::default();
+        scanned.actions.push(ours(10_000, Some(VAULT_INDEX))); // memo-less: held until attributed
+        scanned.actions.push(ours(20_000, Some(ib)));
+        let txid = [0x78; 32];
+
+        let (first, held) = classify_held(&scanned, false, None, txid, 7, &handed_out);
+        assert_eq!(held.len(), 1);
+        assert_eq!(first.len(), 1);
+        let (later, held) = classify_held(&scanned, false, Some([0xC0; 32]), txid, 7, &handed_out);
+        assert!(held.is_empty());
+        assert_eq!(later.len(), 2);
+        let bob_ref = |ds: &[ObservedDeposit]| ds.iter().find(|d| d.account == bob).unwrap().txid;
+        assert_eq!(bob_ref(&first), bob_ref(&later), "Bob's output keeps its reference");
+        assert_eq!(bob_ref(&later), output_ref(&txid, 1));
+        assert_eq!(later.iter().find(|d| d.account != bob).unwrap().txid, txid, "the lowest candidate holds the txid");
+        // Attributed to nobody (a top-up) instead: still the same reference for Bob.
+        let (topup, _) = classify_held(&scanned, false, Some([0u8; 32]), txid, 7, &handed_out);
+        assert_eq!(bob_ref(&topup), output_ref(&txid, 1));
+    }
+
+    /// Two scans of one transaction under different registers — a rescan
+    /// after more addresses were issued, a replica that has not issued any —
+    /// give every output the same reference.
+    #[test]
+    fn independent_scans_give_every_output_the_same_reference() {
+        let (alice, bob) = ([0xA1; 32], [0xB0; 32]);
+        let (ia, ib) = (*deposit_index(&alice).as_bytes(), *deposit_index(&bob).as_bytes());
+        let mut scanned = Scanned::default();
+        let mut change = ours(5_000, Some(VAULT_INDEX)); // memo-less in a spend of ours: change
+        change.account = None;
+        scanned.actions.push(change);
+        scanned.actions.push(ours(10_000, Some(ia)));
+        scanned.actions.push(ours(20_000, Some(ib)));
+        let txid = [0x79; 32];
+        let refs = |handed: BTreeMap<[u8; 11], AccountId>| {
+            let (ds, held) = classify_held(&scanned, true, None, txid, 7, &handed);
+            let mut r: Vec<_> = ds.iter().map(|d| (d.amount, d.txid)).collect();
+            r.extend(held.iter().map(|h| (h.amount, output_ref(&txid, h.action))));
+            r.sort();
+            r
+        };
+        let everyone = refs(BTreeMap::from([(ia, alice), (ib, bob)]));
+        let only_bob = refs(BTreeMap::from([(ib, bob)]));
+        assert_eq!(everyone[0], (Fixed(10_000 * ZAT), txid), "change is not a candidate; Alice's is the first");
+        assert_eq!(everyone[1], (Fixed(20_000 * ZAT), output_ref(&txid, 2)));
+        // Bob's reference is the same whether or not Alice's address was issued.
+        assert_eq!(only_bob.iter().find(|r| r.0 == Fixed(20_000 * ZAT)), everyone.iter().find(|r| r.0 == Fixed(20_000 * ZAT)));
     }
 
     /// A memo-less note from a stranger at the vault's own address is held,

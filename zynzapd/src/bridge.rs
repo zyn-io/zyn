@@ -772,22 +772,24 @@ impl Bridge {
                     Box::new(zebra.observe(addresses, from).map_err(|e| e.to_string())?)
                 }
                 Source::Shielded(scanner) => {
-                    let obs = scanner.observe(zebra, from).map_err(|e| match e {
+                    let seen = scanner.observe(zebra, from).map_err(|e| match e {
                         ScanRangeError::Rpc(e) => e.to_string(),
-                        // Loud, and fatal to the pass. Crediting the rest would
-                        // attest backing that includes money nobody can claim.
-                        ScanRangeError::Unattributable {
-                            txid,
-                            height,
-                            amount,
-                        } => format!(
-                            "shielded funds at height {} carry no Zyn memo ({:?}) in {} — \
-                             a human has to decide who they belong to",
-                            height,
-                            amount,
-                            txid.iter().map(|b| format!("{:02x}", b)).collect::<String>()
-                        ),
                     })?;
+                    // Loud, and fatal to the pass. Crediting the rest would
+                    // attest backing that includes money nobody can claim. The
+                    // range is read again next pass, and refused again, until a
+                    // human has decided whose it is.
+                    if let Some(h) = seen.held.first() {
+                        return Err(format!(
+                            "shielded funds at height {} carry no Zyn memo ({:?}, {}) in {} — \
+                             a human has to decide who they belong to",
+                            h.height,
+                            h.amount,
+                            h.why,
+                            h.txid.iter().map(|b| format!("{:02x}", b)).collect::<String>()
+                        ));
+                    }
+                    let obs = seen.observed;
                     forced = obs.forced().to_vec();
                     forced_tip = obs.tip();
                     Box::new(obs)

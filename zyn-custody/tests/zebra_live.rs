@@ -48,7 +48,7 @@ fn the_vaults_tree_matches_the_chains_root() {
     let keys = VaultKeys::from_spending_key([7u8; 32]).unwrap();
     let scanner = Scanner::new(keys, start + 1, 100).with_notes(stores.clone());
     let end = start + 12;
-    let synced = scanner.sync_notes(&zebra, end).unwrap();
+    let synced = scanner.sync_notes(&zebra, end).unwrap().to;
     assert_eq!(synced, end);
 
     for pool in [ValuePool::Orchard, ValuePool::Ironwood] {
