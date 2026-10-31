@@ -48,6 +48,7 @@ trap 'rm -rf "$work"' EXIT
 hetzner_tunnels="zyn-signer3-tunnel zyn-signer2-air contabo-to-hetzner-mirror oracle-signer-tunnel air-signer-tunnel zyn-mac-tunnel"
 contabo_tunnels="mac-custody-tunnel win-custody-tunnel air-custody-tunnel hetzner-object-tunnel zyn-mac-tunnel"
 contabo_drop="zebra-state-transfer"
+hetzner_to_windows_fp=SHA256:qti9kV87x0G7UhJ6ZmbhMRNsY5SIXCMVlnrpuKqkayg   # seen on Windows, 31 Oct
 hetzner_public_ports="22 18233 8098"   # sshd, testnet Zebra p2p, testnet lightd (the mirror, 8181, is reached through tunnels)
 
 ask() {
@@ -199,8 +200,14 @@ if winps 'Select-String -Quiet -Pattern "hetzner-to-windows" -Path "$env:Program
   echo "   hetzner-to-windows is authorized on $windows (admin); your Mac's key stays"
   if ask "remove hetzner-to-windows from Windows"; then
     # By the key itself as well as its comment: a copy under another comment goes too.
+    # The key text comes from Hetzner, which this step distrusts, so it is
+    # used only if it is an ed25519 key with the fingerprint recorded on
+    # 31 Oct; otherwise the comment alone decides.
     hblob=$(rsh "$hetzner" <<<'cut -d" " -f2 ~/.ssh/id_ed25519.pub 2>/dev/null' || true)
-    [ -n "$hblob" ] || hblob=hetzner-to-windows
+    if ! [[ $hblob =~ ^AAAAC3NzaC1lZDI1NTE5AAAAI[A-Za-z0-9+/]{43}$ ]] ||
+       [ "$(ssh-keygen -lf <(echo "ssh-ed25519 $hblob") 2>/dev/null | cut -d' ' -f2)" != "$hetzner_to_windows_fp" ]; then
+      hblob=hetzner-to-windows
+    fi
     winps "foreach (\$f in @(\"\$env:ProgramData\\ssh\\administrators_authorized_keys\", \"\$env:USERPROFILE\\.ssh\\authorized_keys\")) {
       if (Test-Path \$f) { \$l = @(Get-Content \$f); \$k = @(\$l | Where-Object { \$_ -notmatch 'hetzner-to-windows' -and -not \$_.Contains('$hblob') })
         if (\$k.Count -ne \$l.Count) { Copy-Item \$f \"\$f.bak-$stamp\"; Set-Content -Path \$f -Value \$k -Encoding ascii; \"   \${f}: removed\" } } }"
