@@ -1112,6 +1112,17 @@ pub const MAX_LISTING_PRICE: i128 = 1_000_000_000_000_000 * zyn_vm::fixed::WAD;
 pub const MAX_NOTE_CIPHERTEXT: usize = zyn_vm::note_enc::PLAINTEXT_LEN + 16;
 
 impl ObjectVm {
+    /// Whether any note `intent` would create carries a ciphertext longer
+    /// than [`MAX_NOTE_CIPHERTEXT`]: the outputs a holder writes, and the
+    /// notes the operator's doors seal.
+    pub fn carries_long_ciphertext(intent: &Op) -> bool {
+        let long = |e: &EncryptedNote| e.ciphertext.len() > MAX_NOTE_CIPHERTEXT;
+        match intent {
+            Op::Deposit { enc, .. } | Op::DepositWithFee { enc, .. } | Op::MintItem { enc, .. } => long(enc),
+            _ => intent.created().iter().any(|o| long(&o.enc)),
+        }
+    }
+
     /// Whether this epoch runs under `hardening_from`'s rules.
     pub fn hardened(&self) -> bool {
         self.epoch >= hardening_from(self.chain_id)
@@ -2018,6 +2029,12 @@ impl MicrochainVm for ObjectVm {
         self.intent_acc = zyn_vm::fold_intent(self.intent_acc, seq, &Self::encode_intent(intent));
         self.epoch_intents += 1;
 
+        // A note's ciphertext is a sealed note, not storage (RPC-2): every
+        // honest wallet writes exactly `MAX_NOTE_CIPHERTEXT` bytes, and the
+        // published log keeps whatever an intent carries, forever.
+        if self.hardened() && Self::carries_long_ciphertext(intent) {
+            return vec![Receipt::Refused("a note's ciphertext is at most 144 bytes")];
+        }
         match intent {
             Op::Mint { .. } if !faucet_open(self.chain_id) => {
                 vec![Receipt::Refused("Mint is the devnet faucet; mainnet issues only against deposits")]

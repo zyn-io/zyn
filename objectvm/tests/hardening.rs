@@ -240,3 +240,25 @@ fn a_cancelled_listing_is_relisted_with_list_not_an_offer() {
     assert_eq!(r, Receipt::Refused("that object was listed with List; list it with List again"));
     assert!(!ObjectVm::rejected(&list(&mut c, [1; 32])), "the same nonce again: its own record, not a clash");
 }
+
+/// RPC-2: an output's ciphertext is a sealed 128-byte note and its tag. One
+/// longer than that is refused under the audit's rules, so nobody can make
+/// the published log carry 120 KB per note; chain 212 keeps its history.
+#[test]
+fn a_note_ciphertext_longer_than_a_sealed_note_is_refused() {
+    for (chain, refused) in [(7, true), (212, false)] {
+        let mut c = Chain::new(chain);
+        c.deposit(MALLORY, 1);
+        let (note, n) = c.held(MALLORY, ZEC)[0];
+        let mut back = c.out(MALLORY, ZEC, n.amount);
+        assert_eq!(back.enc.ciphertext.len(), objectvm::MAX_NOTE_CIPHERTEXT, "an honest note is exactly the cap");
+        back.enc.ciphertext = vec![7; objectvm::MAX_NOTE_CIPHERTEXT + 1];
+        let r = c.apply(Op::Spend {
+            spender: MALLORY,
+            program: program::private_transfer(),
+            inputs: vec![(note, nullifier(&[3; 32], &note))],
+            outputs: vec![back],
+        });
+        assert_eq!(ObjectVm::rejected(&r), refused, "chain {chain}: {r:?}");
+    }
+}
