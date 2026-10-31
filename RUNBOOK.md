@@ -1787,17 +1787,24 @@ no share.
     `ZYN_CUSTODY_COORDINATORS=<hex>[,<hex>…]` — every coordinator public key
     it answers, and `ZYN_CUSTODY_CHAIN=<26460|212>`, the chain it serves.
     Both required: without them `zyn-custodian` refuses to start.
-  - **Bound to a chain and a vault (round 2):** every request names its Zyn
-    chain and its vault (a hash of the group key), inside the signature. A
-    custodian refuses another chain, and a vault whose share it does not
-    hold, so a captured frame is not a bearer token at another custodian
-    trusting the same coordinator key.
+  - **Bound to a chain, a vault and one custodian (round 2):** every request
+    names its Zyn chain, its vault (a hash of the group key) and the custodian
+    it is addressed to (that share's FROST identifier, which the coordinator
+    asks for unsigned at the start of each connection — it is public). All
+    three are inside the signature. A custodian refuses another chain, a
+    vault whose share it does not hold, and a frame addressed to another
+    custodian, so a frame signed for one custodian cannot open a round or
+    claim a request id at another.
   - **Replay:** each request carries the coordinator's clock and a random
     nonce; a custodian refuses one more than 300 s from its own clock and any
-    nonce it has already seen. After a restart it also refuses anything
-    signed before it started (the nonce memory is gone), so for a second or
-    two after a custodian restarts a coordinator whose clock is behind may be
-    refused once and retry. Keep NTP on every host — after the Windows
+    nonce it has already seen. It also refuses anything signed at or before
+    the later of its start second and the newest request it ever accepted,
+    which it keeps in `custody-replay.mark` (0600) beside its first share; a
+    restart therefore never reopens the window, even if the clock stepped
+    back. For a second or two after a restart (or after a backward clock
+    step) a coordinator may be refused once and retry. A damaged mark file
+    stops the custodian at start ("refusing to guess the replay mark"):
+    look at it, then delete it only if you know the clock is right. Keep NTP on every host — after the Windows
     host sleeps, check the WSL clock (`date` in WSL against Windows; `sudo
     hwclock -s` resets it). The refusal says "request time is N s from this
     custodian's clock".

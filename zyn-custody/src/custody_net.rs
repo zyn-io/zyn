@@ -18,7 +18,7 @@ use frost_rerandomized::Randomizer;
 use reddsa::frost::redpallas::PallasBlake2b512;
 
 use crate::ceremony::{Identifier, IdentifierFor, Solana, Zcash};
-use crate::custody_auth::{Binding, ClientKey, Gate, OP_SIGNED};
+use crate::custody_auth::{audience_of, Binding, ClientKey, Gate, OP_SIGNED, OP_WHO};
 use crate::custodian::solana::Participant as SolParticipant;
 use crate::custodian::Participant;
 use crate::signing::{Quorum, SolanaQuorum};
@@ -351,33 +351,51 @@ impl Custodian {
         }
     }
 
-    /// The vault id of the share an op would reach, if this daemon holds it.
-    fn vault_for(&self, op: u8) -> Option<[u8; 32]> {
+    /// The (vault id, identifier) of the share an op would reach, if this
+    /// daemon holds it.
+    fn share_for(&self, op: u8) -> Option<([u8; 32], [u8; 32])> {
         match op {
-            OP_ROUND1 | OP_ROUND2 => self.zcash.as_ref().map(|p| p.vault_id()),
-            OP_SOL_ROUND1 | OP_SOL_ROUND2 => self.solana.as_ref().map(|p| p.vault_id()),
-            OP_BTC_ROUND1 | OP_BTC_ROUND2 => self.bitcoin.as_ref().map(|p| p.vault_id()),
-            OP_TREASURY_ROUND1 | OP_TREASURY_ROUND2 => self.treasury.as_ref().map(|p| p.vault_id()),
+            OP_ROUND1 | OP_ROUND2 => self.zcash.as_ref().map(|p| (p.vault_id(), audience_of(&p.id()))),
+            OP_SOL_ROUND1 | OP_SOL_ROUND2 => self.solana.as_ref().map(|p| (p.vault_id(), audience_of(&p.id()))),
+            OP_BTC_ROUND1 | OP_BTC_ROUND2 => self.bitcoin.as_ref().map(|p| (p.vault_id(), audience_of(&p.id()))),
+            OP_TREASURY_ROUND1 | OP_TREASURY_ROUND2 => {
+                self.treasury.as_ref().map(|p| (p.vault_id(), audience_of(&p.id())))
+            }
             _ => None,
         }
     }
 
-    /// Whether this daemon holds a share of `vault`.
-    pub fn holds(&self, vault: &[u8; 32]) -> bool {
+    /// This daemon's identifier for `vault`, if it holds a share of it.
+    pub fn identity_for(&self, vault: &[u8; 32]) -> Option<[u8; 32]> {
         [OP_ROUND1, OP_SOL_ROUND1, OP_BTC_ROUND1, OP_TREASURY_ROUND1]
             .iter()
-            .any(|op| self.vault_for(*op).as_ref() == Some(vault))
+            .filter_map(|op| self.share_for(*op))
+            .find(|(v, _)| v == vault)
+            .map(|(_, id)| id)
     }
 
-    /// [`Self::handle`] for a request that names its vault: refused unless
-    /// the op reaches a share of exactly that vault.
-    pub fn handle_for(&mut self, vault: &[u8; 32], frame: &[u8], now: u64) -> Result<Vec<u8>, String> {
-        if let Some(held) = frame.first().and_then(|op| self.vault_for(*op)) {
-            if &held != vault {
+    /// Whether this daemon holds a share of `vault`.
+    pub fn holds(&self, vault: &[u8; 32]) -> bool {
+        self.identity_for(vault).is_some()
+    }
+
+    /// [`Self::handle`] for a request that names its vault and custodian:
+    /// refused unless the op reaches this daemon's share of exactly that
+    /// vault, under exactly that identifier.
+    pub fn handle_for(&mut self, binding: &Binding, frame: &[u8], now: u64) -> Result<Vec<u8>, String> {
+        if let Some((vault, id)) = frame.first().and_then(|op| self.share_for(*op)) {
+            if vault != binding.vault {
                 return Err(format!(
                     "request is for vault {}…, but the share it reaches here is vault {}…",
-                    &hex(vault)[..16],
-                    &hex(&held)[..16]
+                    &hex(&binding.vault)[..16],
+                    &hex(&vault)[..16]
+                ));
+            }
+            if id != binding.audience {
+                return Err(format!(
+                    "request is addressed to custodian {}…, this is custodian {}…",
+                    &hex(&binding.audience)[..16],
+                    &hex(&id)[..16]
                 ));
             }
         }
@@ -729,9 +747,29 @@ fn serve_conn(
     // arrived this connection is one of the unproven, and evictable. Nothing
     // large travels before it, so a coordinator is never evicted mid-upload
     // (red team Rcustody-1): its only evictable moment is a 160-byte frame.
-    let Some(frame) = read_frame_by(&mut s, limits.hello_deadline, &limits, HELLO_MAX)? else {
+    let Some(mut frame) = read_frame_by(&mut s, limits.hello_deadline, &limits, HELLO_MAX)? else {
         return Ok(());
     };
+    // "Who are you" for a vault: the share's identifier is public, and the
+    // coordinator needs it to address the hello and requests to this
+    // custodian alone. Answered once, then the hello must follow.
+    if frame.first() == Some(&OP_WHO) {
+        let who = frame
+            .get(1..33)
+            .and_then(|v| <[u8; 32]>::try_from(v).ok())
+            .and_then(|v| participant.lock().ok()?.identity_for(&v));
+        match who {
+            Some(id) if frame.len() == 33 => write_frame(&mut s, STATUS_OK, &id)?,
+            _ => {
+                refuse(&mut s, "this custodian holds no share of that vault");
+                return Ok(());
+            }
+        }
+        frame = match read_frame_by(&mut s, limits.hello_deadline, &limits, HELLO_MAX)? {
+            Some(f) => f,
+            None => return Ok(()),
+        };
+    }
     let opened = gate
         .lock()
         .map_err(|_| poisoned())?
@@ -748,12 +786,26 @@ fn serve_conn(
             return Ok(());
         }
     };
-    if !participant.lock().map_err(|_| poisoned())?.holds(&binding.vault) {
-        refuse(
-            &mut s,
-            &format!("hello is for vault {}…, of which this custodian holds no share", &hex(&binding.vault)[..16]),
-        );
-        return Ok(());
+    match participant.lock().map_err(|_| poisoned())?.identity_for(&binding.vault) {
+        None => {
+            refuse(
+                &mut s,
+                &format!("hello is for vault {}…, of which this custodian holds no share", &hex(&binding.vault)[..16]),
+            );
+            return Ok(());
+        }
+        Some(id) if id != binding.audience => {
+            refuse(
+                &mut s,
+                &format!(
+                    "hello is addressed to custodian {}…, this is custodian {}…",
+                    &hex(&binding.audience)[..16],
+                    &hex(&id)[..16]
+                ),
+            );
+            return Ok(());
+        }
+        Some(_) => {}
     }
     // Proven for the life of the connection: never evicted from here on.
     if let Ok(mut q) = unproven.lock() {
@@ -779,7 +831,7 @@ fn serve_conn(
                 return Ok(());
             }
         };
-        let reply = participant.lock().map_err(|_| poisoned())?.handle_for(&b.vault, &request, now());
+        let reply = participant.lock().map_err(|_| poisoned())?.handle_for(&b, &request, now());
         match reply {
             Ok(body) => write_frame(&mut s, STATUS_OK, &body)?,
             Err(e) => write_frame(&mut s, STATUS_ERR, e.as_bytes())?,
@@ -810,7 +862,7 @@ pub fn auth_from_env(vault: [u8; 32]) -> Result<Option<(Arc<ClientKey>, Binding)
         Ok(None) => Ok(None),
         Ok(Some(k)) => {
             let chain = crate::custody_auth::chain_from_env()?;
-            Ok(Some((k, Binding { chain, vault })))
+            Ok(Some((k, Binding { chain, vault, audience: [0; 32] })))
         }
     }
 }
@@ -851,7 +903,8 @@ fn unix_now() -> u64 {
 /// and what came back is the error an older custodian gives for any op it
 /// does not know.
 fn explain(addr: &str, sent: &[u8], err: &str) -> String {
-    if sent.first() == Some(&OP_SIGNED) && err == "unknown op" {
+    let ours = matches!(sent.first(), Some(&OP_SIGNED) | Some(&OP_WHO));
+    if ours && (err == "unknown op" || err == crate::custody_auth::UNSIGNED_REFUSED) {
         format!(
             "{}: this custodian does not understand signed requests — it runs a zyn-custodian older \
              than this coordinator; update it",
@@ -880,6 +933,14 @@ fn exchange(
     match auth {
         None => round_trip(&mut s, addr, frame),
         Some((key, binding)) => {
+            // Learn whom this connection reaches, then address everything to
+            // it: a frame signed for this custodian is useless at another.
+            let mut who = vec![OP_WHO];
+            who.extend_from_slice(&binding.vault);
+            let id = round_trip(&mut s, addr, &who)?;
+            let audience = <[u8; 32]>::try_from(id.as_slice())
+                .map_err(|_| format!("{}: answered who-are-you with {} bytes", addr, id.len()))?;
+            let binding = Binding { audience, ..binding };
             let hello = key.seal(&crate::custody_auth::hello_request(), unix_now(), binding);
             round_trip(&mut s, addr, &hello)?;
             round_trip(&mut s, addr, &key.seal(frame, unix_now(), binding))
@@ -1269,12 +1330,16 @@ mod tests {
 
     const TEST_CHAIN: u32 = 26460;
 
+    /// Started a second ago, so requests signed in this second are after
+    /// its start.
     fn test_gate() -> Gate {
-        Gate::new(&[test_key().public()], TEST_CHAIN).unwrap()
+        Gate::new_at(&[test_key().public()], TEST_CHAIN, unix_now() - 1).unwrap()
     }
 
+    /// What a coordinator binds to before it learns the audience per
+    /// connection.
     fn bound<C: frost_core::Ciphersuite>(public: &frost_core::keys::PublicKeyPackage<C>) -> Binding {
-        Binding { chain: TEST_CHAIN, vault: crate::custody_auth::vault_id(public) }
+        Binding { chain: TEST_CHAIN, vault: crate::custody_auth::vault_id(public), audience: [0; 32] }
     }
 
     /// A Zcash custodian on loopback, with a handle on its state and what a
@@ -1283,7 +1348,7 @@ mod tests {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap().to_string();
         let share = one_zcash_share();
-        let b = Binding { chain: TEST_CHAIN, vault: share.vault_id() };
+        let b = Binding { chain: TEST_CHAIN, vault: share.vault_id(), audience: audience_of(&share.id()) };
         let c = Arc::new(std::sync::Mutex::new(Custodian {
             zcash: Some(share),
             solana: None,
@@ -1295,10 +1360,14 @@ mod tests {
         (addr, c, b)
     }
 
-    /// Open a connection the way a coordinator does: signed hello, answered.
+    /// Open a connection the way a coordinator does: who are you, signed
+    /// hello addressed to the answer.
     fn proven(addr: &str, b: Binding) -> TcpStream {
         let mut s = TcpStream::connect(addr).unwrap();
         s.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+        let mut who = vec![OP_WHO];
+        who.extend_from_slice(&b.vault);
+        assert_eq!(round_trip(&mut s, addr, &who).unwrap(), b.audience.to_vec());
         round_trip(&mut s, addr, &test_key().seal(&crate::custody_auth::hello_request(), unix_now(), b)).unwrap();
         s
     }
@@ -1335,19 +1404,14 @@ mod tests {
         let mut s = TcpStream::connect(&addr).unwrap();
         s.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
         let frame = encode_round1(1, [7u8; 32], &[alpha(1)]);
-        for _ in 0..2 {
-            let _ = s.write_all(&(frame.len() as u32).to_be_bytes());
-            let _ = s.write_all(&frame);
-        }
+        // The first frame is answered with the refusal…
+        let err = round_trip(&mut s, &addr, &frame).unwrap_err();
+        assert!(err.contains("unsigned request refused"), "{}", err);
+        // …and then the custodian has hung up: a second frame gets no answer.
+        // (Writing may still succeed into the socket buffer; reading cannot.)
+        let _ = s.write_all(&(frame.len() as u32).to_be_bytes()).and_then(|_| s.write_all(&frame));
         let mut len = [0u8; 4];
-        s.read_exact(&mut len).unwrap();
-        let mut body = vec![0u8; u32::from_be_bytes(len) as usize];
-        s.read_exact(&mut body).unwrap();
-        assert_eq!(body[0], STATUS_ERR);
-        // No second reply: the custodian hung up after the first refusal.
-        let mut rest = Vec::new();
-        assert!(matches!(s.read_to_end(&mut rest), Ok(_) | Err(_)));
-        assert!(rest.is_empty(), "a second frame on a refused connection was answered");
+        assert!(s.read_exact(&mut len).is_err(), "a second frame on a refused connection was answered");
     }
 
     /// One byte at a time keeps nobody's slot: the frame has a deadline that
@@ -1419,7 +1483,7 @@ mod tests {
                 let _ = write_frame(&mut s, STATUS_ERR, b"unknown op");
             }
         });
-        let b = Binding { chain: TEST_CHAIN, vault: [1; 32] };
+        let b = Binding { chain: TEST_CHAIN, vault: [1; 32], audience: [0; 32] };
         let err = ask_with(&addr, &[OP_ROUND1], Some((&test_key(), b))).unwrap_err();
         assert!(err.contains("older than this coordinator"), "{}", err);
     }
@@ -1435,6 +1499,55 @@ mod tests {
                 .next()
                 .unwrap(),
         )
+    }
+
+    /// Audience: two custodians holding shares of one vault. A frame the
+    /// coordinator signed for custodian 1 — hello or request — is refused by
+    /// custodian 2, so it can neither open a round nor claim a request id
+    /// there.
+    #[test]
+    fn a_frame_signed_for_custodian_1_is_refused_by_custodian_2() {
+        let keys: Vec<_> = Ceremony::new(2, 3)
+            .unwrap()
+            .run(&mut rand::rngs::OsRng)
+            .unwrap()
+            .into_iter()
+            .map(|(_, k)| k)
+            .collect();
+        let mut daemons = Vec::new();
+        for k in keys.into_iter().take(2) {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap().to_string();
+            let p = Participant::new(k);
+            let b = Binding { chain: TEST_CHAIN, vault: p.vault_id(), audience: audience_of(&p.id()) };
+            let c = Arc::new(std::sync::Mutex::new(Custodian { zcash: Some(p), solana: None, treasury: None, bitcoin: None }));
+            let served = Arc::clone(&c);
+            std::thread::spawn(move || serve(served, test_gate(), listener, unix_now));
+            daemons.push((addr, c, b));
+        }
+        let (_, _, b1) = daemons[0];
+        let (addr2, c2, b2) = (&daemons[1].0, &daemons[1].1, daemons[1].2);
+        assert_eq!(b1.vault, b2.vault);
+        assert_ne!(b1.audience, b2.audience);
+
+        // A hello addressed to custodian 1, presented to custodian 2.
+        let mut s = TcpStream::connect(addr2).unwrap();
+        s.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+        let err = round_trip(&mut s, addr2, &test_key().seal(&crate::custody_auth::hello_request(), unix_now(), b1))
+            .unwrap_err();
+        assert!(err.contains("addressed to custodian"), "{}", err);
+
+        // A round one addressed to custodian 1, on a connection proven to
+        // custodian 2.
+        let mut s = proven(addr2, b2);
+        let frame = test_key().seal(&encode_round1(1, [7u8; 32], &[alpha(1)]), unix_now(), b1);
+        let err = round_trip(&mut s, addr2, &frame).unwrap_err();
+        assert!(err.contains("addressed to custodian"), "{}", err);
+        assert_eq!(open_requests(c2), 0, "custodian 2 opened a round addressed to custodian 1");
+        // Addressed to custodian 2, it is served.
+        let frame = test_key().seal(&encode_round1(1, [7u8; 32], &[alpha(1)]), unix_now(), b2);
+        round_trip(&mut s, addr2, &frame).unwrap();
+        assert_eq!(open_requests(c2), 1);
     }
 
     /// A request before the hello is refused: nothing large travels on an
@@ -1453,7 +1566,7 @@ mod tests {
     #[test]
     fn a_hello_for_a_vault_not_held_here_is_refused() {
         let (addr, _, b) = zcash_daemon(ServeLimits::default());
-        let elsewhere = Binding { chain: b.chain, vault: [9; 32] };
+        let elsewhere = Binding { vault: [9; 32], ..b };
         let err = ask_with(&addr, &encode_round1(1, [7u8; 32], &[alpha(1)]), Some((&test_key(), elsewhere)))
             .unwrap_err();
         assert!(err.contains("holds no share"), "{}", err);
@@ -1465,7 +1578,7 @@ mod tests {
     fn a_request_for_another_vault_is_refused() {
         let (addr, c, b) = zcash_daemon(ServeLimits::default());
         let mut s = proven(&addr, b);
-        let elsewhere = Binding { chain: b.chain, vault: [9; 32] };
+        let elsewhere = Binding { vault: [9; 32], ..b };
         let frame = test_key().seal(&encode_round1(1, [7u8; 32], &[alpha(1)]), unix_now(), elsewhere);
         let err = round_trip(&mut s, &addr, &frame).unwrap_err();
         assert!(err.contains("request is for vault"), "{}", err);

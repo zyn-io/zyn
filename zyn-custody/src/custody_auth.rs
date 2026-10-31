@@ -25,21 +25,24 @@
 //! rather than incidental.)
 //!
 //! A restart empties that memory, so a custodian also refuses anything signed
-//! before it started: a frame captured before a restart is never accepted
-//! after it.
+//! at or before the later of its start and the newest request it ever
+//! accepted (a high-water mark kept on disk): a frame captured before a
+//! restart is never accepted after it, even if the clock stepped back.
 //!
-//! # Bound to one chain and one vault
+//! # Bound to one chain, one vault, one custodian
 //!
-//! Every request names the Zyn chain and the vault it is for (the vault id is
-//! a hash of the group key). A custodian refuses a chain it does not serve
-//! and a vault whose share it does not hold, so a signed frame is not a
-//! bearer token at every custodian that trusts the same coordinator key.
+//! Every request names the Zyn chain, the vault it is for (the vault id is a
+//! hash of the group key) and the custodian it is addressed to (that share's
+//! FROST identifier, learnt per connection with [`OP_WHO`]). A custodian
+//! refuses a chain it does not serve, a vault whose share it does not hold
+//! and a frame addressed to another custodian, so a frame signed for one
+//! custodian cannot open a round, or claim a request id, at another.
 //!
 //! # The frame
 //!
 //! ```text
-//! OP_SIGNED ‖ version ‖ unix_secs u64 ‖ nonce[16] ‖ chain u32 ‖ vault[32] ‖ key[32] ‖ sig[64] ‖ request
-//! sig = Ed25519(DOMAIN ‖ version ‖ unix_secs ‖ nonce ‖ chain ‖ vault ‖ key ‖ len(request) u32 ‖ request)
+//! OP_SIGNED ‖ version ‖ unix_secs u64 ‖ nonce[16] ‖ chain u32 ‖ vault[32] ‖ audience[32] ‖ key[32] ‖ sig[64] ‖ request
+//! sig = Ed25519(DOMAIN ‖ version ‖ unix_secs ‖ nonce ‖ chain ‖ vault ‖ audience ‖ key ‖ len(request) u32 ‖ request)
 //! ```
 //!
 //! Every connection starts with a signed **hello** ([`hello_request`]) and
@@ -59,9 +62,13 @@ use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 /// The op byte of a signed request. Outside the range of the bare ops (1-8)
 /// so an old custodian refuses it as unknown rather than misreading it.
 pub const OP_SIGNED: u8 = 0x80;
-/// 2: the envelope names the chain and the vault, and a connection opens
-/// with a hello.
-pub const AUTH_VERSION: u8 = 2;
+/// 3: the envelope names the chain, the vault and the custodian it is
+/// addressed to, and a connection opens with "who are you" and a hello.
+pub const AUTH_VERSION: u8 = 3;
+/// The one unsigned frame a custodian answers: `OP_WHO ‖ vault[32]`, replied
+/// to with that share's identifier (public) so the coordinator can address
+/// its hello and requests to this custodian and no other.
+pub const OP_WHO: u8 = 0x41;
 /// The inner op of a hello: the first frame on every connection.
 pub const OP_HELLO: u8 = 0x40;
 /// What a hello asks for. One purpose today: the signing rounds.
@@ -70,11 +77,11 @@ pub const PURPOSE_SIGN: u8 = 1;
 /// Generous on purpose: the Air sleeps and WSL's clock drifts after the
 /// Windows host does.
 pub const AUTH_WINDOW_SECS: u64 = 300;
-const DOMAIN: &[u8] = b"zyn.custody.request.v2";
+const DOMAIN: &[u8] = b"zyn.custody.request.v3";
 /// Nonces remembered at once. Only signed requests are remembered, so only a
 /// trusted coordinator could fill this.
 const MAX_SEEN: usize = 65_536;
-const HEADER: usize = 1 + 1 + 8 + 16 + 4 + 32 + 32 + 64;
+const HEADER: usize = 1 + 1 + 8 + 16 + 4 + 32 + 32 + 32 + 64;
 
 /// The coordinator's key file: 64 hex characters, the Ed25519 seed.
 pub const ENV_CLIENT_KEY: &str = "ZYN_CUSTODY_CLIENT_KEY";
@@ -84,11 +91,23 @@ pub const ENV_COORDINATORS: &str = "ZYN_CUSTODY_COORDINATORS";
 /// and what a custodian serves (26460 mainnet, 212 testnet).
 pub const ENV_CHAIN: &str = "ZYN_CUSTODY_CHAIN";
 
-/// What a request is for: the chain, and the vault by its id.
+/// What a request is for: the chain, the vault by its id, and the custodian
+/// it is addressed to by its share's identifier.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Binding {
     pub chain: u32,
     pub vault: [u8; 32],
+    pub audience: [u8; 32],
+}
+
+/// A share identifier as the 32 bytes a [`Binding`] carries.
+pub fn audience_of<C: frost_core::Ciphersuite>(id: &frost_core::Identifier<C>) -> [u8; 32] {
+    let bytes = id.serialize();
+    let bytes: &[u8] = bytes.as_ref();
+    let mut out = [0u8; 32];
+    let n = bytes.len().min(32);
+    out[..n].copy_from_slice(&bytes[..n]);
+    out
 }
 
 /// A vault's id: a hash of its group verifying key. Public, and the same on
@@ -213,6 +232,7 @@ impl ClientKey {
         out.extend_from_slice(&nonce);
         out.extend_from_slice(&binding.chain.to_be_bytes());
         out.extend_from_slice(&binding.vault);
+        out.extend_from_slice(&binding.audience);
         out.extend_from_slice(&key);
         out.extend_from_slice(&sig.to_bytes());
         out.extend_from_slice(request);
@@ -228,13 +248,14 @@ fn signed_message(
     key: &[u8; 32],
     request: &[u8],
 ) -> Vec<u8> {
-    let mut m = Vec::with_capacity(DOMAIN.len() + 1 + 8 + 16 + 4 + 32 + 32 + 4 + request.len());
+    let mut m = Vec::with_capacity(DOMAIN.len() + 1 + 8 + 16 + 4 + 32 + 32 + 32 + 4 + request.len());
     m.extend_from_slice(DOMAIN);
     m.push(version);
     m.extend_from_slice(&unix.to_be_bytes());
     m.extend_from_slice(nonce);
     m.extend_from_slice(&binding.chain.to_be_bytes());
     m.extend_from_slice(&binding.vault);
+    m.extend_from_slice(&binding.audience);
     m.extend_from_slice(key);
     m.extend_from_slice(&(request.len() as u32).to_be_bytes());
     m.extend_from_slice(request);
@@ -274,9 +295,14 @@ pub fn client_from_env() -> Result<Option<Arc<ClientKey>>, String> {
 pub struct Gate {
     trusted: Vec<VerifyingKey>,
     chain: u32,
-    /// When this process started. Anything signed earlier may have been
-    /// accepted by the process before it, whose memory of nonces is gone.
-    started: u64,
+    /// Nothing signed at or before this is accepted: the later of when this
+    /// process started and the newest request any earlier process accepted
+    /// (the mark). Anything up to it may have been accepted by a process
+    /// whose memory of nonces is gone.
+    floor: u64,
+    /// Where the newest accepted time is kept across restarts, if anywhere.
+    mark: Option<std::path::PathBuf>,
+    newest: u64,
     seen: BTreeMap<[u8; 16], u64>,
 }
 
@@ -314,7 +340,42 @@ impl Gate {
             .iter()
             .map(|k| VerifyingKey::from_bytes(k).map_err(|_| format!("{} is not an Ed25519 public key", hex(k))))
             .collect::<Result<Vec<_>, _>>()?;
-        Ok(Gate { trusted, chain, started, seen: BTreeMap::new() })
+        Ok(Gate { trusted, chain, floor: started, mark: None, newest: 0, seen: BTreeMap::new() })
+    }
+
+    /// Keep the newest accepted request time in `path` (0600), and refuse
+    /// anything at or before the time already there. Without it a restart
+    /// with the clock stepped back (WSL after the host sleeps) would reopen
+    /// the window for frames the last process accepted.
+    pub fn with_mark(mut self, path: &Path) -> Result<Gate, String> {
+        match std::fs::read_to_string(path) {
+            Ok(t) => {
+                let m: u64 = t
+                    .trim()
+                    .parse()
+                    .map_err(|_| format!("{} does not hold a time — refusing to guess the replay mark", path.display()))?;
+                self.floor = self.floor.max(m);
+                self.newest = m;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("{}: {}", path.display(), e)),
+        }
+        self.mark = Some(path.to_path_buf());
+        Ok(self)
+    }
+
+    fn record(&mut self, unix: u64) -> Result<(), String> {
+        if unix <= self.newest {
+            return Ok(());
+        }
+        if let Some(path) = &self.mark {
+            let tmp = path.with_extension("tmp");
+            crate::shares::write_private(&tmp, unix.to_string().as_bytes())
+                .and_then(|_| std::fs::rename(&tmp, path))
+                .map_err(|e| format!("cannot record the replay mark {}: {} — refusing the request", path.display(), e))?;
+        }
+        self.newest = unix;
+        Ok(())
     }
 
     pub fn chain(&self) -> u32 {
@@ -374,10 +435,11 @@ impl Gate {
         let nonce: [u8; 16] = frame[10..26].try_into().expect("16 bytes");
         let chain = u32::from_be_bytes(frame[26..30].try_into().expect("4 bytes"));
         let vault: [u8; 32] = frame[30..62].try_into().expect("32 bytes");
-        let key: [u8; 32] = frame[62..94].try_into().expect("32 bytes");
-        let sig = Signature::from_bytes(&frame[94..158].try_into().expect("64 bytes"));
+        let audience: [u8; 32] = frame[62..94].try_into().expect("32 bytes");
+        let key: [u8; 32] = frame[94..126].try_into().expect("32 bytes");
+        let sig = Signature::from_bytes(&frame[126..190].try_into().expect("64 bytes"));
         let request = &frame[HEADER..];
-        let binding = Binding { chain, vault };
+        let binding = Binding { chain, vault, audience };
 
         let Some(vk) = self.trusted.iter().find(|k| k.to_bytes() == key) else {
             return Err(format!(
@@ -391,10 +453,10 @@ impl Gate {
 
         // A nonce older than the window can no longer be accepted anyway.
         self.seen.retain(|_, t| t.saturating_add(AUTH_WINDOW_SECS) >= now);
-        if unix < self.started {
+        if unix <= self.floor {
             return Err(
-                "replayed request refused: it was signed before this custodian started (if this repeats, \
-                 the coordinator's clock is behind this one)"
+                "replayed request refused: it was signed no later than this custodian started or than the \
+                 newest request it already accepted (if this repeats, the coordinator's clock is behind this one)"
                     .into(),
             );
         }
@@ -417,6 +479,7 @@ impl Gate {
         if self.seen.len() >= MAX_SEEN {
             return Err("too many requests in the last five minutes".into());
         }
+        self.record(unix)?;
         self.seen.insert(nonce, unix);
         Ok(Opened { binding, request })
     }
@@ -446,7 +509,7 @@ mod tests {
     }
 
     const CHAIN: u32 = 26460;
-    const B: Binding = Binding { chain: CHAIN, vault: [0xaa; 32] };
+    const B: Binding = Binding { chain: CHAIN, vault: [0xaa; 32], audience: [0xbb; 32] };
 
     /// A gate that started at time 0, so the tests' small clock values are
     /// after its start.
@@ -483,7 +546,7 @@ mod tests {
         let trusted = key(1);
         let mut gate = gate(&[trusted.public()]);
         let mut forged = key(2).seal(b"\x01", 1_000, B);
-        forged[62..94].copy_from_slice(&trusted.public());
+        forged[94..126].copy_from_slice(&trusted.public());
         assert_eq!(gate.open(&forged, 1_000).unwrap_err(), "bad signature on request");
         // And a signed frame whose request was altered after signing.
         let mut altered = trusted.seal(b"\x01pay alice", 1_000, B);
@@ -559,14 +622,47 @@ mod tests {
             err
         );
         // A request signed after the restart is served.
-        assert!(after.open(&k.seal(b"\x01exit payout", 1_001, B), 1_001).is_ok());
+        assert!(after.open(&k.seal(b"\x01exit payout", 1_002, B), 1_002).is_ok());
+    }
+
+    /// The start second itself is closed: a frame signed in the second the
+    /// custodian started may predate it.
+    #[test]
+    fn a_frame_signed_in_the_start_second_is_refused() {
+        let k = key(1);
+        let mut g = Gate::new_at(&[k.public()], CHAIN, 1_000).unwrap();
+        assert!(g.open(&k.seal(b"\x01", 1_000, B), 1_000).unwrap_err().starts_with("replayed"));
+        assert!(g.open(&k.seal(b"\x01", 1_001, B), 1_001).is_ok());
+    }
+
+    /// The mark survives a restart even if the clock steps back: the next
+    /// process refuses everything up to the newest request the last one
+    /// accepted.
+    #[test]
+    fn the_replay_mark_survives_a_restart_and_a_clock_step_back() {
+        let path = std::env::temp_dir().join(format!("zyn-custody-mark-{}", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let k = key(1);
+        let mut first = Gate::new_at(&[k.public()], CHAIN, 0).unwrap().with_mark(&path).unwrap();
+        let sealed = k.seal(b"\x01", 5_000, B);
+        first.open(&sealed, 5_000).unwrap();
+        // Restart with the clock 100 s behind: started is 4,900.
+        let mut second = Gate::new_at(&[k.public()], CHAIN, 4_900).unwrap().with_mark(&path).unwrap();
+        assert!(second.open(&sealed, 4_900).unwrap_err().starts_with("replayed"));
+        assert!(second.open(&k.seal(b"\x01", 4_990, B), 4_990).unwrap_err().starts_with("replayed"));
+        assert!(second.open(&k.seal(b"\x01", 5_001, B), 5_001).is_ok());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "5001");
+        // A damaged mark is refused, not guessed.
+        std::fs::write(&path, "not a time").unwrap();
+        assert!(Gate::new_at(&[k.public()], CHAIN, 0).unwrap().with_mark(&path).is_err());
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
     fn a_request_for_another_chain_is_refused() {
         let k = key(1);
         let mut g = gate(&[k.public()]);
-        let other = Binding { chain: 212, vault: B.vault };
+        let other = Binding { chain: 212, ..B };
         let err = g.open(&k.seal(b"\x01", 1_000, other), 1_000).unwrap_err();
         assert!(err.contains("chain 212"), "{}", err);
     }
@@ -580,9 +676,12 @@ mod tests {
         let mut moved = k.seal(b"\x01", 1_000, B);
         moved[30] ^= 1;
         assert_eq!(g.open(&moved, 1_000).unwrap_err(), "bad signature on request");
-        let mut rechained = k.seal(b"\x01", 1_000, Binding { chain: 212, vault: B.vault });
+        let mut rechained = k.seal(b"\x01", 1_000, Binding { chain: 212, ..B });
         rechained[26..30].copy_from_slice(&CHAIN.to_be_bytes());
         assert_eq!(g.open(&rechained, 1_000).unwrap_err(), "bad signature on request");
+        let mut readdressed = k.seal(b"\x01", 1_000, B);
+        readdressed[62] ^= 1;
+        assert_eq!(g.open(&readdressed, 1_000).unwrap_err(), "bad signature on request");
     }
 
     #[cfg(unix)]

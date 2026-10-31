@@ -144,6 +144,22 @@ fn main() {
         std::process::exit(1);
     }
     let listen = std::env::var("ZYN_CUSTODY_LISTEN").unwrap_or_else(|_| "127.0.0.1:8110".into());
+    // The replay mark lives beside the first share: the newest request this
+    // custodian accepted, so a restart (even with the clock stepped back)
+    // never accepts a frame the last process may have.
+    let mark_dir = [&zcash_dir, &solana_dir, &treasury_dir, &bitcoin_dir]
+        .into_iter()
+        .flatten()
+        .next()
+        .cloned()
+        .expect("at least one share directory is set");
+    let gate = match gate.with_mark(&mark_dir.join("custody-replay.mark")) {
+        Ok(g) => g,
+        Err(e) => {
+            eprintln!("zyn-custodian: {}", e);
+            std::process::exit(1);
+        }
+    };
 
     let mut custodian = Custodian::default();
     let mut held = Vec::new();

@@ -175,7 +175,7 @@ pub fn sign_across_with(
 ) -> Result<([u8; 32], [u8; 64]), CeremonyError> {
     use crate::custody_net as net;
     let vault = crate::custody_auth::vault_id(public);
-    let auth = auth.map(|(k, chain)| (k, crate::custody_auth::Binding { chain, vault }));
+    let auth = auth.map(|(k, chain)| (k, crate::custody_auth::Binding { chain, vault, audience: [0; 32] }));
 
     let r1 = net::encode_treasury_round1(request_id, message);
     let mut commitments = BTreeMap::new();
@@ -254,7 +254,7 @@ mod tests {
                 bitcoin: None,
             };
             let shared = std::sync::Arc::new(std::sync::Mutex::new(c));
-            let gate = crate::custody_auth::Gate::new(&[coordinator.public()], 26460).unwrap();
+            let gate = crate::custody_auth::Gate::new_at(&[coordinator.public()], 26460, unix_now() - 1).unwrap();
             std::thread::spawn(move || serve(shared, gate, listener, unix_now));
         }
         std::thread::sleep(std::time::Duration::from_millis(200));

@@ -234,7 +234,7 @@ fn run(federated: bool) {
                 treasury: None,
                 bitcoin: None,
             }));
-            let gate = zyn_custody::custody_auth::Gate::new(&[client.public()], 212).unwrap();
+            let gate = zyn_custody::custody_auth::Gate::new_at(&[client.public()], 212, now_secs() - 1).unwrap();
             std::thread::spawn(move || zyn_custody::custody_net::serve(c, gate, listener, now_secs));
         }
         (Vec::new(), Some(addrs))
