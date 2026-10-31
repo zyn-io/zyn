@@ -156,28 +156,49 @@ pub fn sign_across(
     message: &[u8],
     request_id: u64,
 ) -> Result<([u8; 32], [u8; 64]), CeremonyError> {
-    let key = crate::custody_auth::client_from_env().map_err(|e| {
-        eprintln!("zyn-custody: {}: {}", crate::custody_auth::ENV_CLIENT_KEY, e);
+    let auth = crate::custody_net::auth_from_env(crate::custody_auth::vault_id(public)).map_err(|e| {
+        eprintln!("zyn-custody: {}", e);
         CeremonyError::Crypto
     })?;
-    sign_across_with(custodians, key.as_deref(), public, threshold, message, request_id)
+    let chain = auth.as_ref().map(|(_, b)| b.chain).unwrap_or(0);
+    sign_across_with(custodians, auth.as_ref().map(|(k, _)| (k.as_ref(), chain)), public, threshold, message, request_id)
 }
 
-/// [`sign_across`], signing requests as `key`.
+/// [`sign_across`], signing requests as `key` for `chain`.
 pub fn sign_across_with(
     custodians: &[String],
-    key: Option<&crate::custody_auth::ClientKey>,
+    auth: Option<(&crate::custody_auth::ClientKey, u32)>,
     public: &PublicKeyPackage<ZynAccount>,
     threshold: usize,
     message: &[u8],
     request_id: u64,
 ) -> Result<([u8; 32], [u8; 64]), CeremonyError> {
     use crate::custody_net as net;
+    let vault = crate::custody_auth::vault_id(public);
+    // Each custodian entry is pinned to its share (`host:port@index`); a
+    // request is signed only for the custodian its address is pinned to.
+    let pins = net::pins_for::<ZynAccount>(custodians).map_err(|e| {
+        eprintln!("zyn-custody: {}", e);
+        CeremonyError::Crypto
+    })?;
+    let auth_for = |entry: &String| -> Option<Option<(&crate::custody_auth::ClientKey, crate::custody_auth::Binding)>> {
+        match auth {
+            None => Some(None),
+            Some((k, chain)) => match pins.get(entry) {
+                Some(id) => Some(Some((k, crate::custody_auth::Binding { chain, vault, audience: *id }))),
+                None => {
+                    eprintln!("zyn-custody: {}: no custodian identifier pinned (host:port@<share index>) — skipped", entry);
+                    None
+                }
+            },
+        }
+    };
 
     let r1 = net::encode_treasury_round1(request_id, message);
     let mut commitments = BTreeMap::new();
     for addr in custodians {
-        let reply = match net::ask_with(addr, &r1, key) {
+        let Some(auth) = auth_for(addr) else { continue };
+        let reply = match net::ask_with(net::bare(addr), &r1, auth) {
             Ok(r) => r,
             Err(e) => {
                 eprintln!("zyn-custody: treasury round one: {}: {}", addr, e);
@@ -199,7 +220,8 @@ pub fn sign_across_with(
     let r2 = net::encode_treasury_round2(request_id, &package).map_err(|_| CeremonyError::Crypto)?;
     let mut shares = BTreeMap::new();
     for addr in custodians {
-        let Ok(reply) = net::ask_with(addr, &r2, key) else { continue };
+        let Some(auth) = auth_for(addr) else { continue };
+        let Ok(reply) = net::ask_with(net::bare(addr), &r2, auth) else { continue };
         if let Some((id, share)) = net::read_sol_share(&reply) {
             if commitments.contains_key(&id) {
                 shares.insert(id, share);
@@ -243,7 +265,14 @@ mod tests {
         let mut addrs = Vec::new();
         for keys in t.shares.values() {
             let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            addrs.push(format!("127.0.0.1:{}", listener.local_addr().unwrap().port()));
+            addrs.push(format!(
+                "127.0.0.1:{}@{}",
+                listener.local_addr().unwrap().port(),
+                crate::custody_auth::audience_of(keys.key_package.identifier())
+                    .iter()
+                    .map(|b| format!("{:02x}", b))
+                    .collect::<String>()
+            ));
             let c = Custodian {
                 zcash: None,
                 solana: None,
@@ -251,14 +280,16 @@ mod tests {
                 bitcoin: None,
             };
             let shared = std::sync::Arc::new(std::sync::Mutex::new(c));
-            let gate = crate::custody_auth::Gate::new(&[coordinator.public()]).unwrap();
+            let gate = crate::custody_auth::Gate::new_at(&[coordinator.public()], 26460, unix_now() - 1).unwrap();
             std::thread::spawn(move || serve(shared, gate, listener, unix_now));
         }
         std::thread::sleep(std::time::Duration::from_millis(200));
 
         let msg = b"an intent payload";
         let (group, sig) =
-            sign_across_with(&addrs, Some(&coordinator), &public, 2, msg, 1).expect("sign across");
+            sign_across_with(&addrs, Some((&coordinator, 26460)), &public, 2, msg, 1).expect("sign across");
+        // For another chain, nothing is signed either.
+        assert!(sign_across_with(&addrs, Some((&coordinator, 212)), &public, 2, b"elsewhere", 3).is_err());
         // Without the coordinator key nothing is signed.
         assert!(sign_across_with(&addrs, None, &public, 2, b"another", 2).is_err());
 

@@ -564,7 +564,10 @@ impl SolanaSettler {
 
         let payment = match &self.custodians {
             Some(addrs) => {
-                let mut q = zyn_custody::custody_net::RemoteSolanaQuorum::new(addrs.clone());
+                let mut q = zyn_custody::custody_net::RemoteSolanaQuorum::for_vault(
+                    addrs.clone(),
+                    zyn_custody::custody_auth::vault_id(&self.public),
+                );
                 let now = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .map(|d| d.as_secs())
@@ -1043,7 +1046,10 @@ impl ZcashSettler {
         let group = *self.public.verifying_key();
         match &self.custodians {
             Some(addrs) => {
-                let mut q = zyn_custody::custody_net::RemoteQuorum::new(addrs.clone());
+                let mut q = zyn_custody::custody_net::RemoteQuorum::for_vault(
+                    addrs.clone(),
+                    zyn_custody::custody_auth::vault_id(&self.public),
+                );
                 let now = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .map(|d| d.as_secs())

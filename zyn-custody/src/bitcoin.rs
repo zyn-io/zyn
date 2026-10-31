@@ -124,6 +124,10 @@ pub mod participant {
             *self.keys.key_package.identifier()
         }
 
+        pub fn vault_id(&self) -> [u8; 32] {
+            crate::custody_auth::vault_id(&self.keys.public_package)
+        }
+
         pub fn round1<R: rand_core::RngCore + rand_core::CryptoRng>(
             &mut self,
             request_id: u64,

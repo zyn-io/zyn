@@ -18,6 +18,9 @@
 //!   ZYN_CUSTODY_COORDINATORS  the coordinator public keys it answers (hex,
 //!                             comma-separated) — required; every request
 //!                             not signed by one of them is refused
+//!   ZYN_CUSTODY_CHAIN         the Zyn chain id it serves (26460 mainnet,
+//!                             212 testnet) — required; requests for another
+//!                             chain are refused
 //! ```
 //!
 //! The coordinator side (the node, the bridges, `zyn-claim`, `zyn-team-vote`)
@@ -141,6 +144,22 @@ fn main() {
         std::process::exit(1);
     }
     let listen = std::env::var("ZYN_CUSTODY_LISTEN").unwrap_or_else(|_| "127.0.0.1:8110".into());
+    // The replay mark lives beside the first share: the newest request this
+    // custodian accepted, so a restart (even with the clock stepped back)
+    // never accepts a frame the last process may have.
+    let mark_dir = [&zcash_dir, &solana_dir, &treasury_dir, &bitcoin_dir]
+        .into_iter()
+        .flatten()
+        .next()
+        .cloned()
+        .expect("at least one share directory is set");
+    let gate = match gate.with_mark(&mark_dir.join("custody-replay.mark")) {
+        Ok(g) => g,
+        Err(e) => {
+            eprintln!("zyn-custodian: {}", e);
+            std::process::exit(1);
+        }
+    };
 
     let mut custodian = Custodian::default();
     let mut held = Vec::new();
@@ -178,7 +197,8 @@ fn main() {
         listen
     );
     eprintln!(
-        "zyn-custodian: answering only requests signed by coordinator {}",
+        "zyn-custodian: answering only chain {} requests signed by coordinator {}",
+        gate.chain(),
         gate.trusted().join(", ")
     );
     zyn_custody::custody_net::serve(Arc::new(Mutex::new(custodian)), gate, listener, now_secs);

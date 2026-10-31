@@ -430,7 +430,10 @@ impl Builder for ZcashBuilder {
         let group = *self.public.verifying_key();
         match &self.custodians {
             Some(addrs) => {
-                let mut q = zyn_custody::custody_net::RemoteQuorum::new(addrs.clone());
+                let mut q = zyn_custody::custody_net::RemoteQuorum::for_vault(
+                    addrs.clone(),
+                    zyn_custody::custody_auth::vault_id(&self.public),
+                );
                 payout::sign_all_with(
                     &mut payout,
                     sighash,
