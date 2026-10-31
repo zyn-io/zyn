@@ -26,6 +26,17 @@ test('notes and positions wait for the holder\'s leave', () => {
   for (const s of Object.values(SCOPES)) assert.ok(s.what && s.shows && s.risk);
 });
 
+test('a read that mixes this wallet\'s key with a commitment the site names waits for the notes leave', () => {
+  // zyn_receiptHash answers, for any deposit commitment, the hash only this
+  // wallet can make: a site that compares it with published receipts learns
+  // which deposits are this wallet's (NAP-5) — the link `notes` guards.
+  assert.equal(METHODS.zyn_receiptHash.scope, 'notes');
+  for (const [name, m] of Object.entries(METHODS)) {
+    const body = String(m.run || '') + String(m.prepare || '');
+    if (m.kind === 'read' && /p\??\.commitment/.test(body) && /secretKey/.test(body)) assert.ok(m.scope, `${name} needs a scope`);
+  }
+});
+
 test('a connection allows no scope until the holder does, and only for that site, network and wallet', () => {
   let list = withConnection({}, SITE, 'testnet', ME, 1);
   assert.ok(connectedTo(list, SITE, 'testnet', ME));

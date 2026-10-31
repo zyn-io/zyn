@@ -1136,6 +1136,9 @@ export const METHODS = {
   /// its holder can open it later and nobody else can match it to the deposit.
   zyn_receiptHash: {
     kind: 'read',
+    // Asked for any commitment, the answer says whether that deposit is this
+    // wallet's (NAP-5): the same link the notes card is about.
+    scope: 'notes',
     async run(ctx, p) {
       if (!isHex(p?.commitment)) throw bad('commitment: 64 hex characters');
       const chain = String(p?.chain || '');
