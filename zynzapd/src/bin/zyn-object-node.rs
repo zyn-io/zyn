@@ -907,6 +907,26 @@ static ISSUED: std::sync::OnceLock<(AddressRegister, std::path::PathBuf)> = std:
 /// Deposit codes being watched, as `network commitment` lines (§154).
 static WATCHED: std::sync::OnceLock<Mutex<std::collections::HashSet<String>>> = std::sync::OnceLock::new();
 
+/// New deposit watches one client may add in a day (RPC-6). The list is open
+/// and capped at 200,000, so without a share per client one sender could fill
+/// it and every later depositor's address would go unwatched.
+const WATCHES_PER_CLIENT_PER_DAY: u32 = 32;
+static WATCH_QUOTA: Mutex<(u64, std::collections::BTreeMap<String, u32>)> = Mutex::new((0, std::collections::BTreeMap::new()));
+
+/// Take one of `client`'s watches for `day`, or say why not.
+fn take_watch(client: &str, day: u64) -> Result<(), &'static str> {
+    let mut g = WATCH_QUOTA.lock().unwrap();
+    if g.0 != day {
+        *g = (day, std::collections::BTreeMap::new());
+    }
+    let n = g.1.entry(client.to_string()).or_insert(0);
+    if *n >= WATCHES_PER_CLIENT_PER_DAY {
+        return Err("this client has asked for as many deposit addresses as it may today; try again tomorrow");
+    }
+    *n += 1;
+    Ok(())
+}
+
 /// Zatoshi the vault holds for other people. Kept current by the anchoring
 /// loop, read by the anchor builder, which refuses a fee that would dip into it.
 static BACKING_FLOOR: std::sync::OnceLock<std::sync::Arc<std::sync::atomic::AtomicU64>> = std::sync::OnceLock::new();
@@ -1868,6 +1888,9 @@ fn handle(
             if !w.contains(&line) {
                 if w.len() >= 200_000 {
                     return err("the deposit watch list is full; try again later");
+                }
+                if let Err(why) = take_watch(client, now_secs() / 86_400) {
+                    return err(why);
                 }
                 use std::io::Write as _;
                 let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) else {
@@ -4742,6 +4765,18 @@ mod signed_door {
         assert!(remember_in(&register, &path, &[10; 32], true, 3), "a registered account always is");
         assert_eq!(register.lock().unwrap().len(), 4);
         assert_eq!(std::fs::read_to_string(&path).unwrap().lines().count(), 4);
+    }
+
+    /// RPC-6: one client adds at most its share of deposit watches a day;
+    /// another client, or the next day, is unaffected.
+    #[test]
+    fn one_client_cannot_fill_the_deposit_watch_list() {
+        for _ in 0..WATCHES_PER_CLIENT_PER_DAY {
+            assert!(take_watch("ip:watcher", 9).is_ok());
+        }
+        assert!(take_watch("ip:watcher", 9).is_err());
+        assert!(take_watch("relay:other", 9).is_ok());
+        assert!(take_watch("ip:watcher", 10).is_ok(), "a new day");
     }
 
     /// The catch-all: a panic while the node lock is held is seen, so the
