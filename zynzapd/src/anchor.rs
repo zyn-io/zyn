@@ -998,7 +998,15 @@ impl<C: Chain, B: Builder> AnchorSettler<C, B> {
                         .map(|b| format!("{:02x}", b))
                         .collect();
                     if let Err(e) = self.chain.broadcast(&hex_tx) {
-                        if is_consensus_refusal(&e) {
+                        // A transaction mined between the lookup above and
+                        // this rebroadcast is refused as "consensus" too (its
+                        // nullifiers are spent). Abandoned on that answer
+                        // alone, the exits it carried were paid again
+                        // (BR-14): ask once more before believing it.
+                        let seen_now = matches!(self.chain.confirmations(&id), Ok(Some(_)));
+                        if is_consensus_refusal(&e) && seen_now {
+                            eprintln!("zynzapd: anchor {} refused on rebroadcast but is on chain; followed", id);
+                        } else if is_consensus_refusal(&e) {
                             // The chain will never take it: its witness names
                             // a root the chain does not have. Waiting for the
                             // expiry would only delay the rebuild.
@@ -1195,6 +1203,9 @@ mod tests {
         broadcasts: Vec<String>,
         /// What `broadcast` answers instead of accepting.
         refuse: Option<String>,
+        /// The transaction is mined while `broadcast` refuses it — the race
+        /// between "the node does not know it" and the rebroadcast (BR-14).
+        mined_on_refusal: Option<(String, u64)>,
     }
     #[derive(Clone, Default)]
     struct FakeChain(Rc<RefCell<FakeChainState>>);
@@ -1206,8 +1217,13 @@ mod tests {
             Ok(self.0.borrow().depth.get(txid).copied())
         }
         fn broadcast(&self, hex: &str) -> Result<String, String> {
-            if let Some(r) = &self.0.borrow().refuse {
-                return Err(r.clone());
+            let refused = self.0.borrow().refuse.clone();
+            if let Some(r) = refused {
+                let mined = self.0.borrow_mut().mined_on_refusal.take();
+                if let Some((txid, depth)) = mined {
+                    self.0.borrow_mut().depth.insert(txid, depth);
+                }
+                return Err(r);
             }
             self.0.borrow_mut().broadcasts.push(hex.to_string());
             Ok(format!("tx{}", self.0.borrow().broadcasts.len()))
@@ -1840,6 +1856,28 @@ mod tests {
         chain.0.borrow_mut().refuse = Some("node refused: mempool full".into());
         assert_eq!(s.poll_once(&shared, 3).unwrap(), None);
         assert_eq!(s.in_flight().unwrap().id, second.id, "still in flight");
+    }
+
+    /// BR-14: the node did not know the anchor, the rebroadcast came back
+    /// "consensus" — because it had just been mined (its nullifiers are
+    /// spent). Abandoned on that answer alone, its exits were paid again.
+    /// It is looked up once more first.
+    #[test]
+    fn a_consensus_refusal_of_a_transaction_just_mined_is_not_abandoned() {
+        let dir = tmp("consensus-race");
+        let chain = FakeChain::default();
+        chain.0.borrow_mut().tip = 100;
+        let mut s = AnchorSettler::new(chain.clone(), FakeBuilder::default(), 10, &dir, 1).unwrap();
+        let shared = node();
+        s.poll_once(&shared, 0).unwrap();
+        let first = s.in_flight().unwrap().clone();
+        chain.0.borrow_mut().refuse = Some(
+            "node refused: transaction did not pass consensus validation: duplicate nullifier".into(),
+        );
+        chain.0.borrow_mut().mined_on_refusal = Some((first.id.clone(), 1));
+        assert_eq!(s.poll_once(&shared, 1).unwrap(), None);
+        assert_eq!(s.ledger().entries[0].status, Status::Broadcast, "seen on chain: followed, not abandoned");
+        assert!(s.take_dropped().is_empty(), "no exit it carried is released");
     }
 
     #[test]
