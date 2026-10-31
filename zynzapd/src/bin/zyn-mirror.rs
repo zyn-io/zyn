@@ -49,6 +49,6 @@ fn main() {
     zynzapd::publish::http::serve_with(
         dir.into(),
         listener,
-        zynzapd::publish::http::Options { put_token: token, allow_plaintext },
+        zynzapd::publish::http::Options { put_token: token, allow_plaintext, ..Default::default() },
     );
 }

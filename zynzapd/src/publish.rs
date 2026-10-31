@@ -552,22 +552,27 @@ impl Publisher {
 /// before it is public, and on 31 Oct one host still held 2,469 of them from
 /// before sealing began (audit AUX-2). And it will not let strangers hold it
 /// open: at most `MAX_IN_FLIGHT` requests at once, every read and write timed
-/// out, files streamed rather than read whole (AUX-6).
+/// out, files streamed rather than read whole (AUX-6). Every request runs
+/// against a deadline from its accept, not a per-read timeout a trickle can
+/// beat, and one peer takes at most `MAX_PER_PEER` places (`crate::conn`).
 pub mod http {
-    use std::io::{Read, Write};
+    use std::io::Read;
     use std::net::{TcpListener, TcpStream};
     use std::path::{Path, PathBuf};
-    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
     use std::time::Duration;
+
+    use crate::conn::{Deadline, Gate};
 
     const MAX_BODY: usize = 64 << 20;
     /// Requests answered at once; the next one is told to come back.
     pub const MAX_IN_FLIGHT: usize = 64;
-    const IO_TIMEOUT: Duration = Duration::from_secs(30);
+    /// Of those, the most one peer may hold (loopback is not counted: the
+    /// sequencer and replicas arrive through tunnels).
+    pub const MAX_PER_PEER: usize = 8;
 
     /// How a mirror runs.
-    #[derive(Clone, Debug, Default)]
+    #[derive(Clone, Debug)]
     pub struct Options {
         /// Bearer token for `PUT`; `None` is a read-only mirror.
         pub put_token: Option<String>,
@@ -575,16 +580,25 @@ pub mod http {
         /// devnet that publishes without a `ZYN_DA_KEY`; never for a chain
         /// with holders.
         pub allow_plaintext: bool,
+        /// From accept to the end of the request head. A body or a file then
+        /// gets this again plus its size at `conn::MIN_BYTES_PER_SEC`.
+        pub head_deadline: Duration,
+    }
+
+    impl Default for Options {
+        fn default() -> Options {
+            Options { put_token: None, allow_plaintext: false, head_deadline: Duration::from_secs(30) }
+        }
     }
 
     /// A strict mirror: confidential files only when sealed.
     pub fn serve(root: PathBuf, listener: TcpListener, put_token: Option<String>) {
-        serve_with(root, listener, Options { put_token, allow_plaintext: false })
+        serve_with(root, listener, Options { put_token, ..Options::default() })
     }
 
     pub fn serve_with(root: PathBuf, listener: TcpListener, opts: Options) {
         let cfg = Arc::new((root, opts));
-        let busy = Arc::new(AtomicUsize::new(0));
+        let gate = Gate::new(MAX_IN_FLIGHT, MAX_PER_PEER);
         for stream in listener.incoming() {
             let mut stream = match stream {
                 Ok(s) => s,
@@ -595,39 +609,30 @@ pub mod http {
                     continue;
                 }
             };
-            if busy.fetch_add(1, Ordering::SeqCst) >= MAX_IN_FLIGHT {
-                busy.fetch_sub(1, Ordering::SeqCst);
-                let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
-                let _ = respond(&mut stream, 503, "Service Unavailable", b"busy");
-                continue;
-            }
+            let Ok(peer) = stream.peer_addr() else { continue };
+            let ticket = match gate.admit(peer.ip()) {
+                Ok(t) => t,
+                Err(_) => {
+                    let _ = respond(&mut stream, Deadline::after(Duration::from_secs(2)), 503, "Service Unavailable", b"busy");
+                    continue;
+                }
+            };
             let cfg = Arc::clone(&cfg);
-            let slot = Slot(Arc::clone(&busy));
             std::thread::spawn(move || {
-                let _slot = slot;
+                let _ticket = ticket;
                 let _ = handle(&cfg.0, &cfg.1, stream);
             });
         }
     }
 
-    /// A request's place among the `MAX_IN_FLIGHT`, given back however the
-    /// request ends.
-    struct Slot(Arc<AtomicUsize>);
-
-    impl Drop for Slot {
-        fn drop(&mut self) {
-            self.0.fetch_sub(1, Ordering::SeqCst);
-        }
+    fn head(s: &mut TcpStream, by: Deadline, code: u16, reason: &str, len: u64) -> std::io::Result<()> {
+        let text = format!("HTTP/1.1 {} {}\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", code, reason, len);
+        by.write_all(s, text.as_bytes())
     }
 
-    fn head(s: &mut TcpStream, code: u16, reason: &str, len: u64) -> std::io::Result<()> {
-        write!(s, "HTTP/1.1 {} {}\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", code, reason, len)
-    }
-
-    fn respond(s: &mut TcpStream, code: u16, reason: &str, body: &[u8]) -> std::io::Result<()> {
-        head(s, code, reason, body.len() as u64)?;
-        s.write_all(body)?;
-        s.flush()
+    fn respond(s: &mut TcpStream, by: Deadline, code: u16, reason: &str, body: &[u8]) -> std::io::Result<()> {
+        head(s, by, code, reason, body.len() as u64)?;
+        by.write_all(s, body)
     }
 
     /// A relative path that stays under the root: no absolute, no `..`, no empty.
@@ -660,13 +665,12 @@ pub mod http {
     }
 
     fn handle(root: &Path, opts: &Options, mut s: TcpStream) -> std::io::Result<()> {
-        s.set_read_timeout(Some(IO_TIMEOUT))?;
-        s.set_write_timeout(Some(IO_TIMEOUT))?;
+        let by = Deadline::after(opts.head_deadline);
         // Read the head up to the blank line.
         let mut buf = Vec::new();
         let mut chunk = [0u8; 4096];
         let head_end = loop {
-            let n = s.read(&mut chunk)?;
+            let n = by.read(&mut s, &mut chunk)?;
             if n == 0 {
                 return Ok(());
             }
@@ -675,7 +679,7 @@ pub mod http {
                 break i + 4;
             }
             if buf.len() > 16 << 10 {
-                return respond(&mut s, 431, "Header Too Large", b"");
+                return respond(&mut s, by, 431, "Header Too Large", b"");
             }
         };
         let text = String::from_utf8_lossy(&buf[..head_end]).to_string();
@@ -696,62 +700,66 @@ pub mod http {
             }
         }
         let Some(rel) = safe(target.split('?').next().unwrap_or("")) else {
-            return respond(&mut s, 400, "Bad Request", b"path");
+            return respond(&mut s, by, 400, "Bad Request", b"path");
         };
         let rel_text = rel.to_string_lossy().to_string();
         match method {
             "GET" | "HEAD" => {
                 let Ok(mut f) = std::fs::File::open(root.join(&rel)) else {
-                    return respond(&mut s, 404, "Not Found", b"");
+                    return respond(&mut s, by, 404, "Not Found", b"");
                 };
                 let len = match f.metadata() {
                     Ok(m) if m.is_file() => m.len(),
-                    _ => return respond(&mut s, 404, "Not Found", b""),
+                    _ => return respond(&mut s, by, 404, "Not Found", b""),
                 };
                 let mut prefix = vec![0u8; crate::dacrypt::SEALED_MAGIC.len().min(len as usize)];
                 f.read_exact(&mut prefix)?;
                 if !allowed(&rel_text, &prefix, opts) {
                     // Not 403: a plaintext journal is, as far as anyone
                     // outside is concerned, not here.
-                    return respond(&mut s, 404, "Not Found", b"");
+                    return respond(&mut s, by, 404, "Not Found", b"");
                 }
-                head(&mut s, 200, "OK", len)?;
+                // The file gets the head's allowance again plus its size at
+                // the slowest rate a reader may take it.
+                let by = Deadline::for_bytes(opts.head_deadline, len);
+                head(&mut s, by, 200, "OK", len)?;
                 if method == "GET" {
-                    s.write_all(&prefix)?;
-                    std::io::copy(&mut f, &mut s)?;
+                    by.write_all(&mut s, &prefix)?;
+                    by.copy(&mut f, &mut s)?;
                 }
-                s.flush()
+                Ok(())
             }
             "PUT" => {
                 let Some(t) = opts.put_token.as_deref() else {
-                    return respond(&mut s, 405, "Method Not Allowed", b"read-only mirror");
+                    return respond(&mut s, by, 405, "Method Not Allowed", b"read-only mirror");
                 };
                 if !token_ok(auth.as_deref(), t) {
-                    return respond(&mut s, 401, "Unauthorized", b"");
+                    return respond(&mut s, by, 401, "Unauthorized", b"");
                 }
                 if content_length > MAX_BODY {
-                    return respond(&mut s, 413, "Payload Too Large", b"");
+                    return respond(&mut s, by, 413, "Payload Too Large", b"");
                 }
+                let by = Deadline::for_bytes(opts.head_deadline, content_length as u64);
                 let mut body = buf[head_end..].to_vec();
                 while body.len() < content_length {
-                    let n = s.read(&mut chunk)?;
+                    let n = by.read(&mut s, &mut chunk)?;
                     if n == 0 {
                         break;
                     }
                     body.extend_from_slice(&chunk[..n]);
                 }
                 if body.len() != content_length {
-                    return respond(&mut s, 400, "Bad Request", b"short body");
+                    return respond(&mut s, by, 400, "Bad Request", b"short body");
                 }
                 if !allowed(&rel_text, &body, opts) {
-                    return respond(&mut s, 422, "Unprocessable Entity", b"this file carries ownership and is not sealed");
+                    return respond(&mut s, by, 422, "Unprocessable Entity", b"this file carries ownership and is not sealed");
                 }
                 match super::write_atomic(&root.join(&rel), &body) {
-                    Ok(()) => respond(&mut s, 201, "Created", b""),
-                    Err(_) => respond(&mut s, 500, "Internal Server Error", b""),
+                    Ok(()) => respond(&mut s, by, 201, "Created", b""),
+                    Err(_) => respond(&mut s, by, 500, "Internal Server Error", b""),
                 }
             }
-            _ => respond(&mut s, 405, "Method Not Allowed", b""),
+            _ => respond(&mut s, by, 405, "Method Not Allowed", b""),
         }
     }
 }
@@ -989,7 +997,7 @@ mod tests {
         // This bundle is published without a key, as a devnet does, so its
         // mirror has to be told plaintext is fine; the strict default is
         // pinned in `mirror_never_serves_or_accepts_a_plaintext_confidential_file`.
-        let opts = http::Options { put_token: Some("tok".into()), allow_plaintext: true };
+        let opts = http::Options { put_token: Some("tok".into()), allow_plaintext: true, ..http::Options::default() };
         std::thread::spawn(move || http::serve_with(md, listener, opts));
 
         let root = tmp("seq");
@@ -1117,6 +1125,44 @@ mod tests {
         // An empty confidential file (what a failed seal produces) is not sealed.
         fs::write(dir.join("chain-4/9/snapshot"), b"").unwrap();
         assert!(raw(port, b"GET /chain-4/9/snapshot HTTP/1.1\r\nHost: x\r\n\r\n").starts_with(b"HTTP/1.1 404"));
+    }
+
+    /// A client sending a byte every few hundred milliseconds beats any
+    /// per-read timeout; it does not beat the request's deadline, and its
+    /// place comes back when it is dropped.
+    #[test]
+    fn a_trickling_client_is_dropped_at_the_head_deadline() {
+        use std::io::Write;
+        let dir = tmp("trickle");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let opts = http::Options { head_deadline: std::time::Duration::from_millis(800), ..http::Options::default() };
+        std::thread::spawn(move || http::serve_with(dir, listener, opts));
+        let mut c = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let start = std::time::Instant::now();
+        let mut dropped = false;
+        for b in b"GET /chain-4/index HTTP/1.1\r\nHost: a-very-slow-client.example\r\n".iter().cycle().take(100) {
+            if c.write_all(&[*b]).is_err() {
+                dropped = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            // A closed socket shows up as a read of 0 bytes.
+            c.set_nonblocking(true).unwrap();
+            let mut one = [0u8; 1];
+            dropped = match std::io::Read::read(&mut c, &mut one) {
+                Ok(0) => true,
+                Ok(_) => false,
+                Err(e) => e.kind() != std::io::ErrorKind::WouldBlock,
+            };
+            c.set_nonblocking(false).unwrap();
+            if dropped {
+                break;
+            }
+        }
+        assert!(dropped, "the trickle was never cut off");
+        let took = start.elapsed();
+        assert!(took >= std::time::Duration::from_millis(700) && took < std::time::Duration::from_secs(4), "{took:?}");
     }
 
     /// Strangers cannot hold a mirror open: past `MAX_IN_FLIGHT` requests at

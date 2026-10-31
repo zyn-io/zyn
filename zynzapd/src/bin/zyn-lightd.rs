@@ -29,6 +29,7 @@ use zcash_protocol::consensus::{Network, NetworkUpgrade, Parameters};
 use zyn_custody::compact::CompactBlock;
 use zyn_custody::lightd::*;
 use zyn_custody::zebra::{Network as ZebraNet, Zebra};
+use zynzapd::conn::{Deadline, Gate};
 
 struct Server {
     zebra: Zebra,
@@ -39,6 +40,9 @@ struct Server {
     /// One fetch per height at a time, striped: a second request for a block
     /// being fetched waits for it and then reads the cache.
     fetching: Vec<Mutex<()>>,
+    /// How long a request may take to arrive, and its reply to leave, on
+    /// top of its size at `conn::MIN_BYTES_PER_SEC` (`REQUEST_DEADLINE`).
+    deadline: Duration,
 }
 
 /// Connections served at once, per door. Above it a client is told the
@@ -46,6 +50,9 @@ struct Server {
 /// file descriptor (and then spin `accept` on EMFILE) by opening sockets and
 /// saying nothing (audit AUX-1).
 const MAX_CONNECTIONS: usize = 256;
+/// Of those, the most one peer may hold. Loopback is not counted: the HTTP
+/// door's every client arrives from nginx or a tunnel.
+const MAX_PER_PEER: usize = 16;
 /// BLOCKS requests answered at once. Every one of them may call Zebra up to
 /// `MAX_UNCACHED` times, and on Contabo that Zebra is the mainnet sequencer's.
 const MAX_BLOCKS_IN_FLIGHT: usize = 8;
@@ -55,8 +62,11 @@ const MAX_BLOCKS_IN_FLIGHT: usize = 8;
 const MAX_UNCACHED: usize = 100;
 /// Stripes in `Server::fetching`.
 const FETCH_STRIPES: usize = 64;
-/// Every read and write on a client socket.
-const IO_TIMEOUT: Duration = Duration::from_secs(30);
+/// From the start of a request (accept, or the end of the last reply) to its
+/// last byte, and again for its reply, plus their sizes at
+/// `conn::MIN_BYTES_PER_SEC`. A deadline, not a per-read timeout: a client
+/// trickling a byte at a time is cut off all the same.
+const REQUEST_DEADLINE: Duration = Duration::from_secs(30);
 
 /// A place among `MAX_*` counted by `busy`, given back however the work ends.
 struct Slot<'a>(&'a AtomicUsize);
@@ -77,15 +87,17 @@ impl Drop for Slot<'_> {
     }
 }
 
-/// Accept on `listener` forever, at most `MAX_CONNECTIONS` at once; above
-/// that, `busy` answers the client before its connection closes.
+/// Accept on `listener` forever, at most `MAX_CONNECTIONS` at once and
+/// `MAX_PER_PEER` from one peer; above that, `busy` answers the client
+/// before its connection closes. A place is a `conn::Ticket`, given back on
+/// drop, so a handler that panics cannot leak one.
 fn accept_loop(
     listener: TcpListener,
     s: Arc<Server>,
     serve: fn(&Server, TcpStream) -> std::io::Result<()>,
     busy: fn(&mut TcpStream),
 ) {
-    let open = Arc::new(AtomicUsize::new(0));
+    let gate = Gate::new(MAX_CONNECTIONS, MAX_PER_PEER);
     for stream in listener.incoming() {
         let mut stream = match stream {
             Ok(st) => st,
@@ -96,17 +108,19 @@ fn accept_loop(
                 continue;
             }
         };
-        let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
-        if open.fetch_add(1, Ordering::SeqCst) >= MAX_CONNECTIONS {
-            open.fetch_sub(1, Ordering::SeqCst);
-            let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
-            busy(&mut stream);
-            continue;
-        }
-        let (s, open) = (Arc::clone(&s), Arc::clone(&open));
+        let Ok(peer) = stream.peer_addr() else { continue };
+        let ticket = match gate.admit(peer.ip()) {
+            Ok(t) => t,
+            Err(_) => {
+                let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+                busy(&mut stream);
+                continue;
+            }
+        };
+        let s = Arc::clone(&s);
         std::thread::spawn(move || {
+            let _ticket = ticket;
             let _ = serve(&s, stream);
-            open.fetch_sub(1, Ordering::SeqCst);
         });
     }
 }
@@ -176,20 +190,33 @@ impl Server {
             data,
             blocks_busy: AtomicUsize::new(0),
             fetching: (0..FETCH_STRIPES).map(|_| Mutex::new(())).collect(),
+            deadline: REQUEST_DEADLINE,
         }
     }
 }
 
+/// The largest request frame the TCP door reads.
+const TCP_MAX_FRAME: usize = 4 << 20;
+
 fn handle(s: &Server, mut stream: TcpStream) -> std::io::Result<()> {
-    stream.set_read_timeout(Some(IO_TIMEOUT))?;
-    stream.set_write_timeout(Some(IO_TIMEOUT))?;
     loop {
-        let req = match read_frame(&mut stream, 4 << 20) {
-            Ok(r) => r,
-            Err(_) => return Ok(()),
-        };
+        // The next request's length, then its body, each by a deadline.
+        let mut len = [0u8; 4];
+        if Deadline::after(s.deadline).read_exact(&mut stream, &mut len).is_err() {
+            return Ok(());
+        }
+        let n = u32::from_be_bytes(len) as usize;
+        if n > TCP_MAX_FRAME {
+            return Ok(());
+        }
+        let mut req = vec![0u8; n];
+        if Deadline::for_bytes(s.deadline, n as u64).read_exact(&mut stream, &mut req).is_err() {
+            return Ok(());
+        }
         let reply = dispatch(s, &req);
-        write_frame(&mut stream, &reply)?;
+        let by = Deadline::for_bytes(s.deadline, reply.len() as u64);
+        by.write_all(&mut stream, &(reply.len() as u32).to_be_bytes())?;
+        by.write_all(&mut stream, &reply)?;
     }
 }
 
@@ -229,21 +256,21 @@ fn parse_head(head: &[u8]) -> Option<Head> {
 }
 
 fn respond(stream: &mut TcpStream, status: &str, body: &[u8]) -> std::io::Result<()> {
-    use std::io::Write;
-    write!(
-        stream,
+    respond_by(stream, Deadline::for_bytes(REQUEST_DEADLINE, body.len() as u64), status, body)
+}
+
+fn respond_by(stream: &mut TcpStream, by: Deadline, status: &str, body: &[u8]) -> std::io::Result<()> {
+    let head = format!(
         "HTTP/1.1 {}\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
         status,
         body.len()
-    )?;
-    stream.write_all(body)?;
-    stream.flush()
+    );
+    by.write_all(stream, head.as_bytes())?;
+    by.write_all(stream, body)
 }
 
 fn handle_http(s: &Server, mut stream: TcpStream) -> std::io::Result<()> {
-    use std::io::Read;
-    stream.set_read_timeout(Some(IO_TIMEOUT))?;
-    stream.set_write_timeout(Some(IO_TIMEOUT))?;
+    let by = Deadline::after(s.deadline);
     let mut buf = Vec::with_capacity(1024);
     let mut chunk = [0u8; 4096];
     let split = loop {
@@ -253,7 +280,7 @@ fn handle_http(s: &Server, mut stream: TcpStream) -> std::io::Result<()> {
         if buf.len() > HTTP_MAX_HEAD {
             return respond(&mut stream, "431 Request Header Fields Too Large", b"");
         }
-        let n = stream.read(&mut chunk)?;
+        let n = by.read(&mut stream, &mut chunk)?;
         if n == 0 {
             return Ok(());
         }
@@ -270,9 +297,10 @@ fn handle_http(s: &Server, mut stream: TcpStream) -> std::io::Result<()> {
     if head.length > HTTP_MAX_BODY {
         return respond(&mut stream, "413 Payload Too Large", b"");
     }
+    let by = Deadline::for_bytes(s.deadline, head.length as u64);
     let mut body = buf[split + 4..].to_vec();
     while body.len() < head.length {
-        let n = stream.read(&mut chunk)?;
+        let n = by.read(&mut stream, &mut chunk)?;
         if n == 0 {
             return Ok(());
         }
@@ -280,7 +308,7 @@ fn handle_http(s: &Server, mut stream: TcpStream) -> std::io::Result<()> {
     }
     body.truncate(head.length);
     let reply = dispatch(s, &body);
-    respond(&mut stream, "200 OK", &reply)
+    respond_by(&mut stream, Deadline::for_bytes(s.deadline, reply.len() as u64), "200 OK", &reply)
 }
 
 fn dispatch(s: &Server, req: &[u8]) -> Vec<u8> {
@@ -574,6 +602,55 @@ mod tests {
         let f = answer.expect("a busy answer");
         assert!(matches!(unwrap_reply(&f), Err(zyn_custody::lightd::LightError::Server(m)) if m == BUSY));
         drop(idle);
+    }
+
+    /// A client sending one byte every few hundred milliseconds holds a
+    /// connection only until its request's deadline, on either door; a
+    /// per-read timeout alone would have kept it forever.
+    #[test]
+    fn a_trickling_client_is_dropped_at_the_deadline() {
+        use std::io::{Read, Write};
+        for http in [false, true] {
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = l.local_addr().unwrap().port();
+            let zebra = Zebra::connect_reader("127.0.0.1", 1, None, ZebraNet::Testnet).unwrap();
+            let mut server = Server::new(zebra, Network::TestNetwork, tmp("trickle"));
+            server.deadline = Duration::from_millis(800);
+            let s = Arc::new(server);
+            std::thread::spawn(move || {
+                if http {
+                    accept_loop(l, s, handle_http, |_| {})
+                } else {
+                    accept_loop(l, s, handle, |_| {})
+                }
+            });
+            let mut c = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            let start = std::time::Instant::now();
+            let trickle: &[u8] = if http { b"POST / HTTP/1.1\r\nHost: slow.example\r\nX-Pad: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" } else { &[0, 0, 0, 200] };
+            let mut dropped = false;
+            for b in trickle.iter().cycle().take(60) {
+                if c.write_all(&[*b]).is_err() {
+                    dropped = true;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+                c.set_nonblocking(true).unwrap();
+                let mut one = [0u8; 1];
+                // A closed socket reads 0 (or a reset); an open one would block.
+                dropped = match c.read(&mut one) {
+                    Ok(0) => true,
+                    Ok(_) => false,
+                    Err(e) => e.kind() != std::io::ErrorKind::WouldBlock,
+                };
+                c.set_nonblocking(false).unwrap();
+                if dropped {
+                    break;
+                }
+            }
+            let took = start.elapsed();
+            assert!(dropped, "http={http}: the trickle was never cut off");
+            assert!(took >= Duration::from_millis(700) && took < Duration::from_secs(4), "http={http}: {took:?}");
+        }
     }
 
     #[test]
