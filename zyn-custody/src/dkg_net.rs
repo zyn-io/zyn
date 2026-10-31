@@ -79,6 +79,28 @@ pub fn open(
         .map_err(|_| CeremonyError::Crypto)
 }
 
+/// A short name for a ceremony's result that participants read to each
+/// other before anyone keeps a share.
+///
+/// A relay that shows one participant a different ceremony ends with that
+/// participant holding a different group key; the only defence is people
+/// comparing. 80 bits of a hash over the whole public package: short enough
+/// to read aloud, far too long for a relay to grind a match.
+pub fn fingerprint<C: Ciphersuite>(public: &frost_core::keys::PublicKeyPackage<C>) -> Result<String, CeremonyError> {
+    let bytes = public.serialize().map_err(|_| CeremonyError::Crypto)?;
+    let h = <sha2::Sha256 as sha2::Digest>::new();
+    let h = sha2::Digest::chain_update(h, b"zyn.dkg.fingerprint.v1");
+    let h = sha2::Digest::chain_update(h, &bytes);
+    let d = sha2::Digest::finalize(h);
+    let hex: String = d[..10].iter().map(|b| format!("{:02x}", b)).collect();
+    Ok(hex
+        .as_bytes()
+        .chunks(4)
+        .map(|c| std::str::from_utf8(c).expect("hex is ascii"))
+        .collect::<Vec<_>>()
+        .join("-"))
+}
+
 /// What one participant broadcasts after round one: its identity, its DKG
 /// round-one public package, and the sealing key others encrypt to.
 #[derive(Clone)]
@@ -706,5 +728,15 @@ mod net_tests {
         // The relay stored round-two ciphertext it could not open: it holds
         // packages but no seal key, so it cannot reconstruct a share. (Proven
         // structurally by `the_seal_is_confidential_and_authenticated`.)
+    }
+
+    #[test]
+    fn every_participant_reads_the_same_fingerprint_and_another_ceremony_reads_another() {
+        let a = run_in_memory_for::<crate::ceremony::Zcash>(2, 3).unwrap();
+        let b = run_in_memory_for::<crate::ceremony::Zcash>(2, 3).unwrap();
+        let fa: Vec<_> = a.values().map(|k| fingerprint(&k.public_package).unwrap()).collect();
+        assert!(fa.iter().all(|f| f == &fa[0]), "{:?}", fa);
+        assert_eq!(fa[0].len(), 24, "five groups of four, read aloud");
+        assert_ne!(fa[0], fingerprint(&b.values().next().unwrap().public_package).unwrap());
     }
 }

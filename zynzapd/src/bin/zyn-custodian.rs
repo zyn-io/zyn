@@ -15,6 +15,18 @@
 //!   ZYN_CUSTODY_SOLANA_SHARE  a Solana share directory, same shape
 //!   ZYN_CUSTODY_BITCOIN_SHARE a Bitcoin (Taproot) share directory, same shape
 //!   ZYN_CUSTODY_LISTEN        host:port to serve on   (127.0.0.1:8110)
+//!   ZYN_CUSTODY_COORDINATORS  the coordinator public keys it answers (hex,
+//!                             comma-separated) — required; every request
+//!                             not signed by one of them is refused
+//! ```
+//!
+//! The coordinator side (the node, the bridges, `zyn-claim`, `zyn-team-vote`)
+//! signs its requests with the key file named by `ZYN_CUSTODY_CLIENT_KEY`:
+//!
+//! ```text
+//!   zyn-custodian keygen <file>   write a new coordinator key (0600) and
+//!                                 print its public half for the custodians
+//!   zyn-custodian pubkey <file>   print an existing key file's public half
 //! ```
 
 use std::path::PathBuf;
@@ -68,7 +80,51 @@ fn one_share<C: zyn_custody::frost_core::Ciphersuite>(
     )
 }
 
+fn keytool(args: &[String]) -> bool {
+    use zyn_custody::custody_auth::ClientKey;
+    match (args.get(1).map(String::as_str), args.get(2)) {
+        (Some("keygen"), Some(path)) => {
+            let k = ClientKey::generate(&mut rand::rngs::OsRng);
+            if let Err(e) = k.save_new(std::path::Path::new(path)) {
+                eprintln!("zyn-custodian: cannot write {}: {}", path, e);
+                std::process::exit(1);
+            }
+            eprintln!("zyn-custodian: coordinator key written to {} (mode 600); set ZYN_CUSTODY_CLIENT_KEY={} on the coordinator, and add the line below to ZYN_CUSTODY_COORDINATORS on every custodian:", path, path);
+            println!("{}", k.public_hex());
+            true
+        }
+        (Some("pubkey"), Some(path)) => match ClientKey::load(std::path::Path::new(path)) {
+            Ok(k) => {
+                println!("{}", k.public_hex());
+                true
+            }
+            Err(e) => {
+                eprintln!("zyn-custodian: {}", e);
+                std::process::exit(1);
+            }
+        },
+        (Some(_), _) => {
+            eprintln!("usage: zyn-custodian [keygen <file> | pubkey <file>]  (no arguments: serve)");
+            std::process::exit(2);
+        }
+        _ => false,
+    }
+}
+
 fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if keytool(&args) {
+        return;
+    }
+    // Who it answers, before anything else: a custodian that would answer
+    // anyone is the thing this refuses to be.
+    let gate = match zyn_custody::custody_auth::Gate::from_env() {
+        Ok(g) => g,
+        Err(e) => {
+            eprintln!("zyn-custodian: {}", e);
+            std::process::exit(1);
+        }
+    };
     let zcash_dir = std::env::var("ZYN_CUSTODY_SHARE").ok().map(PathBuf::from);
     let solana_dir = std::env::var("ZYN_CUSTODY_SOLANA_SHARE")
         .ok()
@@ -121,5 +177,9 @@ fn main() {
         held.join(", "),
         listen
     );
-    zyn_custody::custody_net::serve(Arc::new(Mutex::new(custodian)), listener, now_secs);
+    eprintln!(
+        "zyn-custodian: answering only requests signed by coordinator {}",
+        gate.trusted().join(", ")
+    );
+    zyn_custody::custody_net::serve(Arc::new(Mutex::new(custodian)), gate, listener, now_secs);
 }

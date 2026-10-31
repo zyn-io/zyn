@@ -6,7 +6,7 @@
 //! participant runs the three FROST rounds locally and writes its one share.
 //!
 //! ```text
-//!   zyn-dkg relay <participants>                    ZYN_DKG_LISTEN (0.0.0.0:8120)
+//!   zyn-dkg relay <participants>                    ZYN_DKG_LISTEN (127.0.0.1:8120)
 //!   zyn-dkg join  <relay host:port> <my-index> <threshold> <participants> <out-dir>
 //!   zyn-dkg treasury <relay host:port> <my-index> <threshold> <participants> <out-dir>
 //!
@@ -16,6 +16,11 @@
 //! relay cannot tell the two apart, because it forwards bytes and keys them by
 //! identifier without decoding the package.
 //! ```
+//!
+//! Before a share is written, every participant prints the ceremony's
+//! fingerprint and types the one the others read out (or passes it as
+//! `ZYN_DKG_CONFIRM`). A relay that showed someone a different ceremony is
+//! caught here, before anybody keeps a share of it.
 //!
 //! Each participant ends with a share dir (`share-*.bin` + `public.bin`) — the
 //! input to `zyn-custodian`. No dir ever holds more than one share, and the
@@ -31,7 +36,7 @@ fn main() {
                 .get(2)
                 .and_then(|s| s.parse().ok())
                 .unwrap_or_else(|| die("relay <participants>"));
-            let listen = std::env::var("ZYN_DKG_LISTEN").unwrap_or_else(|_| "0.0.0.0:8120".into());
+            let listen = std::env::var("ZYN_DKG_LISTEN").unwrap_or_else(|_| "127.0.0.1:8120".into());
             let listener = std::net::TcpListener::bind(&listen)
                 .unwrap_or_else(|e| die(&format!("bind {}: {}", listen, e)));
             eprintln!("zyn-dkg: relay on {} for {} participants — it forwards public broadcasts and sealed round-two packages, and holds no share", listen, n);
@@ -52,6 +57,7 @@ fn main() {
             );
             let keys = zyn_custody::dkg_net::net::participate(relay, idx, threshold, participants)
                 .unwrap_or_else(|e| die(&e));
+            confirm(&keys.public_package);
             std::fs::create_dir_all(&out).unwrap_or_else(|e| die(&e.to_string()));
             zyn_custody::shares::save::<zyn_custody::ceremony::Zcash>(
                 &out,
@@ -63,12 +69,15 @@ fn main() {
             if let Some(fvk) =
                 zyn_custody::ceremony::orchard_viewing_key(group, [0u8; 32], [0u8; 32])
             {
-                let _ = std::fs::write(
-                    out.join("viewing.hex"),
+                // The viewing key reads every deposit and exit: owner-only,
+                // like the share beside it.
+                let _ = zyn_custody::shares::write_private(
+                    &out.join("viewing.hex"),
                     fvk.to_bytes()
                         .iter()
                         .map(|b| format!("{:02x}", b))
-                        .collect::<String>(),
+                        .collect::<String>()
+                        .as_bytes(),
                 );
             }
             eprintln!("zyn-dkg: share written to {} — vault address is the group's; this box holds one share of {}", out.display(), participants);
@@ -94,6 +103,7 @@ fn main() {
                 participants,
             )
             .unwrap_or_else(|e| die(&e));
+            confirm(&keys.public_package);
             std::fs::create_dir_all(&out).unwrap_or_else(|e| die(&e.to_string()));
             zyn_custody::shares::save::<T>(&out, &[(*keys.key_package.identifier(), keys.clone())])
                 .unwrap_or_else(|e| die(&e.to_string()));
@@ -146,6 +156,27 @@ fn main() {
   zyn-dkg treasury <relay host:port> <my-index> <threshold> <participants> <out-dir>\n  zyn-dkg address <share-dir> <mainnet|testnet>");
             std::process::exit(2);
         }
+    }
+}
+
+/// Print the ceremony's fingerprint and refuse to go on until the operator
+/// confirms the others read out the same one. Nothing is written before this.
+fn confirm<C: zyn_custody::frost_core::Ciphersuite>(
+    public: &zyn_custody::frost_core::keys::PublicKeyPackage<C>,
+) {
+    let fp = zyn_custody::dkg_net::fingerprint(public).unwrap_or_else(|_| die("cannot fingerprint the result"));
+    eprintln!("zyn-dkg: ceremony fingerprint {}", fp);
+    let given = match std::env::var("ZYN_DKG_CONFIRM") {
+        Ok(v) if !v.trim().is_empty() => v,
+        _ => {
+            eprintln!("zyn-dkg: read it to the other participants; type the fingerprint they read out to keep this share:");
+            let mut line = String::new();
+            std::io::stdin().read_line(&mut line).unwrap_or_else(|e| die(&e.to_string()));
+            line
+        }
+    };
+    if given.trim().to_ascii_lowercase() != fp {
+        die("the fingerprints differ — this ceremony did not agree; no share was written, run it again");
     }
 }
 
