@@ -2,7 +2,7 @@ import QRCode from 'qrcode';
 import { x25519 } from '@noble/curves/ed25519.js';
 import { objectCall, registerIntent } from './object.js';
 import { submitIntent } from './ledger.js';
-import { activity, bridgesOf, claimDeposits, collectOwed, depositAddress, loadPocket, loadPrices, logActivity, payOnZyn, resolveRecipient, revealBridgeExits, revealExits, usdText, withdrawZec } from './pocket.js';
+import { activity, bridgesOf, claimDeposits, collectOwed, depositAddress, loadPocket, loadPrices, logActivity, payOnZyn, resolveRecipient, revealBridgeExits, revealExits, usdText, withdrawZec, zecWithdrawQuote } from './pocket.js';
 import { artOn, caveLink, fillArt, forgetArt, setArtOn } from './items.js';
 import { appsFor } from './apps.js';
 import { checkedEpoch, deriveCollectionAccount, deriveIdentity, forgetIdentity, hex, newMnemonic, openSealedWallet, parseAmount, rpc, sealWallet, unhex, WAD } from './core.js';
@@ -484,7 +484,9 @@ function wallet(message = '') {
   // Reviewed like every other send: the first press shows what goes where,
   // the second sends it; changing either field starts over.
   const withdrawGo = root.querySelector('#withdraw-go');
-  const disarmWithdraw = () => { delete withdrawGo.dataset.armed; withdrawGo.innerHTML = 'Withdraw <span>→</span>'; };
+  // The fee shown when the withdrawal is armed is the one signed (RED-WEB-2).
+  let withdrawQuote = null;
+  const disarmWithdraw = () => { delete withdrawGo.dataset.armed; withdrawQuote = null; withdrawGo.innerHTML = 'Withdraw <span>→</span>'; };
   root.querySelectorAll('#withdraw-to, #withdraw-amount').forEach((el) => el.addEventListener('input', disarmWithdraw));
   root.querySelector('#withdraw-form').addEventListener('submit', async (e) => {
     e.preventDefault();
@@ -498,12 +500,14 @@ function wallet(message = '') {
       parseAmount(amount);
       if (!pocket) throw new Error('Still reading your balances; try again in a moment.');
       if (!button.dataset.armed) {
+        const quote = await zecWithdrawQuote(config, amount);
+        withdrawQuote = quote;
         button.dataset.armed = '1';
         button.innerHTML = `Confirm: withdraw ${escapeHtml(amount)} ZEC <span>→</span>`;
-        note(`To ${short(to)}. The bridge fee is added on top and the Zcash network fee comes out of the amount.`);
+        note(`To ${short(to)}. Bridge fee ${wadText(quote.fee)} ZEC (${quote.text}), so ${wadText(quote.total)} ZEC in apps leaves this wallet. The Zcash network fee comes out of the amount.`);
         return;
       }
-      await withdrawZec(config, identity, await freshHeld(), to, amount);
+      await withdrawZec(config, identity, await freshHeld(), to, amount, withdrawQuote?.bps);
       pocketStale = true;
       logActivity(config, identity, { kind: 'out', title: 'Withdrew to Zcash', symbol: 'ZEC', amount: `−${amount}`, to });
       renderActivity();
@@ -1213,6 +1217,8 @@ const shownSymbol = (coin) => (coin.asset === config.zecAsset ? 'ZEC in apps' : 
 function openObjectSend(coin) {
   const current = generation;
   let reviewed = null;
+  // A withdrawal's fee as the review showed it, and as it is signed (RED-WEB-2).
+  let quote = null;
   // The holder chose to pay a Zcash address on Zcash, not the account Zyn
   // says it belongs to (NAP-2).
   let onZcash = false;
@@ -1237,6 +1243,8 @@ function openObjectSend(coin) {
       if (generation !== current) return;
       const key = `${to || external}:${amount}`;
       if (!reviewed) {
+        quote = external ? await zecWithdrawQuote(config, amountText) : null;
+        if (generation !== current) return;
         reviewed = key;
         dialog.querySelectorAll('input').forEach((el) => { el.readOnly = true; });
         button.textContent = external
@@ -1244,7 +1252,7 @@ function openObjectSend(coin) {
           : `Confirm: send ${isItem ? 'the item' : `${wadText(amount)} ${shownSymbol(coin)}`}`;
         button.disabled = false;
         error.textContent = external
-          ? 'An outside Zcash address: this leaves Zyn as a withdrawal. The bridge fee is added and the Zcash network fee comes out of it.'
+          ? `An outside Zcash address: this leaves Zyn as a withdrawal. Bridge fee ${wadText(quote.fee)} ZEC (${quote.text}), so ${wadText(quote.total)} ZEC in apps leaves this wallet; the Zcash network fee comes out of the amount.`
           : via
             ? `Zyn says ${via.slice(0, 12)}…${via.slice(-8)} is account ${to.slice(0, 10)}…${to.slice(-6)}'s address: paid privately on Zyn. Check it is who you mean. Close to edit.`
             : `Paying account ${to.slice(0, 10)}…${to.slice(-6)} privately. Close to edit.`;
@@ -1261,7 +1269,7 @@ function openObjectSend(coin) {
       if (key !== reviewed) throw new Error('Details changed; close and review again');
       const held = await freshHeld();
       if (external) {
-        await withdrawZec(config, identity, held, external, amountText);
+        await withdrawZec(config, identity, held, external, amountText, quote?.bps);
         pocketStale = true;
         logActivity(config, identity, { kind: 'out', title: 'Withdrew to Zcash', symbol: 'ZEC', amount: `−${wadText(amount)}`, to: external });
         renderActivity();
@@ -1281,6 +1289,8 @@ function openObjectSend(coin) {
       refresh(false);
     } catch (e) {
       if (generation !== current) return;
+      // A fee that moved since the review is reviewed again, never retried.
+      if (e.code === 'FEE_CHANGED') { reviewed = null; quote = null; button.textContent = 'Review again'; }
       error.textContent = e.message;
       button.disabled = false;
     }

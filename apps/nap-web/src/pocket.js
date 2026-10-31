@@ -211,7 +211,7 @@ export async function payOnZyn(config, identity, held, assetHex, amount, toHex) 
 
 // Exits waiting to be told where they go — the same record app.js keeps.
 // ZEC out, and the exits waiting to be revealed, live in bridges.js.
-export { revealExits, withdrawZec } from './bridges.js';
+export { revealExits, withdrawZec, zecWithdrawQuote } from './bridges.js';
 
 // ---------------------------------------------------------------------------
 // What this wallet did, as this device saw it. The ledger publishes no

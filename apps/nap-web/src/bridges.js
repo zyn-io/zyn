@@ -89,6 +89,47 @@ export async function vaultTakes(b) {
 }
 
 /// Which bridges this chain has registered, what each has issued, and the fee.
+// ---------------------------------------------------------------------------
+// The bridge fee a withdrawal signs (RED-WEB-2).
+//
+// The chain takes `amount × bridge_bps` on top of every exit, and the holder
+// signs the notes that pay it, so the fee they approve is the fee they burn.
+// The node's figure is read once, shown, and signed as shown; a fresh read
+// that differs stops the withdrawal before anything is signed, and no figure
+// above the published fee is ever signed, whatever the node says.
+
+/// The most Nap signs as a bridge fee: the published 0.5% each way (fees go
+/// to the team treasury). The chain allows up to 2%; a schedule above this is
+/// a change Nap must be released for, not one a node can announce.
+export const BRIDGE_FEE_CEILING_BPS = 50n;
+
+/// `bps` as a fee Nap will sign, or an error saying why not.
+export function checkFeeBps(bps) {
+  const v = typeof bps === 'bigint' ? bps : Number.isSafeInteger(bps) ? BigInt(bps) : null;
+  if (v === null || v < 0n) throw new Error('No approved bridge fee for this withdrawal');
+  if (v > BRIDGE_FEE_CEILING_BPS) throw new Error(`The node asks a ${pct(v)} bridge fee, above the ${pct(BRIDGE_FEE_CEILING_BPS)} Zyn publishes. Nothing was sent.`);
+  return v;
+}
+
+const pct = (bps) => `${Number(bps) / 100}%`;
+
+/// The bridge fee the node states now, in basis points (not yet checked).
+export async function bridgeFeeBps(config) {
+  const market = await objectCall(config.rpcUrl, 'zyn_market');
+  const v = market?.fees?.bridge_bps ?? 0;
+  if (!Number.isSafeInteger(v) || v < 0) throw new Error('The node did not say what the bridge fee is');
+  return BigInt(v);
+}
+
+/// What withdrawing `amountText` ZEC.zy costs, for the holder to approve:
+/// `{bps, fee, total}` (WAD). Pass `bps` back to withdrawZec unchanged.
+export async function zecWithdrawQuote(config, amountText) {
+  const raw = parseAmount(amountText);
+  const bps = checkFeeBps(await bridgeFeeBps(config));
+  const fee = (raw * bps) / 10_000n;
+  return { bps, fee, total: raw + fee, text: pct(bps) };
+}
+
 /// A token on a vault checked on its own chain (mainnet BOLD) is live only
 /// once the chain lists it and the vault has registered it; `waiting` says
 /// which is missing.
@@ -173,7 +214,7 @@ export async function bridgeOut(config, identity, held, b, to, raw, bps) {
 /// pool note (§158.4), which the bridge inserts instead of paying.
 export async function bridgeOutTo(config, identity, held, b, address, raw, bps) {
   const salt = crypto.getRandomValues(new Uint8Array(32));
-  const fee = (raw * bps) / 10_000n;
+  const fee = (raw * checkFeeBps(bps)) / 10_000n;
   const { inputs, change } = fund(identity, held, unhex(b.asset, 32), raw + fee);
   write(bridgeExitsKey(config), JSON.stringify([...bridgeExits(config), { asset: b.asset, address: hex(address), salt: hex(salt) }]));
   const destination = exitCommitment(address, salt);
@@ -229,7 +270,12 @@ export async function revealExits(config, identity) {
 /// commitment to anyone (NAP-1). The node is still asked, and must agree: its
 /// parser is the custodians' own, so an address this file reads but they
 /// would not pay stops here instead of burning the ZEC.
-export async function withdrawZec(config, identity, held, address, amountText) {
+///
+/// `approvedBps` is the fee the holder was shown (zecWithdrawQuote's `bps`),
+/// and the one signed: a node that now states another refuses the withdrawal
+/// (RED-WEB-2), and the holder reviews it again.
+export async function withdrawZec(config, identity, held, address, amountText, approvedBps) {
+  const bps = checkFeeBps(approvedBps);
   const raw = parseAmount(amountText);
   if (raw % 10_000_000_000n !== 0n) throw new Error('ZEC has eight decimal places');
   if (raw < 100_000n * 10_000_000_000n) throw new Error('Withdraw at least 0.001 ZEC — the Zcash fee comes out of it');
@@ -240,8 +286,9 @@ export async function withdrawZec(config, identity, held, address, amountText) {
   const destination = hex(zcashExitCommitment(address, saltBytes, network));
   const answer = await objectCall(config.rpcUrl, 'zyn_exitCommitment', { address, salt });
   if (String(answer?.destination) !== destination) throw new Error('The node\'s commitment for that address does not match this wallet\'s. Nothing was sent.');
-  const market = await objectCall(config.rpcUrl, 'zyn_market');
-  const fee = (raw * BigInt(Number(market?.fees?.bridge_bps) || 0)) / 10_000n;
+  const now = await bridgeFeeBps(config);
+  if (now !== bps) throw Object.assign(new Error(`The bridge fee is now ${pct(now)}, not the ${pct(bps)} you approved. Nothing was sent; review the withdrawal again.`), { code: 'FEE_CHANGED' });
+  const fee = (raw * bps) / 10_000n;
   const zec = unhex(config.zecAsset, 32);
   const { inputs, change } = fund(identity, held, zec, raw + fee);
   write(exitsKey(config, identity), JSON.stringify([...pendingExits(config, identity), { address, salt }]));

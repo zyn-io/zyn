@@ -64,7 +64,7 @@ test('withdrawZec refuses a commitment it did not compute', async () => {
   const [u1] = v.exit_zcash_u1.split(' ');
   commitmentReply = () => hex(crypto.getRandomValues(new Uint8Array(32)));
   asked.length = 0;
-  await assert.rejects(withdrawZec(config, identity, [], u1, '1'), /does not match/);
+  await assert.rejects(withdrawZec(config, identity, [], u1, '1', 0n), /does not match/);
   assert.ok(!asked.includes('zyn_submitSigned') && !asked.includes('zyn_status'), 'nothing was signed or sent');
   assert.equal(store.get(`nap.exits.${config.chain}.${identity.accountHex}`) ?? null, null, 'no exit is kept to reveal');
 });
@@ -73,11 +73,11 @@ test('withdrawZec goes on to fund the exit when the node agrees with the browser
   const [u1] = v.exit_zcash_u1.split(' ');
   commitmentReply = (address, salt) => hex(zcashExitCommitment(address, Uint8Array.from(Buffer.from(salt, 'hex')), 'mainnet'));
   // No notes held: it gets as far as funding, past the check.
-  await assert.rejects(withdrawZec(config, identity, [], u1, '1'), (e) => !/does not match/.test(e.message));
+  await assert.rejects(withdrawZec(config, identity, [], u1, '1', 0n), (e) => !/does not match/.test(e.message));
 });
 
 test('withdrawZec refuses an address the browser cannot read before asking the node', async () => {
   asked.length = 0;
-  await assert.rejects(withdrawZec(config, identity, [], 'utest1h6sfz7alnztp0vst6u0s8sxj9zhzrv5s7qjy5897qcdse75epp43x4uus90naxaea973q22nshuggyywujdj5zulckj2vppz85x2t407', '1'), /not a Zcash address/);
+  await assert.rejects(withdrawZec(config, identity, [], 'utest1h6sfz7alnztp0vst6u0s8sxj9zhzrv5s7qjy5897qcdse75epp43x4uus90naxaea973q22nshuggyywujdj5zulckj2vppz85x2t407', '1', 0n), /not a Zcash address/);
   assert.deepEqual(asked, []);
 });

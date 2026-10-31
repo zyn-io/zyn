@@ -1093,19 +1093,24 @@ export const METHODS = {
       const to = String(p?.to || '').trim();
       const amount = amountOf(p?.amount, 'amount');
       const st = await bridges.bridgeState(ctx.config);
-      const fee = (amount * st.bps) / 10_000n;
+      // The fee on the card is the fee signed (RED-WEB-2): read once, held to
+      // Nap's ceiling, and passed to the withdrawal as approved.
+      let bps;
+      try { bps = bridges.checkFeeBps(key === 'zec' ? await bridges.bridgeFeeBps(ctx.config) : st.bps); } catch (e) { throw bad(e.message); }
+      const fee = (amount * bps) / 10_000n;
+      const feeRow = (symbol) => ['Bridge fee', `${wadText(fee)} ${symbol} (${Number(bps) / 100}%)`];
       if (key === 'zec') {
         if (!to.startsWith(ctx.config.zcashPrefix) && !/^t[mu]?[1-9A-HJ-NP-Za-km-z]{30,40}$/.test(to)) throw bad('That is not a Zcash address for this network');
         await mustHold(ctx, ctx.config.zecAsset, amount + fee, 'ZEC.zy');
         return {
           title: 'Withdraw ZEC',
           danger: true,
-          rows: [['You send', `${wadText(amount)} ZEC.zy`], ['Bridge fee', `${wadText(fee)} ZEC.zy`], ['To', to]],
+          rows: [['You send', `${wadText(amount)} ZEC.zy`], feeRow('ZEC.zy'), ['To', to]],
           note: 'Paid from the vault once two custodians sign; the Zcash network fee comes out of the amount. A shielded address keeps the payout private.',
           run: async () => {
             const h = await holdings(ctx);
             // `exit`: the commitment its holder follows it by (ZynScan /api/exit).
-            return { ok: true, exit: await bridges.withdrawZec(ctx.config, ctx.identity, h.held, to, wadText(amount)) };
+            return { ok: true, exit: await bridges.withdrawZec(ctx.config, ctx.identity, h.held, to, wadText(amount), bps) };
           },
         };
       }
@@ -1116,11 +1121,11 @@ export const METHODS = {
       return {
         title: `Withdraw ${b.symbol}`,
         danger: true,
-        rows: [['You send', `${wadText(amount)} ${b.zy}`], ['Bridge fee', `${wadText(fee)} ${b.zy}`], ['To', to], ['On', b.chainName]],
+        rows: [['You send', `${wadText(amount)} ${b.zy}`], feeRow(b.zy), ['To', to], ['On', b.chainName]],
         note: `${b.chainName} will show this address receiving the amount from the vault${b.safe ? '; the Safe owners approve each payout, which can take hours' : b.multisig ? "; the multisig's owners approve each payout, which can take hours" : ''}.`,
         run: async () => {
           const h = await holdings(ctx);
-          return { ok: true, exit: await bridges.bridgeOut(ctx.config, ctx.identity, h.held, b, to, amount, st.bps) };
+          return { ok: true, exit: await bridges.bridgeOut(ctx.config, ctx.identity, h.held, b, to, amount, bps) };
         },
       };
     },
