@@ -200,7 +200,21 @@ impl VaultKeys {
         txid: [u8; 32],
         height: u64,
     ) -> Result<Scanned, ScanError> {
-        self.scan_inner(raw, txid, height, &BTreeMap::new(), true)
+        self.scan_inner(raw, txid, height, &BTreeMap::new(), true, false)
+    }
+
+    /// Every action in one transaction with its memos left unread: the notes
+    /// that are ours are kept, marked [`ScannedAction::quarantined`], and
+    /// classified as held. For a transaction whose ordinary scan panicked —
+    /// its commitments still belong in the tree, and its money is still the
+    /// vault's, but nothing it says about whose it is can be believed.
+    pub fn scan_actions_quarantined(
+        &self,
+        raw: &[u8],
+        txid: [u8; 32],
+        height: u64,
+    ) -> Result<Scanned, ScanError> {
+        self.scan_inner(raw, txid, height, &BTreeMap::new(), true, true)
     }
 
     /// As [`scan_actions`](Self::scan_actions), with an operator's attributions
@@ -212,7 +226,7 @@ impl VaultKeys {
         height: u64,
         attributions: &BTreeMap<[u8; 32], AccountId>,
     ) -> Result<Scanned, ScanError> {
-        self.scan_inner(raw, txid, height, attributions, false)
+        self.scan_inner(raw, txid, height, attributions, false, false)
     }
 
     fn scan_inner(
@@ -222,6 +236,7 @@ impl VaultKeys {
         height: u64,
         attributions: &BTreeMap<[u8; 32], AccountId>,
         lenient: bool,
+        quarantine: bool,
     ) -> Result<Scanned, ScanError> {
         // The branch only matters for pre-v5 parsing; v5 and v6 carry their own.
         let tx = Transaction::read(raw, BranchId::Nu6_3).map_err(|_| ScanError::Undecodable)?;
@@ -237,6 +252,9 @@ impl VaultKeys {
                 let decrypted = try_note_decryption(&domain, &self.ivk, action);
                 let by_vault = decrypted.is_some()
                     && try_output_recovery_with_ovk(&domain, &self.ovk, action, action.cv_net(), &action.encrypted_note().out_ciphertext).is_some();
+                if quarantine {
+                    Self::take_quarantined(&mut out, ValuePool::Orchard, *action.cmx(), *action.nullifier(), decrypted, by_vault);
+                } else {
                 self.take(
                     &mut out,
                     ValuePool::Orchard,
@@ -250,6 +268,7 @@ impl VaultKeys {
                     attributions,
                     lenient,
                 )?;
+                }
                 output_index = output_index.checked_add(1).ok_or(ScanError::Undecodable)?;
             }
         }
@@ -259,6 +278,9 @@ impl VaultKeys {
                 let decrypted = try_note_decryption(&domain, &self.ivk, action);
                 let by_vault = decrypted.is_some()
                     && try_output_recovery_with_ovk(&domain, &self.ovk, action, action.cv_net(), &action.encrypted_note().out_ciphertext).is_some();
+                if quarantine {
+                    Self::take_quarantined(&mut out, ValuePool::Ironwood, *action.cmx(), *action.nullifier(), decrypted, by_vault);
+                } else {
                 self.take(
                     &mut out,
                     ValuePool::Ironwood,
@@ -272,10 +294,38 @@ impl VaultKeys {
                     attributions,
                     lenient,
                 )?;
+                }
                 output_index = output_index.checked_add(1).ok_or(ScanError::Undecodable)?;
             }
         }
         Ok(out)
+    }
+
+    /// One action of a quarantined transaction: kept, never read.
+    fn take_quarantined(
+        out: &mut Scanned,
+        pool: ValuePool,
+        cmx: ExtractedNoteCommitment,
+        nullifier: orchard::note::Nullifier,
+        decrypted: Option<(Note, orchard::Address, [u8; 512])>,
+        by_vault: bool,
+    ) {
+        let ours = decrypted.as_ref().map(|(n, _, _)| *n);
+        out.actions.push(ScannedAction {
+            pool,
+            cmx,
+            nullifier,
+            quarantined: ours.is_some(),
+            ours,
+            account: None,
+            memo: decrypted.map(|(_, _, m)| m.to_vec()),
+            to_index: None,
+            anchor: false,
+            by_vault,
+            forced: None,
+            cave_payment: None,
+            cave_reserved: false,
+        });
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -307,6 +357,7 @@ impl VaultKeys {
                 forced: None,
                 cave_payment: None,
                 cave_reserved: false,
+                quarantined: false,
             });
             return Ok(()); // not ours, which is almost always the case
         };
@@ -327,6 +378,7 @@ impl VaultKeys {
                 forced: None,
                 cave_payment: None,
                 cave_reserved: false,
+                quarantined: false,
             });
             return Ok(());
         }
@@ -352,6 +404,7 @@ impl VaultKeys {
                 forced: None,
                 cave_payment: Some(payment),
                 cave_reserved: true,
+                quarantined: false,
             });
             return Ok(());
         }
@@ -372,6 +425,7 @@ impl VaultKeys {
                 forced: None,
                 cave_payment: None,
                 cave_reserved: true,
+                quarantined: false,
             });
             return Ok(());
         }
@@ -407,6 +461,7 @@ impl VaultKeys {
                     forced: Some(frame.to_vec()),
                     cave_payment: None,
                     cave_reserved: false,
+                    quarantined: false,
                 });
                 return Ok(());
             }
@@ -444,6 +499,7 @@ impl VaultKeys {
             forced: None,
             cave_payment: None,
             cave_reserved: false,
+            quarantined: false,
         });
         Ok(())
     }
@@ -519,15 +575,59 @@ pub fn classify_addressed(
     height: u64,
     handed_out: &BTreeMap<[u8; 11], AccountId>,
 ) -> Result<Vec<ObservedDeposit>, Fixed> {
+    let (deposits, held) = classify_held(scanned, spends_ours, attributed, txid, height, handed_out);
+    match held.first() {
+        Some(h) => Err(h.amount),
+        None => Ok(deposits),
+    }
+}
+
+/// A note the vault holds and cannot credit to anyone.
+///
+/// The money is real and stays in the vault (the note store keeps it, so it
+/// counts toward the balance); only its owner is unknown. It is listed for a
+/// human to refund or attribute, never guessed at — and never a reason to
+/// stop reading the chain, which is what it used to be: one such note from a
+/// stranger halted every deposit, anchor and exit behind it (BR-2).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Unattributed {
+    pub txid: [u8; 32],
+    pub height: u64,
+    /// The action's position in the transaction (Orchard first, then Ironwood).
+    pub action: u32,
+    pub amount: Fixed,
+    pub why: &'static str,
+}
+
+/// [`classify_addressed`], holding what it cannot attribute instead of
+/// failing the transaction: the deposits it can credit, and the notes it
+/// holds for a human.
+pub fn classify_held(
+    scanned: &Scanned,
+    spends_ours: bool,
+    attributed: Option<AccountId>,
+    txid: [u8; 32],
+    height: u64,
+    handed_out: &BTreeMap<[u8; 11], AccountId>,
+) -> (Vec<ObservedDeposit>, Vec<Unattributed>) {
     let mut out = Vec::new();
-    for a in &scanned.actions {
+    let mut held = Vec::new();
+    for (i, a) in scanned.actions.iter().enumerate() {
         let Some(note) = &a.ours else { continue };
         if a.anchor || a.cave_payment.is_some() {
             continue;
         }
         let amount = Fixed(note.value().inner() as i128 * ZAT);
+        let hold = |why: &'static str| Unattributed { txid, height, action: i as u32, amount, why };
+        if a.quarantined {
+            held.push(hold("reading its memo failed"));
+            continue;
+        }
+        // Checked before the address on purpose: a malformed Cave instruction
+        // must never fall through and become an ordinary credit by address.
         if a.cave_reserved {
-            return Err(amount);
+            held.push(hold("a malformed Cave payment memo"));
+            continue;
         }
         // Arrived at an account's own deposit address: that settles it.
         if let Some(index) = a.to_index.filter(|i| *i != VAULT_INDEX) {
@@ -564,10 +664,10 @@ pub fn classify_addressed(
                 height,
                 asset: None,
             }),
-            (None, false, None) => return Err(amount),
+            (None, false, None) => held.push(hold("no Zyn memo and no issued address")),
         }
     }
-    Ok(out)
+    (out, held)
 }
 
 /// One shielded action as the vault sees it, in whichever pool it sits.
@@ -605,8 +705,12 @@ pub struct ScannedAction {
     /// ordinary account credit, even if it arrived at an issued address.
     pub cave_payment: Option<memo::CavePaymentMemo>,
     /// The memo claimed the Cave namespace. If `cave_payment` is absent it was
-    /// malformed and classification fails instead of crediting by address.
+    /// malformed, and the note is held rather than credited by address.
     pub cave_reserved: bool,
+    /// Reading this transaction's memos panicked, so nothing was read from
+    /// them: the note is the vault's and is kept, and it is held for a human
+    /// rather than credited to anyone (see [`Scanner::scan_guarded`]).
+    pub quarantined: bool,
 }
 
 /// One purpose-bound Cave payment as seen in canonical transaction order.
@@ -708,6 +812,40 @@ pub struct Scanner {
     /// Nothing here is trusted — it says which account to credit, and a
     /// verifier rederives the index from that account and checks the note.
     addresses: Arc<Mutex<BTreeMap<[u8; 11], AccountId>>>,
+    /// Notes the vault holds and could not attribute, by (txid, action),
+    /// until the caller takes them to write down (see [`Self::take_held`]).
+    held: Mutex<BTreeMap<([u8; 32], u32), Unattributed>>,
+    /// The ones already handed out, so a block read twice — by the tree walk
+    /// and again by the deposit pass — is listed once.
+    held_seen: Mutex<std::collections::BTreeSet<([u8; 32], u32)>>,
+}
+
+/// Run `scan`; if it panics, say so and run `quarantined` instead. See
+/// [`Scanner::scan_guarded`].
+fn contained<T, E>(
+    scan: impl FnOnce() -> Result<T, E>,
+    quarantined: impl FnOnce() -> Result<T, E>,
+    txid: [u8; 32],
+    height: u64,
+) -> Result<Option<T>, ScanRangeError> {
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+    match catch_unwind(AssertUnwindSafe(scan)) {
+        Ok(Ok(s)) => Ok(Some(s)),
+        Ok(Err(_)) => Ok(None),
+        Err(_) => {
+            let hex: String = txid.iter().rev().map(|b| format!("{b:02x}")).collect();
+            eprintln!("zyn-custody: scanning {hex} at {height} panicked; its notes are kept and held, its memos unread");
+            match catch_unwind(AssertUnwindSafe(quarantined)) {
+                Ok(Ok(s)) => Ok(Some(s)),
+                Ok(Err(_)) => Ok(None),
+                // Its commitments cannot be read either, and a tree that
+                // skipped them would be a different tree: stop here.
+                Err(_) => Err(ScanRangeError::Rpc(crate::zebra::RpcError::Malformed(
+                    "a transaction that cannot be scanned at all",
+                ))),
+            }
+        }
+    }
 }
 
 /// The vault's two commitment trees.
@@ -798,7 +936,46 @@ impl Scanner {
             attributions: BTreeMap::new(),
             addresses: Arc::new(Mutex::new(BTreeMap::new())),
             tree_lag: 0,
+            held: Mutex::new(BTreeMap::new()),
+            held_seen: Mutex::new(std::collections::BTreeSet::new()),
         }
+    }
+
+    /// The notes held since the last call, each once: money in the vault
+    /// that nobody can be credited for. The caller writes them down for a
+    /// human; the scan has already moved past them.
+    pub fn take_held(&self) -> Vec<Unattributed> {
+        let Ok(mut held) = self.held.lock() else { return Vec::new() };
+        std::mem::take(&mut *held).into_values().collect()
+    }
+
+    fn hold(&self, items: Vec<Unattributed>) {
+        if items.is_empty() {
+            return;
+        }
+        let (Ok(mut held), Ok(mut seen)) = (self.held.lock(), self.held_seen.lock()) else { return };
+        for h in items {
+            if seen.insert((h.txid, h.action)) {
+                held.insert((h.txid, h.action), h);
+            }
+        }
+    }
+
+    /// Scan one transaction, surviving a panic in the scan itself.
+    ///
+    /// A panic while reading a stranger's memo used to kill the sync thread,
+    /// poison the note stores and recur on every restart (BR-1). Contained
+    /// here, the transaction is scanned again without reading any memo: its
+    /// commitments still go into the tree, its notes stay the vault's, and
+    /// they are held for a human. `None` means the bytes are not a
+    /// transaction this branch reads — not ours, as before.
+    pub fn scan_guarded(&self, raw: &[u8], txid: [u8; 32], height: u64) -> Result<Option<Scanned>, ScanRangeError> {
+        contained(
+            || self.keys.scan_actions_lenient(raw, txid, height),
+            || self.keys.scan_actions_quarantined(raw, txid, height),
+            txid,
+            height,
+        )
     }
 
     /// Feed the note trees only with blocks at least this deep. A block at
@@ -874,7 +1051,7 @@ impl Scanner {
             for (txid, raw) in zebra.block_transactions(height)? {
                 // A transaction we cannot parse is not our problem: the
                 // chain contains every version there has ever been.
-                let Ok(scanned) = self.keys.scan_actions_lenient(&raw, txid, height) else {
+                let Some(scanned) = self.scan_guarded(&raw, txid, height)? else {
                     continue;
                 };
                 // The tree has this block already (the settler fed it to
@@ -892,21 +1069,16 @@ impl Scanner {
                     None => false,
                 };
                 let handed_out = self.addresses.lock().map(|m| m.clone()).unwrap_or_default();
-                found.extend(
-                    classify_addressed(
-                        &scanned,
-                        spends_ours,
-                        self.attributions.get(&txid).copied(),
-                        txid,
-                        height,
-                        &handed_out,
-                    )
-                    .map_err(|amount| ScanRangeError::Unattributable {
-                        txid,
-                        height,
-                        amount,
-                    })?,
+                let (deposits, held) = classify_held(
+                    &scanned,
+                    spends_ours,
+                    self.attributions.get(&txid).copied(),
+                    txid,
+                    height,
+                    &handed_out,
                 );
+                found.extend(deposits);
+                self.hold(held);
                 forced.extend(scanned.forced);
             }
         }
@@ -1113,37 +1285,58 @@ impl Scanner {
     ) -> Result<(Vec<ObservedDeposit>, Vec<ForcedSighting>), ScanRangeError> {
         let poisoned =
             || ScanRangeError::Rpc(crate::zebra::RpcError::Malformed("note store poisoned"));
-        let mut o = stores.orchard.lock().map_err(|_| poisoned())?;
-        let mut i = stores.ironwood.lock().map_err(|_| poisoned())?;
-        // From the guards already held — `stores.synced_to()` would lock
-        // them a second time, and a std mutex is not re-entrant.
-        let done = match (o.synced_to(), i.synced_to()) {
+        let done = |o: &NoteStore, i: &NoteStore| match (o.synced_to(), i.synced_to()) {
             (Some(a), Some(b)) => height <= a.min(b),
             _ => false,
         };
-        if done {
-            return Ok((Vec::new(), Vec::new())); // already in
+        {
+            let o = stores.orchard.lock().map_err(|_| poisoned())?;
+            let i = stores.ironwood.lock().map_err(|_| poisoned())?;
+            if done(&o, &i) {
+                return Ok((Vec::new(), Vec::new())); // already in
+            }
+        }
+        // Read and decrypt the whole block — every memo decoded — before
+        // taking the note stores. A panic in a stranger's memo used to happen
+        // under both locks and poison them (BR-1); the network round-trip
+        // and the trial decryption no longer hold up anyone waiting on the
+        // stores either (A162).
+        //
+        // Lenient here, and strict below, once we know what the transaction
+        // is: one that spends our own note is one we sent, and a note it
+        // returns to us is **change** — held, never credited, never a reason
+        // to stop.
+        let mut block = Vec::new();
+        // One request for the whole block. Fetching each transaction
+        // separately cost a round-trip and a JSON parse apiece, which is what
+        // made a rescan take hours (A115).
+        for (txid, raw) in zebra.block_transactions(height)? {
+            if let Some(scanned) = self.scan_guarded(&raw, txid, height)? {
+                block.push((txid, scanned));
+            }
+        }
+        // The same rule as the deposit pass: a payment to an address this
+        // vault handed out belongs to its account, memo or not. Using the
+        // memo-only rule here stopped the tree walk on the very deposits
+        // per-account addresses exist to accept — a faucet or exchange paying
+        // without a memo (23 Sep, testnet).
+        let handed_out = self.addresses.lock().map(|m| m.clone()).unwrap_or_default();
+
+        let mut o = stores.orchard.lock().map_err(|_| poisoned())?;
+        let mut i = stores.ironwood.lock().map_err(|_| poisoned())?;
+        if done(&o, &i) {
+            return Ok((Vec::new(), Vec::new())); // fed while we were reading
         }
         o.begin_block(height);
         i.begin_block(height);
         // Everything below either completes the block or rewinds it. A block
         // half-appended would shift every later position by the missing tail
         // and every witness with it.
+        let mut held = Vec::new();
         let result = (|| {
             let mut deposits = Vec::new();
             let mut forced = Vec::new();
-            // One request for the whole block. Fetching each transaction
-            // separately cost a round-trip and a JSON parse apiece, which
-            // is what made a rescan take hours (A115).
-            for (txid, raw) in zebra.block_transactions(height)? {
-                // Lenient here, and strict below, once we know what the
-                // transaction is: one that spends our own note is one we
-                // sent, and a note it returns to us is **change** — held,
-                // never credited, never a reason to stop.
-                let scanned = match self.keys.scan_actions_lenient(&raw, txid, height) {
-                    Ok(x) => x,
-                    Err(_) => continue,
-                };
+            for (txid, scanned) in block {
                 let spends_ours = scanned.actions.iter().any(|a| match a.pool {
                     ValuePool::Orchard => o.holds_nullifier(&a.nullifier, self.keys.fvk()),
                     ValuePool::Ironwood => i.holds_nullifier(&a.nullifier, self.keys.fvk()),
@@ -1159,27 +1352,18 @@ impl Scanner {
                     };
                     s.spend_nullifier(&a.nullifier, self.keys.fvk());
                 }
-                // The same rule as the deposit pass: a payment to an address
-                // this vault handed out belongs to its account, memo or not.
-                // Using the memo-only rule here stopped the tree walk on the
-                // very deposits per-account addresses exist to accept — a
-                // faucet or exchange paying without a memo (23 Sep, testnet).
-                let handed_out = self.addresses.lock().map(|m| m.clone()).unwrap_or_default();
-                deposits.extend(
-                    classify_addressed(
-                        &scanned,
-                        spends_ours,
-                        self.attributions.get(&txid).copied(),
-                        txid,
-                        height,
-                        &handed_out,
-                    )
-                    .map_err(|amount| ScanRangeError::Unattributable {
-                        txid,
-                        height,
-                        amount,
-                    })?,
+                // What cannot be attributed is held — the note still goes in
+                // the store below — and the walk carries on (BR-2).
+                let (d, h) = classify_held(
+                    &scanned,
+                    spends_ours,
+                    self.attributions.get(&txid).copied(),
+                    txid,
+                    height,
+                    &handed_out,
                 );
+                deposits.extend(d);
+                held.extend(h);
                 forced.extend(scanned.forced.iter().cloned());
                 for a in scanned.actions {
                     let s = match a.pool {
@@ -1198,6 +1382,8 @@ impl Scanner {
             Ok(d) => {
                 o.finish_block(height);
                 i.finish_block(height);
+                drop((o, i));
+                self.hold(held);
                 Ok(d)
             }
             Err(e) => {
@@ -1409,6 +1595,108 @@ mod roundtrip {
 
     /// An anchor is the vault paying itself with a Zyn root in the memo. The
     /// scanner must see it as evidence, not as a deposit and not as a problem.
+    /// One of our notes as `take` would leave it, with the flags a test sets.
+    fn ours(zat: u64, to_index: Option<[u8; 11]>) -> ScannedAction {
+        let keys = VaultKeys::from_spending_key([7u8; 32]).unwrap();
+        let (out, domain) = output_with_memo(&keys, [0u8; 512], zat);
+        let (note, _addr, memo_back) =
+            zcash_note_encryption::try_note_decryption(&domain, &keys.ivk, &out).expect("own note");
+        ScannedAction {
+            pool: ValuePool::Orchard,
+            cmx: ExtractedNoteCommitment::from(note.commitment()),
+            nullifier: Nullifier::from_bytes(&[9u8; 32]).unwrap(),
+            ours: Some(note),
+            account: None,
+            memo: Some(memo_back.to_vec()),
+            to_index,
+            anchor: false,
+            by_vault: false,
+            forced: None,
+            cave_payment: None,
+            cave_reserved: false,
+            quarantined: false,
+        }
+    }
+
+    /// BR-2: a malformed `ZYC` memo — even at an issued deposit address — is
+    /// held for a human, and the rest of the transaction is still credited.
+    /// It used to fail the transaction, which stopped the tree walk for good.
+    #[test]
+    fn a_malformed_cave_memo_is_held_not_a_halt() {
+        let alice = [0xA1; 32];
+        let idx = *deposit_index(&alice).as_bytes();
+        let handed_out = BTreeMap::from([(idx, alice)]);
+        let mut scanned = Scanned::default();
+        let mut bad = ours(1, Some(idx));
+        bad.cave_reserved = true;
+        scanned.actions.push(bad);
+        scanned.actions.push(ours(50_000, Some(idx)));
+
+        let (deposits, held) = classify_held(&scanned, false, None, [3u8; 32], 7, &handed_out);
+        assert_eq!(deposits.len(), 1, "the good note is still Alice's");
+        assert_eq!(deposits[0].amount, Fixed(50_000 * ZAT));
+        assert_eq!(held.len(), 1);
+        assert_eq!((held[0].action, held[0].amount, held[0].why), (0, Fixed(ZAT), "a malformed Cave payment memo"));
+        // The old contract stands for callers that want it.
+        assert!(classify_addressed(&scanned, false, None, [3u8; 32], 7, &handed_out).is_err());
+    }
+
+    /// A memo-less note from a stranger at the vault's own address is held,
+    /// not a reason to stop reading the chain.
+    #[test]
+    fn a_memo_less_note_from_a_stranger_is_held() {
+        let mut scanned = Scanned::default();
+        scanned.actions.push(ours(10_000, Some(VAULT_INDEX)));
+        let (deposits, held) = classify_held(&scanned, false, None, [4u8; 32], 7, &BTreeMap::new());
+        assert!(deposits.is_empty());
+        assert_eq!(held.len(), 1);
+        // An attribution still decides it, as before.
+        let (deposits, held) = classify_held(&scanned, false, Some([0xB0; 32]), [4u8; 32], 7, &BTreeMap::new());
+        assert_eq!((deposits.len(), held.len()), (1, 0));
+    }
+
+    /// A note whose memos could not be read is held whatever its address
+    /// says: nothing in that transaction can be believed.
+    #[test]
+    fn a_quarantined_note_is_held_even_at_an_issued_address() {
+        let alice = [0xA1; 32];
+        let idx = *deposit_index(&alice).as_bytes();
+        let mut q = ours(20_000, Some(idx));
+        q.quarantined = true;
+        let mut scanned = Scanned::default();
+        scanned.actions.push(q);
+        let (deposits, held) = classify_held(&scanned, false, None, [5u8; 32], 7, &BTreeMap::from([(idx, alice)]));
+        assert!(deposits.is_empty());
+        assert_eq!(held[0].why, "reading its memo failed");
+    }
+
+    /// BR-1 defence in depth: a scan that panics is contained — the
+    /// transaction is read again without its memos — and does not unwind
+    /// into the caller (which held the note stores and died with them).
+    #[test]
+    fn a_panicking_scan_is_contained_and_falls_back_to_quarantine() {
+        let got = contained::<u32, ()>(|| panic!("a hostile memo"), || Ok(7), [6u8; 32], 9);
+        assert_eq!(got.unwrap(), Some(7));
+        let unreadable = contained::<u32, ()>(|| panic!("a"), || panic!("b"), [6u8; 32], 9);
+        assert!(unreadable.is_err(), "commitments that cannot be read stop the walk rather than skip");
+        assert_eq!(contained::<u32, ()>(|| Err(()), || Ok(1), [6u8; 32], 9).unwrap(), None, "not a transaction: not ours");
+    }
+
+    /// The quarantine scan keeps the vault's notes and reads no memo.
+    #[test]
+    fn a_quarantine_scan_keeps_our_notes_and_reads_nothing() {
+        let keys = VaultKeys::from_spending_key([7u8; 32]).unwrap();
+        let (out, domain) = deposit_to(&keys, [0xC0; 32], 30_000);
+        let decrypted = zcash_note_encryption::try_note_decryption(&domain, &keys.ivk, &out);
+        let mut scanned = Scanned::default();
+        let nf = Nullifier::from_bytes(&[9u8; 32]).unwrap();
+        let cmx = ExtractedNoteCommitment::from_bytes(&out.cmx).unwrap();
+        VaultKeys::take_quarantined(&mut scanned, ValuePool::Orchard, cmx, nf, decrypted, false);
+        let a = &scanned.actions[0];
+        assert!(a.ours.is_some() && a.quarantined && a.account.is_none());
+        assert!(scanned.deposits.is_empty());
+    }
+
     #[test]
     fn an_anchor_self_send_is_recognised_and_never_credited() {
         let keys = VaultKeys::from_spending_key([7u8; 32]).unwrap();
@@ -1436,6 +1724,7 @@ mod roundtrip {
             forced: None,
             cave_payment: None,
             cave_reserved: false,
+            quarantined: false,
         });
         // Even in a transaction that does not visibly spend our note and with
         // no attribution, an anchor is not an unaddressed deposit.

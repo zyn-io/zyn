@@ -2096,6 +2096,35 @@ fn bridge_pending_path(dir: &str, chain: u32) -> std::path::PathBuf {
     std::path::Path::new(dir).join(format!("chain-{chain}.pending"))
 }
 
+/// Write down the notes the vault holds and could not credit to anyone —
+/// a memo-less note at no issued address, a malformed Cave memo, a
+/// transaction whose memos could not be read. The scan has moved past them
+/// (BR-2); this file is what a human refunds or attributes from.
+/// `<txid> <height> <action> <zatoshi> <why>` per line, appended.
+fn record_unattributed(dir: &str, chain: u32, held: &[zyn_custody::shielded::Unattributed]) {
+    if held.is_empty() {
+        return;
+    }
+    let path = std::path::Path::new(dir).join(format!("chain-{chain}.unattributed"));
+    use std::io::Write as _;
+    let mut f = std::fs::OpenOptions::new().create(true).append(true).open(&path).ok();
+    for h in held {
+        // Displayed as Zcash displays it: byte-reversed.
+        let txid: String = h.txid.iter().rev().map(|b| format!("{b:02x}")).collect();
+        let zat = h.amount.0 / 10_000_000_000;
+        eprintln!(
+            "zyn-object-node: HELD {zat} zat in {txid} at {} (action {}): {} — not credited; listed in {}",
+            h.height,
+            h.action,
+            h.why,
+            path.display()
+        );
+        if let Some(f) = f.as_mut() {
+            let _ = writeln!(f, "{txid} {} {} {zat} {}", h.height, h.action, h.why);
+        }
+    }
+}
+
 /// Bridge passes run back to back before the tip is read again.
 const BRIDGE_BURST: usize = 400;
 
@@ -3743,6 +3772,7 @@ fn main() {
                     }
                 }
             }
+            record_unattributed(&dir2, chain, &scanner.take_held());
             // Deposits, once the trees are at the tip. Before that the vault's
             // own notes are still invisible, so the balance the watcher would
             // attest to is not the vault's balance -- and attesting to a
@@ -3788,6 +3818,7 @@ fn main() {
                         }
                         let after = b.watcher.scanned_to();
                         BRIDGE_JUDGED.store(after, std::sync::atomic::Ordering::SeqCst);
+                        record_unattributed(&dir2, chain, &scanner.take_held());
                         // Caught up, or not moving: either way the next thing
                         // worth doing is reading the tip again.
                         if after >= target || after == before {
