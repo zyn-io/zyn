@@ -119,31 +119,123 @@ const MAX_FRAME_WINDOW: u64 = 1_440;
 /// for good: a registration, or a launch or curve that puts nothing up (RPC-3,
 /// VM-5). Fewer than an epoch's 64, so fresh keys alone can never seal an
 /// epoch early, and the state they add grows at most this much per epoch.
-/// Inclusion, not consensus; per-client limits are the gateway's.
+/// Inclusion, not consensus.
 const FREE_PER_EPOCH: u32 = 32;
+/// Of those, what one client may take in an epoch, so a single sender cannot
+/// spend everyone's budget. A client is the visitor the Nap relay vouches for
+/// with `ZYN_RELAY_KEY`, else the connection's address.
+const FREE_PER_CLIENT: u32 = 4;
+/// Beside the budget, not out of it: an account with a deposit waiting for it
+/// registering its first viewing key. That account has money held for it, so
+/// a flood of free intents must never keep it from claiming it.
+const FIRST_REGISTER_LANE: u32 = 8;
+
+/// One epoch's free intents at one node: in all, by client, and in the lane.
+#[derive(Default)]
+struct FreeBudget {
+    epoch: u64,
+    used: u32,
+    lane: u32,
+    by_client: std::collections::BTreeMap<String, u32>,
+}
+
 /// Per node (its directory), so test rigs in one process do not share it.
-static FREE_ADMITTED: Mutex<std::collections::BTreeMap<String, (u64, u32)>> = Mutex::new(std::collections::BTreeMap::new());
+static FREE_ADMITTED: Mutex<std::collections::BTreeMap<String, FreeBudget>> = Mutex::new(std::collections::BTreeMap::new());
+
+/// Accounts with a deposit held for them until they register, as the bridge
+/// pass last recorded them.
+static PENDING_ACCOUNTS: Mutex<std::collections::BTreeSet<[u8; 32]>> = Mutex::new(std::collections::BTreeSet::new());
 
 fn costs_nothing(op: &Op) -> bool {
     matches!(op, Op::Register { .. } | Op::CreateLaunch { .. })
         || matches!(op, Op::CreateCurve { inputs, .. } if inputs.is_empty())
 }
 
-/// Count a free intent against the epoch's [`FREE_PER_EPOCH`].
-fn admit_free(dir: &str, epoch: u64, op: &Op) -> Option<&'static str> {
+/// What a free intent was charged to, so a later refusal can give it back.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum FreeCharge {
+    /// Not a free intent: nothing was charged.
+    Nothing,
+    Budget { dir: String, epoch: u64, client: String },
+    Lane { dir: String, epoch: u64 },
+}
+
+/// Charge a free intent to this epoch's budget, once every other check on it
+/// has passed. `first_register` is a Register for an account not yet
+/// registered that has a deposit waiting.
+fn charge_free(dir: &str, epoch: u64, client: &str, op: &Op, first_register: bool) -> Result<FreeCharge, &'static str> {
     if !costs_nothing(op) {
-        return None;
+        return Ok(FreeCharge::Nothing);
     }
     let mut g = FREE_ADMITTED.lock().unwrap();
-    let e = g.entry(dir.to_string()).or_insert((epoch, 0));
-    if e.0 != epoch {
-        *e = (epoch, 0);
+    let b = g.entry(dir.to_string()).or_default();
+    if b.epoch != epoch {
+        *b = FreeBudget { epoch, ..FreeBudget::default() };
     }
-    if e.1 >= FREE_PER_EPOCH {
-        return Some("this epoch has taken all the registrations and launches it can; try again next epoch");
+    if first_register && b.lane < FIRST_REGISTER_LANE {
+        b.lane += 1;
+        return Ok(FreeCharge::Lane { dir: dir.to_string(), epoch });
     }
-    e.1 += 1;
-    None
+    let mine = b.by_client.get(client).copied().unwrap_or(0);
+    if mine >= FREE_PER_CLIENT {
+        return Err("this client has sent its share of this epoch's registrations and launches; try again next epoch");
+    }
+    if b.used >= FREE_PER_EPOCH {
+        return Err("this epoch has taken all the registrations and launches it can; try again next epoch");
+    }
+    b.used += 1;
+    b.by_client.insert(client.to_string(), mine + 1);
+    Ok(FreeCharge::Budget { dir: dir.to_string(), epoch, client: client.to_string() })
+}
+
+/// Give back what [`charge_free`] took, for an intent that was then refused.
+fn refund_free(charge: &FreeCharge) {
+    let mut g = FREE_ADMITTED.lock().unwrap();
+    match charge {
+        FreeCharge::Nothing => {}
+        FreeCharge::Budget { dir, epoch, client } => {
+            if let Some(b) = g.get_mut(dir).filter(|b| b.epoch == *epoch) {
+                b.used = b.used.saturating_sub(1);
+                if let Some(n) = b.by_client.get_mut(client) {
+                    *n = n.saturating_sub(1);
+                }
+            }
+        }
+        FreeCharge::Lane { dir, epoch } => {
+            if let Some(b) = g.get_mut(dir).filter(|b| b.epoch == *epoch) {
+                b.lane = b.lane.saturating_sub(1);
+            }
+        }
+    }
+}
+
+/// Who a request is from, for the free budget: the visitor the Nap relay
+/// names in `x-zyn-client`, when the request carries the relay's key, else
+/// the connection's address (an IPv6 address by its /64). `head` is the
+/// request's headers, lower-cased.
+fn client_of(head: &str, peer: Option<std::net::IpAddr>, relay_key: Option<&str>) -> String {
+    let header = |name: &str| {
+        head.lines().find_map(|l| l.strip_prefix(name).and_then(|r| r.strip_prefix(':')).map(|v| v.trim().to_string()))
+    };
+    if let (Some(want), Some(given), Some(client)) = (relay_key, header("x-zyn-relay-key"), header("x-zyn-client")) {
+        if !client.is_empty() && client.len() <= 64 && token_matches(&given, &want.to_lowercase()) {
+            return format!("relay:{client}");
+        }
+    }
+    match peer {
+        Some(std::net::IpAddr::V6(v6)) => {
+            let g = v6.segments();
+            format!("ip:{:x}:{:x}:{:x}:{:x}::/64", g[0], g[1], g[2], g[3])
+        }
+        Some(ip) => format!("ip:{ip}"),
+        None => "ip:unknown".to_string(),
+    }
+}
+
+/// The relay's key, from `ZYN_RELAY_KEY`; unset means no relay is trusted.
+fn relay_key() -> Option<&'static str> {
+    static KEY: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    KEY.get_or_init(|| std::env::var("ZYN_RELAY_KEY").ok().filter(|k| !k.trim().is_empty()).map(|k| k.trim().to_string())).as_deref()
 }
 
 /// What the holders' door refuses before anything is counted or journalled
@@ -917,21 +1009,39 @@ fn load_issued(register: &AddressRegister, path: &std::path::Path) -> usize {
     n
 }
 
-/// Remember that `account` was given an address, once.
-fn remember_issued(account: &zyn_vm::spec::AccountId) {
+/// Addresses handed out to accounts that have not registered, at most: past
+/// this, an unregistered account is asked to register first (RPC-5). The
+/// method is open, and every address it remembers is a line on disk and an
+/// entry the scanner checks, for good; registered accounts are bounded by the
+/// door's registration budget and are always remembered.
+const MAX_HANDED_OUT: usize = 200_000;
+
+/// Remember that `account` was given an address, once. False when the
+/// register is full and the account has not registered.
+fn remember_issued(account: &zyn_vm::spec::AccountId, registered: bool) -> bool {
     let Some((register, path)) = ISSUED.get() else {
-        return;
+        return true;
     };
+    remember_in(register, path, account, registered, MAX_HANDED_OUT)
+}
+
+fn remember_in(register: &AddressRegister, path: &std::path::Path, account: &zyn_vm::spec::AccountId, registered: bool, cap: usize) -> bool {
     let index = *zyn_custody::shielded::deposit_index(account).as_bytes();
-    let mut map = register.lock().unwrap();
+    let Ok(mut map) = register.lock() else {
+        return false;
+    };
     if map.get(&index) == Some(account) {
-        return;
+        return true;
+    }
+    if !registered && map.len() >= cap {
+        return false;
     }
     map.insert(index, *account);
     use std::io::Write as _;
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
         let _ = writeln!(f, "{}", hex(account));
     }
+    true
 }
 
 /// The zatoshi the vault holds for others: issued ZEC.zy, exits owed, and
@@ -1182,6 +1292,7 @@ fn handle(
         zyn_custody::shielded::VaultKeys,
         zcash_protocol::consensus::NetworkType,
     )>,
+    client: &str,
 ) -> String {
     let method = field(body, "method").unwrap_or_default();
     match method.as_str() {
@@ -1931,7 +2042,9 @@ fn handle(
                 let n = node.lock().unwrap();
                 n.state().viewing.contains_key(&account)
             };
-            remember_issued(&account);
+            if !remember_issued(&account, registered) {
+                return err("this vault has handed out as many addresses to unregistered accounts as it keeps; register a viewing key first, then ask again");
+            }
             format!(
                 "{{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{{\"address\":\"{}\",\"registered\":{},\"note\":\"{}\"}}}}",
                 keys.0.deposit_address(&account, keys.1),
@@ -2071,9 +2184,6 @@ fn handle(
             if let Some(why) = refusal {
                 return err(why);
             }
-            if let Some(why) = admit_free(dir, epoch_now, authorized.intent()) {
-                return err(why);
-            }
             // Inclusion, not consensus (audit, 6 Oct 2026): an order refunded at
             // the seal costs nothing, so one account could fill a curve's,
             // pool's or the routes' batch with dust every epoch. The
@@ -2096,6 +2206,20 @@ fn handle(
                     return err("lending waits: the lending clock has not moved for five minutes; try again shortly");
                 }
             }
+            // The free budget is charged last, once every check above has
+            // passed, and given back if the replay index or the VM refuses:
+            // a refused frame must not spend a slot someone else needed.
+            let first_register = match authorized.intent() {
+                Op::Register { account, .. } => {
+                    !node.lock().unwrap().state().viewing.contains_key(account)
+                        && PENDING_ACCOUNTS.lock().map(|p| p.contains(account)).unwrap_or(false)
+                }
+                _ => false,
+            };
+            let charge = match charge_free(dir, epoch_now, client, authorized.intent(), first_register) {
+                Ok(c) => c,
+                Err(why) => return err(why),
+            };
             if let Some(r) = REPLAY.get() {
                 let mut r = r.lock().unwrap();
                 r.prune(epoch_now);
@@ -2106,11 +2230,15 @@ fn handle(
                 let fresh_frame = r.fresh(frame_key(&frame), expiry);
                 let fresh_act = r.fresh(act_key, expiry);
                 if !fresh_frame || !fresh_act {
+                    refund_free(&charge);
                     return err("already applied: this exact authorization has been used");
                 }
                 let _ = r.save(std::path::Path::new(dir), chain);
             }
             let receipts = apply_authorized(authorized, node, journal, pub_log, dir, chain);
+            if !receipts.is_empty() && receipts.iter().all(ObjectVm::rejected) {
+                refund_free(&charge);
+            }
             format!(
                 "{{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{{\"receipts\":\"{}\"}}}}",
                 escape(&format!("{receipts:?}"))
@@ -2544,6 +2672,9 @@ fn bridge_pass(
     // crash it must be the list of what is owed: a cursor that is behind
     // costs a rescan, and the VM refuses the duplicate credit anyway.
     let _ = std::fs::write(bridge_pending_path(dir, chain), bridge.pending.encode());
+    if let Ok(mut p) = PENDING_ACCOUNTS.lock() {
+        *p = bridge.pending.debts().iter().map(|d| d.account).collect();
+    }
     PENDING_ZAT.store(
         bridge
             .pending
@@ -2827,11 +2958,12 @@ fn serve(mut s: TcpStream, node: Arc<Mutex<Node<ObjectVm>>>, journal: Arc<Mutex<
             }
             if buf.len() >= pos + 4 + want {
                 let body = String::from_utf8_lossy(&buf[pos + 4..pos + 4 + want]).to_string();
+                let client = client_of(&head, s.peer_addr().ok().map(|a| a.ip()), relay_key());
                 let out = with_request_id(
                     &body,
                     handle(
                         &body, &node, &journal, anchoring, &pub_log, &dir, chain,
-                        da_dir.as_deref(), &sync, vault.as_ref(),
+                        da_dir.as_deref(), &sync, vault.as_ref(), &client,
                     ),
                 );
                 let _ = s.write_all(
@@ -4531,7 +4663,7 @@ mod signed_door {
             );
             let out = handle(
                 &body, &self.node, &self.journal, false, &self.pub_log, &self.dir, CHAIN, None,
-                &self.sync, None,
+                &self.sync, None, "ip:127.0.0.1",
             );
             serde_json::from_str(&out).expect("the door answers JSON")
         }
@@ -4595,6 +4727,23 @@ mod signed_door {
         assert_eq!(r.node.lock().unwrap().state().viewing.len(), 1);
     }
 
+    /// RPC-5: an open method cannot grow the address register without bound;
+    /// past the cap only registered accounts are remembered.
+    #[test]
+    fn the_address_register_keeps_strangers_only_up_to_its_cap() {
+        let r = rig("handed-out");
+        let path = std::path::Path::new(&r.dir).join("issued");
+        let register: AddressRegister = Arc::new(Mutex::new(std::collections::BTreeMap::new()));
+        for i in 0..3u8 {
+            assert!(remember_in(&register, &path, &[i; 32], false, 3));
+        }
+        assert!(!remember_in(&register, &path, &[9; 32], false, 3), "a fourth stranger is not kept");
+        assert!(remember_in(&register, &path, &[0; 32], false, 3), "one already kept is still known");
+        assert!(remember_in(&register, &path, &[10; 32], true, 3), "a registered account always is");
+        assert_eq!(register.lock().unwrap().len(), 4);
+        assert_eq!(std::fs::read_to_string(&path).unwrap().lines().count(), 4);
+    }
+
     /// The catch-all: a panic while the node lock is held is seen, so the
     /// watchdog can stop the process instead of leaving it hung.
     #[test]
@@ -4632,21 +4781,83 @@ mod signed_door {
         assert!(v["error"]["message"].as_str().unwrap_or_default().contains("already registered"), "{v}");
     }
 
+    fn free_used(dir: &str) -> (u64, u32, u32) {
+        FREE_ADMITTED.lock().unwrap().get(dir).map(|b| (b.epoch, b.used, b.lane)).unwrap_or_default()
+    }
+
     /// RPC-3: intents that cost nothing and leave state behind get at most
-    /// `FREE_PER_EPOCH` in an epoch, fewer than seal one, so fresh keys alone
-    /// cannot hurry the clock; the next epoch has its own.
+    /// `FREE_PER_EPOCH` an epoch, fewer than seal one, and one client at most
+    /// `FREE_PER_CLIENT` of them; an account with a deposit waiting has its
+    /// own lane for its first registration; the next epoch starts afresh.
     #[test]
-    fn free_intents_are_capped_per_epoch() {
+    fn free_intents_are_capped_per_epoch_and_per_client() {
         let register = Op::Register { account: [1; 32], program: zyn_vm::program::register_viewing_key(), viewing: [2; 32] };
         let dir = "free-budget-test";
-        for i in 0..FREE_PER_EPOCH {
-            assert_eq!(admit_free(dir, 5, &register), None, "free intent {i}");
+        for i in 0..FREE_PER_CLIENT {
+            assert!(charge_free(dir, 5, "ip:a", &register, false).is_ok(), "free intent {i}");
         }
-        assert!(admit_free(dir, 5, &register).is_some_and(|w| w.contains("registrations and launches")));
-        assert_eq!(admit_free(dir, 6, &register), None, "a new epoch, a new budget");
+        let one = charge_free(dir, 5, "ip:a", &register, false);
+        assert!(one.is_err_and(|w| w.contains("this client")), "one client is capped");
+        assert!(charge_free(dir, 5, "relay:b", &register, false).is_ok(), "another still gets through");
+        for c in 0..(FREE_PER_EPOCH - FREE_PER_CLIENT - 1) {
+            assert!(charge_free(dir, 5, &format!("relay:c{}", c / FREE_PER_CLIENT), &register, false).is_ok());
+        }
+        let all = charge_free(dir, 5, "relay:z", &register, false);
+        assert!(all.is_err_and(|w| w.contains("this epoch")), "the epoch's budget is spent");
+        for _ in 0..FIRST_REGISTER_LANE {
+            assert!(matches!(charge_free(dir, 5, "relay:z", &register, true), Ok(FreeCharge::Lane { .. })), "a waiting deposit's account still registers");
+        }
+        assert!(charge_free(dir, 5, "relay:z", &register, true).is_err(), "the lane has a size too");
+        assert!(charge_free(dir, 6, "ip:a", &register, false).is_ok(), "a new epoch, a new budget");
         let spend = Op::Spend { spender: [1; 32], program: zyn_vm::program::private_transfer(), inputs: vec![], outputs: vec![] };
-        assert_eq!(admit_free(dir, 5, &spend), None, "only free intents count");
+        assert_eq!(charge_free(dir, 6, "ip:a", &spend, false), Ok(FreeCharge::Nothing), "only free intents count");
         assert!(FREE_PER_EPOCH < 64);
+    }
+
+    /// RPC-3: a free frame the replay index or the VM refuses gives its slot
+    /// back, so refused or replayed frames cannot drain the budget.
+    #[test]
+    fn refused_or_replayed_free_frames_spend_no_budget() {
+        let r = rig("free-refund");
+        // Refused by the VM: a zero viewing key.
+        let key = SigningKey::from_bytes(&[0x51u8; 32]);
+        let account = zyn_vm::auth::account_of(zyn_vm::auth::Scheme::Ed25519, key.verifying_key().as_bytes());
+        let intent = Op::Register { account, program: zyn_vm::program::register_viewing_key(), viewing: [0; 32] };
+        let auth = Authorization { chain_id: CHAIN, vm_id: zyn_vm::zvm::vm_id::<ObjectVm>(), valid_until_epoch: 1_000 };
+        let cred = Credential::Ed25519 { key: key.verifying_key().to_bytes(), signature: key.sign(&signing_payload::<ObjectVm>(&auth, &intent)).to_bytes() };
+        let a = authorize_intent::<ObjectVm>(&[cred], &auth, intent, r.node.lock().unwrap().state()).unwrap();
+        let v = r.submit(&encode_authorized::<ObjectVm>(&a));
+        assert!(v["result"]["receipts"].as_str().unwrap_or_default().contains("Refused"), "{v}");
+        assert_eq!(free_used(&r.dir).1, 0, "a refused registration gave its slot back");
+
+        // Applied once, then replayed.
+        let key = SigningKey::from_bytes(&[0x52u8; 32]);
+        let frame = register_frame(&key, &key, 1_000);
+        assert!(r.submit(&frame).get("error").is_none());
+        let after = free_used(&r.dir);
+        assert_eq!(after.1, 1);
+        assert!(r.submit(&frame)["error"]["message"].as_str().unwrap().contains("already applied"));
+        assert_eq!(free_used(&r.dir), after, "a replay is refused before it is charged");
+
+        let mut charge = charge_free("refund-unit", 1, "ip:x", &Op::Register { account: [3; 32], program: zyn_vm::program::register_viewing_key(), viewing: [4; 32] }, false).unwrap();
+        refund_free(&charge);
+        assert_eq!(free_used("refund-unit").1, 0);
+        charge = FreeCharge::Nothing;
+        refund_free(&charge);
+    }
+
+    /// Who a request is from: the relay's visitor only with the relay's
+    /// key, else the connection (an IPv6 address by its /64).
+    #[test]
+    fn the_client_is_the_relays_visitor_only_with_the_relays_key() {
+        let key = "ab".repeat(32);
+        let head = format!("post / http/1.1\r\nx-zyn-relay-key: {key}\r\nx-zyn-client: 203.0.113.0/24\r\n").to_lowercase();
+        let peer: Option<std::net::IpAddr> = "127.0.0.1".parse().ok();
+        assert_eq!(client_of(&head, peer, Some(&key)), "relay:203.0.113.0/24");
+        assert_eq!(client_of(&head, peer, Some(&"cd".repeat(32))), "ip:127.0.0.1", "a wrong key is not the relay");
+        assert_eq!(client_of(&head, peer, None), "ip:127.0.0.1", "no key configured, no relay trusted");
+        let v6: Option<std::net::IpAddr> = "2001:db8:1:2:3:4:5:6".parse().ok();
+        assert_eq!(client_of("", v6, None), "ip:2001:db8:1:2::/64");
     }
 
     #[test]
@@ -4858,7 +5069,7 @@ mod market_door {
         fn call(&self, body: &str) -> serde_json::Value {
             let out = handle(
                 body, &self.node, &self.journal, false, &self.pub_log, &self.dir, CHAIN, None,
-                &self.sync, None,
+                &self.sync, None, "ip:127.0.0.1",
             );
             serde_json::from_str(&out).expect("JSON")
         }

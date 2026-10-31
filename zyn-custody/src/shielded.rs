@@ -891,7 +891,12 @@ impl Scanner {
                     }),
                     None => false,
                 };
-                let handed_out = self.addresses.lock().map(|m| m.clone()).unwrap_or_default();
+                // Read in place, not cloned: the map holds every address ever
+                // handed out, and a copy per transaction made each block's
+                // scan as slow as the map was long (BR-10).
+                let held = self.addresses.lock();
+                let none = BTreeMap::new();
+                let handed_out = held.as_deref().unwrap_or(&none);
                 found.extend(
                     classify_addressed(
                         &scanned,
@@ -899,7 +904,7 @@ impl Scanner {
                         self.attributions.get(&txid).copied(),
                         txid,
                         height,
-                        &handed_out,
+                        handed_out,
                     )
                     .map_err(|amount| ScanRangeError::Unattributable {
                         txid,
@@ -1164,7 +1169,12 @@ impl Scanner {
                 // Using the memo-only rule here stopped the tree walk on the
                 // very deposits per-account addresses exist to accept — a
                 // faucet or exchange paying without a memo (23 Sep, testnet).
-                let handed_out = self.addresses.lock().map(|m| m.clone()).unwrap_or_default();
+                // Read in place, not cloned: the map holds every address ever
+                // handed out, and a copy per transaction made each block's
+                // scan as slow as the map was long (BR-10).
+                let held = self.addresses.lock();
+                let none = BTreeMap::new();
+                let handed_out = held.as_deref().unwrap_or(&none);
                 deposits.extend(
                     classify_addressed(
                         &scanned,
@@ -1172,7 +1182,7 @@ impl Scanner {
                         self.attributions.get(&txid).copied(),
                         txid,
                         height,
-                        &handed_out,
+                        handed_out,
                     )
                     .map_err(|amount| ScanRangeError::Unattributable {
                         txid,
