@@ -108,3 +108,19 @@ test('the phone app\'s browser asks for a scope too', () => {
   assert.ok(gate > 0 && gate < b.indexOf("if (m.kind === 'read' || m.kind === 'auto') return m.run"));
   assert.match(b, /function forget\(origin\) \{ keep\(without\(/);
 });
+
+// NAP-9: the phone app kept a connection as origin → network only, so a site
+// connected under one wallet was connected to the next wallet opened in the
+// app. It now keeps and checks the account, as the connect window does.
+test('the phone app\'s browser binds a connection to the wallet that made it', () => {
+  const b = src('nap-browser.js');
+  assert.match(b, /const isConnected = \(origin, net, account\) => connectedTo\(read\(\), origin, net, account\);/);
+  assert.match(b, /function remember\(origin, net, account\) \{ keep\(withConnection\(read\(\), origin, net, account\)\); \}/);
+  assert.equal((b.match(/isConnected\(origin, config\.id\)/g) || []).length, 0, 'every check names the wallet');
+  assert.match(b, /isConnected\(origin, config\.id, identity\.accountHex\)/);
+  assert.match(b, /remember\(origin, config\.id, identity\.accountHex\)/);
+  // A record that names another wallet is not this one's connection.
+  const list = withConnection({}, SITE, 'testnet', OTHER);
+  assert.equal(connectedTo(list, SITE, 'testnet', ME), false);
+  assert.equal(connectedTo({ [SITE]: { network: 'testnet', at: 1, scopes: [] } }, SITE, 'testnet', ME), false, 'nor one kept before the account was');
+});
