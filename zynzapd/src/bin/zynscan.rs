@@ -379,21 +379,6 @@ impl Index {
         }
     }
 
-    fn reset(&mut self) {
-        let fresh = Index::new(self.chain, self.max_io, self.data.clone());
-        self.vm = fresh.vm;
-        self.epochs.clear();
-        self.txs.clear();
-        self.refs.clear();
-        self.waiting.clear();
-        self.claimed_in.clear();
-        self.coins.clear();
-        self.exit_tx.clear();
-        self.exit_paid_in.clear();
-        self.next_epoch = 0;
-        self.applied_in_open = 0;
-    }
-
     /// Read whatever the journal holds past where this index is. Stops at the
     /// open epoch; picks up its new records next time.
     fn ingest(&mut self) -> Result<(), String> {
@@ -464,40 +449,78 @@ impl Index {
         }
     }
 
-    fn refresh(&mut self, node: &str) {
-        let mut errors = Vec::new();
-        if let Err(e) = self.ingest() {
-            // A journal that no longer replays from where we were (a rewound
-            // node, a restored backup) is rebuilt from genesis rather than
-            // patched: the index must be what the files say, all of it.
-            self.reset();
-            if let Err(e2) = self.ingest() {
-                errors.push(format!("journal: {e2}"));
-            } else {
-                eprintln!("zynscan: rebuilt from genesis after: {e}");
-            }
-        }
-        match zynzapd::object_client::call(node, "zyn_status", json!({})) {
+    /// Take in what the node said (read with no lock held).
+    fn absorb(&mut self, view: NodeView, mut errors: Vec<String>) {
+        match view.status {
             Ok(v) => self.status = v,
             Err(e) => errors.push(format!("status: {e}")),
         }
-        match zynzapd::object_client::call(node, "zyn_market", json!({})) {
+        match view.market {
             Ok(v) => self.market = v,
             Err(e) => errors.push(format!("market: {e}")),
         }
-        if let Ok(Value::Array(rows)) = zynzapd::object_client::call(node, "zyn_anchors", json!({})) {
-            for r in rows {
-                if let (Some(e), Some(h), Some(t)) = (r["epoch"].as_u64(), r["height"].as_u64(), r["txid"].as_str()) {
-                    if h > 0 {
-                        self.anchors.insert(e, (h, t.to_string()));
-                    }
+        for r in view.anchors {
+            if let (Some(e), Some(h), Some(t)) = (r["epoch"].as_u64(), r["height"].as_u64(), r["txid"].as_str()) {
+                if h > 0 {
+                    self.anchors.insert(e, (h, t.to_string()));
                 }
             }
         }
         self.error = if errors.is_empty() { None } else { Some(errors.join("; ")) };
         self.at = now();
     }
+}
 
+/// The node's public reads, as one refresh takes them.
+struct NodeView {
+    status: Result<Value, String>,
+    market: Result<Value, String>,
+    anchors: Vec<Value>,
+}
+
+fn read_node(node: &str) -> NodeView {
+    NodeView {
+        status: zynzapd::object_client::call(node, "zyn_status", json!({})),
+        market: zynzapd::object_client::call(node, "zyn_market", json!({})),
+        anchors: match zynzapd::object_client::call(node, "zyn_anchors", json!({})) {
+            Ok(Value::Array(rows)) => rows,
+            _ => Vec::new(),
+        },
+    }
+}
+
+/// One refresh of the shared index. The lock is held only to take in new
+/// journal records and the node's answers, never across a call to the node
+/// (each may take up to its 30 s timeout) or a rebuild from genesis: every
+/// API request waits on this lock, so holding it there stopped the page for
+/// as long as the node was slow (audit AUX, Low tail).
+fn refresh_shared(ix: &Mutex<Index>, node: &str) {
+    let view = read_node(node);
+    let mut errors = Vec::new();
+    let failed = ix.lock().unwrap().ingest().err();
+    if let Some(e) = failed {
+        // A journal that no longer replays from where we were (a rewound
+        // node, a restored backup) is rebuilt from genesis rather than
+        // patched: the index must be what the files say, all of it. Built
+        // aside and swapped in, so the page keeps answering meanwhile.
+        let (chain, max_io, data) = {
+            let i = ix.lock().unwrap();
+            (i.chain, i.max_io, i.data.clone())
+        };
+        let mut fresh = Index::new(chain, max_io, data);
+        let rebuilt = fresh.ingest();
+        let mut i = ix.lock().unwrap();
+        fresh.anchors = std::mem::take(&mut i.anchors);
+        match rebuilt {
+            Ok(()) => eprintln!("zynscan: rebuilt from genesis after: {e}"),
+            Err(e2) => errors.push(format!("journal: {e2}")),
+        }
+        *i = fresh;
+    }
+    ix.lock().unwrap().absorb(view, errors);
+}
+
+impl Index {
     /// What ties a bridge deposit to its source and to the claim that took it.
     fn bridge_links(&mut self, op: &Op, receipts: &[Receipt], seq: u64, detail: &mut Value) {
         match op {
@@ -761,7 +784,7 @@ fn main() {
     let max_io: u32 = env("ZYN_MAX_IO", "").parse().unwrap_or(zynzapd::object_verify::DEFAULT_MAX_IO);
 
     let ix = Arc::new(Mutex::new(Index::new(chain, max_io, data)));
-    ix.lock().unwrap().refresh(&node);
+    refresh_shared(&ix, &node);
     {
         let i = ix.lock().unwrap();
         eprintln!(
@@ -775,7 +798,7 @@ fn main() {
         let ix = ix.clone();
         std::thread::spawn(move || loop {
             std::thread::sleep(std::time::Duration::from_secs(refresh));
-            ix.lock().unwrap().refresh(&node);
+            refresh_shared(&ix, &node);
         });
     }
     let listener = TcpListener::bind(&listen).unwrap_or_else(|e| {
@@ -835,6 +858,28 @@ mod tests {
         assert_eq!(redact(kind, operator, None, 1, 1), (None, None, None));
         // Everything else keeps its reason and counts.
         assert_eq!(redact("Swap", false, why.clone(), 1, 2), (why, Some(1), Some(2)));
+    }
+
+    /// A node that takes its full timeout to answer used to hold the
+    /// index's lock for it, and every API request waited behind.
+    #[test]
+    fn the_api_answers_while_the_node_is_slow() {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let node = format!("http://127.0.0.1:{}", l.local_addr().unwrap().port());
+        // A node that takes connections and never answers.
+        std::thread::spawn(move || {
+            let held: Vec<_> = l.incoming().flatten().collect();
+            drop(held);
+        });
+        let dir = std::env::temp_dir().join(format!("zynscan-slow-{}", std::process::id()));
+        let ix = Arc::new(Mutex::new(Index::new(212, 16, dir)));
+        let shared = ix.clone();
+        std::thread::spawn(move || refresh_shared(&shared, &node));
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let start = std::time::Instant::now();
+        let (code, _) = route(&ix.lock().unwrap(), "testnet", "/api/summary");
+        assert_eq!(code, 200);
+        assert!(start.elapsed() < std::time::Duration::from_millis(200), "{:?}", start.elapsed());
     }
 
     #[test]

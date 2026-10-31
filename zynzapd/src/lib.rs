@@ -14,6 +14,7 @@ pub mod claim;
 pub mod client;
 pub mod whitelist;
 pub mod config;
+pub mod conn;
 pub mod dacrypt;
 pub mod deposits;
 pub mod draw;

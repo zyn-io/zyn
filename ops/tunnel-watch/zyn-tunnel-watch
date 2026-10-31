@@ -43,14 +43,16 @@ if [ -z "$body" ]; then
 fi
 
 down=$(printf '%s' "$body" | python3 -c '
-import sys, json
+import sys, json, re
 port = sys.argv[1]
 try:
     h = json.load(sys.stdin)["result"]["health"]
 except Exception:
     sys.exit(2)          # unparseable: say nothing rather than guess
 for e in h:
-    if port in e.get("name", ""):
+    # The port as a whole number in the name: a substring match took
+    # "18211" for 8211 and could call a dead tunnel healthy.
+    if port in re.findall(r"\d+", e.get("name", "")):
         print("1" if e.get("down") else "0")
         sys.exit(0)
 sys.exit(3)              # the sequencer does not know this port

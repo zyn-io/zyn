@@ -19,20 +19,115 @@
 //! per connection.
 
 use std::net::{TcpListener, TcpStream};
-use std::path::PathBuf;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use zcash_primitives::block::Block;
 use zcash_protocol::consensus::{Network, NetworkUpgrade, Parameters};
 use zyn_custody::compact::CompactBlock;
 use zyn_custody::lightd::*;
 use zyn_custody::zebra::{Network as ZebraNet, Zebra};
+use zynzapd::conn::{Deadline, Gate, Progress};
 
 struct Server {
     zebra: Zebra,
     network: Network,
     data: PathBuf,
+    /// BLOCKS requests being answered now (see `MAX_BLOCKS_IN_FLIGHT`).
+    blocks_busy: AtomicUsize,
+    /// One fetch per height at a time, striped: a second request for a block
+    /// being fetched waits for it and then reads the cache.
+    fetching: Vec<Mutex<()>>,
+    /// How long a request may take to arrive (more only as its bytes do),
+    /// and its reply to leave on top of its size (`REQUEST_DEADLINE`).
+    deadline: Duration,
+    /// How long a TCP connection may wait between requests (`IDLE_DEADLINE`).
+    idle: Duration,
 }
+
+/// Connections served at once, per door. Above it a client is told the
+/// server is busy and the connection is closed, so nobody can hold every
+/// file descriptor (and then spin `accept` on EMFILE) by opening sockets and
+/// saying nothing (audit AUX-1).
+const MAX_CONNECTIONS: usize = 256;
+/// Of those, the most one peer may hold. Loopback is not counted: the HTTP
+/// door's every client arrives from nginx or a tunnel.
+const MAX_PER_PEER: usize = 16;
+/// BLOCKS requests answered at once. Every one of them may call Zebra up to
+/// `MAX_UNCACHED` times, and on Contabo that Zebra is the mainnet sequencer's.
+const MAX_BLOCKS_IN_FLIGHT: usize = 8;
+/// Blocks a single request may have fetched from Zebra; the rest of its range
+/// comes back short, and the wallet asks again from where it stopped. Cached
+/// blocks do not count: a warm range still comes back a thousand at a time.
+const MAX_UNCACHED: usize = 100;
+/// Stripes in `Server::fetching`.
+const FETCH_STRIPES: usize = 64;
+/// From the start of a request (accept, or the end of the last reply) to its
+/// last byte, and again for its reply, plus their sizes at
+/// `conn::MIN_BYTES_PER_SEC`. A deadline, not a per-read timeout: a client
+/// trickling a byte at a time is cut off all the same.
+const REQUEST_DEADLINE: Duration = Duration::from_secs(30);
+
+/// A place among `MAX_*` counted by `busy`, given back however the work ends.
+struct Slot<'a>(&'a AtomicUsize);
+
+impl<'a> Slot<'a> {
+    fn take(busy: &'a AtomicUsize, max: usize) -> Option<Slot<'a>> {
+        if busy.fetch_add(1, Ordering::SeqCst) >= max {
+            busy.fetch_sub(1, Ordering::SeqCst);
+            return None;
+        }
+        Some(Slot(busy))
+    }
+}
+
+impl Drop for Slot<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Accept on `listener` forever, at most `MAX_CONNECTIONS` at once and
+/// `MAX_PER_PEER` from one peer; above that, `busy` answers the client
+/// before its connection closes. A place is a `conn::Ticket`, given back on
+/// drop, so a handler that panics cannot leak one.
+fn accept_loop(
+    listener: TcpListener,
+    s: Arc<Server>,
+    serve: fn(&Server, TcpStream) -> std::io::Result<()>,
+    busy: fn(&mut TcpStream),
+) {
+    let gate = Gate::new(MAX_CONNECTIONS, MAX_PER_PEER);
+    for stream in listener.incoming() {
+        let mut stream = match stream {
+            Ok(st) => st,
+            // A failed accept (out of descriptors) leaves the connection
+            // queued; retrying at once would spin a core.
+            Err(_) => {
+                std::thread::sleep(Duration::from_millis(100));
+                continue;
+            }
+        };
+        let Ok(peer) = stream.peer_addr() else { continue };
+        let ticket = match gate.admit(peer.ip()) {
+            Ok(t) => t,
+            Err(_) => {
+                let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+                busy(&mut stream);
+                continue;
+            }
+        };
+        let s = Arc::clone(&s);
+        std::thread::spawn(move || {
+            let _ticket = ticket;
+            let _ = serve(&s, stream);
+        });
+    }
+}
+
+const BUSY: &str = "the block server is busy; try again in a moment";
 
 fn env(k: &str, d: &str) -> String {
     std::env::var(k).unwrap_or_else(|_| d.to_string())
@@ -73,42 +168,81 @@ fn main() {
         "zyn-lightd: {:?} via {} at height {}, serving on {}",
         network, zebra_addr, tip, listen
     );
-    let server = Arc::new(Server {
-        zebra,
-        network,
-        data,
-    });
+    let server = Arc::new(Server::new(zebra, network, data));
     if let Ok(http) = std::env::var("ZYN_LIGHTD_HTTP") {
         let web = TcpListener::bind(&http).expect("bind http");
         eprintln!("zyn-lightd: HTTP door on {}", http);
         let s = Arc::clone(&server);
         std::thread::spawn(move || {
-            for stream in web.incoming().flatten() {
-                let s = Arc::clone(&s);
-                std::thread::spawn(move || {
-                    let _ = handle_http(&s, stream);
-                });
-            }
+            accept_loop(web, s, handle_http, |st| {
+                let _ = respond(st, "503 Service Unavailable", BUSY.as_bytes());
+            })
         });
     }
-    for stream in listener.incoming().flatten() {
-        let s = Arc::clone(&server);
-        std::thread::spawn(move || {
-            let _ = handle(&s, stream);
-        });
+    accept_loop(listener, server, handle, |st| {
+        let _ = write_frame(st, &reply::err(BUSY));
+    });
+}
+
+impl Server {
+    fn new(zebra: Zebra, network: Network, data: PathBuf) -> Server {
+        Server {
+            zebra,
+            network,
+            data,
+            blocks_busy: AtomicUsize::new(0),
+            fetching: (0..FETCH_STRIPES).map(|_| Mutex::new(())).collect(),
+            deadline: REQUEST_DEADLINE,
+            idle: IDLE_DEADLINE,
+        }
     }
 }
 
+/// The largest request frame the TCP door reads: the largest valid request
+/// is a SEND, and it gets the HTTP door's limit.
+const TCP_MAX_FRAME: usize = HTTP_MAX_BODY;
+/// Between requests on one TCP connection.
+const IDLE_DEADLINE: Duration = Duration::from_secs(10);
+/// One TCP connection serves at most this many requests, for at most this
+/// long; then it is closed and the wallet opens another. Without it a
+/// client could hold a place for ever by asking for INFO now and then.
+const MAX_REQUESTS_PER_CONNECTION: usize = 1000;
+const MAX_CONNECTION_LIFETIME: Duration = Duration::from_secs(600);
+
 fn handle(s: &Server, mut stream: TcpStream) -> std::io::Result<()> {
-    stream.set_read_timeout(Some(std::time::Duration::from_secs(30)))?;
-    loop {
-        let req = match read_frame(&mut stream, 4 << 20) {
-            Ok(r) => r,
-            Err(_) => return Ok(()),
+    let opened = std::time::Instant::now();
+    for _ in 0..MAX_REQUESTS_PER_CONNECTION {
+        if opened.elapsed() >= MAX_CONNECTION_LIFETIME {
+            break;
+        }
+        // The next request's length within the idle deadline; its body by
+        // a deadline that grows only with the bytes that arrive.
+        let mut len = [0u8; 4];
+        if Deadline::after(s.idle).read_exact(&mut stream, &mut len).is_err() {
+            return Ok(());
+        }
+        let n = u32::from_be_bytes(len) as usize;
+        if n > TCP_MAX_FRAME {
+            return Ok(());
+        }
+        let mut req = Vec::new();
+        if Progress::new(s.deadline).read_into(&mut stream, &mut req, n).is_err() {
+            return Ok(());
+        }
+        // A request that does not decode is answered once and the
+        // connection closed: a client sending rubbish gets nothing more.
+        let (reply, close) = match Request::decode(&req) {
+            Ok(r) => (dispatch_request(s, r), false),
+            Err(e) => (reply::err(e), true),
         };
-        let reply = dispatch(s, &req);
-        write_frame(&mut stream, &reply)?;
+        let by = Deadline::for_bytes(s.deadline, reply.len() as u64);
+        by.write_all(&mut stream, &(reply.len() as u32).to_be_bytes())?;
+        by.write_all(&mut stream, &reply)?;
+        if close {
+            return Ok(());
+        }
     }
+    Ok(())
 }
 
 /// The largest request body the HTTP door reads. A SEND carries a whole
@@ -147,20 +281,21 @@ fn parse_head(head: &[u8]) -> Option<Head> {
 }
 
 fn respond(stream: &mut TcpStream, status: &str, body: &[u8]) -> std::io::Result<()> {
-    use std::io::Write;
-    write!(
-        stream,
+    respond_by(stream, Deadline::for_bytes(REQUEST_DEADLINE, body.len() as u64), status, body)
+}
+
+fn respond_by(stream: &mut TcpStream, by: Deadline, status: &str, body: &[u8]) -> std::io::Result<()> {
+    let head = format!(
         "HTTP/1.1 {}\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
         status,
         body.len()
-    )?;
-    stream.write_all(body)?;
-    stream.flush()
+    );
+    by.write_all(stream, head.as_bytes())?;
+    by.write_all(stream, body)
 }
 
 fn handle_http(s: &Server, mut stream: TcpStream) -> std::io::Result<()> {
-    use std::io::Read;
-    stream.set_read_timeout(Some(std::time::Duration::from_secs(30)))?;
+    let by = Deadline::after(s.deadline);
     let mut buf = Vec::with_capacity(1024);
     let mut chunk = [0u8; 4096];
     let split = loop {
@@ -170,7 +305,7 @@ fn handle_http(s: &Server, mut stream: TcpStream) -> std::io::Result<()> {
         if buf.len() > HTTP_MAX_HEAD {
             return respond(&mut stream, "431 Request Header Fields Too Large", b"");
         }
-        let n = stream.read(&mut chunk)?;
+        let n = by.read(&mut stream, &mut chunk)?;
         if n == 0 {
             return Ok(());
         }
@@ -188,23 +323,23 @@ fn handle_http(s: &Server, mut stream: TcpStream) -> std::io::Result<()> {
         return respond(&mut stream, "413 Payload Too Large", b"");
     }
     let mut body = buf[split + 4..].to_vec();
-    while body.len() < head.length {
-        let n = stream.read(&mut chunk)?;
-        if n == 0 {
-            return Ok(());
-        }
-        body.extend_from_slice(&chunk[..n]);
-    }
     body.truncate(head.length);
+    let left = head.length - body.len();
+    if Progress::new(s.deadline).read_into(&mut stream, &mut body, left).is_err() {
+        return Ok(());
+    }
     let reply = dispatch(s, &body);
-    respond(&mut stream, "200 OK", &reply)
+    respond_by(&mut stream, Deadline::for_bytes(s.deadline, reply.len() as u64), "200 OK", &reply)
 }
 
 fn dispatch(s: &Server, req: &[u8]) -> Vec<u8> {
-    let request = match Request::decode(req) {
-        Ok(r) => r,
-        Err(e) => return reply::err(e),
-    };
+    match Request::decode(req) {
+        Ok(r) => dispatch_request(s, r),
+        Err(e) => reply::err(e),
+    }
+}
+
+fn dispatch_request(s: &Server, request: Request) -> Vec<u8> {
     match request {
         Request::Info => {
             let ci = match s.zebra.chain_info() {
@@ -228,27 +363,17 @@ fn dispatch(s: &Server, req: &[u8]) -> Vec<u8> {
             })
         }
         Request::Blocks { from, count } => {
+            let Some(_slot) = Slot::take(&s.blocks_busy, MAX_BLOCKS_IN_FLIGHT) else {
+                return reply::err(BUSY);
+            };
             let tip = match s.zebra.block_count() {
                 Ok(t) => t,
                 Err(e) => return reply::err(&e.to_string()),
             };
-            let to = (from + count as u64 - 1).min(tip);
-            let mut blocks = Vec::new();
-            for h in from..=to {
-                match compact_block(s, h) {
-                    Ok(b) => blocks.push(b),
-                    // A short reply is fine; a wrong one is not. The
-                    // client asks again from where it stopped.
-                    Err(e) => {
-                        if blocks.is_empty() {
-                            return reply::err(&e);
-                        } else {
-                            break;
-                        }
-                    }
-                }
+            match blocks_in(&s.data, &s.fetching, from, count, tip, &|h| fetch_compact(s, h)) {
+                Ok(blocks) => reply::blocks(&blocks),
+                Err(e) => reply::err(&e),
             }
-            reply::blocks(&blocks)
         }
         Request::Utxos(address) => match s.zebra.address_utxos(&address) {
             Ok(list) => reply::utxos(&list),
@@ -293,30 +418,85 @@ fn dispatch(s: &Server, req: &[u8]) -> Vec<u8> {
     }
 }
 
-/// The compact form of one block, from the cache or from Zebra (and then
-/// into the cache). Files are grouped a thousand to a directory so the
-/// data dir stays listable.
-fn compact_block(s: &Server, height: u64) -> Result<Vec<u8>, String> {
-    let dir = s.data.join(format!("{}", height / 1000));
-    let path = dir.join(format!("{}.cb", height));
-    if let Ok(bytes) = std::fs::read(&path) {
-        if CompactBlock::decode(&bytes).is_some() {
-            return Ok(bytes);
+/// The heights `from` to `from + count - 1` that exist, as compact blocks:
+/// from the cache where they are there, else fetched — at most
+/// `MAX_UNCACHED` fetches a request. A short reply is fine; a wrong one is
+/// not. The client asks again from where it stopped.
+fn blocks_in(
+    data: &Path,
+    stripes: &[Mutex<()>],
+    from: u64,
+    count: u32,
+    tip: u64,
+    fetch: &dyn Fn(u64) -> Result<Vec<u8>, String>,
+) -> Result<Vec<Vec<u8>>, String> {
+    let mut blocks = Vec::new();
+    if count == 0 || from > tip {
+        return Ok(blocks);
+    }
+    // `count` is at most MAX_BLOCKS, so this cannot overflow unless `from`
+    // is near u64::MAX, which `from > tip` has already answered.
+    let to = from.saturating_add(count as u64 - 1).min(tip);
+    let mut fetched = 0usize;
+    for h in from..=to {
+        if let Some(b) = cached(data, h) {
+            blocks.push(b);
+            continue;
+        }
+        if fetched == MAX_UNCACHED {
+            break;
+        }
+        // One fetch per height at a time: whoever waited here finds it cached.
+        let _turn = stripes[(h % stripes.len() as u64) as usize]
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if let Some(b) = cached(data, h) {
+            blocks.push(b);
+            continue;
+        }
+        fetched += 1;
+        match fetch(h) {
+            Ok(b) => {
+                store(data, h, &b);
+                blocks.push(b);
+            }
+            Err(e) if blocks.is_empty() => return Err(e),
+            Err(_) => break,
         }
     }
-    let raw = s.zebra.raw_block(height).map_err(|e| e.to_string())?;
-    let block = Block::read(&raw[..], &s.network)
-        .map_err(|e| format!("block {} does not parse: {}", height, e))?;
-    let bytes = CompactBlock::from_block(height, &block).encode();
-    let _ = std::fs::create_dir_all(&dir);
+    Ok(blocks)
+}
+
+/// Files are grouped a thousand to a directory so the data dir stays listable.
+fn cache_path(data: &Path, height: u64) -> PathBuf {
+    data.join(format!("{}", height / 1000)).join(format!("{}.cb", height))
+}
+
+fn cached(data: &Path, height: u64) -> Option<Vec<u8>> {
+    let bytes = std::fs::read(cache_path(data, height)).ok()?;
+    CompactBlock::decode(&bytes).is_some().then_some(bytes)
+}
+
+fn store(data: &Path, height: u64, bytes: &[u8]) {
+    let path = cache_path(data, height);
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
     let tmp = path.with_extension("tmp");
-    if std::fs::write(&tmp, &bytes)
+    if std::fs::write(&tmp, bytes)
         .and_then(|_| std::fs::rename(&tmp, &path))
         .is_err()
     {
         eprintln!("zyn-lightd: could not cache block {}", height);
     }
-    Ok(bytes)
+}
+
+/// The compact form of one block, read whole from Zebra.
+fn fetch_compact(s: &Server, height: u64) -> Result<Vec<u8>, String> {
+    let raw = s.zebra.raw_block(height).map_err(|e| e.to_string())?;
+    let block = Block::read(&raw[..], &s.network)
+        .map_err(|e| format!("block {} does not parse: {}", height, e))?;
+    Ok(CompactBlock::from_block(height, &block).encode())
 }
 
 #[cfg(test)]
@@ -338,6 +518,251 @@ mod tests {
     #[test]
     fn a_head_without_a_length_has_an_empty_body() {
         assert_eq!(parse_head(b"OPTIONS / HTTP/1.1\r\nHost: x").unwrap().length, 0);
+    }
+
+    fn tmp(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("zyn-lightd-{}-{}", name, std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn stripes() -> Vec<Mutex<()>> {
+        (0..FETCH_STRIPES).map(|_| Mutex::new(())).collect()
+    }
+
+    fn compact(h: u64) -> Vec<u8> {
+        CompactBlock { height: h, hash: [h as u8; 32], txs: vec![] }.encode()
+    }
+
+    /// One request for a thousand blocks nobody has asked for used to be a
+    /// thousand whole-block reads from the mainnet sequencer's Zebra (AUX-1).
+    /// Now it is at most `MAX_UNCACHED`, and the wallet asks again.
+    #[test]
+    fn blocks_fetch_at_most_max_uncached_from_zebra() {
+        let data = tmp("uncached");
+        let calls = AtomicUsize::new(0);
+        let fetch = |h: u64| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Ok(compact(h))
+        };
+        let got = blocks_in(&data, &stripes(), 5_000, MAX_BLOCKS, 1_000_000, &fetch).unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), MAX_UNCACHED);
+        assert_eq!(got.len(), MAX_UNCACHED, "a short reply, from the start of the range");
+        assert_eq!(CompactBlock::decode(&got[0]).unwrap().height, 5_000);
+        // What was fetched is cached, so the same range now goes further.
+        let again = blocks_in(&data, &stripes(), 5_000, MAX_BLOCKS, 1_000_000, &fetch).unwrap();
+        assert_eq!(again.len(), 2 * MAX_UNCACHED);
+        assert_eq!(calls.load(Ordering::SeqCst), 2 * MAX_UNCACHED);
+        // A warm range is not limited.
+        let warm = blocks_in(&data, &stripes(), 5_000, 2 * MAX_UNCACHED as u32, 1_000_000, &|_| Err("no".into())).unwrap();
+        assert_eq!(warm.len(), 2 * MAX_UNCACHED);
+    }
+
+    /// Ten wallets asking for the same new block make Zebra read it once.
+    #[test]
+    fn concurrent_requests_for_one_height_fetch_it_once() {
+        let data = tmp("once");
+        let st = stripes();
+        let calls = AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..10 {
+                scope.spawn(|| {
+                    let fetch = |h: u64| {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        std::thread::sleep(Duration::from_millis(50));
+                        Ok(compact(h))
+                    };
+                    assert_eq!(blocks_in(&data, &st, 77, 1, 100, &fetch).unwrap().len(), 1);
+                });
+            }
+        });
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    /// An empty or out-of-range request is an empty answer, not an overflow.
+    #[test]
+    fn an_empty_or_impossible_range_is_answered_empty() {
+        let data = tmp("empty");
+        let never = |_: u64| -> Result<Vec<u8>, String> { panic!("nothing to fetch") };
+        assert!(blocks_in(&data, &stripes(), 0, 0, 100, &never).unwrap().is_empty());
+        assert!(blocks_in(&data, &stripes(), u64::MAX, MAX_BLOCKS, 100, &never).unwrap().is_empty());
+        assert!(blocks_in(&data, &stripes(), 101, 5, 100, &never).unwrap().is_empty());
+    }
+
+    /// The BLOCKS budget gives back its place however a request ends.
+    #[test]
+    fn a_slot_is_refused_past_its_cap_and_returned_on_drop() {
+        let busy = AtomicUsize::new(0);
+        let held: Vec<_> = (0..MAX_BLOCKS_IN_FLIGHT).map(|_| Slot::take(&busy, MAX_BLOCKS_IN_FLIGHT).unwrap()).collect();
+        assert!(Slot::take(&busy, MAX_BLOCKS_IN_FLIGHT).is_none());
+        drop(held);
+        assert_eq!(busy.load(Ordering::SeqCst), 0);
+        assert!(Slot::take(&busy, MAX_BLOCKS_IN_FLIGHT).is_some());
+    }
+
+    /// Past `MAX_CONNECTIONS` silent sockets, the next client is told the
+    /// server is busy instead of the process running out of descriptors.
+    #[test]
+    fn connections_beyond_the_cap_are_answered_busy() {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        // A server whose Zebra is never reached: the idle clients say nothing.
+        let zebra = Zebra::connect_reader("127.0.0.1", 1, None, ZebraNet::Testnet).unwrap();
+        let s = Arc::new(Server::new(zebra, Network::TestNetwork, tmp("conns")));
+        std::thread::spawn(move || accept_loop(l, s, handle, |st| {
+            let _ = write_frame(st, &reply::err(BUSY));
+        }));
+        let idle: Vec<_> = (0..MAX_CONNECTIONS).map(|_| TcpStream::connect(("127.0.0.1", port)).unwrap()).collect();
+        let mut answer = None;
+        for _ in 0..50 {
+            let mut c = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            c.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
+            if let Ok(f) = read_frame(&mut c, 1 << 16) {
+                answer = Some(f);
+                break;
+            }
+        }
+        let f = answer.expect("a busy answer");
+        assert!(matches!(unwrap_reply(&f), Err(zyn_custody::lightd::LightError::Server(m)) if m == BUSY));
+        drop(idle);
+    }
+
+    /// A client sending one byte every few hundred milliseconds holds a
+    /// connection only until its request's deadline, on either door; a
+    /// per-read timeout alone would have kept it forever.
+    #[test]
+    fn a_trickling_client_is_dropped_at_the_deadline() {
+        use std::io::{Read, Write};
+        for http in [false, true] {
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = l.local_addr().unwrap().port();
+            let zebra = Zebra::connect_reader("127.0.0.1", 1, None, ZebraNet::Testnet).unwrap();
+            let mut server = Server::new(zebra, Network::TestNetwork, tmp("trickle"));
+            server.deadline = Duration::from_millis(800);
+            let s = Arc::new(server);
+            std::thread::spawn(move || {
+                if http {
+                    accept_loop(l, s, handle_http, |_| {})
+                } else {
+                    accept_loop(l, s, handle, |_| {})
+                }
+            });
+            let mut c = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            let start = std::time::Instant::now();
+            let trickle: &[u8] = if http { b"POST / HTTP/1.1\r\nHost: slow.example\r\nX-Pad: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" } else { &[0, 0, 0, 200] };
+            let mut dropped = false;
+            for b in trickle.iter().cycle().take(60) {
+                if c.write_all(&[*b]).is_err() {
+                    dropped = true;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+                c.set_nonblocking(true).unwrap();
+                let mut one = [0u8; 1];
+                // A closed socket reads 0 (or a reset); an open one would block.
+                dropped = match c.read(&mut one) {
+                    Ok(0) => true,
+                    Ok(_) => false,
+                    Err(e) => e.kind() != std::io::ErrorKind::WouldBlock,
+                };
+                c.set_nonblocking(false).unwrap();
+                if dropped {
+                    break;
+                }
+            }
+            let took = start.elapsed();
+            assert!(dropped, "http={http}: the trickle was never cut off");
+            assert!(took >= Duration::from_millis(700) && took < Duration::from_secs(4), "http={http}: {took:?}");
+        }
+    }
+
+    /// A server on a free port whose Zebra is never reached, with short
+    /// deadlines for the tests.
+    fn short_server(http: bool) -> u16 {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let zebra = Zebra::connect_reader("127.0.0.1", 1, None, ZebraNet::Testnet).unwrap();
+        let mut server = Server::new(zebra, Network::TestNetwork, tmp(&format!("short-{port}")));
+        server.deadline = Duration::from_millis(800);
+        server.idle = Duration::from_millis(800);
+        let s = Arc::new(server);
+        std::thread::spawn(move || {
+            if http {
+                accept_loop(l, s, handle_http, |_| {})
+            } else {
+                accept_loop(l, s, handle, |_| {})
+            }
+        });
+        port
+    }
+
+    /// Whether the server has closed `c`, without waiting.
+    fn closed(c: &mut TcpStream) -> bool {
+        use std::io::Read;
+        c.set_nonblocking(true).unwrap();
+        let mut one = [0u8; 1];
+        let r = match c.read(&mut one) {
+            Ok(0) => true,
+            Ok(_) => false,
+            Err(e) => e.kind() != std::io::ErrorKind::WouldBlock,
+        };
+        c.set_nonblocking(false).unwrap();
+        r
+    }
+
+    /// Declaring the largest frame and sending a byte a second used to buy
+    /// the time the declared size earned. The body's deadline now grows
+    /// only with what arrives: dropped at the base deadline, on both doors.
+    #[test]
+    fn a_large_declared_frame_trickled_is_dropped_at_the_base_deadline() {
+        use std::io::Write;
+        for http in [false, true] {
+            let port = short_server(http);
+            let mut c = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            if http {
+                c.write_all(format!("POST / HTTP/1.1\r\nContent-Length: {}\r\n\r\n", HTTP_MAX_BODY).as_bytes()).unwrap();
+            } else {
+                c.write_all(&(TCP_MAX_FRAME as u32).to_be_bytes()).unwrap();
+            }
+            let start = std::time::Instant::now();
+            let mut dropped = false;
+            for _ in 0..40 {
+                if c.write_all(&[OP_SEND]).is_err() || closed(&mut c) {
+                    dropped = true;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            let took = start.elapsed();
+            assert!(dropped, "http={http}: never cut off");
+            assert!(took < Duration::from_millis(2000), "http={http}: {took:?}");
+        }
+    }
+
+    /// A request that does not decode is answered and the connection closed,
+    /// so rubbish cannot keep resetting a connection's deadline.
+    #[test]
+    fn a_client_sending_bad_frames_is_disconnected() {
+        use std::io::Write;
+        let port = short_server(false);
+        let mut c = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        c.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        c.write_all(&[0, 0, 0, 1, 0xEE]).unwrap();
+        let f = read_frame(&mut c, 1 << 16).unwrap();
+        assert!(matches!(unwrap_reply(&f), Err(zyn_custody::lightd::LightError::Server(m)) if m == "unknown op"));
+        // The next bad frame finds the connection gone.
+        let _ = c.write_all(&[0, 0, 0, 1, 0xEE]);
+        assert!(read_frame(&mut c, 1 << 16).is_err(), "the connection was closed after the first");
+    }
+
+    /// Between requests a connection waits only the idle deadline.
+    #[test]
+    fn an_idle_connection_is_closed_at_the_idle_deadline() {
+        let port = short_server(false);
+        let mut c = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        std::thread::sleep(Duration::from_millis(1300));
+        assert!(closed(&mut c));
     }
 
     #[test]

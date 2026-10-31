@@ -45,6 +45,29 @@ struct Bot {
     watching: Vec<String>,
 }
 
+/// Text from outside — a node's error, a deposit memo in a scan error, a
+/// whitelist applicant's link — made safe for a `parse_mode: HTML` message.
+/// Unescaped, one `<` or `&` made Telegram refuse the whole message, and
+/// the refusal was silent: the page that mattered never arrived (AUX-5).
+fn esc(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+/// At most `n` characters of `text`: a byte slice could cut a character in
+/// half and panic.
+fn first(text: &str, n: usize) -> String {
+    text.chars().take(n).collect()
+}
+
 /// An HTTP error names the URL it failed on, and a Telegram URL carries the
 /// bot's token. Written to journald as it was, every timed-out poll put the
 /// token in the system log for anyone who can read it.
@@ -126,7 +149,7 @@ impl Bot {
     fn status_at(&self, url: &str) -> String {
         match self.object_at(url, "zyn_status") {
             Ok(s) => render_status(&s, self.chain),
-            Err(e) => format!("chain {}: unreachable — {}", self.chain, e),
+            Err(e) => format!("chain {}: unreachable — {}", self.chain, esc(&e)),
         }
     }
 }
@@ -171,7 +194,7 @@ fn render_status(s: &serde_json::Value, fallback_chain: u32) -> String {
         // says so.
         let anchoring = t("anchoring");
         if anchoring.starts_with("none") {
-            out.push_str(&format!("\n\u{26a0} anchoring {}", anchoring));
+            out.push_str(&format!("\n\u{26a0} anchoring {}", esc(&anchoring)));
             return out;
         }
         let anchored = u("anchored_epoch");
@@ -206,7 +229,7 @@ fn render_status(s: &serde_json::Value, fallback_chain: u32) -> String {
         }
         let err = t("sync_error");
         if !err.is_empty() {
-            out.push_str(&format!("\n\u{26a0} {}", err.chars().take(160).collect::<String>()));
+            out.push_str(&format!("\n\u{26a0} {}", esc(&first(&err, 160))));
         }
         out
     }
@@ -223,7 +246,7 @@ impl Bot {
     fn signers_at(&self, url: &str) -> String {
         let s = match self.object_at(url, "zyn_status") {
             Ok(s) => s,
-            Err(e) => return format!("unreachable — {}", e),
+            Err(e) => return format!("unreachable — {}", esc(&e)),
         };
         let u = |k: &str| s.get(k).and_then(|x| x.as_u64()).unwrap_or(0);
         let anchoring = s.get("anchoring").and_then(|x| x.as_str()).unwrap_or("");
@@ -231,9 +254,9 @@ impl Bot {
         let mut out = format!("<b>chain {chain}: what it rests on</b>\n");
 
         out.push_str(&if anchoring.starts_with("none") {
-            format!("\u{26a0} <b>anchoring</b> — {}\n", anchoring)
+            format!("\u{26a0} <b>anchoring</b> — {}\n", esc(anchoring))
         } else {
-            format!("\u{2713} <b>anchoring</b> — {}\n", anchoring)
+            format!("\u{2713} <b>anchoring</b> — {}\n", esc(anchoring))
         });
 
         let (synced, target) = (u("synced_to"), u("sync_target"));
@@ -252,7 +275,7 @@ impl Bot {
 
         let err = s.get("sync_error").and_then(|x| x.as_str()).unwrap_or("");
         if !err.is_empty() {
-            out.push_str(&format!("    {}\n", err.chars().take(160).collect::<String>()));
+            out.push_str(&format!("    {}\n", esc(&first(err, 160))));
         }
 
         // The ledger's own integrity, which no external source can vouch for.
@@ -269,7 +292,7 @@ impl Bot {
     fn anchors_at(&self, url: &str) -> String {
         let a = match self.object_at(url, "zyn_anchors") {
             Ok(v) => v,
-            Err(e) => return format!("anchors unavailable — {}", e),
+            Err(e) => return format!("anchors unavailable — {}", esc(&e)),
         };
         let Some(rows) = a.as_array() else {
             return "anchors unavailable — unexpected reply".into();
@@ -287,7 +310,7 @@ impl Bot {
                 "epoch <b>{}</b> @ height {}\n  <code>{}</code>\n",
                 g("epoch"),
                 g("height"),
-                x.get("txid").and_then(|v| v.as_str()).unwrap_or("?")
+                esc(x.get("txid").and_then(|v| v.as_str()).unwrap_or("?"))
             ));
         }
         out
@@ -316,8 +339,8 @@ impl Bot {
                     let msg = e.to_string();
                     out.push_str(&format!(
                         "\u{26a0} <b>{}</b> unreachable\n    {}\n",
-                        label,
-                        msg.chars().take(70).collect::<String>()
+                        esc(label),
+                        esc(&first(&msg, 70))
                     ));
                 }
                 Ok(r) => {
@@ -335,7 +358,7 @@ impl Bot {
                     let mark = if lag <= 2 { "\u{2713}" } else { "\u{26a0}" };
                     out.push_str(&format!(
                         "{} <b>{}</b> ({})  height <b>{}</b>\n    tip {}  lag {}\n",
-                        mark, label, chain, blocks, tip, lag
+                        mark, esc(label), esc(chain), blocks, tip, lag
                     ));
                 }
             }
@@ -351,7 +374,7 @@ impl Bot {
     fn offers_at(&self, url: &str) -> String {
         let v = match self.object_at(url, "zyn_offers") {
             Ok(v) => v,
-            Err(e) => return format!("offers unavailable — {}", e),
+            Err(e) => return format!("offers unavailable — {}", esc(&e)),
         };
         let total = v.get("total").and_then(|x| x.as_u64()).unwrap_or(0);
         if total == 0 {
@@ -364,11 +387,11 @@ impl Bot {
             let item = x.get("item").and_then(|s| s.as_str()).unwrap_or("?");
             out.push_str(&format!(
                 "<code>{}\u{2026}</code> \u{2192} {} of asset {}\n",
-                &item[..item.len().min(16)],
-                x.get("price").and_then(|s| s.as_str()).unwrap_or("?"),
+                esc(&first(item, 16)),
+                esc(x.get("price").and_then(|s| s.as_str()).unwrap_or("?")),
                 x.get("price_asset")
                     .and_then(|s| s.as_str())
-                    .map(|s| s[..s.len().min(8)].to_string())
+                    .map(|s| esc(&first(s, 8)))
                     .unwrap_or_default(),
             ));
         }
@@ -398,15 +421,15 @@ impl Bot {
         let v: serde_json::Value = match res {
             Ok(r) => match r.into_json() {
                 Ok(v) => v,
-                Err(e) => return format!("whitelist: unreadable reply: {}", e),
+                Err(e) => return format!("whitelist: unreadable reply: {}", esc(&e.to_string())),
             },
-            Err(e) => return format!("whitelist: {}", e),
+            Err(e) => return format!("whitelist: {}", esc(&e.to_string())),
         };
         let apps = v.get("applications").and_then(|a| a.as_array());
         let Some(apps) = apps else {
             return format!(
                 "whitelist: {}",
-                v.get("error").and_then(|e| e.as_str()).unwrap_or("no applications field")
+                esc(v.get("error").and_then(|e| e.as_str()).unwrap_or("no applications field"))
             );
         };
         if apps.is_empty() {
@@ -419,7 +442,7 @@ impl Bot {
             let handle = a.get("handle").and_then(|h| h.as_str()).unwrap_or("?");
             let at = a.get("at").and_then(|t| t.as_str()).unwrap_or("");
             let post = a.get("post").and_then(|p| p.as_str()).unwrap_or("");
-            out.push_str(&format!("\n@{}  {}\n{}\n", handle, &at[..at.len().min(10)], post));
+            out.push_str(&application(handle, at, post));
         }
         if apps.len() > 30 {
             out.push_str(&format!("\n… and {} more, see the site", apps.len() - 30));
@@ -444,7 +467,7 @@ impl Bot {
             "nodes" | "zebra" => self.nodes(),
             "list" | "waitlist" | "whitelist" => self.whitelist(),
             "help" => "/status  epoch, objects, last anchor\n/signers  anchoring + vault note sync\n/list  whitelist applications\n/anchors  recent roots on Zcash\n/offers  resting marketplace listings\n/nodes  zcash mainnet + testnet sync".into(),
-            other => format!("unknown command: {}\ntry /help", other),
+            other => format!("unknown command: {}\ntry /help", esc(other)),
         }
     }
 
@@ -471,7 +494,7 @@ impl Bot {
             match seen {
                 Ok(now) => {
                     if down {
-                        self.tell(&format!("\u{2713} {label}: reachable again"));
+                        self.tell(&format!("\u{2713} {}: reachable again", esc(&label)));
                         down = false;
                     }
                     // The first look compares against a baseline that differs
@@ -490,7 +513,7 @@ impl Bot {
                 // itself gets muted.
                 Err(e) => {
                     if !down {
-                        self.tell(&format!("\u{26a0} {label}: unreachable — {}", redact(&e, &self.token)));
+                        self.tell(&format!("\u{26a0} {}: unreachable — {}", esc(&label), esc(&redact(&e, &self.token))));
                         down = true;
                     }
                 }
@@ -584,6 +607,12 @@ fn baseline(now: &serde_json::Value) -> serde_json::Value {
     b
 }
 
+/// One whitelist application as the operator reads it. Everything in it was
+/// typed by the applicant.
+fn application(handle: &str, at: &str, post: &str) -> String {
+    format!("\n@{}  {}\n{}\n", esc(handle), esc(&first(at, 10)), esc(post))
+}
+
 fn alerts(prev: Option<&serde_json::Value>, now: &serde_json::Value) -> Vec<String> {
     let Some(prev) = prev else { return Vec::new() };
     let u = |v: &serde_json::Value, k: &str| v.get(k).and_then(|x| x.as_u64()).unwrap_or(0);
@@ -597,7 +626,7 @@ fn alerts(prev: Option<&serde_json::Value>, now: &serde_json::Value) -> Vec<Stri
     if !is.is_empty() && is != was {
         out.push(format!(
             "\u{26a0} <b>chain {chain}: scan stopped</b>\n{}",
-            is.chars().take(300).collect::<String>()
+            esc(&first(&is, 300))
         ));
     } else if is.is_empty() && !was.is_empty() {
         out.push(format!("\u{2713} chain {chain}: scan running again"));
@@ -608,7 +637,7 @@ fn alerts(prev: Option<&serde_json::Value>, now: &serde_json::Value) -> Vec<Stri
             "\u{2713} <b>chain {chain}: first anchor on Zcash</b>\nepoch {} at height {}\n<code>{}</code>",
             u(now, "anchored_epoch"),
             u(now, "anchored_height"),
-            t(now, "anchor_txid")
+            esc(&t(now, "anchor_txid"))
         ));
     }
 
@@ -720,6 +749,25 @@ fn main() -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+
+    /// An applicant's link (`<`, or a normal X link's `&`) and a deposit
+    /// memo in a scan error reach Telegram escaped, so the message is sent
+    /// and shows the text as text (AUX-5).
+    #[test]
+    fn whitelist_text_is_html_escaped() {
+        let line = application("mole<b>", "2026-10-31T12:00:00Z", "https://x.com/a/status/12345?s=20&t=<b&x>");
+        assert!(line.contains("@mole&lt;b&gt;"), "{line}");
+        assert!(line.contains("?s=20&amp;t=&lt;b&amp;x&gt;"), "{line}");
+        assert!(!line.contains('<') && !line.contains('>'));
+        // A date in a form that is not ASCII is cut by character, not byte.
+        assert_eq!(first("ÄÄÄÄÄÄÄÄÄÄÄÄ", 10).chars().count(), 10);
+        let prev = serde_json::json!({ "chain": 26460, "sync_error": "" });
+        let now = serde_json::json!({ "chain": 26460, "sync_error": "deposit memo <script>&" });
+        let a = alerts(Some(&prev), &now);
+        assert!(a[0].ends_with("deposit memo &lt;script&gt;&amp;"), "{a:?}");
+        assert!(a[0].starts_with("\u{26a0} <b>chain 26460: scan stopped</b>"), "our own markup stays");
+    }
+
     use super::*;
 
     /// The exact document chain 212 returned on 22 Sep, so the rendering is
