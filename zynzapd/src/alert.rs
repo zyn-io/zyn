@@ -61,9 +61,44 @@ impl Sink for Webhook {
             body[*k] = serde_json::Value::String(v.clone());
         }
         if let Err(e) = self.agent.post(&self.url).send_json(body) {
-            eprintln!("zynzapd: ALERT delivery to webhook failed: {}", e);
+            eprintln!("zynzapd: ALERT delivery to webhook failed: {}", redact_url(&e.to_string(), &self.url));
         }
     }
+}
+
+/// `message` with everything of `url` past its host taken out. A webhook's
+/// secret is in its path (Telegram's `/bot<token>/`, Slack's
+/// `/services/…`), and an HTTP error names the URL it failed on: logged as
+/// it was, every failed delivery put the bot token in the journal of every
+/// host (audit AUX-4).
+pub fn redact_url(message: &str, url: &str) -> String {
+    let after_scheme = url.find("://").map(|i| i + 3).unwrap_or(0);
+    let Some(path_at) = url[after_scheme..].find('/').map(|i| i + after_scheme) else {
+        return message.to_string();
+    };
+    let path = &url[path_at..];
+    let mut out = message.to_string();
+    // The path as given, and without its query: a client may print either.
+    for secret in [path, path.split('?').next().unwrap_or(path)] {
+        if secret.len() > 1 {
+            out = out.replace(secret, "/…");
+        }
+    }
+    // Any `/bot<token>` that survived a client's normalisation. A token is
+    // `<digits>:<secret>`, so it ends only at a `/` or whitespace.
+    let mut from = 0;
+    while let Some(rel) = out[from..].find("/bot") {
+        let i = from + rel;
+        let tail = &out[i + 4..];
+        if tail.starts_with(|c: char| c.is_ascii_digit()) {
+            let end = tail.find(|c: char| c == '/' || c.is_whitespace()).map(|j| i + 4 + j).unwrap_or(out.len());
+            out.replace_range(i..end, "/bot…");
+            from = i + "/bot…".len();
+        } else {
+            from = i + 4;
+        }
+    }
+    out
 }
 
 pub struct Alerter<S: Sink> {
@@ -180,6 +215,29 @@ impl<S: Sink> Alerter<S> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A delivery that fails names its URL; the token in it must not reach
+    /// the journal (AUX-4). Against a real client error, not a made-up one.
+    #[test]
+    fn a_failed_delivery_never_logs_the_bot_token() {
+        let url = "http://127.0.0.1:1/bot123456789:AAEsecretSECRETsecret/sendMessage?chat_id=-1001";
+        let e = ureq::AgentBuilder::new()
+            .timeout(Duration::from_secs(2))
+            .build()
+            .post(url)
+            .send_json(serde_json::json!({ "text": "x" }))
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("AAEsecret"), "the client does name the URL: {e}");
+        let logged = redact_url(&e, url);
+        assert!(!logged.contains("AAEsecret") && !logged.contains("123456789"), "{logged}");
+        assert!(logged.contains("127.0.0.1"), "the host stays, for the reader: {logged}");
+        let slack = "https://hooks.slack.com/services/T000/B000/XXXXSECRET";
+        assert!(!redact_url(&format!("{slack}: Connection Failed"), slack).contains("XXXXSECRET"));
+        // A token in a form the URL match misses (another client's rendering).
+        let other = redact_url("POST https://api.telegram.org/bot42:AAzz/x and /bot7:BBqq end", "https://example.com/hook");
+        assert!(!other.contains("AAzz") && !other.contains("BBqq"), "{other}");
+    }
 
     #[derive(Default)]
     struct Captured(Vec<String>);
