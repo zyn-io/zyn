@@ -479,14 +479,14 @@ pub struct RemoteBitcoinQuorum {
 
 impl RemoteBitcoinQuorum {
     pub fn for_vault(custodians: Vec<String>, vault: [u8; 32]) -> RemoteBitcoinQuorum {
-        RemoteBitcoinQuorum { custodians: custodians.clone(), inner: RemoteQuorum::for_vault(custodians, vault) }
+        RemoteBitcoinQuorum::with_auth(custodians, auth_from_env(vault))
     }
 
     pub fn with_auth(
         custodians: Vec<String>,
         auth: Result<Option<(Arc<ClientKey>, Binding)>, String>,
     ) -> RemoteBitcoinQuorum {
-        RemoteBitcoinQuorum { custodians: custodians.clone(), inner: RemoteQuorum::with_auth(custodians, auth) }
+        RemoteBitcoinQuorum { custodians: custodians.clone(), inner: RemoteQuorum::build::<crate::bitcoin::Bitcoin>(custodians, auth) }
     }
 }
 
@@ -846,12 +846,59 @@ fn serve_conn(
 /// A custodian unreachable in round one is simply not counted; one that drops
 /// between rounds fails the attempt, and the coordinator retries.
 pub struct RemoteQuorum {
+    /// Entries as configured: `host:port@<share index or 64-hex identifier>`.
     custodians: Vec<String>,
     timeout: std::time::Duration,
     /// What requests are signed with and what they are for; `Ok(None)` sends
     /// unsigned (refused by custodians of this release), `Err` fails every
     /// call with the reason rather than sending unsigned.
     auth: Result<Option<(Arc<ClientKey>, Binding)>, String>,
+    /// The identifier each entry is pinned to. Signed frames go to an
+    /// address only addressed to its pinned identifier, and only after the
+    /// far end has said it is that custodian.
+    pins: Result<BTreeMap<String, [u8; 32]>, String>,
+}
+
+/// The address part of a custodian entry (`host:port@pin` → `host:port`).
+pub fn bare(entry: &str) -> &str {
+    entry.split_once('@').map(|(a, _)| a).unwrap_or(entry)
+}
+
+/// The identifier each custodian entry is pinned to: `host:port@<index>`
+/// (the participant index the ceremony gave the share: 1, 2, 3…) or
+/// `host:port@<64 hex>` (the serialized identifier). Entries without a pin
+/// are left out, and a coordinator never signs for them. One identifier
+/// pinned at two addresses is refused: then whoever answers at either could
+/// receive frames addressed to that custodian.
+pub fn pins_for<C: frost_core::Ciphersuite>(entries: &[String]) -> Result<BTreeMap<String, [u8; 32]>, String> {
+    let mut out = BTreeMap::new();
+    let mut by_id: BTreeMap<[u8; 32], &str> = BTreeMap::new();
+    for e in entries {
+        let Some((_, pin)) = e.split_once('@') else { continue };
+        let pin = pin.trim();
+        let id = if pin.len() == 64 {
+            let mut b = [0u8; 32];
+            for (i, x) in b.iter_mut().enumerate() {
+                *x = u8::from_str_radix(&pin[i * 2..i * 2 + 2], 16)
+                    .map_err(|_| format!("{}: the pin is neither a share index nor 64 hex characters", e))?;
+            }
+            b
+        } else {
+            let n: u16 = pin
+                .parse()
+                .map_err(|_| format!("{}: the pin is neither a share index nor 64 hex characters", e))?;
+            let id = frost_core::Identifier::<C>::try_from(n).map_err(|_| format!("{}: {} is not a share index", e, n))?;
+            audience_of(&id)
+        };
+        if let Some(other) = by_id.insert(id, e) {
+            return Err(format!(
+                "{} and {} are pinned to the same custodian — one identifier, one address",
+                other, e
+            ));
+        }
+        out.insert(e.clone(), id);
+    }
+    Ok(out)
 }
 
 /// The coordinator key and chain from the environment (`ZYN_CUSTODY_CLIENT_KEY`,
@@ -879,16 +926,38 @@ impl RemoteQuorum {
         custodians: Vec<String>,
         auth: Result<Option<(Arc<ClientKey>, Binding)>, String>,
     ) -> RemoteQuorum {
+        RemoteQuorum::build::<Zcash>(custodians, auth)
+    }
+
+    fn build<C: frost_core::Ciphersuite>(
+        custodians: Vec<String>,
+        auth: Result<Option<(Arc<ClientKey>, Binding)>, String>,
+    ) -> RemoteQuorum {
         RemoteQuorum {
+            pins: pins_for::<C>(&custodians),
             custodians,
             timeout: std::time::Duration::from_secs(30),
             auth,
         }
     }
 
-    fn call(&self, addr: &str, frame: &[u8]) -> Result<Vec<u8>, String> {
-        let auth = self.auth.as_ref().map_err(|e| format!("{}: {}", addr, e))?;
-        exchange(addr, frame, auth.as_ref().map(|(k, b)| (k.as_ref(), *b)), self.timeout)
+    fn call(&self, entry: &str, frame: &[u8]) -> Result<Vec<u8>, String> {
+        let auth = self.auth.as_ref().map_err(|e| format!("{}: {}", entry, e))?;
+        let auth = match auth {
+            None => None,
+            Some((k, b)) => {
+                let pins = self.pins.as_ref().map_err(|e| e.clone())?;
+                let audience = pins.get(entry).ok_or_else(|| {
+                    format!(
+                        "{}: no custodian identifier pinned — write it as host:port@<share index>; \
+                         nothing is signed for an address whose custodian is not known",
+                        entry
+                    )
+                })?;
+                Some((k.as_ref(), Binding { audience: *audience, ..*b }))
+            }
+        };
+        exchange(bare(entry), frame, auth, self.timeout)
     }
 }
 
@@ -933,19 +1002,46 @@ fn exchange(
     match auth {
         None => round_trip(&mut s, addr, frame),
         Some((key, binding)) => {
-            // Learn whom this connection reaches, then address everything to
-            // it: a frame signed for this custodian is useless at another.
+            // `binding.audience` is the custodian this address is pinned to.
+            // Ask who answers here, and sign nothing unless it is that one:
+            // whoever holds a port (a squatter on a sleeping custodian's
+            // tunnel) must not choose whom our frames are addressed to.
             let mut who = vec![OP_WHO];
             who.extend_from_slice(&binding.vault);
             let id = round_trip(&mut s, addr, &who)?;
-            let audience = <[u8; 32]>::try_from(id.as_slice())
-                .map_err(|_| format!("{}: answered who-are-you with {} bytes", addr, id.len()))?;
-            let binding = Binding { audience, ..binding };
+            if id.as_slice() != binding.audience.as_slice() {
+                return Err(format!(
+                    "{}: answered as custodian {}…, but this address is pinned to {}… — nothing was signed for it",
+                    addr,
+                    &hex(&id)[..hex(&id).len().min(16)],
+                    &hex(&binding.audience)[..16]
+                ));
+            }
             let hello = key.seal(&crate::custody_auth::hello_request(), unix_now(), binding);
             round_trip(&mut s, addr, &hello)?;
-            round_trip(&mut s, addr, &key.seal(frame, unix_now(), binding))
+            let reply = round_trip(&mut s, addr, &key.seal(frame, unix_now(), binding))?;
+            // Every round reply opens with the answering share's identifier.
+            match reply_identity(&reply) {
+                Some(id) if id == binding.audience => Ok(reply),
+                _ => Err(format!(
+                    "{}: the reply does not come from custodian {}… it was addressed to",
+                    addr,
+                    &hex(&binding.audience)[..16]
+                )),
+            }
         }
     }
+}
+
+/// The identifier a round reply opens with (`put_bytes(id)` in every reply
+/// encoder), as the 32 bytes a [`Binding`] carries.
+fn reply_identity(reply: &[u8]) -> Option<[u8; 32]> {
+    let mut r = Reader::new(reply);
+    let id = r.bytes()?;
+    let mut out = [0u8; 32];
+    let n = id.len().min(32);
+    out[..n].copy_from_slice(&id[..n]);
+    Some(out)
 }
 
 fn round_trip(s: &mut TcpStream, addr: &str, frame: &[u8]) -> Result<Vec<u8>, String> {
@@ -1034,7 +1130,7 @@ impl RemoteSolanaQuorum {
     pub fn for_vault(custodians: Vec<String>, vault: [u8; 32]) -> RemoteSolanaQuorum {
         RemoteSolanaQuorum {
             custodians: custodians.clone(),
-            inner: RemoteQuorum::for_vault(custodians, vault),
+            inner: RemoteQuorum::build::<Solana>(custodians, auth_from_env(vault)),
         }
     }
 
@@ -1044,7 +1140,7 @@ impl RemoteSolanaQuorum {
     ) -> RemoteSolanaQuorum {
         RemoteSolanaQuorum {
             custodians: custodians.clone(),
-            inner: RemoteQuorum::with_auth(custodians, auth),
+            inner: RemoteQuorum::build::<Solana>(custodians, auth),
         }
     }
 }
@@ -1281,7 +1377,11 @@ mod tests {
         let mut addrs = Vec::new();
         for k in keys {
             let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            addrs.push(listener.local_addr().unwrap().to_string());
+            addrs.push(format!(
+                "{}@{}",
+                listener.local_addr().unwrap(),
+                hex(&audience_of(k.key_package.identifier()))
+            ));
             let c = Arc::new(Mutex::new(Custodian {
                 zcash: None,
                 solana: Some(SolParticipant::new(k)),
@@ -1311,7 +1411,11 @@ mod tests {
         let mut addrs = Vec::new();
         for k in keys {
             let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            addrs.push(listener.local_addr().unwrap().to_string());
+            addrs.push(format!(
+                "{}@{}",
+                listener.local_addr().unwrap(),
+                hex(&audience_of(k.key_package.identifier()))
+            ));
             let c = Arc::new(Mutex::new(Custodian { zcash: None, solana: None, treasury: None, bitcoin: Some(btc::participant::Participant::new(k)) }));
             let gate = test_gate();
             std::thread::spawn(move || serve(c, gate, listener, unix_now));
@@ -1550,6 +1654,92 @@ mod tests {
         assert_eq!(open_requests(c2), 1);
     }
 
+    /// A stand-in for whoever holds a custodian's port: answers who-are-you
+    /// with `answer`, says OK to everything else (opening the reply with
+    /// `reply_id`), and records whether a signed frame ever reached it.
+    fn fake_custodian(answer: [u8; 32], reply_id: [u8; 32]) -> (String, Arc<std::sync::atomic::AtomicBool>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let signed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let seen = Arc::clone(&signed);
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut s) = stream else { continue };
+                loop {
+                    let mut len = [0u8; 4];
+                    if s.read_exact(&mut len).is_err() {
+                        break;
+                    }
+                    let mut f = vec![0u8; u32::from_be_bytes(len) as usize];
+                    if s.read_exact(&mut f).is_err() {
+                        break;
+                    }
+                    if f.first() == Some(&OP_WHO) {
+                        let _ = write_frame(&mut s, STATUS_OK, &answer);
+                    } else {
+                        if f.first() == Some(&OP_SIGNED) {
+                            seen.store(true, std::sync::atomic::Ordering::SeqCst);
+                        }
+                        let mut body = Vec::new();
+                        put_bytes(&mut body, &reply_id);
+                        let _ = write_frame(&mut s, STATUS_OK, &body);
+                    }
+                }
+            }
+        });
+        (addr, signed)
+    }
+
+    /// A squatter on a custodian's port answers as another custodian. The
+    /// coordinator, which knows whom the address is pinned to, signs nothing
+    /// for it — neither a hello nor a request.
+    #[test]
+    fn a_fake_custodian_answering_with_another_id_gets_no_signed_frame() {
+        let (pinned, other) = ([1u8; 32], [2u8; 32]);
+        let (addr, signed) = fake_custodian(other, other);
+        let b = Binding { chain: TEST_CHAIN, vault: [3; 32], audience: pinned };
+        let err = ask_with(&addr, &encode_round1(1, [7u8; 32], &[alpha(1)]), Some((&test_key(), b))).unwrap_err();
+        assert!(err.contains("pinned to"), "{}", err);
+        // The same through a quorum whose entry is pinned to `pinned`.
+        let entry = format!("{}@{}", addr, hex(&pinned));
+        let mut q = RemoteQuorum::with_auth(vec![entry], Ok(Some((test_key(), b))));
+        assert!(q.round1(1, [7u8; 32], &[alpha(1)], 0).is_empty());
+        assert!(
+            !signed.load(std::sync::atomic::Ordering::SeqCst),
+            "a signed frame reached a port that answered as the wrong custodian"
+        );
+    }
+
+    /// A reply must come from the custodian the request was addressed to.
+    #[test]
+    fn a_reply_from_another_identity_is_refused() {
+        let (pinned, other) = ([1u8; 32], [2u8; 32]);
+        let (addr, _) = fake_custodian(pinned, other);
+        let b = Binding { chain: TEST_CHAIN, vault: [3; 32], audience: pinned };
+        let err = ask_with(&addr, &encode_round1(1, [7u8; 32], &[alpha(1)]), Some((&test_key(), b))).unwrap_err();
+        assert!(err.contains("does not come from"), "{}", err);
+    }
+
+    #[test]
+    fn one_identifier_cannot_be_pinned_at_two_addresses() {
+        assert!(pins_for::<Zcash>(&["127.0.0.1:1@1".into(), "127.0.0.1:2@1".into()]).is_err());
+        let one = hex(&audience_of(&frost_core::Identifier::<Zcash>::try_from(1u16).unwrap()));
+        assert!(pins_for::<Zcash>(&["127.0.0.1:1@1".into(), format!("127.0.0.1:2@{}", one)]).is_err());
+        let pins = pins_for::<Zcash>(&["127.0.0.1:1@1".into(), "127.0.0.1:2@2".into(), "127.0.0.1:3".into()]).unwrap();
+        assert_eq!(pins.len(), 2, "an unpinned entry gets no pin");
+    }
+
+    /// An address with no pin is never sent a signed frame.
+    #[test]
+    fn an_unpinned_custodian_gets_no_signed_frame() {
+        let (addr, signed) = fake_custodian([1; 32], [1; 32]);
+        let b = Binding { chain: TEST_CHAIN, vault: [3; 32], audience: [0; 32] };
+        let q = RemoteQuorum::with_auth(vec![addr.clone()], Ok(Some((test_key(), b))));
+        let err = q.call(&addr, &encode_round1(1, [7u8; 32], &[alpha(1)])).unwrap_err();
+        assert!(err.contains("no custodian identifier pinned"), "{}", err);
+        assert!(!signed.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
     /// A request before the hello is refused: nothing large travels on an
     /// unproven connection.
     #[test]
@@ -1768,15 +1958,10 @@ mod tests {
     }
 }
 
-/// One request to a custodian, length-prefixed both ways, signed as this
-/// process's coordinator key (`ZYN_CUSTODY_CLIENT_KEY`) for `vault` on
-/// `ZYN_CUSTODY_CHAIN`.
-pub fn ask(addr: &str, frame: &[u8], vault: [u8; 32]) -> Result<Vec<u8>, String> {
-    let auth = auth_from_env(vault)?;
-    ask_with(addr, frame, auth.as_ref().map(|(k, b)| (k.as_ref(), *b)))
-}
-
-/// [`ask`], signing as given (or unsigned with `None`).
+/// One request to a custodian at a bare address, signed as given (or
+/// unsigned with `None`). `binding.audience` must be the identifier this
+/// address is pinned to ([`pins_for`]); nothing is signed if the far end
+/// answers as anyone else.
 pub fn ask_with(addr: &str, frame: &[u8], auth: Option<(&ClientKey, Binding)>) -> Result<Vec<u8>, String> {
     exchange(addr, frame, auth, std::time::Duration::from_secs(20))
 }

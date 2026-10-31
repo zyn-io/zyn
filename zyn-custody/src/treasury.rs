@@ -175,12 +175,30 @@ pub fn sign_across_with(
 ) -> Result<([u8; 32], [u8; 64]), CeremonyError> {
     use crate::custody_net as net;
     let vault = crate::custody_auth::vault_id(public);
-    let auth = auth.map(|(k, chain)| (k, crate::custody_auth::Binding { chain, vault, audience: [0; 32] }));
+    // Each custodian entry is pinned to its share (`host:port@index`); a
+    // request is signed only for the custodian its address is pinned to.
+    let pins = net::pins_for::<ZynAccount>(custodians).map_err(|e| {
+        eprintln!("zyn-custody: {}", e);
+        CeremonyError::Crypto
+    })?;
+    let auth_for = |entry: &String| -> Option<Option<(&crate::custody_auth::ClientKey, crate::custody_auth::Binding)>> {
+        match auth {
+            None => Some(None),
+            Some((k, chain)) => match pins.get(entry) {
+                Some(id) => Some(Some((k, crate::custody_auth::Binding { chain, vault, audience: *id }))),
+                None => {
+                    eprintln!("zyn-custody: {}: no custodian identifier pinned (host:port@<share index>) — skipped", entry);
+                    None
+                }
+            },
+        }
+    };
 
     let r1 = net::encode_treasury_round1(request_id, message);
     let mut commitments = BTreeMap::new();
     for addr in custodians {
-        let reply = match net::ask_with(addr, &r1, auth) {
+        let Some(auth) = auth_for(addr) else { continue };
+        let reply = match net::ask_with(net::bare(addr), &r1, auth) {
             Ok(r) => r,
             Err(e) => {
                 eprintln!("zyn-custody: treasury round one: {}: {}", addr, e);
@@ -202,7 +220,8 @@ pub fn sign_across_with(
     let r2 = net::encode_treasury_round2(request_id, &package).map_err(|_| CeremonyError::Crypto)?;
     let mut shares = BTreeMap::new();
     for addr in custodians {
-        let Ok(reply) = net::ask_with(addr, &r2, auth) else { continue };
+        let Some(auth) = auth_for(addr) else { continue };
+        let Ok(reply) = net::ask_with(net::bare(addr), &r2, auth) else { continue };
         if let Some((id, share)) = net::read_sol_share(&reply) {
             if commitments.contains_key(&id) {
                 shares.insert(id, share);
@@ -246,7 +265,14 @@ mod tests {
         let mut addrs = Vec::new();
         for keys in t.shares.values() {
             let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            addrs.push(format!("127.0.0.1:{}", listener.local_addr().unwrap().port()));
+            addrs.push(format!(
+                "127.0.0.1:{}@{}",
+                listener.local_addr().unwrap().port(),
+                crate::custody_auth::audience_of(keys.key_package.identifier())
+                    .iter()
+                    .map(|b| format!("{:02x}", b))
+                    .collect::<String>()
+            ));
             let c = Custodian {
                 zcash: None,
                 solana: None,

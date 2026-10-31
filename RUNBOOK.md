@@ -1795,6 +1795,19 @@ no share.
     vault whose share it does not hold, and a frame addressed to another
     custodian, so a frame signed for one custodian cannot open a round or
     claim a request id at another.
+  - **Pin each custodian address to its share.** The coordinator signs
+    nothing for an address until the far end says it is the custodian the
+    address is pinned to, and every reply must come from that custodian — so
+    whoever holds a port (a squatter on the Air's tunnel port while it
+    sleeps) gets no signed frame. Every custodian list (`ZYN_CUSTODIANS`,
+    `ZYN_SOLANA_CUSTODIANS`, `ZYN_SOL_CUSTODIANS`, `ZYN_BTC_CUSTODIANS`,
+    `ZYN_CLAIM_CUSTODIANS`, `ZYN_TEAM_CUSTODIANS`, `ZYN_SALE_CUSTODIANS`)
+    takes `host:port@<share index>` (or `@<64-hex identifier>`), e.g. mainnet
+    `ZYN_CUSTODIANS=127.0.0.1:8212@1,127.0.0.1:8211@3,127.0.0.1:8213@2`
+    (8212 Hetzner 01, 8211 Windows 03, 8213 Air 02). Check each against the
+    custodian's startup line (`share zcash <hex> serving on …`; the hex is
+    the identifier) before relying on it. An entry without a pin is never
+    signed for; one identifier at two addresses is refused.
   - **Replay:** each request carries the coordinator's clock and a random
     nonce; a custodian refuses one more than 300 s from its own clock and any
     nonce it has already seen. It also refuses anything signed at or before
