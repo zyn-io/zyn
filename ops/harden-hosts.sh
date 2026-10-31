@@ -8,12 +8,15 @@
 # its WSL), and the Windows and Air tunnel keys could run any command as root
 # on Hetzner. This script:
 #
-#   1. removes `hetzner-to-windows` from Windows and deletes its private half
-#      on Hetzner (you still reach Windows through Hetzner with your own key:
-#      ssh -J root@168.119.53.39 -p 2222 tobia@127.0.0.1);
+#   1. removes `hetzner-to-windows` from Windows (by key and by comment) and
+#      deletes its private half on Hetzner (you still reach Windows through
+#      Hetzner with your own key: ssh -J root@168.119.53.39 -p 2222
+#      tobia@127.0.0.1); Windows sshd becomes key-only;
 #   2. pins every tunnel key on Hetzner and Contabo to forwarding only
 #      (restrict,port-forwarding,command="/bin/false"), after proving that
-#      option set on each host with a throwaway key; removes
+#      option set on each host with a throwaway key; then drops every tunnel
+#      once so it reconnects under the new options, and puts the old file
+#      back if one does not return in 90 s or a forward is refused; removes
 #      `zebra-state-transfer` from Contabo;
 #   3. gives this Mac's launchd tunnels their own forwarding-only key, so the
 #      admin key (~/.ssh/id_ed25519) can take a passphrase;
@@ -21,7 +24,13 @@
 #      and the pre-sealing mainnet journals out of the mirror's served folder;
 #   5. chmod 600 on a world-readable signer backup in the Windows box's WSL;
 #   6. (optional) reboots Hetzner for its pending kernel and checks every unit
-#      and tunnel comes back.
+#      and tunnel comes back;
+#   and, once the Mac's tunnels have their own key, offers to put a passphrase
+#   on your admin key.
+#
+# What it cannot fix: Contabo, as coordinator, reaches all three shares by
+# design, and custodians sign what the coordinator sends (CU-1). Until the
+# custodian spend policy ships, root on Contabo is still enough.
 #
 # Every step shows what it changes and asks (y/N); "n" skips that step only.
 # Every file it rewrites is kept beside itself as <name>.bak-<date>.
@@ -125,6 +134,43 @@ prove_forward_only() {
   [ $ok = 1 ]
 }
 
+# The loopback ports sshd listens on for remote forwards (-R), as "addr pid"
+# lines; the Air's custody tunnel (:8213) is left alone, since the Air may be
+# asleep or may not restart its tunnel by itself, and its permits do not
+# change in effect (it only listens).
+tunnel_listeners() {
+  rsh "$1" <<<'ss -tlnpH | awk "/sshd/ && \$4 ~ /^127\.0\.0\.1:/ && \$4 !~ /:22\$/ && \$4 !~ /:8213\$/ {match(\$0, /pid=[0-9]+/); print \$4, substr(\$0, RSTART+4, RLENGTH-4)}" | sort -u'
+}
+# reconnect_check <host>: every tunnel listening on the host is dropped, so
+# its client reconnects now under the new options (each client is a
+# systemd/launchd unit that restarts); any not back in 90 s fails.
+reconnect_check() {
+  local host=$1 listeners before now missing i
+  listeners=$(tunnel_listeners "$host")
+  [ -n "$listeners" ] || { echo "   no tunnel listens on $host"; return 0; }
+  before=$(echo "$listeners" | cut -d' ' -f1 | sort -u)
+  echo "   reconnecting every tunnel on $host: $(echo $before)"
+  rsh "$host" $(echo "$listeners" | cut -d' ' -f2 | sort -u) <<<'kill "$@"'
+  for i in $(seq 1 18); do
+    sleep 5
+    now=$(tunnel_listeners "$host" | cut -d' ' -f1 | sort -u)
+    missing=$(comm -23 <(echo "$before") <(echo "$now"))
+    [ -z "$missing" ] && { echo "   every tunnel came back"; return 0; }
+  done
+  echo "   NOT BACK after 90 s: $(echo $missing)"
+  return 1
+}
+# forward_refused <where> <unit> <ports...>: open each local forward once
+# and look for sshd's refusal in that tunnel's own log. <where> is a host,
+# or "wsl" for the Windows box.
+forward_refused() {
+  local where=$1 unit=$2; shift 2
+  local script="for p in $*; do timeout 3 bash -c \"exec 3<>/dev/tcp/127.0.0.1/\$p\" 2>/dev/null; done; sleep 2; journalctl -u $unit --since '-1 min' | grep -c 'administratively prohibited' || true"
+  local n
+  if [ "$where" = wsl ]; then n=$(wsl <<<"$script" 2>/dev/null | tr -d '\000\r' | tail -1); else n=$(rsh "$where" <<<"$script" | tail -1); fi
+  [ "${n:-0}" = 0 ]
+}
+
 # lock_tunnels <host> <restrict comments> <drop comments> [<extra line> [<overrides>]]
 lock_tunnels() {
   local host=$1 restrict=$2 drop=$3 extra=${4:-} overrides=${5:-}
@@ -139,20 +185,30 @@ lock_tunnels() {
   rsh "$host" <<<"cp -p ~/.ssh/authorized_keys ~/.ssh/authorized_keys.bak-$stamp"
   push_lines "$host" ">" "$(cat "$work/ak.new")"
   ssh "${ssh_opts[@]}" "$host" true && echo "   your own login still works"
+  if ! reconnect_check "$host"; then
+    restore_keys "$host"; return 1
+  fi
+}
+restore_keys() {
+  rsh "$1" <<<"cp -p ~/.ssh/authorized_keys.bak-$stamp ~/.ssh/authorized_keys"
+  echo "   RESTORED $1:~/.ssh/authorized_keys from .bak-$stamp; the old options are back" >&2
 }
 
 echo "== 1/6 Windows stops accepting Hetzner's key"
 if winps 'Select-String -Quiet -Pattern "hetzner-to-windows" -Path "$env:ProgramData\ssh\administrators_authorized_keys","$env:USERPROFILE\.ssh\authorized_keys" -ErrorAction SilentlyContinue' | grep -q True; then
   echo "   hetzner-to-windows is authorized on $windows (admin); your Mac's key stays"
   if ask "remove hetzner-to-windows from Windows"; then
+    # By the key itself as well as its comment: a copy under another comment goes too.
+    hblob=$(rsh "$hetzner" <<<'cut -d" " -f2 ~/.ssh/id_ed25519.pub 2>/dev/null' || true)
+    [ -n "$hblob" ] || hblob=hetzner-to-windows
     winps "foreach (\$f in @(\"\$env:ProgramData\\ssh\\administrators_authorized_keys\", \"\$env:USERPROFILE\\.ssh\\authorized_keys\")) {
-      if (Test-Path \$f) { \$l = @(Get-Content \$f); \$k = @(\$l | Where-Object { \$_ -notmatch 'hetzner-to-windows' })
+      if (Test-Path \$f) { \$l = @(Get-Content \$f); \$k = @(\$l | Where-Object { \$_ -notmatch 'hetzner-to-windows' -and -not \$_.Contains('$hblob') })
         if (\$k.Count -ne \$l.Count) { Copy-Item \$f \"\$f.bak-$stamp\"; Set-Content -Path \$f -Value \$k -Encoding ascii; \"   \${f}: removed\" } } }"
     if rsh "$hetzner" <<<'ssh -o BatchMode=yes -o ConnectTimeout=8 -o StrictHostKeyChecking=accept-new -p 2222 tobia@127.0.0.1 exit' 2>/dev/null; then
       echo "   FAIL: Hetzner still logs into Windows" >&2; exit 1
     fi
     echo "   Hetzner can no longer log into Windows"
-    ssh -o ConnectTimeout=10 -o StrictHostKeyChecking=accept-new -J "$hetzner" -p 2222 tobia@127.0.0.1 'echo   your jump through Hetzner still works' || echo "   note: the jump through Hetzner did not answer (LAN access is unaffected)"
+    ssh -o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=accept-new -J "$hetzner" -p 2222 tobia@127.0.0.1 'echo   your jump through Hetzner still works' || echo "   note: the jump through Hetzner did not answer (LAN access is unaffected)"
   fi
 else
   echo "   already done"
@@ -162,21 +218,43 @@ if rsh "$hetzner" <<<'test -f ~/.ssh/id_ed25519'; then
     rsh "$hetzner" <<<'shred -u ~/.ssh/id_ed25519 && rm -f ~/.ssh/id_ed25519.pub && echo "   deleted"'
 fi
 
+echo "   Windows: key-only SSH (Hetzner:2222 reaches its sshd; a password there could be guessed from Hetzner)"
+if winps '(Get-Content "$env:ProgramData\ssh\sshd_config") -match "^\s*PasswordAuthentication\s+no"' | grep -q .; then
+  echo "   already key-only"
+elif ask "Windows: PasswordAuthentication no in C:\ProgramData\ssh\sshd_config, restart sshd (your key login stays)"; then
+  winps "\$c = \"\$env:ProgramData\\ssh\\sshd_config\"; Copy-Item \$c \"\$c.bak-$stamp\"
+    \$l = @(Get-Content \$c | Where-Object { \$_ -notmatch '^\s*PasswordAuthentication\s' })
+    Set-Content -Path \$c -Value (@('PasswordAuthentication no') + \$l) -Encoding ascii
+    & \"\$env:WINDIR\\System32\\OpenSSH\\sshd.exe\" -t
+    if (\$LASTEXITCODE -ne 0) { Copy-Item \"\$c.bak-$stamp\" \$c -Force; '   sshd -t refused it; restored'; exit 1 }
+    Start-Process powershell -WindowStyle Hidden -ArgumentList '-NoProfile','-Command','Start-Sleep 2; Restart-Service sshd'
+    '   sshd restarting'"
+  sleep 12
+  ssh "${ssh_opts[@]}" "$windows" 'echo   your key login to Windows still works' || echo "   WARN: no answer from Windows sshd yet; it has the backup sshd_config.bak-$stamp" >&2
+fi
+
 echo "== 2/6 Tunnel keys forward only"
 [ -f ~/.ssh/zyn-mac-tunnel.pub ] || ssh-keygen -q -t ed25519 -N '' -C zyn-mac-tunnel -f ~/.ssh/zyn-mac-tunnel
 mac_hetzner="restrict,port-forwarding,command=\"/bin/false\",permitopen=\"127.0.0.1:18232\",permitopen=\"127.0.0.1:8181\",permitlisten=\"127.0.0.1:9\" $(cut -d' ' -f1-2 ~/.ssh/zyn-mac-tunnel.pub) zyn-mac-tunnel"
 mac_contabo="restrict,port-forwarding,command=\"/bin/false\",permitopen=\"127.0.0.1:8099\",permitopen=\"127.0.0.1:8097\",permitlisten=\"127.0.0.1:9\" $(cut -d' ' -f1-2 ~/.ssh/zyn-mac-tunnel.pub) zyn-mac-tunnel"
-echo "-- Hetzner"; lock_tunnels "$hetzner" "$hetzner_tunnels" "" "$mac_hetzner"
+echo "   (each tunnel client is dropped once and must come back within 90 s, or the old file is put back;"
+echo "    the Air's tunnels come back only if the Air is awake and its tunnels restart on their own)"
+echo "-- Hetzner"
+if lock_tunnels "$hetzner" "$hetzner_tunnels" "" "$mac_hetzner" && rsh "$hetzner" <<<"test -f ~/.ssh/authorized_keys.bak-$stamp"; then
+  # The forwards into Hetzner that no listener shows: Contabo's -L to the
+  # mirror and to custodian share 01, the Windows box's -L to the mirror.
+  if forward_refused "$contabo" zyn-mirror-tunnel 8181 8212 && forward_refused wsl zyn-da-tunnel 8181; then
+    echo "   Contabo's and the Windows box's forwards into Hetzner still open"
+  else
+    echo "   a forward into Hetzner is refused under the new options" >&2
+    restore_keys "$hetzner"
+  fi
+fi
 # Hetzner's object tunnel has no permits today; these are the three it opens.
 contabo_overrides='hetzner-object-tunnel permitlisten="127.0.0.1:8500",permitlisten="127.0.0.1:8595",permitlisten="127.0.0.1:8593"'
-echo "-- Contabo"; lock_tunnels "$contabo" "$contabo_tunnels" "$contabo_drop" "$mac_contabo" "$contabo_overrides"
-echo "   restarting the tunnels we start, so they reconnect under the new options"
-rsh "$contabo" <<<'systemctl restart zyn-custody2-tunnel zyn-mirror-tunnel'
-rsh "$hetzner" <<<'systemctl restart zyn-object-tunnel'
-sleep 10
-rsh "$hetzner" <<<'ss -tlnH | grep -q "127.0.0.1:8111 " && echo "   Contabo -> Hetzner custody tunnel (:8111) up" || echo "   WARN: :8111 on Hetzner not up yet"; systemctl is-active zyn-object-tunnel | sed "s/^/   zyn-object-tunnel: /"'
-rsh "$contabo" <<<'systemctl is-active zyn-custody2-tunnel zyn-mirror-tunnel | paste -sd" " | sed "s/^/   Contabo tunnels: /"'
-echo "   the Windows and Air tunnels pick the options up on their next reconnect"
+echo "-- Contabo"; lock_tunnels "$contabo" "$contabo_tunnels" "$contabo_drop" "$mac_contabo" "$contabo_overrides" || echo "   Contabo's keys are as they were"
+echo "   the Air's -L tunnels into Hetzner show no listener and are not checked here; if the Air's"
+echo "   share stops answering, put back ~/.ssh/authorized_keys.bak-$stamp on Hetzner"
 
 echo "== 3/6 This Mac's tunnels use zyn-mac-tunnel, not your admin key"
 plists=$(grep -l 'id_ed25519<' ~/Library/LaunchAgents/dev.zyn.*.plist 2>/dev/null || true)
@@ -191,19 +269,38 @@ if [ -n "$plists" ] && ask "point $(echo $plists | wc -w | tr -d ' ') launchd tu
     launchctl bootstrap "gui/$(id -u)" "$p"
   done
   sleep 6
+  ok=1
   for port in 18100 8097 18232 8181; do
-    lsof -nP -iTCP:$port -sTCP:LISTEN >/dev/null && echo "   localhost:$port up" || echo "   WARN: localhost:$port not listening"
+    lsof -nP -iTCP:$port -sTCP:LISTEN >/dev/null || { echo "   localhost:$port not listening"; ok=0; }
   done
+  # Through the tunnel, not just to it: the mirror and Zebra answer HTTP.
+  for port in 8181 18232 18100; do
+    [ "$(curl -s -m 5 -o /dev/null -w '%{http_code}' "http://127.0.0.1:$port/")" != 000 ] || { echo "   nothing answers through localhost:$port"; ok=0; }
+  done
+  if [ $ok = 1 ]; then
+    echo "   the Mac's tunnels carry under zyn-mac-tunnel"
+  else
+    for p in $plists; do
+      cp -p "$p.bak-$stamp" "$p"
+      launchctl bootout "gui/$(id -u)" "$p" 2>/dev/null || true
+      launchctl bootstrap "gui/$(id -u)" "$p"
+    done
+    echo "   RESTORED the launchd tunnels to your admin key" >&2
+  fi
 fi
 
 echo "== 4/6 Hetzner: key-only SSH, firewall, fail2ban"
 rsh "$hetzner" <<<'sshd -T | grep -E "^(passwordauthentication|kbdinteractiveauthentication|permitrootlogin) "; ufw status | head -1; systemctl is-active fail2ban || true'
 if ask "Hetzner: PasswordAuthentication no (drop-in 00-zyn-hardening.conf), reload sshd"; then
   rsh "$hetzner" <<'EOF'
-printf 'PasswordAuthentication no\nKbdInteractiveAuthentication no\nPermitRootLogin prohibit-password\n' > /etc/ssh/sshd_config.d/00-zyn-hardening.conf
-sshd -t
-systemctl reload ssh 2>/dev/null || systemctl restart ssh
-sshd -T | grep -E "^passwordauthentication "
+f=/etc/ssh/sshd_config.d/00-zyn-hardening.conf
+printf 'PasswordAuthentication no\nKbdInteractiveAuthentication no\nPermitRootLogin prohibit-password\n' > $f
+if ! sshd -t; then rm -f $f; echo "   sshd -t refused it; removed, nothing reloaded" >&2; exit 1; fi
+if ! sshd -T | grep -q "^passwordauthentication no$"; then rm -f $f; echo "   the drop-in does not take effect; removed" >&2; exit 1; fi
+# Reload, never restart: a running sshd keeps every session and tunnel. With
+# socket activation and no daemon running, the next connection reads it.
+systemctl reload ssh 2>/dev/null || systemctl is-active --quiet ssh.socket
+echo "   passwordauthentication no"
 EOF
   ssh "${ssh_opts[@]}" "$hetzner" true && echo "   a new login still works"
 fi
@@ -218,10 +315,14 @@ ufw status | sed 's/^/   /'
 EOF
   ssh "${ssh_opts[@]}" "$hetzner" true && echo "   a new login still works"
 fi
-if ask "Hetzner: install fail2ban (sshd jail; Contabo's address never banned)"; then
+if ask "Hetzner: install fail2ban (sshd jail; Contabo's address and your home address never banned)"; then
   rsh "$hetzner" <<'EOF'
 DEBIAN_FRONTEND=noninteractive apt-get install -y -q fail2ban >/dev/null
-printf '[DEFAULT]\nignoreip = 127.0.0.1/8 ::1 95.111.240.24\n\n[sshd]\nenabled = true\n' > /etc/fail2ban/jail.d/zyn.local
+# The address this session comes from is the one the Mac, the Air and the
+# Windows box share at home; banning it would cut two shares and the admin.
+home=${SSH_CLIENT%% *}
+printf '[DEFAULT]\nignoreip = 127.0.0.1/8 ::1 95.111.240.24 %s\nbantime = 10m\nfindtime = 10m\nmaxretry = 10\n\n[sshd]\nenabled = true\n' "$home" > /etc/fail2ban/jail.d/zyn.local
+echo "   never banned: Contabo, $home"
 systemctl enable --now fail2ban >/dev/null 2>&1; systemctl restart fail2ban; sleep 2
 fail2ban-client status sshd | sed 's/^/   /'
 EOF
@@ -264,13 +365,23 @@ else
   echo "   no reboot pending"
 fi
 
+echo "== Your admin key (~/.ssh/id_ed25519: root on both servers, admin on Windows)"
+if ssh-keygen -y -P '' -f ~/.ssh/id_ed25519 >/dev/null 2>&1; then
+  if grep -q 'zyn-mac-tunnel<' ~/Library/LaunchAgents/dev.zyn.*.plist 2>/dev/null &&
+     ask "put a passphrase on it now (you type it; the macOS keychain then holds it)"; then
+    ssh-keygen -p -f ~/.ssh/id_ed25519
+    grep -q '^ *UseKeychain yes' ~/.ssh/config 2>/dev/null || printf '\nHost *\n  UseKeychain yes\n  AddKeysToAgent yes\n' >> ~/.ssh/config
+    ssh-add --apple-use-keychain ~/.ssh/id_ed25519
+  else
+    echo "   still without a passphrase (the tunnels must move to zyn-mac-tunnel first, step 3)"
+  fi
+else
+  echo "   it has a passphrase"
+fi
+
 cat <<EOF
 
 == Left for you
-- Put a passphrase on your admin key (your tunnels no longer use it), then let
-  the macOS keychain hold it:
-      ssh-keygen -p -f ~/.ssh/id_ed25519
-      printf 'Host *\n  UseKeychain yes\n  AddKeysToAgent yes\n' >> ~/.ssh/config
 - The Air (share 02) was not reachable from here. On it: a passphrase on any
   admin key, chmod 600 /etc/zyn/*, and its tunnels started with ssh -N.
 - Backups of everything rewritten end in .bak-$stamp.
