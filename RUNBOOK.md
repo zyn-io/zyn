@@ -2797,7 +2797,11 @@ build others with `zyn-object-vectors` or `ObjectVm::encode_intent`.
 
 ```sh
 T=$(grep '^ZYN_SUBMIT_TOKEN=' /etc/zyn/zyn-object.env | cut -d= -f2-)
-curl -s -X POST 127.0.0.1:8499 -d "{\"method\":\"zyn_submit\",\"token\":\"$T\",\"intent\":\"<hex>\"}"
+# The body on stdin, not in curl's arguments: those are in `ps` for every
+# local user while it runs.
+curl -s -X POST 127.0.0.1:8499 --data-binary @- <<EOF
+{"method":"zyn_submit","token":"$T","intent":"<hex>"}
+EOF
 ```
 
 - `SetFees {bridge_bps}` — 50 bps is §30's rate. **Testnet 212: set to 50 on
