@@ -599,7 +599,7 @@ impl Bridge {
             }
             group[pos].lamports -= NETWORK_FEE;
         }
-        let mut quorum = RemoteSolanaQuorum::new(custodians.clone());
+        let mut quorum = RemoteSolanaQuorum::for_vault(custodians.clone(), zyn_custody::custody_auth::vault_id(public));
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
         let nonce = self.rpc.nonce_value(nonce_account).map_err(|e| format!("{e:?}"))?;
         let payment = custody::prepare_with(&self.rpc, &mut quorum, *threshold, public, nonce_account, &group, now).map_err(|e| format!("signing: {e:?}"))?;

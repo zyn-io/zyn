@@ -335,7 +335,7 @@ impl Bridge {
             p.value -= fee;
         }
         let (tx, taken) = btc::build(&taken, &pays, &change, rate).map_err(|e| e.to_string())?;
-        let mut quorum = RemoteBitcoinQuorum::new(self.custodians.clone());
+        let mut quorum = RemoteBitcoinQuorum::for_vault(self.custodians.clone(), zyn_custody::custody_auth::vault_id(&self.public));
         let tx = btc::sign(&mut quorum, &self.public, self.threshold, tx, &taken).map_err(|e| e.to_string())?;
         let txid = btc::txid(&tx);
         let mut v = self.inflight();
@@ -388,7 +388,7 @@ fn main() {
         // tweak, and the signature is checked against the tweaked key: the
         // quorum works before any coin depends on it.
         "check" => {
-            let mut quorum = RemoteBitcoinQuorum::new(b.custodians.clone());
+            let mut quorum = RemoteBitcoinQuorum::for_vault(b.custodians.clone(), zyn_custody::custody_auth::vault_id(&b.public));
             btc::sign_digest(&mut quorum, &b.public, b.threshold, rand::random(), Some(btc::deposit_root(&rand::random()))).map_err(|e| e.to_string())?;
             println!("custodians sign: {}-of-{} ok", b.threshold, b.custodians.len());
             Ok(())

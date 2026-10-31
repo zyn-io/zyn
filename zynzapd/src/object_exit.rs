@@ -566,7 +566,10 @@ impl ExitSettler {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
-        let mut q = zyn_custody::custody_net::RemoteQuorum::new(self.custodians.clone());
+        let mut q = zyn_custody::custody_net::RemoteQuorum::for_vault(
+            self.custodians.clone(),
+            zyn_custody::custody_auth::vault_id(&self.public),
+        );
         payout::sign_all_with(
             &mut built, sighash, &mut q, self.threshold, &group, &self.public, now,
         )

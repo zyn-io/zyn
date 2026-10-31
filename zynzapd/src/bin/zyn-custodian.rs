@@ -18,6 +18,9 @@
 //!   ZYN_CUSTODY_COORDINATORS  the coordinator public keys it answers (hex,
 //!                             comma-separated) — required; every request
 //!                             not signed by one of them is refused
+//!   ZYN_CUSTODY_CHAIN         the Zyn chain id it serves (26460 mainnet,
+//!                             212 testnet) — required; requests for another
+//!                             chain are refused
 //! ```
 //!
 //! The coordinator side (the node, the bridges, `zyn-claim`, `zyn-team-vote`)
@@ -178,7 +181,8 @@ fn main() {
         listen
     );
     eprintln!(
-        "zyn-custodian: answering only requests signed by coordinator {}",
+        "zyn-custodian: answering only chain {} requests signed by coordinator {}",
+        gate.chain(),
         gate.trusted().join(", ")
     );
     zyn_custody::custody_net::serve(Arc::new(Mutex::new(custodian)), gate, listener, now_secs);

@@ -24,12 +24,26 @@
 //! round two would find its request consumed; this makes the refusal explicit
 //! rather than incidental.)
 //!
+//! A restart empties that memory, so a custodian also refuses anything signed
+//! before it started: a frame captured before a restart is never accepted
+//! after it.
+//!
+//! # Bound to one chain and one vault
+//!
+//! Every request names the Zyn chain and the vault it is for (the vault id is
+//! a hash of the group key). A custodian refuses a chain it does not serve
+//! and a vault whose share it does not hold, so a signed frame is not a
+//! bearer token at every custodian that trusts the same coordinator key.
+//!
 //! # The frame
 //!
 //! ```text
-//! OP_SIGNED ‖ version ‖ unix_secs u64 ‖ nonce[16] ‖ key[32] ‖ sig[64] ‖ request
-//! sig = Ed25519(DOMAIN ‖ version ‖ unix_secs ‖ nonce ‖ key ‖ len(request) u32 ‖ request)
+//! OP_SIGNED ‖ version ‖ unix_secs u64 ‖ nonce[16] ‖ chain u32 ‖ vault[32] ‖ key[32] ‖ sig[64] ‖ request
+//! sig = Ed25519(DOMAIN ‖ version ‖ unix_secs ‖ nonce ‖ chain ‖ vault ‖ key ‖ len(request) u32 ‖ request)
 //! ```
+//!
+//! Every connection starts with a signed **hello** ([`hello_request`]) and
+//! only then carries requests: see `custody_net::serve_with` for why.
 //!
 //! `request` is the unsigned frame the custody protocol always had, so the
 //! ops themselves did not change. A custodian older than this sees
@@ -45,21 +59,65 @@ use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 /// The op byte of a signed request. Outside the range of the bare ops (1-8)
 /// so an old custodian refuses it as unknown rather than misreading it.
 pub const OP_SIGNED: u8 = 0x80;
-pub const AUTH_VERSION: u8 = 1;
+/// 2: the envelope names the chain and the vault, and a connection opens
+/// with a hello.
+pub const AUTH_VERSION: u8 = 2;
+/// The inner op of a hello: the first frame on every connection.
+pub const OP_HELLO: u8 = 0x40;
+/// What a hello asks for. One purpose today: the signing rounds.
+pub const PURPOSE_SIGN: u8 = 1;
 /// How far a request's time may be from the custodian's clock, either way.
 /// Generous on purpose: the Air sleeps and WSL's clock drifts after the
 /// Windows host does.
 pub const AUTH_WINDOW_SECS: u64 = 300;
-const DOMAIN: &[u8] = b"zyn.custody.request.v1";
+const DOMAIN: &[u8] = b"zyn.custody.request.v2";
 /// Nonces remembered at once. Only signed requests are remembered, so only a
 /// trusted coordinator could fill this.
 const MAX_SEEN: usize = 65_536;
-const HEADER: usize = 1 + 1 + 8 + 16 + 32 + 64;
+const HEADER: usize = 1 + 1 + 8 + 16 + 4 + 32 + 32 + 64;
 
 /// The coordinator's key file: 64 hex characters, the Ed25519 seed.
 pub const ENV_CLIENT_KEY: &str = "ZYN_CUSTODY_CLIENT_KEY";
 /// The coordinator public keys a custodian answers: hex, comma-separated.
 pub const ENV_COORDINATORS: &str = "ZYN_CUSTODY_COORDINATORS";
+/// The Zyn chain id, on both sides: what a coordinator's requests are for,
+/// and what a custodian serves (26460 mainnet, 212 testnet).
+pub const ENV_CHAIN: &str = "ZYN_CUSTODY_CHAIN";
+
+/// What a request is for: the chain, and the vault by its id.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Binding {
+    pub chain: u32,
+    pub vault: [u8; 32],
+}
+
+/// A vault's id: a hash of its group verifying key. Public, and the same on
+/// the coordinator (which holds `public.bin`) and on every custodian.
+pub fn vault_id<C: frost_core::Ciphersuite>(public: &frost_core::keys::PublicKeyPackage<C>) -> [u8; 32] {
+    let key = public.verifying_key().serialize().unwrap_or_default();
+    let h = <sha2::Sha256 as sha2::Digest>::new();
+    let h = sha2::Digest::chain_update(h, b"zyn.custody.vault.v1");
+    let h = sha2::Digest::chain_update(h, &key);
+    sha2::Digest::finalize(h).into()
+}
+
+/// `ZYN_CUSTODY_CHAIN`, read once.
+pub fn chain_from_env() -> Result<u32, String> {
+    static CHAIN: OnceLock<Result<u32, String>> = OnceLock::new();
+    CHAIN
+        .get_or_init(|| {
+            let v = std::env::var(ENV_CHAIN).unwrap_or_default();
+            v.trim().parse::<u32>().map_err(|_| {
+                format!("set {} to the Zyn chain id custody requests are for (26460 mainnet, 212 testnet)", ENV_CHAIN)
+            })
+        })
+        .clone()
+}
+
+/// The bare request a connection opens with.
+pub fn hello_request() -> Vec<u8> {
+    vec![OP_HELLO, PURPOSE_SIGN]
+}
 
 pub const UNSIGNED_REFUSED: &str = "unsigned request refused: this custodian answers only requests \
 signed by a coordinator key in ZYN_CUSTODY_COORDINATORS — update the coordinator to this release \
@@ -138,21 +196,23 @@ impl ClientKey {
         Ok(ClientKey::from_seed(seed))
     }
 
-    /// Wrap an unsigned custody frame as a signed request.
-    pub fn seal(&self, request: &[u8], now: u64) -> Vec<u8> {
+    /// Wrap an unsigned custody frame as a signed request for `binding`.
+    pub fn seal(&self, request: &[u8], now: u64, binding: Binding) -> Vec<u8> {
         let mut nonce = [0u8; 16];
         rand_core::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut nonce);
-        self.seal_with(request, now, nonce)
+        self.seal_with(request, now, nonce, binding)
     }
 
-    pub(crate) fn seal_with(&self, request: &[u8], now: u64, nonce: [u8; 16]) -> Vec<u8> {
+    pub(crate) fn seal_with(&self, request: &[u8], now: u64, nonce: [u8; 16], binding: Binding) -> Vec<u8> {
         let key = self.public();
-        let sig = self.key.sign(&signed_message(AUTH_VERSION, now, &nonce, &key, request));
+        let sig = self.key.sign(&signed_message(AUTH_VERSION, now, &nonce, binding, &key, request));
         let mut out = Vec::with_capacity(HEADER + request.len());
         out.push(OP_SIGNED);
         out.push(AUTH_VERSION);
         out.extend_from_slice(&now.to_be_bytes());
         out.extend_from_slice(&nonce);
+        out.extend_from_slice(&binding.chain.to_be_bytes());
+        out.extend_from_slice(&binding.vault);
         out.extend_from_slice(&key);
         out.extend_from_slice(&sig.to_bytes());
         out.extend_from_slice(request);
@@ -160,12 +220,21 @@ impl ClientKey {
     }
 }
 
-fn signed_message(version: u8, unix: u64, nonce: &[u8; 16], key: &[u8; 32], request: &[u8]) -> Vec<u8> {
-    let mut m = Vec::with_capacity(DOMAIN.len() + 1 + 8 + 16 + 32 + 4 + request.len());
+fn signed_message(
+    version: u8,
+    unix: u64,
+    nonce: &[u8; 16],
+    binding: Binding,
+    key: &[u8; 32],
+    request: &[u8],
+) -> Vec<u8> {
+    let mut m = Vec::with_capacity(DOMAIN.len() + 1 + 8 + 16 + 4 + 32 + 32 + 4 + request.len());
     m.extend_from_slice(DOMAIN);
     m.push(version);
     m.extend_from_slice(&unix.to_be_bytes());
     m.extend_from_slice(nonce);
+    m.extend_from_slice(&binding.chain.to_be_bytes());
+    m.extend_from_slice(&binding.vault);
     m.extend_from_slice(key);
     m.extend_from_slice(&(request.len() as u32).to_be_bytes());
     m.extend_from_slice(request);
@@ -204,11 +273,40 @@ pub fn client_from_env() -> Result<Option<Arc<ClientKey>>, String> {
 /// has already accepted.
 pub struct Gate {
     trusted: Vec<VerifyingKey>,
+    chain: u32,
+    /// When this process started. Anything signed earlier may have been
+    /// accepted by the process before it, whose memory of nonces is gone.
+    started: u64,
     seen: BTreeMap<[u8; 16], u64>,
 }
 
+/// A request that passed the gate: what it is for, and the bare frame.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Opened<'a> {
+    pub binding: Binding,
+    pub request: &'a [u8],
+}
+
+impl Opened<'_> {
+    pub fn is_hello(&self) -> bool {
+        self.request == [OP_HELLO, PURPOSE_SIGN]
+    }
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
 impl Gate {
-    pub fn new(keys: &[[u8; 32]]) -> Result<Gate, String> {
+    /// A gate for `chain`, started now.
+    pub fn new(keys: &[[u8; 32]], chain: u32) -> Result<Gate, String> {
+        Gate::new_at(keys, chain, unix_now())
+    }
+
+    pub fn new_at(keys: &[[u8; 32]], chain: u32, started: u64) -> Result<Gate, String> {
         if keys.is_empty() {
             return Err("no coordinator key: a custodian that trusts nobody can sign nothing".into());
         }
@@ -216,18 +314,22 @@ impl Gate {
             .iter()
             .map(|k| VerifyingKey::from_bytes(k).map_err(|_| format!("{} is not an Ed25519 public key", hex(k))))
             .collect::<Result<Vec<_>, _>>()?;
-        Ok(Gate { trusted, seen: BTreeMap::new() })
+        Ok(Gate { trusted, chain, started, seen: BTreeMap::new() })
+    }
+
+    pub fn chain(&self) -> u32 {
+        self.chain
     }
 
     /// `hex,hex,…` as [`ENV_COORDINATORS`] holds it.
-    pub fn parse(list: &str) -> Result<Gate, String> {
+    pub fn parse(list: &str, chain: u32) -> Result<Gate, String> {
         let keys = list
             .split(',')
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(|s| unhex32(s).ok_or_else(|| format!("{} is not 64 hex characters", s)))
             .collect::<Result<Vec<_>, _>>()?;
-        Gate::new(&keys)
+        Gate::new(&keys, chain)
     }
 
     pub fn from_env() -> Result<Gate, String> {
@@ -239,15 +341,20 @@ impl Gate {
                 ENV_COORDINATORS
             ));
         }
-        Gate::parse(&list)
+        let chain = std::env::var(ENV_CHAIN)
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .ok_or_else(|| format!("set {} to the Zyn chain id this custodian serves (26460 mainnet, 212 testnet)", ENV_CHAIN))?;
+        Gate::parse(&list, chain)
     }
 
     pub fn trusted(&self) -> Vec<String> {
         self.trusted.iter().map(|k| hex(&k.to_bytes())).collect()
     }
 
-    /// Check a signed request and return the bare frame inside it.
-    pub fn open<'a>(&mut self, frame: &'a [u8], now: u64) -> Result<&'a [u8], String> {
+    /// Check a signed request and return what it is for and the bare frame
+    /// inside it. The vault is checked by the caller, which knows its shares.
+    pub fn open<'a>(&mut self, frame: &'a [u8], now: u64) -> Result<Opened<'a>, String> {
         match frame.first() {
             None => return Err("empty".into()),
             Some(&OP_SIGNED) => {}
@@ -265,9 +372,12 @@ impl Gate {
         }
         let unix = u64::from_be_bytes(frame[2..10].try_into().expect("8 bytes"));
         let nonce: [u8; 16] = frame[10..26].try_into().expect("16 bytes");
-        let key: [u8; 32] = frame[26..58].try_into().expect("32 bytes");
-        let sig = Signature::from_bytes(&frame[58..122].try_into().expect("64 bytes"));
+        let chain = u32::from_be_bytes(frame[26..30].try_into().expect("4 bytes"));
+        let vault: [u8; 32] = frame[30..62].try_into().expect("32 bytes");
+        let key: [u8; 32] = frame[62..94].try_into().expect("32 bytes");
+        let sig = Signature::from_bytes(&frame[94..158].try_into().expect("64 bytes"));
         let request = &frame[HEADER..];
+        let binding = Binding { chain, vault };
 
         let Some(vk) = self.trusted.iter().find(|k| k.to_bytes() == key) else {
             return Err(format!(
@@ -276,16 +386,29 @@ impl Gate {
                 ENV_COORDINATORS
             ));
         };
-        vk.verify_strict(&signed_message(version, unix, &nonce, &key, request), &sig)
+        vk.verify_strict(&signed_message(version, unix, &nonce, binding, &key, request), &sig)
             .map_err(|_| "bad signature on request".to_string())?;
 
         // A nonce older than the window can no longer be accepted anyway.
         self.seen.retain(|_, t| t.saturating_add(AUTH_WINDOW_SECS) >= now);
+        if unix < self.started {
+            return Err(
+                "replayed request refused: it was signed before this custodian started (if this repeats, \
+                 the coordinator's clock is behind this one)"
+                    .into(),
+            );
+        }
         let skew = unix.abs_diff(now);
         if skew > AUTH_WINDOW_SECS {
             return Err(format!(
                 "request time is {} s from this custodian's clock (limit {} s) — check the clock on both hosts",
                 skew, AUTH_WINDOW_SECS
+            ));
+        }
+        if chain != self.chain {
+            return Err(format!(
+                "request is for chain {}, this custodian serves chain {} — check {} on the coordinator",
+                chain, self.chain, ENV_CHAIN
             ));
         }
         if self.seen.contains_key(&nonce) {
@@ -295,7 +418,7 @@ impl Gate {
             return Err("too many requests in the last five minutes".into());
         }
         self.seen.insert(nonce, unix);
-        Ok(request)
+        Ok(Opened { binding, request })
     }
 }
 
@@ -322,25 +445,34 @@ mod tests {
         ClientKey::from_seed([n; 32])
     }
 
+    const CHAIN: u32 = 26460;
+    const B: Binding = Binding { chain: CHAIN, vault: [0xaa; 32] };
+
+    /// A gate that started at time 0, so the tests' small clock values are
+    /// after its start.
+    fn gate(keys: &[[u8; 32]]) -> Gate {
+        Gate::new_at(keys, CHAIN, 0).unwrap()
+    }
+
     #[test]
     fn a_signed_request_opens_to_the_frame_inside() {
         let k = key(1);
-        let mut gate = Gate::new(&[k.public()]).unwrap();
-        let sealed = k.seal(b"\x01round one", 1_000);
-        assert_eq!(gate.open(&sealed, 1_000).unwrap(), b"\x01round one");
+        let mut gate = gate(&[k.public()]);
+        let sealed = k.seal(b"\x01round one", 1_000, B);
+        assert_eq!(gate.open(&sealed, 1_000).unwrap(), Opened { binding: B, request: b"\x01round one" });
     }
 
     #[test]
     fn custodian_refuses_an_unsigned_frame() {
-        let mut gate = Gate::new(&[key(1).public()]).unwrap();
+        let mut gate = gate(&[key(1).public()]);
         let err = gate.open(b"\x01round one", 1_000).unwrap_err();
         assert_eq!(err, UNSIGNED_REFUSED);
     }
 
     #[test]
     fn custodian_refuses_a_frame_signed_by_another_key() {
-        let mut gate = Gate::new(&[key(1).public()]).unwrap();
-        let err = gate.open(&key(2).seal(b"\x01", 1_000), 1_000).unwrap_err();
+        let mut gate = gate(&[key(1).public()]);
+        let err = gate.open(&key(2).seal(b"\x01", 1_000, B), 1_000).unwrap_err();
         assert!(err.contains("does not trust"), "{}", err);
     }
 
@@ -349,12 +481,12 @@ mod tests {
     #[test]
     fn custodian_refuses_a_forged_signature_under_a_trusted_key() {
         let trusted = key(1);
-        let mut gate = Gate::new(&[trusted.public()]).unwrap();
-        let mut forged = key(2).seal(b"\x01", 1_000);
-        forged[26..58].copy_from_slice(&trusted.public());
+        let mut gate = gate(&[trusted.public()]);
+        let mut forged = key(2).seal(b"\x01", 1_000, B);
+        forged[62..94].copy_from_slice(&trusted.public());
         assert_eq!(gate.open(&forged, 1_000).unwrap_err(), "bad signature on request");
         // And a signed frame whose request was altered after signing.
-        let mut altered = trusted.seal(b"\x01pay alice", 1_000);
+        let mut altered = trusted.seal(b"\x01pay alice", 1_000, B);
         let last = altered.len() - 1;
         altered[last] ^= 1;
         assert_eq!(gate.open(&altered, 1_000).unwrap_err(), "bad signature on request");
@@ -363,19 +495,19 @@ mod tests {
     #[test]
     fn custodian_refuses_a_stale_frame() {
         let k = key(1);
-        let mut gate = Gate::new(&[k.public()]).unwrap();
-        let err = gate.open(&k.seal(b"\x01", 1_000), 1_000 + AUTH_WINDOW_SECS + 1).unwrap_err();
+        let mut gate = gate(&[k.public()]);
+        let err = gate.open(&k.seal(b"\x01", 1_000, B), 1_000 + AUTH_WINDOW_SECS + 1).unwrap_err();
         assert!(err.contains("clock"), "{}", err);
-        let err = gate.open(&k.seal(b"\x01", 1_000 + AUTH_WINDOW_SECS + 1), 1_000).unwrap_err();
+        let err = gate.open(&k.seal(b"\x01", 1_000 + AUTH_WINDOW_SECS + 1, B), 1_000).unwrap_err();
         assert!(err.contains("clock"), "{}", err);
-        assert!(gate.open(&k.seal(b"\x01", 1_000), 1_000 + AUTH_WINDOW_SECS).is_ok());
+        assert!(gate.open(&k.seal(b"\x01", 1_000, B), 1_000 + AUTH_WINDOW_SECS).is_ok());
     }
 
     #[test]
     fn custodian_refuses_a_replayed_frame() {
         let k = key(1);
-        let mut gate = Gate::new(&[k.public()]).unwrap();
-        let sealed = k.seal_with(b"\x01", 1_000, [7; 16]);
+        let mut gate = gate(&[k.public()]);
+        let sealed = k.seal_with(b"\x01", 1_000, [7; 16], B);
         gate.open(&sealed, 1_000).unwrap();
         assert_eq!(gate.open(&sealed, 1_001).unwrap_err(), "replayed request refused");
         // Past the window it is refused as stale, not remembered forever.
@@ -386,11 +518,71 @@ mod tests {
 
     #[test]
     fn a_custodian_needs_at_least_one_coordinator() {
-        assert!(Gate::new(&[]).is_err());
-        assert!(Gate::parse(" , ").is_err());
-        assert!(Gate::parse("abcd").is_err());
-        let g = Gate::parse(&format!("{},{}", key(1).public_hex(), key(2).public_hex())).unwrap();
+        assert!(Gate::new(&[], CHAIN).is_err());
+        assert!(Gate::parse(" , ", CHAIN).is_err());
+        assert!(Gate::parse("abcd", CHAIN).is_err());
+        let g = Gate::parse(&format!("{},{}", key(1).public_hex(), key(2).public_hex()), CHAIN).unwrap();
         assert_eq!(g.trusted().len(), 2);
+    }
+
+    /// RED Rcustody-2: the replay cache is a plain in-memory `BTreeMap` on the
+    /// `Gate`, so it dies with the process. A custodian restart (crash, systemd
+    /// restart, or the CU-3-style memory abort, or simply being redeployed)
+    /// empties it while the ±300 s window is still wide open, so any signed
+    /// frame captured off the (unencrypted) tunnel is accepted a second time.
+    /// This asserts the safe behaviour — a frame accepted before a restart is
+    /// refused after it — and therefore fails on the current code. (Impact is
+    /// limited because frost's own round-two commitment binding stops a replay
+    /// from yielding a *new* signature; the value is that the stated replay
+    /// defence holds only within one process lifetime, and nothing on disk
+    /// records what was already signed.)
+    /// Red team Rcustody-2: the nonce memory dies with the process, so the
+    /// replay guard after a restart is the start time: a frame signed before
+    /// this process started is refused. (The fresh gate starts at 1,001 —
+    /// what `Gate::new` does with the real clock.)
+    #[test]
+    fn the_replay_cache_does_not_survive_a_restart() {
+        let k = key(1);
+        let sealed = k.seal_with(b"\x01exit payout", 1_000, [9; 16], B);
+
+        let mut before = gate(&[k.public()]);
+        assert!(before.open(&sealed, 1_000).is_ok());
+        assert_eq!(before.open(&sealed, 1_001).unwrap_err(), "replayed request refused");
+
+        // The custodian process restarts: a fresh Gate, same trusted key, clock
+        // still inside the window.
+        let mut after = Gate::new_at(&[k.public()], CHAIN, 1_001).unwrap();
+        let err = after.open(&sealed, 1_001).unwrap_err();
+        assert!(
+            err.starts_with("replayed request refused"),
+            "a frame accepted before the restart was accepted again after it: {}",
+            err
+        );
+        // A request signed after the restart is served.
+        assert!(after.open(&k.seal(b"\x01exit payout", 1_001, B), 1_001).is_ok());
+    }
+
+    #[test]
+    fn a_request_for_another_chain_is_refused() {
+        let k = key(1);
+        let mut g = gate(&[k.public()]);
+        let other = Binding { chain: 212, vault: B.vault };
+        let err = g.open(&k.seal(b"\x01", 1_000, other), 1_000).unwrap_err();
+        assert!(err.contains("chain 212"), "{}", err);
+    }
+
+    /// The chain and vault are inside the signature: rewriting either in a
+    /// captured frame breaks it.
+    #[test]
+    fn the_chain_and_vault_are_signed() {
+        let k = key(1);
+        let mut g = gate(&[k.public()]);
+        let mut moved = k.seal(b"\x01", 1_000, B);
+        moved[30] ^= 1;
+        assert_eq!(g.open(&moved, 1_000).unwrap_err(), "bad signature on request");
+        let mut rechained = k.seal(b"\x01", 1_000, Binding { chain: 212, vault: B.vault });
+        rechained[26..30].copy_from_slice(&CHAIN.to_be_bytes());
+        assert_eq!(g.open(&rechained, 1_000).unwrap_err(), "bad signature on request");
     }
 
     #[cfg(unix)]

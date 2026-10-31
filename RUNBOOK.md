@@ -1778,38 +1778,54 @@ no share.
     `zyn-custodian keygen /etc/zyn/custody-client.key` once per host (writes
     0600, refuses to overwrite, prints the public key), then
     `ZYN_CUSTODY_CLIENT_KEY=/etc/zyn/custody-client.key` in the unit's env
-    file. The file must be 0600 and readable by the unit's user. Unset, the
-    process logs it once and sends unsigned requests, which new custodians
-    refuse.
+    file, plus `ZYN_CUSTODY_CHAIN=26460` (212 on testnet). The file must be
+    0600 and readable by the unit's user. Unset, the process logs it once and
+    sends unsigned requests, which new custodians refuse; a key without
+    `ZYN_CUSTODY_CHAIN` fails every custody call with that sentence.
   - **Custodian** (mainnet: Hetzner `zyn-custodian-main`, the Air, WSL `zyn`
     on Windows; treasury custodians; testnet daemons on Hetzner):
     `ZYN_CUSTODY_COORDINATORS=<hex>[,<hex>…]` — every coordinator public key
-    it answers. Required: without it `zyn-custodian` refuses to start.
+    it answers, and `ZYN_CUSTODY_CHAIN=<26460|212>`, the chain it serves.
+    Both required: without them `zyn-custodian` refuses to start.
+  - **Bound to a chain and a vault (round 2):** every request names its Zyn
+    chain and its vault (a hash of the group key), inside the signature. A
+    custodian refuses another chain, and a vault whose share it does not
+    hold, so a captured frame is not a bearer token at another custodian
+    trusting the same coordinator key.
   - **Replay:** each request carries the coordinator's clock and a random
     nonce; a custodian refuses one more than 300 s from its own clock and any
-    nonce it has already seen. Keep NTP on every host — after the Windows
+    nonce it has already seen. After a restart it also refuses anything
+    signed before it started (the nonce memory is gone), so for a second or
+    two after a custodian restarts a coordinator whose clock is behind may be
+    refused once and retry. Keep NTP on every host — after the Windows
     host sleeps, check the WSL clock (`date` in WSL against Windows; `sudo
     hwclock -s` resets it). The refusal says "request time is N s from this
     custodian's clock".
-  - **Slow or idle sockets:** a frame must arrive within 10 s, extended by
-    bytes actually received (64 KiB/s); at most 64 connections may wait
-    unproven, and a new connection evicts the oldest of them, so idle sockets
-    cannot keep the coordinator out. A connection that has sent a signed
-    request is never evicted.
+  - **Slow or idle sockets:** every connection opens with a signed hello
+    (about 160 bytes, within 2 s); only connections that have not finished
+    their hello are evictable, at most 64 of them, oldest first. Once the
+    hello checks out the connection is the coordinator's for its life and is
+    never evicted, so requests (a round two can be hundreds of KB) travel
+    only on proven connections — bare connects can no longer cut a
+    coordinator off mid-upload (red team Rcustody-1). A frame on a proven
+    connection must arrive within 10 s, extended by bytes received at
+    64 KiB/s.
   - **Rollout — both sides in one window, signing pauses meanwhile:**
     1. On each coordinator host, `keygen`; collect the public keys.
     2. On each custodian host: `chmod 600` every `share-*.bin` (CU-4: a
-       readable share no longer loads), add `ZYN_CUSTODY_COORDINATORS`,
-       install the new `zyn-custodian`, restart.
-    3. Install the new coordinator binaries with `ZYN_CUSTODY_CLIENT_KEY`,
-       restart.
+       readable share no longer loads), add `ZYN_CUSTODY_COORDINATORS` and
+       `ZYN_CUSTODY_CHAIN`, install the new `zyn-custodian`, restart.
+    3. Install the new coordinator binaries with `ZYN_CUSTODY_CLIENT_KEY` and
+       `ZYN_CUSTODY_CHAIN`, restart.
     4. Check: `zyn-btc-bridge check` on testnet; on mainnet the next anchor or
        exit signs (`anchors signed by …` and no `round one:` errors).
     Mixed versions fail closed with a sentence: an old coordinator gets
     "unsigned request refused … set ZYN_CUSTODY_CLIENT_KEY"; a new
     coordinator talking to an old custodian logs "this custodian does not
     understand signed requests — it runs a zyn-custodian older than this
-    coordinator".
+    coordinator"; a coordinator from before the hello gets "a connection must
+    open with a signed hello … update the coordinator"; envelope versions
+    that differ say "signed request version N, this custodian speaks M".
 
 ## 4w. Keeping the signer set up (8 Sep 2026)
 

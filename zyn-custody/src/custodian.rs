@@ -88,6 +88,11 @@ impl Participant {
         *self.keys.key_package.identifier()
     }
 
+    /// Which vault this share is of (`custody_auth::vault_id`).
+    pub fn vault_id(&self) -> [u8; 32] {
+        crate::custody_auth::vault_id(&self.keys.public_package)
+    }
+
     /// Round one: commit to one nonce per action. Refuses a live request id.
     pub fn round1<R: rand_core::RngCore + rand_core::CryptoRng>(
         &mut self,
@@ -319,6 +324,10 @@ pub mod solana {
 
         pub fn id(&self) -> Id {
             *self.keys.key_package.identifier()
+        }
+
+        pub fn vault_id(&self) -> [u8; 32] {
+            crate::custody_auth::vault_id(&self.keys.public_package)
         }
 
         /// Round one: commit to a nonce for this message.

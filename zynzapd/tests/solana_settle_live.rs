@@ -223,6 +223,7 @@ fn run(federated: bool) {
         let client = zyn_custody::custody_auth::ClientKey::generate(&mut rand::rngs::OsRng);
         client.save_new(&key_path).unwrap();
         std::env::set_var(zyn_custody::custody_auth::ENV_CLIENT_KEY, &key_path);
+        std::env::set_var(zyn_custody::custody_auth::ENV_CHAIN, "212");
         let mut addrs = Vec::new();
         for (_, k) in &keys {
             let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -233,7 +234,7 @@ fn run(federated: bool) {
                 treasury: None,
                 bitcoin: None,
             }));
-            let gate = zyn_custody::custody_auth::Gate::new(&[client.public()]).unwrap();
+            let gate = zyn_custody::custody_auth::Gate::new(&[client.public()], 212).unwrap();
             std::thread::spawn(move || zyn_custody::custody_net::serve(c, gate, listener, now_secs));
         }
         (Vec::new(), Some(addrs))
