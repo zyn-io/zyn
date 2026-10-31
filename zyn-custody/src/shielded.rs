@@ -575,11 +575,33 @@ pub fn classify_addressed(
     height: u64,
     handed_out: &BTreeMap<[u8; 11], AccountId>,
 ) -> Result<Vec<ObservedDeposit>, Fixed> {
-    let (deposits, held) = classify_held(scanned, spends_ours, attributed, txid, height, handed_out);
+    let (mut deposits, held) = classify_held(scanned, spends_ours, attributed, txid, height, handed_out);
+    // Callers of this form (the account chain, whose verifiers fetch the
+    // transaction by its credit's reference) keep the txid on every credit.
+    for d in &mut deposits {
+        d.txid = txid;
+    }
     match held.first() {
         Some(h) => Err(h.amount),
         None => Ok(deposits),
     }
+}
+
+/// The reference a deposit is credited under, for the `action`-th action of
+/// `txid` when it is not the transaction's first deposit.
+///
+/// The ledger credits a reference once. With the txid as every output's
+/// reference, a second output of one transaction — an exchange paying two
+/// holders at once — was refused and its ZEC was owed to nobody (BR-8). The
+/// first deposit of a transaction keeps the txid, so nothing credited so far
+/// changes reference and a rescan cannot credit it again.
+pub fn output_ref(txid: &[u8; 32], action: u32) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(b"zyn.deposit.ref.v2");
+    h.update(txid);
+    h.update(action.to_be_bytes());
+    h.finalize().into()
 }
 
 /// A note the vault holds and cannot credit to anyone.
@@ -610,8 +632,15 @@ pub fn classify_held(
     height: u64,
     handed_out: &BTreeMap<[u8; 11], AccountId>,
 ) -> (Vec<ObservedDeposit>, Vec<Unattributed>) {
-    let mut out = Vec::new();
+    let mut out: Vec<ObservedDeposit> = Vec::new();
     let mut held = Vec::new();
+    // Every deposit after the transaction's first gets its own reference.
+    let push = |out: &mut Vec<ObservedDeposit>, action: u32, mut d: ObservedDeposit| {
+        if !out.is_empty() {
+            d.txid = output_ref(&txid, action);
+        }
+        out.push(d);
+    };
     for (i, a) in scanned.actions.iter().enumerate() {
         let Some(note) = &a.ours else { continue };
         if a.anchor || a.cave_payment.is_some() {
@@ -633,7 +662,7 @@ pub fn classify_held(
         if let Some(index) = a.to_index.filter(|i| *i != VAULT_INDEX) {
             if let Some(account) = handed_out.get(&index) {
                 if *account != [0u8; 32] {
-                    out.push(ObservedDeposit {
+                    push(&mut out, i as u32, ObservedDeposit {
                         txid,
                         account: *account,
                         amount,
@@ -649,7 +678,7 @@ pub fn classify_held(
             // operator (to cover fees), held, never credited.
             (Some(account), _, _) if account == [0u8; 32] => {}
             (None, false, Some(account)) if account == [0u8; 32] => {}
-            (Some(account), _, _) => out.push(ObservedDeposit {
+            (Some(account), _, _) => push(&mut out, i as u32, ObservedDeposit {
                 txid,
                 account,
                 amount,
@@ -657,7 +686,7 @@ pub fn classify_held(
                 asset: None,
             }),
             (None, true, _) => {} // change
-            (None, false, Some(account)) => out.push(ObservedDeposit {
+            (None, false, Some(account)) => push(&mut out, i as u32, ObservedDeposit {
                 txid,
                 account,
                 amount,
@@ -1639,6 +1668,31 @@ mod roundtrip {
         assert_eq!((held[0].action, held[0].amount, held[0].why), (0, Fixed(ZAT), "a malformed Cave payment memo"));
         // The old contract stands for callers that want it.
         assert!(classify_addressed(&scanned, false, None, [3u8; 32], 7, &handed_out).is_err());
+    }
+
+    /// BR-8: two outputs of one transaction are two deposits with two
+    /// references. Both used to carry the txid, and the ledger — which
+    /// credits a reference once — refused the second, so its ZEC sat in the
+    /// vault owed to nobody. The first keeps the txid, so every deposit made
+    /// so far keeps the reference it was credited under.
+    #[test]
+    fn two_outputs_in_one_transaction_are_two_references() {
+        let (alice, bob) = ([0xA1; 32], [0xB0; 32]);
+        let (ia, ib) = (*deposit_index(&alice).as_bytes(), *deposit_index(&bob).as_bytes());
+        let handed_out = BTreeMap::from([(ia, alice), (ib, bob)]);
+        let mut scanned = Scanned::default();
+        scanned.actions.push(ours(10_000, Some(ia)));
+        scanned.actions.push(ours(20_000, Some(ib)));
+        let txid = [0x77; 32];
+        let (deposits, held) = classify_held(&scanned, false, None, txid, 7, &handed_out);
+        assert!(held.is_empty());
+        assert_eq!(deposits.len(), 2);
+        assert_eq!(deposits[0].txid, txid, "the first output keeps the txid");
+        assert_eq!(deposits[1].txid, output_ref(&txid, 1));
+        assert_ne!(deposits[0].txid, deposits[1].txid);
+        // The account chain's path keeps the txid for every credit.
+        let old = classify_addressed(&scanned, false, None, txid, 7, &handed_out).unwrap();
+        assert!(old.iter().all(|d| d.txid == txid));
     }
 
     /// A memo-less note from a stranger at the vault's own address is held,
