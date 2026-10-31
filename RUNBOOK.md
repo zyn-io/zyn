@@ -2610,6 +2610,10 @@ unlike the testnet vault, which was dealt and had its shares copied about.
   `authorized_keys`, and 8120 is in `zyn-tunnel` on Windows and
   `dev.zyn.tunnel` on the Air. Then
   `zyn-dkg join 127.0.0.1:8120 <index> 2 3 <out-dir>` on each, simultaneously.
+  Each prints a ceremony fingerprint (`xxxx-xxxx-xxxx-xxxx-xxxx`) and writes
+  its share only after the operator types the fingerprint the others read
+  out (or sets `ZYN_DKG_CONFIRM`); a mismatch writes nothing. The relay now
+  binds `127.0.0.1:8120` unless `ZYN_DKG_LISTEN` says otherwise.
 - **Ad-hoc `nohup` and `ssh -f` forwards do not survive the session that
   created them.** That cost three failed attempts. Use the managed units.
 - **Verify three things** before trusting the result: every participant derived
