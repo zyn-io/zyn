@@ -56,7 +56,7 @@ winps() {
   ssh "${ssh_opts[@]}" "$windows" powershell -NoProfile -NonInteractive -EncodedCommand "$enc"
 }
 
-# rewrite_keys <in> <out> <restrict comments> <drop comments> [<extra line>]:
+# rewrite_keys <in> <out> <restrict comments> <drop comments> [<extra line> [<overrides>]]:
 # tunnel keys keep only their permitopen/permitlisten options behind
 # restrict,port-forwarding,command="/bin/false"; dropped keys go; the rest stay.
 rewrite_keys() {
@@ -64,6 +64,8 @@ rewrite_keys() {
 import re, sys
 src, dst, restrict, drop = sys.argv[1], sys.argv[2], set(sys.argv[3].split()), set(sys.argv[4].split())
 extra = sys.argv[5] if len(sys.argv) > 5 else ""
+# "comment permit,permit" per line: the forwards a key gets, replacing its own.
+overrides = {l.split()[0]: l.split()[1].split(',') for l in (sys.argv[6] if len(sys.argv) > 6 else '').splitlines() if l.strip()}
 key = re.compile(r'^(?:(?P<opts>(?:[^\s"]|"[^"]*")+)\s+)?(?P<kt>(?:ssh|ecdsa|sk)-\S+)\s+(?P<blob>\S+)(?:\s+(?P<c>.*))?$')
 out = []
 for line in open(src).read().splitlines():
@@ -75,7 +77,13 @@ for line in open(src).read().splitlines():
         continue
     if c in restrict:
         parts = re.findall(r'(?:[^,"]|"[^"]*")+', m['opts'] or '')
-        permits = [p for p in parts if p.startswith(('permitopen=', 'permitlisten='))]
+        permits = overrides.get(c) or [p for p in parts if p.startswith(('permitopen=', 'permitlisten='))]
+        # No permit means any: a key that forwards nothing one way gets a dead
+        # port (discard, 9) that way, so it cannot reach another loopback
+        # service, or take a custodian's port while that custodian is away.
+        for kind in ('permitopen', 'permitlisten'):
+            if not any(p.startswith(kind + '=') for p in permits):
+                permits.append(f'{kind}="127.0.0.1:9"')
         line = ','.join(['restrict', 'port-forwarding', 'command="/bin/false"'] + permits) + f" {m['kt']} {m['blob']} {c}"
     out.append(line)
 if extra and not any(extra.split()[-1] == l.split()[-1] for l in out if l.strip()):
@@ -101,25 +109,27 @@ show_keys() { sed -E 's/ (ssh|ecdsa|sk)-[^ ]+ [A-Za-z0-9+\/=]+/ <key>/' "$1"; }
 prove_forward_only() {
   local host=$1 k=$work/probe
   rm -f "$k" "$k.pub"; ssh-keygen -q -t ed25519 -N '' -C zyn-probe -f "$k"
-  local line="restrict,port-forwarding,command=\"/bin/false\",permitlisten=\"127.0.0.1:18999\" $(cut -d' ' -f1-2 "$k.pub") zyn-probe"
+  local line="restrict,port-forwarding,command=\"/bin/false\",permitopen=\"127.0.0.1:9\",permitlisten=\"127.0.0.1:18999\" $(cut -d' ' -f1-2 "$k.pub") zyn-probe"
   push_lines "$host" ">>" "$line"
   local ok=1
   if ssh -i "$k" -o IdentitiesOnly=yes "${ssh_opts[@]}" "$host" 'echo RAN' 2>/dev/null | grep -q RAN; then
     echo "   FAIL: the probe key ran a command"; ok=0
   fi
-  ssh -i "$k" -o IdentitiesOnly=yes "${ssh_opts[@]}" -o ExitOnForwardFailure=yes -NT -R 127.0.0.1:18999:127.0.0.1:22 "$host" &
+  ssh -i "$k" -o IdentitiesOnly=yes "${ssh_opts[@]}" -o ExitOnForwardFailure=yes -NT -R 127.0.0.1:18999:127.0.0.1:22 -L 127.0.0.1:18998:127.0.0.1:22 "$host" &
   local pid=$!; sleep 4
   if rsh "$host" <<<'ss -tlnH | grep -q "127.0.0.1:18999 "'; then echo "   probe tunnel carried"; else echo "   FAIL: the probe tunnel did not open"; ok=0; fi
+  # A -L to a port the key does not list must be refused: sshd's banner must not come back through it.
+  if nc -w 3 127.0.0.1 18998 </dev/null 2>/dev/null | head -c 7 | grep -q SSH; then echo "   FAIL: the probe reached a port it does not list"; ok=0; else echo "   an unlisted port is refused"; fi
   kill $pid 2>/dev/null || true; wait $pid 2>/dev/null || true
   rsh "$host" <<<'sed -i "/ zyn-probe$/d" ~/.ssh/authorized_keys'
   [ $ok = 1 ]
 }
 
-# lock_tunnels <host> <restrict comments> <drop comments> [<extra line>]
+# lock_tunnels <host> <restrict comments> <drop comments> [<extra line> [<overrides>]]
 lock_tunnels() {
-  local host=$1 restrict=$2 drop=$3 extra=${4:-}
+  local host=$1 restrict=$2 drop=$3 extra=${4:-} overrides=${5:-}
   rsh "$host" <<<'cat ~/.ssh/authorized_keys' > "$work/ak.old"
-  rewrite_keys "$work/ak.old" "$work/ak.new" "$restrict" "$drop" "$extra"
+  rewrite_keys "$work/ak.old" "$work/ak.new" "$restrict" "$drop" "$extra" "$overrides"
   echo "   before:"; show_keys "$work/ak.old" | sed 's/^/     /'
   echo "   after:";  show_keys "$work/ak.new" | sed 's/^/     /'
   if cmp -s "$work/ak.old" "$work/ak.new"; then echo "   already done"; return 0; fi
@@ -154,10 +164,12 @@ fi
 
 echo "== 2/6 Tunnel keys forward only"
 [ -f ~/.ssh/zyn-mac-tunnel.pub ] || ssh-keygen -q -t ed25519 -N '' -C zyn-mac-tunnel -f ~/.ssh/zyn-mac-tunnel
-mac_hetzner="restrict,port-forwarding,command=\"/bin/false\",permitopen=\"127.0.0.1:18232\",permitopen=\"127.0.0.1:8181\" $(cut -d' ' -f1-2 ~/.ssh/zyn-mac-tunnel.pub) zyn-mac-tunnel"
-mac_contabo="restrict,port-forwarding,command=\"/bin/false\",permitopen=\"127.0.0.1:8099\",permitopen=\"127.0.0.1:8097\" $(cut -d' ' -f1-2 ~/.ssh/zyn-mac-tunnel.pub) zyn-mac-tunnel"
+mac_hetzner="restrict,port-forwarding,command=\"/bin/false\",permitopen=\"127.0.0.1:18232\",permitopen=\"127.0.0.1:8181\",permitlisten=\"127.0.0.1:9\" $(cut -d' ' -f1-2 ~/.ssh/zyn-mac-tunnel.pub) zyn-mac-tunnel"
+mac_contabo="restrict,port-forwarding,command=\"/bin/false\",permitopen=\"127.0.0.1:8099\",permitopen=\"127.0.0.1:8097\",permitlisten=\"127.0.0.1:9\" $(cut -d' ' -f1-2 ~/.ssh/zyn-mac-tunnel.pub) zyn-mac-tunnel"
 echo "-- Hetzner"; lock_tunnels "$hetzner" "$hetzner_tunnels" "" "$mac_hetzner"
-echo "-- Contabo"; lock_tunnels "$contabo" "$contabo_tunnels" "$contabo_drop" "$mac_contabo"
+# Hetzner's object tunnel has no permits today; these are the three it opens.
+contabo_overrides='hetzner-object-tunnel permitlisten="127.0.0.1:8500",permitlisten="127.0.0.1:8595",permitlisten="127.0.0.1:8593"'
+echo "-- Contabo"; lock_tunnels "$contabo" "$contabo_tunnels" "$contabo_drop" "$mac_contabo" "$contabo_overrides"
 echo "   restarting the tunnels we start, so they reconnect under the new options"
 rsh "$contabo" <<<'systemctl restart zyn-custody2-tunnel zyn-mirror-tunnel'
 rsh "$hetzner" <<<'systemctl restart zyn-object-tunnel'
