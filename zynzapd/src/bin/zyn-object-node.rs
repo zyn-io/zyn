@@ -284,36 +284,89 @@ fn halted() -> Option<String> {
     HALT.get().and_then(|h| h.lock().unwrap().clone())
 }
 
-/// Which of the node's shared locks a panicking thread left poisoned, if any.
+/// Which of the node's shared locks a panicking thread left poisoned, if any:
+/// the node, the journal, the published log, and the vault's two note stores
+/// the scanner holds while it walks blocks (Rhalt-1).
 ///
 /// A panic while one is held leaves it poisoned, and every later `lock()`
 /// then fails: before, each thread that touched it died on its `unwrap()` and
 /// the process stayed up doing nothing, so nothing restarted it (RPC-1). The
 /// state may be half-applied when that happens, so it is never unpoisoned
-/// and carried on with: [`watch_locks`] stops the process loudly instead, and
-/// the restart rebuilds from the saved state and the journal. The real fix is
-/// that apply and the handlers do not panic on what holders send; this is
-/// the guarantee that if one ever does, the node says so and comes back.
-fn poisoned(node: &Mutex<Node<ObjectVm>>, journal: &Mutex<Journal>, pub_log: &Mutex<Published>) -> Option<&'static str> {
+/// and carried on with: [`watch_locks`] stops the node for good instead (see
+/// [`stop_for_good`]). The real fix is that apply, the handlers and the scan
+/// do not panic on what they are sent; this is the guarantee that if one ever
+/// does, the node says so and stays stopped where a human can see why.
+fn poisoned(node: &Mutex<Node<ObjectVm>>, journal: &Mutex<Journal>, pub_log: &Mutex<Published>, notes: Option<&zyn_custody::shielded::PoolStores>) -> Option<&'static str> {
     if node.is_poisoned() {
         Some("the node lock")
     } else if journal.is_poisoned() {
         Some("the journal lock")
     } else if pub_log.is_poisoned() {
         Some("the published log's lock")
+    } else if notes.is_some_and(|n| n.orchard.is_poisoned()) {
+        Some("the vault's Orchard note store")
+    } else if notes.is_some_and(|n| n.ironwood.is_poisoned()) {
+        Some("the vault's Ironwood note store")
     } else {
         None
     }
 }
 
-/// Check the shared locks once a second; exit non-zero on a poisoned one, so
-/// the service manager restarts the node rather than leaving a hung process.
-fn watch_locks(node: Arc<Mutex<Node<ObjectVm>>>, journal: Arc<Mutex<Journal>>, pub_log: Arc<Mutex<Published>>) {
+/// Where a stop for good is written down: `chain-<id>.halted`.
+fn halt_file(dir: &str, chain: u32) -> std::path::PathBuf {
+    std::path::Path::new(dir).join(format!("chain-{chain}.halted"))
+}
+
+/// Record why the node stopped, once: the first reason stays, because it is
+/// the one a human needs.
+fn write_halt_file(dir: &str, chain: u32, reason: &str, at: Option<(u64, u64)>) -> std::io::Result<()> {
+    let path = halt_file(dir, chain);
+    if path.exists() {
+        return Ok(());
+    }
+    let at = at.map_or("seq and epoch unknown".to_string(), |(seq, epoch)| format!("at seq {seq}, epoch {epoch}"));
+    std::fs::write(&path, format!("{reason} ({at}, unix time {}). Delete this file once the cause is fixed and the journal and state agree again.\n", now_secs()))
+}
+
+/// Why an earlier run stopped for good, if it did.
+fn halt_file_reason(dir: &str, chain: u32) -> Option<String> {
+    std::fs::read_to_string(halt_file(dir, chain)).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+}
+
+/// Stop the node for good, loudly (Rhalt-1, Rhalt-2): no more intents or
+/// seals (`halt`), an ALERT line and the `ZYN_ALERT_URL` webhook, and the halt
+/// file, which every later start honours until a human deletes it. A restart
+/// therefore comes back halted, serving reads from the last saved state,
+/// rather than running into the same panic again in a loop.
+fn stop_for_good(dir: &str, chain: u32, reason: &str, at: Option<(u64, u64)>) {
+    if let Err(e) = write_halt_file(dir, chain, reason, at) {
+        eprintln!("zyn-object-node: ALERT could not write {}: {e}", halt_file(dir, chain).display());
+    }
+    halt(reason.to_string());
+    eprintln!("zyn-object-node: ALERT chain {chain} stopped: {reason}");
+    if let Some(url) = std::env::var("ZYN_ALERT_URL").ok().filter(|u| !u.is_empty()) {
+        use zynzapd::alert::Sink as _;
+        let mut fields = std::collections::BTreeMap::new();
+        fields.insert("chain", chain.to_string());
+        fields.insert("halt_file", halt_file(dir, chain).display().to_string());
+        zynzapd::alert::Webhook::new(&url).send(&format!("zyn-object-node chain {chain} stopped: {reason}"), &fields);
+    }
+}
+
+/// Check the shared locks once a second. On a poisoned one: stop for good,
+/// then exit, so the service manager restarts the process from its saved
+/// state — which the halt file keeps halted, with reads working.
+fn watch_locks(node: Arc<Mutex<Node<ObjectVm>>>, journal: Arc<Mutex<Journal>>, pub_log: Arc<Mutex<Published>>, dir: String, chain: u32) {
     std::thread::spawn(move || loop {
         std::thread::sleep(std::time::Duration::from_secs(1));
-        if let Some(which) = poisoned(&node, &journal, &pub_log) {
-            halt(format!("a thread panicked while holding {which}"));
-            eprintln!("zyn-object-node: exiting so the node restarts from its saved state and journal");
+        if let Some(which) = poisoned(&node, &journal, &pub_log, VAULT_NOTES.get()) {
+            // Read only, from a lock that may be poisoned: where it stopped.
+            let at = {
+                let n = node.lock().unwrap_or_else(|p| p.into_inner());
+                (n.state().seq(), n.state().epoch)
+            };
+            stop_for_good(&dir, chain, &format!("a thread panicked while holding {which}"), Some(at));
+            eprintln!("zyn-object-node: exiting; the restart comes back halted from the saved state");
             std::process::exit(70);
         }
     });
@@ -3562,7 +3615,11 @@ fn main() {
         }
     }
     let pub_log = Arc::new(Mutex::new(load_published(&dir, chain)));
-    watch_locks(Arc::clone(&node), Arc::clone(&journal), Arc::clone(&pub_log));
+    watch_locks(Arc::clone(&node), Arc::clone(&journal), Arc::clone(&pub_log), dir.clone(), chain);
+    // An earlier run stopped for good (Rhalt-2): stay stopped, serve reads.
+    if let Some(why) = halt_file_reason(&dir, chain) {
+        halt(format!("an earlier run stopped for good: {why}"));
+    }
     {
         let p = pub_log.lock().unwrap();
         if !p.outputs.is_empty() {
@@ -3997,96 +4054,107 @@ fn main() {
                  deposit becomes an object and the ledger's objects stay unbacked"
             );
         }
+        // One pass at a time, caught (Rhalt-1): a panic anywhere in the scan —
+        // a block's parsing, the post-scan bookkeeping under the note stores,
+        // a bridge pass — used to kill this thread alone, and deposits,
+        // anchors and exits stopped with nothing said. Now it stops the node
+        // for good, loudly, with the halt file a restart honours.
         std::thread::spawn(move || loop {
-            let tip = match zebra.tip() {
-                Ok(t) => t,
-                Err(e) => {
-                    eprintln!("zyn-object-node: cannot read the Zcash tip: {e}");
-                    std::thread::sleep(std::time::Duration::from_secs(30));
-                    continue;
-                }
-            };
-            let target = tip.saturating_sub(confirmations);
-            let mut synced = notes.synced_to().unwrap_or(0);
-            if let Ok(mut g) = sync_writer.lock() {
-                g.target = target;
-                g.synced_to = synced;
-            }
-            while synced < target {
-                match scanner.sync_notes(&zebra, target) {
-                    Ok(step) => {
-                        synced = step.to;
-                        save_note_trees(&dir2, chain, &notes);
-                        record_held(&dir2, chain, &step.held);
-                        if let Ok(mut g) = sync_writer.lock() {
-                            g.synced_to = synced;
-                            g.error.clear();
-                        }
-                        eprintln!("zyn-object-node: note trees synced to {synced} of {target}");
-                    }
+            let pass = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let tip = match zebra.tip() {
+                    Ok(t) => t,
                     Err(e) => {
-                        eprintln!("zyn-object-node: note tree catch-up stopped: {e:?}");
-                        if let Ok(mut g) = sync_writer.lock() {
-                            g.error = format!("catch-up stopped: {e:?}");
-                        }
-                        break;
+                        eprintln!("zyn-object-node: cannot read the Zcash tip: {e}");
+                        std::thread::sleep(std::time::Duration::from_secs(30));
+                        return;
                     }
+                };
+                let target = tip.saturating_sub(confirmations);
+                let mut synced = notes.synced_to().unwrap_or(0);
+                if let Ok(mut g) = sync_writer.lock() {
+                    g.target = target;
+                    g.synced_to = synced;
                 }
-            }
-            // Deposits, once the trees are at the tip. Before that the vault's
-            // own notes are still invisible, so the balance the watcher would
-            // attest to is not the vault's balance -- and attesting to a
-            // number that is too low is exactly what the solvency gate treats
-            // as an emergency. Wait, rather than raise a false alarm.
-            if let Some(b) = bridge.as_mut() {
-                if synced >= target {
-                    // Passes back to back while the bridge is behind, not one
-                    // per sleep. A pass reports the end of its own range as the
-                    // tip, so it keeps the last `confirmations` blocks back for
-                    // the next pass and nets about half a step — one of those
-                    // every thirty seconds turns an hour of catch-up into a
-                    // day. The cap hands control back to refresh the tip.
-                    for _ in 0..BRIDGE_BURST {
-                        let before = b.watcher.scanned_to();
-                        match bridge_pass(
-                            b,
-                            &scanner,
-                            &notes,
-                            &zebra,
-                            &bridge_node,
-                            &bridge_journal,
-                            &bridge_pub,
-                            &dir2,
-                            chain,
-                        ) {
-                            Ok(0) => {}
-                            Ok(n) => {
-                                eprintln!("zyn-object-node: bridge credited {n} deposit(s)");
-                                // Read after the credits: whatever epoch they
-                                // landed in, the next seal covers this seq.
-                                if let Ok(seq) = bridge_node.lock().map(|n| n.state().seq()) {
-                                    demand.want_through(seq);
-                                }
+                while synced < target {
+                    match scanner.sync_notes(&zebra, target) {
+                        Ok(step) => {
+                            synced = step.to;
+                            save_note_trees(&dir2, chain, &notes);
+                            record_held(&dir2, chain, &step.held);
+                            if let Ok(mut g) = sync_writer.lock() {
+                                g.synced_to = synced;
+                                g.error.clear();
                             }
-                            Err(e) => {
-                                eprintln!("zyn-object-node: BRIDGE PASS FAILED: {e}");
-                                if let Ok(mut g) = sync_writer.lock() {
-                                    g.error = e.chars().take(200).collect();
-                                }
-                                break;
-                            }
+                            eprintln!("zyn-object-node: note trees synced to {synced} of {target}");
                         }
-                        let after = b.watcher.scanned_to();
-                        BRIDGE_JUDGED.store(after, std::sync::atomic::Ordering::SeqCst);
-                        // Caught up, or not moving: either way the next thing
-                        // worth doing is reading the tip again.
-                        if after >= target || after == before {
+                        Err(e) => {
+                            eprintln!("zyn-object-node: note tree catch-up stopped: {e:?}");
+                            if let Ok(mut g) = sync_writer.lock() {
+                                g.error = format!("catch-up stopped: {e:?}");
+                            }
                             break;
                         }
                     }
                 }
+                // Deposits, once the trees are at the tip. Before that the vault's
+                // own notes are still invisible, so the balance the watcher would
+                // attest to is not the vault's balance -- and attesting to a
+                // number that is too low is exactly what the solvency gate treats
+                // as an emergency. Wait, rather than raise a false alarm.
+                if let Some(b) = bridge.as_mut() {
+                    if synced >= target {
+                        // Passes back to back while the bridge is behind, not one
+                        // per sleep. A pass reports the end of its own range as the
+                        // tip, so it keeps the last `confirmations` blocks back for
+                        // the next pass and nets about half a step — one of those
+                        // every thirty seconds turns an hour of catch-up into a
+                        // day. The cap hands control back to refresh the tip.
+                        for _ in 0..BRIDGE_BURST {
+                            let before = b.watcher.scanned_to();
+                            match bridge_pass(
+                                b,
+                                &scanner,
+                                &notes,
+                                &zebra,
+                                &bridge_node,
+                                &bridge_journal,
+                                &bridge_pub,
+                                &dir2,
+                                chain,
+                            ) {
+                                Ok(0) => {}
+                                Ok(n) => {
+                                    eprintln!("zyn-object-node: bridge credited {n} deposit(s)");
+                                    // Read after the credits: whatever epoch they
+                                    // landed in, the next seal covers this seq.
+                                    if let Ok(seq) = bridge_node.lock().map(|n| n.state().seq()) {
+                                        demand.want_through(seq);
+                                    }
+                                }
+                                Err(e) => {
+                                    eprintln!("zyn-object-node: BRIDGE PASS FAILED: {e}");
+                                    if let Ok(mut g) = sync_writer.lock() {
+                                        g.error = e.chars().take(200).collect();
+                                    }
+                                    break;
+                                }
+                            }
+                            let after = b.watcher.scanned_to();
+                            BRIDGE_JUDGED.store(after, std::sync::atomic::Ordering::SeqCst);
+                            // Caught up, or not moving: either way the next thing
+                            // worth doing is reading the tip again.
+                            if after >= target || after == before {
+                                break;
+                            }
+                        }
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_secs(30));
+            }));
+            if pass.is_err() {
+                stop_for_good(&dir2, chain, "the note scan thread panicked: deposits, the vault's note trees and exits have stopped", None);
+                return;
             }
-            std::thread::sleep(std::time::Duration::from_secs(30));
         });
         (a.settler, a.da_dir, a.da_key, a.data_dir, a.exits)
     });
@@ -4811,14 +4879,46 @@ mod signed_door {
     #[test]
     fn a_panic_holding_the_node_lock_is_seen() {
         let r = rig("poison");
-        assert_eq!(poisoned(&r.node, &r.journal, &r.pub_log), None);
+        assert_eq!(poisoned(&r.node, &r.journal, &r.pub_log, None), None);
         let node = Arc::clone(&r.node);
         let _ = std::thread::spawn(move || {
             let _g = node.lock().unwrap();
             panic!("a handler bug");
         })
         .join();
-        assert_eq!(poisoned(&r.node, &r.journal, &r.pub_log), Some("the node lock"));
+        assert_eq!(poisoned(&r.node, &r.journal, &r.pub_log, None), Some("the node lock"));
+    }
+
+    /// Rhalt-1: a panic in the scanner while it holds a note store is seen
+    /// too, not only the three locks the RPC path uses.
+    #[test]
+    fn a_panic_holding_a_note_store_is_seen() {
+        let r = rig("poison-notes");
+        let notes = zyn_custody::shielded::PoolStores {
+            orchard: Arc::new(Mutex::new(zyn_custody::notes::NoteStore::new())),
+            ironwood: Arc::new(Mutex::new(zyn_custody::notes::NoteStore::new())),
+        };
+        assert_eq!(poisoned(&r.node, &r.journal, &r.pub_log, Some(&notes)), None);
+        let ironwood = Arc::clone(&notes.ironwood);
+        let _ = std::thread::spawn(move || {
+            let _g = ironwood.lock().unwrap();
+            panic!("a tree bug");
+        })
+        .join();
+        assert_eq!(poisoned(&r.node, &r.journal, &r.pub_log, Some(&notes)), Some("the vault's Ironwood note store"));
+    }
+
+    /// Rhalt-2: a stop for good is written down once, with where it stopped,
+    /// and read back at the next start, which then stays halted.
+    #[test]
+    fn a_stop_for_good_is_honoured_by_the_next_start() {
+        let r = rig("halt-file");
+        assert_eq!(halt_file_reason(&r.dir, CHAIN), None);
+        write_halt_file(&r.dir, CHAIN, "a thread panicked while holding the node lock", Some((41, 7))).unwrap();
+        write_halt_file(&r.dir, CHAIN, "a later reason", None).unwrap();
+        let why = halt_file_reason(&r.dir, CHAIN).unwrap();
+        assert!(why.contains("node lock") && why.contains("seq 41, epoch 7"), "{why}");
+        assert!(!why.contains("later"), "the first reason stays");
     }
 
     /// RPC-3: a frame signed to stay valid for ever is refused at the door;
