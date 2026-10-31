@@ -370,6 +370,10 @@ pub struct Market {
     /// Open-mint terms (§187): the listed price, the cap per account, and
     /// what each account has minted, by collection.
     pub open_terms: BTreeMap<Address, crate::sale::OpenTerms>,
+    /// Items unbacked sale credit paid for (R-econ-1), by asset, with the
+    /// real quote their payment put into the floor: what each redeems for.
+    /// They are not among their collection's `outstanding`.
+    pub credit_items: BTreeMap<Address, Fixed>,
     /// Collections' DAOs (§172), by collection.
     pub daos: BTreeMap<Address, crate::dao::Dao>,
     /// The Zcash clock DAOs' strict windows run on (§173): height and hash.
@@ -402,6 +406,7 @@ impl Market {
             && self.sale_gates.is_empty()
             && self.credits.is_empty()
             && self.open_terms.is_empty()
+            && self.credit_items.is_empty()
             && self.daos.is_empty()
             && self.dao_clock.is_none()
             && self.sales.is_empty()
@@ -713,6 +718,13 @@ impl Market {
         if !self.open_terms.is_empty() {
             crate::sale::open_terms_section(&mut e, &self.open_terms);
         }
+        // And the items unbacked credit paid for, once there are any (R-econ-1).
+        if !self.credit_items.is_empty() {
+            e.bytes(b"objectvm.credit-items.v1").u32(self.credit_items.len() as u32);
+            for (a, own) in &self.credit_items {
+                e.bytes(a).fixed(*own);
+            }
+        }
         e.leaf()
     }
 
@@ -730,7 +742,10 @@ impl Market {
         // too, with the Zcash clock optional, since credit needs no clock.
         // MARKET18 (§187) once a sale has open-mint terms: it carries
         // MARKET17's tail too.
-        let v18 = !self.open_terms.is_empty();
+        // MARKET19 (R-econ-1) once unbacked credit has paid for an item: it
+        // carries MARKET18's tail too.
+        let v19 = !self.credit_items.is_empty();
+        let v18 = v19 || !self.open_terms.is_empty();
         let v17 = v18 || !self.credits.is_empty();
         let v16 = v17 || self.daos.values().any(|d| d.zyn.is_some());
         let v15 = v16 || self.dao_clock.is_some();
@@ -742,7 +757,7 @@ impl Market {
         // MARKET12 (§167) only while a route waits: it carries MARKET11 too.
         // MARKET13 (§168) once a sale is gated: it carries MARKET12's tail too.
         // MARKET14 (§172) once a collection has a DAO: it carries MARKET13's too.
-        e.bytes(if v18 { b"MARKET18" } else if v17 { b"MARKET17" } else if v16 { b"MARKET16" } else if v15 { b"MARKET15" } else if v14 { b"MARKET14" } else if v13 { b"MARKET13" } else if v12 { b"MARKET12" } else if v11 { b"MARKET11" } else if v10 { b"MARKET10" } else { b"MARKET09" }).u32(self.pools.len() as u32);
+        e.bytes(if v19 { b"MARKET19" } else if v18 { b"MARKET18" } else if v17 { b"MARKET17" } else if v16 { b"MARKET16" } else if v15 { b"MARKET15" } else if v14 { b"MARKET14" } else if v13 { b"MARKET13" } else if v12 { b"MARKET12" } else if v11 { b"MARKET11" } else if v10 { b"MARKET10" } else { b"MARKET09" }).u32(self.pools.len() as u32);
         for (pid, p) in &self.pools {
             e.bytes(pid)
                 .bytes(&p.a)
@@ -845,6 +860,12 @@ impl Market {
         if v18 {
             crate::sale::encode_open_terms(e, &self.open_terms);
         }
+        if v19 {
+            e.u32(self.credit_items.len() as u32);
+            for (a, own) in &self.credit_items {
+                e.bytes(a).fixed(*own);
+            }
+        }
     }
 
     pub fn decode(d: &mut Decoder) -> Option<Market> {
@@ -860,7 +881,8 @@ impl Market {
         // v9 predates lending rules v2 (§160) and reads as rules 0.
         // v10 predates quote assets (§166) and reads as none named.
         let tag = d.take_bytes(8).ok()?;
-        let v18 = tag == b"MARKET18";
+        let v19 = tag == b"MARKET19";
+        let v18 = v19 || tag == b"MARKET18";
         let v17 = v18 || tag == b"MARKET17";
         let v16 = v17 || tag == b"MARKET16";
         let v15 = v16 || tag == b"MARKET15";
@@ -869,7 +891,7 @@ impl Market {
         let v12 = v13 || tag == b"MARKET12";
         let v11 = v12 || tag == b"MARKET11";
         let (v3, v4, v5, v6, v7, v8, v9, v10) = match tag {
-            b"MARKET18" | b"MARKET17" | b"MARKET16" | b"MARKET15" | b"MARKET14" | b"MARKET13" | b"MARKET12" | b"MARKET11" | b"MARKET10" => (true, true, true, true, true, true, true, true),
+            b"MARKET19" | b"MARKET18" | b"MARKET17" | b"MARKET16" | b"MARKET15" | b"MARKET14" | b"MARKET13" | b"MARKET12" | b"MARKET11" | b"MARKET10" => (true, true, true, true, true, true, true, true),
             b"MARKET09" => (true, true, true, true, true, true, true, false),
             b"MARKET08" => (true, true, true, true, true, true, false, false),
             b"MARKET07" => (true, true, true, true, true, false, false, false),
@@ -1032,6 +1054,11 @@ impl Market {
         }
         if v18 {
             m.open_terms = crate::sale::decode_open_terms(d)?;
+        }
+        if v19 {
+            for _ in 0..d.u32().ok()? {
+                m.credit_items.insert(d.hash().ok()?, d.fixed().ok()?);
+            }
         }
         Some(m)
     }
@@ -1944,11 +1971,29 @@ impl ObjectVm {
             }
             burned.push((*c, *n, note.asset));
         }
-        let k = burned.len() as u32;
-        if terms.outstanding == 0 || k > terms.outstanding {
+        // Items unbacked credit paid for (R-econ-1) redeem for the real ZEC
+        // their payment put in, and the rest of the floor is shared by the
+        // others alone. With none, this is the rule as it always was.
+        let own: Vec<i128> = burned.iter().filter_map(|(_, _, a)| self.market.credit_items.get(a).map(|f| f.0)).collect();
+        let k = (burned.len() - own.len()) as u32;
+        if k > 0 && (terms.outstanding == 0 || k > terms.outstanding) {
             return Err("the collection's supply does not cover that");
         }
-        let payout = zyn_vm::fixed::mul_div(terms.floor.0, k as i128, terms.outstanding as i128).ok_or("overflow")?;
+        let held_own = self
+            .market
+            .credit_items
+            .iter()
+            .filter(|(a, _)| self.market.items.get(*a).map(|i| &i.collection) == Some(collection))
+            .try_fold(0i128, |t, (_, f)| t.checked_add(f.0))
+            .ok_or("overflow")?;
+        let shared = terms.floor.0.checked_sub(held_own).filter(|v| *v >= 0).ok_or("the floor does not cover what credit items hold in it")?;
+        let mut payout = if k == 0 { 0 } else { zyn_vm::fixed::mul_div(shared, k as i128, terms.outstanding as i128).ok_or("overflow")? };
+        for o in &own {
+            payout = payout.checked_add(*o).ok_or("overflow")?;
+        }
+        for (_, _, asset) in &burned {
+            self.market.credit_items.remove(asset);
+        }
         for (c, n, asset) in &burned {
             self.burn(*asset, ITEM_UNIT)?;
             self.live.remove(c);

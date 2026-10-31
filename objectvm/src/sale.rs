@@ -414,7 +414,9 @@ impl ObjectVm {
 
     /// Take `amount` for the sale from `who`: from their credit in it first
     /// (§182), which was paid into the floor and the treasury when the team
-    /// funded it, and the rest from their notes.
+    /// funded it, and the rest from their notes. `credit_ok` false pays it
+    /// all from notes. Returns the credit used and what the notes put into
+    /// the floor.
     #[allow(clippy::too_many_arguments)]
     fn take_sale_payment(
         &mut self,
@@ -424,15 +426,17 @@ impl ObjectVm {
         amount: Fixed,
         inputs: &[(Hash, Hash)],
         change: &[Output],
-    ) -> Result<(), &'static str> {
+        credit_ok: bool,
+    ) -> Result<(i128, i128), &'static str> {
         let key = credit_key(collection, who);
-        let credit = self.market.credits.held.get(&key).map_or(0, |c| c.0);
+        let credit = if credit_ok { self.market.credits.held.get(&key).map_or(0, |c| c.0) } else { 0 };
         if credit <= 0 {
-            return self.pay_into_sale(who, collection, payment, amount, inputs, change);
+            return self.pay_into_sale(who, collection, payment, amount, inputs, change).map(|f| (0, f));
         }
         let used = credit.min(amount.0);
+        let mut floor = 0;
         if used < amount.0 {
-            self.pay_into_sale(who, collection, payment, Fixed(amount.0 - used), inputs, change)?;
+            floor = self.pay_into_sale(who, collection, payment, Fixed(amount.0 - used), inputs, change)?;
         } else if !inputs.is_empty() || !change.is_empty() {
             return Err("credit covers this payment; spend no notes");
         }
@@ -441,11 +445,32 @@ impl ObjectVm {
         } else {
             self.market.credits.held.insert(key, Fixed(credit - used));
         }
-        Ok(())
+        Ok((used, floor))
+    }
+
+    /// Whether the collection's credit is unbacked (§187.10) under the
+    /// audit's rules (R-econ-1): nothing real went into the floor for it, so
+    /// what it pays for may draw the floor only as far as real ZEC did.
+    pub(crate) fn unbacked_rules(&self, collection: &Address) -> bool {
+        self.hardened() && self.market.open_terms.get(collection).is_some_and(|o| o.unbacked_credit)
+    }
+
+    /// What each of `n` items an unbacked-credit payment minted may draw from
+    /// the floor: the real ZEC its notes put in, shared out, the remainder to
+    /// the first. `None` when the items share the floor as every item does.
+    fn own_floors(&self, collection: &Address, used: i128, floor_added: i128, n: usize) -> Option<Vec<Fixed>> {
+        if used <= 0 || !self.unbacked_rules(collection) || n == 0 {
+            return None;
+        }
+        let each = floor_added / n as i128;
+        let mut v = vec![Fixed(each); n];
+        v[0] = Fixed(floor_added - each * (n as i128 - 1));
+        Some(v)
     }
 
     /// Take `amount` of the collection's quote asset from `who`'s notes: the
-    /// treasury's share owed to the creator, the rest into the floor.
+    /// treasury's share owed to the creator, the rest into the floor. Returns
+    /// what went into the floor.
     #[allow(clippy::too_many_arguments)]
     fn pay_into_sale(
         &mut self,
@@ -455,7 +480,7 @@ impl ObjectVm {
         amount: Fixed,
         inputs: &[(Hash, Hash)],
         change: &[Output],
-    ) -> Result<(), &'static str> {
+    ) -> Result<i128, &'static str> {
         let (s, t) = self.sale(collection)?;
         let f = self.plan_funding(who, inputs, change, &[(t.quote, amount)])?;
         let treasury = zyn_vm::fixed::mul_div(amount.0, s.treasury_bps as i128, BPS).ok_or("payment overflow")?;
@@ -464,7 +489,7 @@ impl ObjectVm {
         self.market.collections.insert(*collection, CollectionTerms { floor: Fixed(t.floor.0 + amount.0 - treasury), ..t });
         // To the collection's DAO treasury once it has one (§172).
         self.pay_creator_share(collection, &treasury_source(collection, payment), t.creator, t.quote, Fixed(treasury));
-        Ok(())
+        Ok(amount.0 - treasury)
     }
 
     /// Everything an item output must be before it is minted: the serial's
@@ -490,7 +515,11 @@ impl ObjectVm {
         Ok(c)
     }
 
-    fn mint_checked(&mut self, collection: &Address, serial: u32, out: &Output, c: Hash) -> Result<Hash, &'static str> {
+    /// Mint one item. `own` is set for an item unbacked credit paid for
+    /// (R-econ-1): it is not one of the `outstanding` items the floor is
+    /// shared between, and redeems for exactly `own`, the real ZEC that went
+    /// in for it.
+    fn mint_checked(&mut self, collection: &Address, serial: u32, out: &Output, c: Hash, own: Option<Fixed>) -> Result<Hash, &'static str> {
         let asset = item_asset(collection, serial);
         self.issue(asset, ITEM_UNIT)?;
         self.commitments.append(c);
@@ -498,9 +527,13 @@ impl ObjectVm {
         self.accounts.entry(out.note.owner).or_insert(0);
         self.market.items.insert(asset, ItemInfo { collection: *collection, serial });
         let t = *self.market.collections.get(collection).expect("minting for a registered collection");
+        let shares = if own.is_some() { 0 } else { 1 };
+        if let Some(own) = own {
+            self.market.credit_items.insert(asset, own);
+        }
         self.market
             .collections
-            .insert(*collection, CollectionTerms { minted: t.minted + 1, outstanding: t.outstanding + 1, ..t });
+            .insert(*collection, CollectionTerms { minted: t.minted + 1, outstanding: t.outstanding + shares, ..t });
         Ok(c)
     }
 
@@ -586,7 +619,10 @@ impl ObjectVm {
                 gated_total(s.ticket_price, g.base, bought, count).ok_or("payment overflow")?
             }
         };
-        self.take_sale_payment(buyer, collection, &first, Fixed(total), inputs, change)?;
+        // Under unbacked credit a ticket is paid in notes: a ticket names no
+        // item, so credit spent on one would buy an item the floor shares.
+        let credit_ok = !self.unbacked_rules(collection);
+        self.take_sale_payment(buyer, collection, &first, Fixed(total), inputs, change, credit_ok)?;
         if let Some(n) = self.market.sale_gates.get_mut(collection).and_then(|g| g.allowed.get_mut(&key)) {
             *n += count;
         }
@@ -838,9 +874,10 @@ impl ObjectVm {
             return Err("that object already exists");
         }
         let total = s.claim_price.0.checked_mul(serials.len() as i128).ok_or("payment overflow")?;
-        self.take_sale_payment(buyer, collection, &tid, Fixed(total), inputs, change)?;
-        for ((serial, out), c) in serials.iter().zip(items).zip(made.iter()) {
-            self.mint_checked(collection, *serial, out, *c)?;
+        let (used, floor_added) = self.take_sale_payment(buyer, collection, &tid, Fixed(total), inputs, change, true)?;
+        let own = self.own_floors(collection, used, floor_added, serials.len());
+        for (i, ((serial, out), c)) in serials.iter().zip(items).zip(made.iter()).enumerate() {
+            self.mint_checked(collection, *serial, out, *c, own.as_ref().map(|v| v[i]))?;
         }
         self.market.tickets.get_mut(&tid).expect("checked above").claimed = true;
         Ok(Receipt::ItemsClaimed { created: made })
@@ -901,8 +938,9 @@ impl ObjectVm {
                 if self.market.sale_gates.get(collection).is_some_and(|g| g.allowed.contains_key(&key)) { o.listed_price } else { s.open_price }
             }
         };
-        self.take_sale_payment(buyer, collection, &payment, price, inputs, change)?;
-        self.mint_checked(collection, serial, item, c)?;
+        let (used, floor_added) = self.take_sale_payment(buyer, collection, &payment, price, inputs, change, true)?;
+        let own = self.own_floors(collection, used, floor_added, 1).map(|v| v[0]);
+        self.mint_checked(collection, serial, item, c, own)?;
         self.market.sales.get_mut(collection).expect("checked above").open_next = s.open_next + 1;
         if let Some(o) = self.market.open_terms.get_mut(collection) {
             *o.minted.entry(key).or_insert(0) += 1;
@@ -1110,6 +1148,11 @@ impl ObjectVm {
         }
         if cap == 0 {
             return Err("an account may mint at least one");
+        }
+        // Credit posted unbacked stays unbacked (R-econ-1): turning the flag
+        // off would let it pay for items the floor is shared with.
+        if self.hardened() && !unbacked_credit && self.market.open_terms.get(collection).is_some_and(|o| o.unbacked_credit) {
+            return Err("a sale's credit, once unbacked, stays unbacked");
         }
         let o = self.market.open_terms.entry(*collection).or_default();
         o.listed_price = listed_price;
