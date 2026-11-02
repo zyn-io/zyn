@@ -206,6 +206,8 @@ test('a conflict keeps both texts', async () => {
   assert.equal((await b.nb.read(copy.id)).text, 'from B');
   assert.equal((await b.kv.get(`nb:page:${copy.id}`)).text, 'from B');
   assert.equal((await denPage(den, b.nb, copy.id)).text, 'from B');
+  const ev = b.events.find(([e, d]) => e === 'notebook' && d.what === 'conflict')[1];
+  assert.deepEqual(ev, { what: 'conflict', id: copy.id, page: p }, 'the event names the copy and the page');
   assert.equal(b.nb.unsent(), 0);
 
   await a.nb.sync();
@@ -375,13 +377,17 @@ test('adopt moves this device\'s pages into the received notebook', async () => 
   const shelf = await b.nb.newShelf('Mine');
   const pb = await b.nb.newPage({ title: 'From B', text: 'b words', shelf });
   await b.nb.flush();
-  const oldIx = (await indexOf(await keyOf(b))).id;
+  const oldKeyB = await keyOf(b);
+  const oldIx = (await indexOf(oldKeyB)).id;
 
   await b.nb.adopt(await keyOf(a));
   assert.deepEqual(await keyOf(b), await keyOf(a));
   assert.ok(b.nb.index.pages[pa] && b.nb.index.pages[pb] && b.nb.index.shelves[shelf]);
   await b.nb.flush();
-  assert.ok(!den.items.has(oldIx), 'the old index is gone from the den once the new one holds its pages');
+  assert.ok(den.items.has(oldIx), 'the old index stays on the den');
+  const old = device(den);
+  await old.nb.recover(await recoveryCode(oldKeyB));
+  assert.equal((await old.nb.read(pb)).text, 'b words', 'its recovery code still opens it');
 
   await a.nb.sync();
   assert.equal((await a.nb.read(pb)).text, 'b words');
@@ -440,4 +446,86 @@ test('deleteAll removes every item on the den', async () => {
   await a.nb.deleteAll();
   assert.equal(den.items.size, 0);
   assert.equal(a.nb.unsent(), 0);
+});
+
+test('adopt while an index write is on its way still sends this device\'s pages in the new index', async () => {
+  const den = fakeDen();
+  const a = device(den);
+  await a.nb.newPage({ title: 'From A', text: 'a' });
+  await a.nb.flush();
+  await a.nb.newShelf('A shelf');
+  await a.nb.flush();
+  const ixA = (await indexOf(await keyOf(a))).id;
+  const b = device(den);
+  const pb = await b.nb.newPage({ title: 'From B', text: 'b' });
+  den.posts.length = 0;
+  den.delay = 20;
+  const sending = b.nb.flush();
+  await new Promise((r) => setTimeout(r, 5));
+  await Promise.all([sending, b.nb.adopt(await keyOf(a))]);
+  den.delay = 0;
+  await b.nb.flush();
+  assert.equal(b.nb.unsent(), 0);
+  assert.ok((await denIndex(den, await keyOf(a))).pages[pb], 'the den\'s index of the new notebook holds B\'s page');
+  assert.equal(den.posts.filter((x) => x === ixA).length, 1, 'the new index went up once, from the version it was taken at');
+});
+
+test('a restore that races a purge on another device keeps the page', async () => {
+  const den = fakeDen();
+  const a = device(den);
+  const p = await a.nb.newPage({ title: 'Old', text: 'last copy' });
+  await a.nb.bin(p);
+  await a.nb.flush();
+  const b = device(den);
+  await b.nb.adopt(await keyOf(a));
+  await a.nb.restore(p);
+  await b.nb.purge(Date.now() + 31 * DAY);
+  await b.nb.flush();
+  assert.ok(!den.items.has(p), 'B deleted it on the den');
+  await a.nb.sync();
+  assert.ok(a.nb.index.pages[p] && !a.nb.index.pages[p].binned, 'still on A, not binned');
+  assert.equal((await a.nb.read(p)).text, 'last copy');
+  assert.equal((await denPage(den, a.nb, p)).text, 'last copy', 'back on the den');
+  await b.nb.sync();
+  assert.equal((await b.nb.read(p)).text, 'last copy');
+});
+
+test('two first changes at once make one notebook', async () => {
+  const den = fakeDen();
+  const a = device(den);
+  // The first key write is slow, as a busy IndexedDB can be: a second key would be kept last.
+  const put = a.kv.put;
+  let slow = 20;
+  a.kv.put = async (k, v) => { if (k === 'nb:key') { const ms = slow; slow = 0; await new Promise((r) => setTimeout(r, ms)); } return put(k, v); };
+  const [s, p] = await Promise.all([a.nb.newShelf('Work'), a.nb.newPage({ title: 'Plans', text: 'x' })]);
+  assert.deepEqual(a.nb.nbKey, await keyOf(a), 'the key in use is the key kept');
+  await a.nb.flush();
+  const b = device(den);
+  await b.nb.adopt(await keyOf(a));
+  assert.ok(b.nb.index.shelves[s] && b.nb.index.pages[p], 'the den holds both under the kept key');
+  const again = new Notebook(a.client, { fetch: den.fetch, flushMs: 0 });
+  assert.equal(await again.load(), true);
+  assert.ok(again.index.shelves[s], 'the shelf is there after a reload');
+  assert.equal((await again.read(p)).text, 'x');
+});
+
+test('a notebook recreated on the den with a lower version is still fetched', async () => {
+  const den = fakeDen();
+  const a = device(den);
+  const p = await a.nb.newPage({ title: 'Plans', text: 'one' });
+  await a.nb.flush();
+  await a.nb.edit(p, { text: 'two' });
+  await a.nb.newShelf('S');
+  await a.nb.flush();
+  const b = device(den);
+  await b.nb.adopt(await keyOf(a));
+  // The den loses both and A sends them again from scratch.
+  const ixId = (await indexOf(await keyOf(a))).id;
+  den.items.delete(p); den.items.delete(ixId);
+  a.nb.ver = {};
+  await a.nb.edit(p, { text: 'three', title: 'Plans again' });
+  await a.nb.flush();
+  await b.nb.sync();
+  assert.equal(b.nb.index.pages[p].title, 'Plans again');
+  assert.equal((await b.nb.read(p)).text, 'three');
 });

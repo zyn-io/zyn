@@ -41,12 +41,11 @@ export class Notebook {
     this.ver = {}; // item id → the den's version this device last saw
     this.outbox = new Set(); // ids changed here and not yet on the den
     this.gen = new Map(); // id → how many changes this session, so a send never clears a newer one
-    this.old = []; // indexes of notebooks this device left, deleted once the new one is up
   }
 
   get kv() { return this.client.kv; }
 
-  emit(what, id) { this.client.on('notebook', id ? { what, id } : { what }); }
+  emit(what, id, more) { this.client.on('notebook', { what, ...(id ? { id } : {}), ...more }); }
 
   /// One flush, sync, purge or deleteAll at a time.
   serial(f) {
@@ -66,7 +65,6 @@ export class Notebook {
     this.index = mergeIndex(emptyIndex(), (await this.kv.get('nb:index')) || emptyIndex());
     this.ver = (await this.kv.get('nb:ver')) || {};
     this.outbox = new Set((await this.kv.get('nb:outbox')) || []);
-    this.old = (await this.kv.get('nb:old')) || [];
     for (const id of Object.keys(this.index.pages)) {
       const p = await this.kv.get(`nb:page:${id}`);
       if (p) this.texts.set(id, p);
@@ -104,11 +102,12 @@ export class Notebook {
     this.timer = setTimeout(() => this.flush().catch(() => {}), this.flushMs);
   }
 
-  /// Hold nbKey, with index (at the den's version base) as its index.
+  /// Hold nbKey, with index (at the den's version base) as its index. The
+  /// index of a notebook left behind stays on the den: its recovery code
+  /// still opens it.
   async take(nbKey, index, base, dirty) {
     const ix = await indexOf(nbKey);
     if (this.ix && this.ix.id !== ix.id) {
-      if (this.ver[this.ix.id]) this.old.push({ id: this.ix.id, write: this.ix.write });
       this.outbox.delete(this.ix.id);
       delete this.ver[this.ix.id];
     }
@@ -117,7 +116,6 @@ export class Notebook {
     await this.absorb(index);
     this.ver[ix.id] = base;
     if (dirty) this.mark(ix.id);
-    await this.kv.put('nb:old', this.old);
     await this.saveState();
     await this.kv.put('nb:index', clone(this.index));
     // The key last: once it is kept, everything it opens is kept too.
@@ -126,43 +124,53 @@ export class Notebook {
     this.schedule();
   }
 
-  async create() {
-    if (this.nbKey) return;
-    if (await this.load()) return;
-    await this.take(newKey(), emptyIndex(), 0, true);
+  /// Two first changes at once share one new key.
+  create() {
+    if (this.nbKey) return Promise.resolve();
+    this.creating ??= (async () => {
+      if (!await this.load()) await this.take(newKey(), emptyIndex(), 0, true);
+    })().finally(() => { this.creating = null; });
+    return this.creating;
   }
 
   /// This device's notebook joins the one nbKey opens: its pages keep their
-  /// own keys, so only the index changes.
-  async adopt(nbKey) {
-    if (this.nbKey && same(this.nbKey, nbKey)) return;
-    let got = null;
-    try { got = await this.fetchIndex(await indexOf(nbKey)); } catch { /* offline: merged on the next flush */ }
-    const mine = Object.keys(this.index.pages).length + Object.keys(this.index.shelves).length > 0;
-    await this.take(nbKey, got ? got.index : emptyIndex(), got ? got.version : 0, !got || mine);
-    await this.sync();
+  /// own keys, so only the index changes. It waits for any flush on its way.
+  adopt(nbKey) {
+    return this.serial(async () => {
+      if (this.nbKey && same(this.nbKey, nbKey)) return;
+      let got = null;
+      try { got = await this.fetchIndex(await indexOf(nbKey)); } catch { /* offline: merged on the next flush */ }
+      const mine = Object.keys(this.index.pages).length + Object.keys(this.index.shelves).length > 0;
+      await this.take(nbKey, got ? got.index : emptyIndex(), got ? got.version : 0, !got || mine);
+      await this.syncNow();
+    });
   }
 
   /// Opens the notebook a recovery code names. It never makes one: a key with
   /// no index on the den is refused, and nothing is kept.
-  async recover(code) {
-    const nbKey = await fromRecoveryCode(code);
-    const got = await this.fetchIndex(await indexOf(nbKey));
-    if (!got) throw new Error(NO_NOTEBOOK);
-    if (this.nbKey && same(this.nbKey, nbKey)) return;
-    await this.take(nbKey, got.index, got.version, this.nbKey !== null);
-    await this.sync();
+  recover(code) {
+    return this.serial(async () => {
+      const nbKey = await fromRecoveryCode(code);
+      const got = await this.fetchIndex(await indexOf(nbKey));
+      if (!got) throw new Error(NO_NOTEBOOK);
+      if (this.nbKey && same(this.nbKey, nbKey)) return;
+      await this.take(nbKey, got.index, got.version, this.nbKey !== null);
+      await this.syncNow();
+    });
   }
 
-  /// Merge another index into this one. A page purged elsewhere while this
-  /// device still had words to send comes back rather than losing them.
+  /// Merge another index into this one. A page purged elsewhere comes back
+  /// when this device still had words to send, or had it out of the bin (a
+  /// purge only takes binned pages, so a restore raced it): its text is
+  /// kept here and goes up again as a new item.
   async absorb(remote) {
     const before = this.index;
     const merged = mergeIndex(before, remote);
     for (const [id, e] of Object.entries(before.pages)) {
-      if (merged.pages[id] || !this.outbox.has(id)) continue;
+      if (merged.pages[id] || !this.texts.has(id) || (e.binned && !this.outbox.has(id))) continue;
       merged.pages[id] = { ...e, binned: null, at: Math.max(Date.now(), (merged.gone[id] ?? 0) + 1) };
       this.ver[id] = 0;
+      this.mark(id);
       if (this.ix) this.mark(this.ix.id);
     }
     this.index = merged;
@@ -460,24 +468,24 @@ export class Notebook {
   flush() { return this.serial(() => this.push()); }
 
   /// What changed on the den, fetched; then what changed here, sent.
-  sync() {
-    return this.serial(async () => {
-      if (!this.nbKey || !this.session()) return;
-      try {
-        await this.pull();
-      } catch (e) {
-        if (!e.offline) throw e;
-        this.emit('unsent');
-        return;
-      }
-      await this.push();
-    });
+  sync() { return this.serial(() => this.syncNow()); }
+
+  async syncNow() {
+    if (!this.nbKey || !this.session()) return;
+    try {
+      await this.pull();
+    } catch (e) {
+      if (!e.offline) throw e;
+      this.emit('unsent');
+      return;
+    }
+    await this.push();
   }
 
   async pull() {
     let changed = false;
     const iv = (await this.versionsOf([this.ix.id]))[this.ix.id] ?? 0;
-    if (iv > (this.ver[this.ix.id] ?? 0)) {
+    if (iv && iv !== (this.ver[this.ix.id] ?? 0)) {
       const got = await this.fetchIndex(this.ix);
       if (got) {
         await this.absorb(got.index);
@@ -489,7 +497,7 @@ export class Notebook {
     const ids = Object.keys(this.index.pages);
     const vs = await this.versionsOf(ids);
     for (const id of ids) {
-      if (!vs[id] || vs[id] <= (this.ver[id] ?? 0) || this.outbox.has(id) || !this.index.pages[id]) continue;
+      if (!vs[id] || vs[id] === (this.ver[id] ?? 0) || this.outbox.has(id) || !this.index.pages[id]) continue;
       const got = await this.fetchPage(id, this.index.pages[id]);
       // Changed here while it was on its way: the next flush settles it.
       if (!got || this.outbox.has(id)) continue;
@@ -505,15 +513,15 @@ export class Notebook {
     if (!this.nbKey || !this.session() || !this.outbox.size) return;
     clearTimeout(this.timer);
     const before = this.outbox.size;
+    const { ix } = this;
     try {
       const tried = new Set();
-      for (let id; (id = [...this.outbox].find((x) => x !== this.ix.id && !tried.has(x)));) {
+      for (let id; (id = [...this.outbox].find((x) => x !== ix.id && !tried.has(x)));) {
         tried.add(id);
         if (await this.pushPage(id) === 'stop') return;
         await this.saveState();
       }
-      if (this.outbox.has(this.ix.id)) await this.pushIndex();
-      if (!this.outbox.has(this.ix.id)) await this.dropOld();
+      if (this.outbox.has(ix.id)) await this.pushIndex();
     } catch (e) {
       if (!e.offline) throw e;
       this.emit('unsent');
@@ -576,37 +584,32 @@ export class Notebook {
       await this.kv.del(`nb:page:${id}`);
     }
     await this.persist(theirs ? [copy, id] : [copy], true);
-    this.emit('conflict', copy);
+    // The copy, and the page whose editor now shows the den's text.
+    this.emit('conflict', copy, { page: id });
   }
 
   async pushIndex() {
+    // One index throughout, though adopt and recover wait for this anyway.
+    const { ix } = this;
     for (let i = 0; i < INDEX_TRIES; i++) {
-      const gen = this.gen.get(this.ix.id);
-      const r = await this.put(this.ix.id, this.ix.write, this.index, this.ix.key);
+      const gen = this.gen.get(ix.id);
+      const r = await this.put(ix.id, ix.write, this.index, ix.key);
+      if (this.ix !== ix) return;
       if (r.ok) {
-        this.ver[this.ix.id] = (await r.json()).version;
-        this.sent(this.ix.id, gen);
+        this.ver[ix.id] = (await r.json()).version;
+        this.sent(ix.id, gen);
         return;
       }
       if (r.status === 429 || r.status === 507) return this.emit(r.status === 429 ? 'quota' : 'full');
-      if (r.status !== 409) return this.emit('unsent', this.ix.id);
+      if (r.status !== 409) return this.emit('unsent', ix.id);
       // Another device changed the index: both, merged, then try again.
-      const got = await this.fetchIndex(this.ix);
+      const got = await this.fetchIndex(ix);
+      if (this.ix !== ix) return;
       if (got) await this.absorb(got.index);
-      this.ver[this.ix.id] = got ? got.version : 0;
+      this.ver[ix.id] = got ? got.version : 0;
       await this.kv.put('nb:index', clone(this.index));
     }
-    this.emit('unsent', this.ix.id);
-  }
-
-  /// The index of a notebook this device left, deleted once the new one is on the den.
-  async dropOld() {
-    while (this.old.length) {
-      const o = this.old[0];
-      await this.remove(o.id, o.write);
-      this.old.shift();
-      await this.kv.put('nb:old', this.old);
-    }
+    this.emit('unsent', ix.id);
   }
 
   /// Every page and the index, deleted on the den (Delete account). This
@@ -615,7 +618,6 @@ export class Notebook {
     return this.serial(async () => {
       if (!this.nbKey) return;
       clearTimeout(this.timer);
-      await this.dropOld();
       for (const [id, e] of Object.entries(this.index.pages)) {
         if (!await this.remove(id, e.write)) throw new Error('The den would not delete a page of this notebook.');
       }
