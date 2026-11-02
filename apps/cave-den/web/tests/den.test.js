@@ -462,7 +462,8 @@ test("a screen frame opens only signed by the presenter's own key for that share
 });
 
 test('every module of the page parses', () => {
-  for (const f of ['app.js', 'gate.js', 'passkey.js', 'cashboard.js', 'den.js', 'den-ui.js', 'den-admin.js', 'media-seal.js', 'voice-io.js', 'voice-worker.js', 'sw.js']) {
+  for (const f of ['app.js', 'gate.js', 'passkey.js', 'cashboard.js', 'den.js', 'den-ui.js', 'den-admin.js', 'media-seal.js', 'voice-io.js', 'voice-worker.js', 'sw.js',
+    'notebook.js', 'notebook-core.js', 'notebook-md.js', 'notebook-folder.js', 'notebook-ui.js']) {
     execFileSync(process.execPath, ['--check', new URL(`../${f}`, import.meta.url).pathname]);
   }
 });
@@ -506,15 +507,35 @@ test('the Notebook says plainly what it does, and what is at stake, before anyon
   assert.match(ui, /export const DISCLOSE = 'The den cannot read your notebook and cannot open it for you\. If you lose every device and have no recovery key, your notebook is gone\.';/);
   assert.match(ui, /<p class="nb-disclose">\$\{esc\(DISCLOSE\)\}<\/p>/);
   // Why changes wait (429, 507, offline) is behind the status line's "i".
-  assert.match(ui, /Kept on this device; not on the den yet\$\{tip\(REASON\[trouble\]/);
+  assert.match(ui, /Kept on this device; not on the den yet\$\{tip\(why\(\)\)\}/);
+  assert.match(ui, /if \(trouble !== 'large'\) return REASON\[trouble\] \|\| REASON\.unsent;/);
+  // A page or index the den will not take (413, note_max) says so instead.
+  assert.match(ui, /'The notebook\\'s index is too large for the den\.'/);
+  assert.match(ui, /`This page is too large for the den \(\$\{mb\}\)\./);
+  // A tab that does not hold the notebook says so, and cannot write.
+  assert.match(ui, /const ELSEWHERE = 'The notebook is open in another tab\.';/);
   // Nothing the page's policy refuses: no style attributes, no inline handlers.
   assert.doesNotMatch(ui, /style=|\.style\.|\son[a-z]+="/);
   // Markdown that cannot be drawn shows the page's words as they are.
   assert.match(ui, /catch \{[^}]*box\.textContent = text;/s);
   const den = await read('../den-ui.js');
   assert.match(den, /const NOTEBOOK_GOES = "Your notebook's pages are deleted from the den too\. Export it first to keep a copy\.";/);
-  assert.match(den, /more = notebook && den\.notebook\?\.nbKey \? \{ text: NOTEBOOK_GOES, button: 'Export'/);
-  assert.match(den, /await den\.notebook\.deleteAll\(\);\s*await den\.deleteAccount\(\);/, 'the notebook leaves the den before the account does');
+  // Delete account is per device: the notebook leaves the den only when no linked device uses it.
+  assert.match(den, /const NOTEBOOK_STAYS = 'Your linked devices keep the notebook\.';/);
+  assert.match(den, /const has = !!\(notebook && den\.notebook\?\.nbKey\);\s*const shared = den\.linkedTo\(den\.me\.key\)\.length > 0;/);
+  assert.match(den, /more = has \? \{ text: shared \? NOTEBOOK_STAYS : NOTEBOOK_GOES, button: 'Export'/);
+  assert.match(den, /const goes = has && !shared;/);
+  assert.match(den, /if \(goes\) \{ await den\.notebook\.deleteAll\(\); gone = true; \}\s*await den\.deleteAccount\(\);/, 'the notebook leaves the den before the account does');
+  assert.match(den, /if \(gone\) await den\.notebook\.resend\(\)/, 'and goes back up when the account stays');
+  // Forget this device says what of the notebook goes with it, with Export at hand.
+  const forget = den.slice(den.indexOf("forgetButton.onclick"), den.indexOf("heading: 'Forget this device?'"));
+  assert.match(forget, /await den\.notebook\.flush\(\)\.catch/);
+  assert.match(forget, /if \(den\.notebook\.unsent\(\) > 0\) lost\.push\(UNSENT_GOES\);/);
+  assert.match(forget, /if \(!\(await den\.kv\.get\('nb:keyed'\)\) && !den\.linkedTo\(den\.me\.key\)\.length\) lost\.push\(NO_KEY_GOES\);/);
+  assert.match(den, /heading: 'Forget this device\?'.*danger: true, more \}/);
+  // Explanations in a dialog sit behind an "i", not in its text.
+  assert.match(ui, /text: 'Separated by commas\.', tip: 'A tag shows its pages from every shelf\.'/);
+  assert.match(ui, /text: 'Pages on this device move into that notebook\.', tip: 'The code you saved: 11 groups of 5\.'/);
   assert.match(den, /if \(event === 'notebook'\) notebook\?\.on\(d\);/, "the notebook's events reach its screen");
 });
 
@@ -531,7 +552,9 @@ test('the editor never saves over a page changed elsewhere, and never drops what
   assert.match(save, /await nbook\.edit\(to, into\(later\)\);\s*if \(pending === later\) pending = null;/);
   // A conflict while editing marks the copy the editor's words go to; it drops nothing pending.
   const follow = ui.slice(ui.indexOf('async function followEditor('));
-  assert.match(follow, /if \(saving \|\| pending \|\| !editorBase \|\| !t \|\| t\.value !== editorBase\.text \|\| ti\.value !== editorBase\.title\) copyFor\.set\(openId, d\.id\);/);
+  assert.match(follow, /if \(t && \(saving \|\| pending \|\| !editorBase \|\| t\.value !== editorBase\.text \|\| ti\.value !== editorBase\.title\)\) copyFor\.set\(openId, d\.id\);/);
+  // The editor drawn with the page: a copy made before it was drawn is not reused.
+  assert.match(ui, /editorBase = \{ id, title: p\.title \|\| '', text: p\.text \|\| '' \};\s*\/\/[^\n]*\n\s*copyFor\.delete\(id\);/);
   assert.doesNotMatch(ui, /pending = null;\s*if \(!nbook\.index/);
   // A failed save stays pending and is tried again.
   assert.match(ui, /retryTimer = setTimeout\(runSaves, 3000\);/);

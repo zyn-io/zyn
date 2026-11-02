@@ -9,6 +9,9 @@ import { CASHBOARD_EMBED, boardFile, boardName, connectCashboard, isBoard } from
 import { mountNotebook } from './notebook-ui.js';
 const GROUP_MS = 5 * 60_000;
 const NOTEBOOK_GOES = "Your notebook's pages are deleted from the den too. Export it first to keep a copy.";
+const NOTEBOOK_STAYS = 'Your linked devices keep the notebook.';
+const UNSENT_GOES = 'Changes to your notebook that are not on the den yet are deleted with this device.';
+const NO_KEY_GOES = 'No recovery key is saved and no other device holds your notebook: it cannot be opened again.';
 // One line of text with nothing hidden in it: no bidirectional or zero-width
 // controls (which can make a name or a file name read backwards), and
 // whitespace collapsed, for names, titles and notifications.
@@ -340,14 +343,29 @@ export function mountDen(den, el, me, apps = {}) {
   /// With `check`, a box under the field: resolves with { value, check }.
   /// With `more` ({ text, button, run }), a line and a button that runs
   /// without closing the dialog (Export, before Delete account).
-  function ask({ heading, text = '', field = null, yes, danger = false, value = '', empty = false, readonly = false, check = null, more = null, max = 60 }) {
+  function ask({ heading, text = '', tip = '', field = null, yes, danger = false, value = '', empty = false, readonly = false, check = null, more = null, max = 60 }) {
     const d = el('ask');
     d.querySelector('h2').textContent = heading;
     const extra = d.querySelector('.ask-more');
     // A page of a host's own without the line: said in the text instead.
     const said = more && !extra ? `${text} ${more.text}` : text;
-    d.querySelector('.ask-text').textContent = said;
-    d.querySelector('.ask-text').hidden = !said;
+    const line = d.querySelector('.ask-text');
+    line.textContent = said;
+    line.hidden = !said && !tip;
+    if (line.nextElementSibling?.classList.contains('bubble')) line.nextElementSibling.remove();
+    // What needs explaining, behind an "i" at the end of the line.
+    if (tip) {
+      const b = Object.assign(document.createElement('button'), { type: 'button', className: 'tip', textContent: 'i' });
+      b.setAttribute('aria-expanded', 'false');
+      b.setAttribute('aria-label', 'Explain');
+      b.onclick = () => {
+        const open = b.getAttribute('aria-expanded') === 'true';
+        b.setAttribute('aria-expanded', String(!open));
+        if (line.nextElementSibling?.classList.contains('bubble')) line.nextElementSibling.remove();
+        if (!open) line.after(Object.assign(document.createElement('p'), { className: 'bubble', textContent: tip }));
+      };
+      line.append(b);
+    }
     if (extra) {
       extra.hidden = !more;
       if (more) {
@@ -1434,7 +1452,16 @@ export function mountDen(den, el, me, apps = {}) {
   const forgetButton = el('forget');
   if (forgetButton) {
     forgetButton.onclick = async () => {
-      if (!(await ask({ heading: 'Forget this device?', text: 'Its chat name, its pass, its rooms and every word it keeps are deleted from this browser. A passkey you saved the pass to stays in your password manager. To come back it needs a new way in.', yes: 'Forget', danger: true }))) return;
+      // What of the notebook goes with it, said before: words not on the den
+      // yet, or a notebook nothing else opens. Export first, from the dialog.
+      const lost = [];
+      if (notebook && den.notebook?.nbKey) {
+        await den.notebook.flush().catch(() => {});
+        if (den.notebook.unsent() > 0) lost.push(UNSENT_GOES);
+        if (!(await den.kv.get('nb:keyed')) && !den.linkedTo(den.me.key).length) lost.push(NO_KEY_GOES);
+      }
+      const more = lost.length ? { text: lost.join(' '), button: 'Export', run: () => notebook.exportZip().catch((e) => status(e.message)) } : null;
+      if (!(await ask({ heading: 'Forget this device?', text: 'Its chat name, its pass, its rooms and every word it keeps are deleted from this browser. A passkey you saved the pass to stays in your password manager. To come back it needs a new way in.', yes: 'Forget', danger: true, more }))) return;
       forgetButton.disabled = true;
       await den.forget();
       location.reload();
@@ -1455,16 +1482,27 @@ export function mountDen(den, el, me, apps = {}) {
   const deleteButton = el('delete-account');
   if (deleteButton) {
     deleteButton.onclick = async () => {
-      // Its notebook goes too: Export first, from the dialog itself.
-      const more = notebook && den.notebook?.nbKey ? { text: NOTEBOOK_GOES, button: 'Export', run: () => notebook.exportZip().catch((e) => status(e.message)) } : null;
+      // Delete account is this device's. Its notebook leaves the den only when
+      // no linked device still uses it (a page without the notebook leaves it
+      // alone). Export first, from the dialog itself.
+      const has = !!(notebook && den.notebook?.nbKey);
+      const shared = den.linkedTo(den.me.key).length > 0;
+      const more = has ? { text: shared ? NOTEBOOK_STAYS : NOTEBOOK_GOES, button: 'Export', run: () => notebook.exportZip().catch((e) => status(e.message)) } : null;
       if (!(await ask({ heading: 'Delete your account?', text: 'This device leaves every room, your pass is removed from this den so it cannot be used again, and everything this device keeps is deleted. Messages others already received stay with them. This cannot be undone.', yes: 'Delete account', danger: true, more }))) return;
       deleteButton.disabled = true;
+      const goes = has && !shared;
+      let gone = false;
       try {
         // The notebook's pages off the den first: nothing opens them once the device is wiped.
-        if (den.notebook?.nbKey) await den.notebook.deleteAll();
+        if (goes) { await den.notebook.deleteAll(); gone = true; }
         await den.deleteAccount();
         location.reload();
-      } catch (e) { deleteButton.disabled = false; status(e.message); }
+      } catch (e) {
+        // The account stayed: so does the notebook, back up from this device.
+        if (gone) await den.notebook.resend().catch(() => {});
+        deleteButton.disabled = false;
+        status(e.message);
+      }
     };
   }
   if (app) {

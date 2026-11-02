@@ -2,7 +2,8 @@
 // through a reload at once, put on a shelf and tagged; sealed on the den; on a
 // linked device and on a fresh one through its recovery key; the bin, versions,
 // a live folder (OPFS standing in for a folder on disk) and the export; Delete
-// account taking it off the den; and the phone layout.
+// account leaving it to a linked device, and taking it off the den where no
+// other device has it; a second tab, read-only; and the phone layout.
 //
 //   (cd ../server && mix phx.server)       # the dev den on :4000, never :4200
 //   ./build.sh ../server/priv/page          # its page
@@ -77,14 +78,16 @@ try {
   await nb(A.p, 'new-page').click();
   await answer(A.p, 'Plans');
   await A.p.waitForSelector('#notebook .nb-text');
-  await A.p.fill('#notebook .nb-text', PLANS);
-  await nb(A.p, 'edit').click();
-  ok(await until(A.p, () => document.querySelector('#nb-key')?.open && /The den cannot read your notebook and cannot open it for you\. If you lose every device and have no recovery key, your notebook is gone\./.test(document.querySelector('#nb-key').textContent), null, 10000), '1. the first page written: the recovery prompt, with its disclosure inline');
+  ok(await until(A.p, () => document.querySelector('#nb-key')?.open && /The den cannot read your notebook and cannot open it for you\. If you lose every device and have no recovery key, your notebook is gone\./.test(document.querySelector('#nb-key').textContent), null, 10000), '1. the first page made: the recovery prompt at once, with its disclosure inline');
   await A.p.click('#nb-key [data-nb="show-code"]');
   const code = await A.p.inputValue('#nb-key .nb-code');
   await shot(A.p, 'recovery');
   ok(/^[0-9A-Z]{5}(-[0-9A-Z]{5}){10}$/.test(code), `1. "Show the code" shows the recovery code (${code.slice(0, 11)}…)`);
   await A.p.click('#nb-key [data-close]');
+  await A.p.fill('#notebook .nb-text', PLANS);
+  await nb(A.p, 'edit').click();
+  await A.p.waitForSelector('#notebook .nb-body');
+  ok(!(await A.p.evaluate(() => document.querySelector('#nb-key').open)), '1. a key saved: "Done" does not ask again');
   const plans = await pageId(A.p, 'Plans');
   ok(await A.p.locator('#notebook .nb-body input[type="checkbox"]').count() === 3, '1. the page reads as Markdown: three boxes, the one in code is not one');
   ok(await A.p.locator('#notebook .nb-body a').count() === 1 && /example\.org/.test(await A.p.getAttribute('#notebook .nb-body a', 'href')), '1. a javascript: link renders no link; an https one does');
@@ -119,6 +122,10 @@ try {
   ok(await until(A.p, ([w]) => !!document.querySelector(`#notebook .nb-tree [data-shelf="${w}"] [data-page]`)?.textContent.includes('Plans'), [work], 5000), '3. the tree shows it under "Work"');
   await row(A.p, 'Plans').click();
   await nb(A.p, 'tags').click();
+  await A.p.waitForSelector('#ask[open]');
+  ok(await A.p.evaluate(() => { const t = document.querySelector('#ask .ask-text'); return t.textContent === 'Separated by commas.i' && t.querySelector('.tip') && !/every shelf/.test(t.textContent); }), '3. the Tags dialog explains tags behind an "i", not in its text');
+  await A.p.click('#ask .ask-text .tip');
+  ok(/A tag shows its pages from every shelf\./.test(await A.p.textContent('#ask .bubble')), '3. the "i" opens the explanation');
   await answer(A.p, 'q4');
   ok(await until(A.p, () => !!document.querySelector('#notebook .nb-tags [data-tag="q4"]'), null, 5000), '3. the tag q4 shows as a chip');
   await A.p.click('#notebook .nb-tags [data-tag="q4"]');
@@ -267,20 +274,60 @@ try {
   const zipped = readFileSync(await dl.path());
   ok(/^notebook-.+-\d{4}-\d{2}-\d{2}\.zip$/.test(dl.suggestedFilename()) && zipped.includes(Buffer.from('Work/Plans.md')) && zipped.includes(Buffer.from('Work/Log.md')) && zipped.includes(Buffer.from('Bin/Scrap.md')) && zipped.includes(Buffer.from('binned words')), `10. "Export" downloads ${dl.suggestedFilename()} holding Work/Plans.md and Bin/Scrap.md`);
 
-  // 11. Delete account: the dialog names the notebook, and its items leave the den.
-  const ids = await A.p.evaluate(() => { const n = window.__den.notebook; return [n.ix.id, ...Object.keys(n.index.pages), ...n.former.map((f) => f.id)]; });
-  const sizeOf = () => Number(host(`import Ecto.Query; IO.puts(Den.Repo.one(from v in "note_versions", where: v.id in ^${JSON.stringify(ids)}, select: coalesce(sum(v.size), 0)))`));
-  const before = Number(host('IO.puts(Den.Notes.total())'));
-  const mine = sizeOf();
+  // 11. Delete account on A, which has a linked device (A2): the den keeps the notebook.
+  const itemsOf = (p) => p.evaluate(() => { const n = window.__den.notebook; return [n.ix.id, ...Object.keys(n.index.pages), ...n.former.map((f) => f.id)]; });
+  const sizeOf = (ids) => Number(host(`import Ecto.Query; IO.puts(Den.Repo.one(from v in "note_versions", where: v.id in ^${JSON.stringify(ids)}, select: coalesce(sum(v.size), 0)))`));
+  await A.p.evaluate(() => window.__den.notebook.flush());
+  const aIds = await itemsOf(A.p);
+  const aSize = sizeOf(aIds);
+  ok(await A.p.evaluate(() => window.__den.linkedTo(window.__den.me.key).length) > 0, '11. A has a linked device');
   await A.p.click('#delete-account');
   await A.p.waitForSelector('#ask[open]');
-  ok(/Your notebook's pages are deleted from the den too\. Export it first to keep a copy\./.test(await A.p.textContent('#ask')) && await A.p.isVisible('#ask [data-more]') && /Export/.test(await A.p.textContent('#ask [data-more]')), '11. Delete account shows the notebook line and an "Export" button');
+  const aSays = await A.p.textContent('#ask');
+  ok(/Your linked devices keep the notebook\./.test(aSays) && !/deleted from the den too/.test(aSays) && /Export/.test(await A.p.textContent('#ask [data-more]')), '11. its dialog says the linked devices keep the notebook');
   await shot(A.p, 'delete');
   await A.p.click('#ask [data-yes]');
   ok(await until(A.p, () => !!document.querySelector('#den[hidden]'), null, 30000), '11. A is outside after deleting');
-  const after = Number(host('IO.puts(Den.Notes.total())'));
-  ok(mine > 0 && sizeOf() === 0 && after <= before - mine, `11. Den.Notes.total() drops by A's items (${before} → ${after}, A's ${mine})`);
+  ok(aSize > 0 && sizeOf(aIds) === aSize, `11. the den still holds the notebook for A2 (${sizeOf(aIds)} of ${aSize} bytes)`);
   await A.ctx.close();
+
+  // 11b. B, with no linked device: a second tab is read-only until the first closes; then Delete account takes B's notebook off the den.
+  const B = await person('B', `${DEN}/#invite=${invite()}`);
+  ok(await inside(B.p), 'B is in');
+  await B.p.click('#notebook-go');
+  await nb(B.p, 'new-page').click();
+  await answer(B.p, 'Solo');
+  await B.p.waitForSelector('#nb-key[open]');
+  await B.p.click('#nb-key [data-close]');
+  await B.p.fill('#notebook .nb-text', 'only on B');
+  await nb(B.p, 'edit').click();
+  await B.p.waitForSelector('#notebook .nb-body');
+  const B2 = await B.ctx.newPage();
+  B2.on('pageerror', (e) => errs.push(`B2: ${e.message.slice(0, 200)}`));
+  await B2.goto(DEN, { waitUntil: 'networkidle' });
+  ok(await inside(B2), "B's second tab is in");
+  await B2.click('#notebook-go');
+  ok(await until(B2, () => /The notebook is open in another tab\./.test(document.querySelector('#notebook .nb-status')?.textContent || ''), null, 10000), '11b. the second tab says "The notebook is open in another tab."');
+  ok(await nb(B2, 'new-page').isDisabled() && await nb(B2, 'new-shelf').isDisabled(), '11b. and its "New page" and "New shelf" cannot be pressed');
+  await row(B2, 'Solo').click();
+  ok(await until(B2, () => /only on B/.test(document.querySelector('#notebook .nb-body')?.textContent || ''), null, 10000) && await nb(B2, 'edit').isDisabled() && await nb(B2, 'tags').isDisabled(), '11b. it reads "Solo", and "Edit" cannot be pressed');
+  ok(await B2.evaluate(() => window.__den.notebook.newPage({ title: 'x' }).then(() => false, (e) => /another tab/.test(e.message))), '11b. a write there is refused');
+  await shot(B2, 'second-tab');
+  await B.p.close();
+  ok(await until(B2, () => !window.__den.notebook.readOnly && !document.querySelector('#notebook [data-nb="new-page"]').disabled && !/another tab/.test(document.querySelector('#notebook .nb-status')?.textContent || ''), null, 15000), '11b. the first tab closed: the second one holds the notebook and can write');
+  await B2.evaluate(async () => { const n = window.__den.notebook; await n.newPage({ title: 'From the second tab', text: 'two' }); await n.flush(); });
+  ok(await until(B2, () => window.__den.notebook.unsent() === 0, null, 10000), '11b. and what it writes goes up');
+  const bIds = await itemsOf(B2);
+  const bSize = sizeOf(bIds);
+  const before = Number(host('IO.puts(Den.Notes.total())'));
+  await B2.click('#delete-account');
+  await B2.waitForSelector('#ask[open]');
+  ok(/Your notebook's pages are deleted from the den too\. Export it first to keep a copy\./.test(await B2.textContent('#ask')) && await B2.isVisible('#ask [data-more]') && /Export/.test(await B2.textContent('#ask [data-more]')), '11b. with no linked device, Delete account says the notebook leaves the den, with "Export"');
+  await B2.click('#ask [data-yes]');
+  ok(await until(B2, () => !!document.querySelector('#den[hidden]'), null, 30000), '11b. B is outside after deleting');
+  const after = Number(host('IO.puts(Den.Notes.total())'));
+  ok(bSize > 0 && sizeOf(bIds) === 0 && after <= before - bSize, `11b. Den.Notes.total() drops by B's items (${before} → ${after}, B's ${bSize})`);
+  await B.ctx.close();
 
   // 12. A phone: the Notebook tab, the shelf list, a page, and back.
   const P = await person('P', `${DEN}/#invite=${invite()}`, true);
@@ -289,11 +336,11 @@ try {
   ok(await P.p.isVisible('#notebook .nb-list') && await P.p.isVisible('#tabs') && await P.p.isHidden('#chats'), '12. the Notebook tab opens the shelf list, with the tabs');
   await nb(P.p, 'new-page').click();
   await answer(P.p, 'On the go');
+  await P.p.waitForSelector('#nb-key[open]');
+  await P.p.click('#nb-key [data-close]');
   await P.p.waitForSelector('#notebook .nb-text');
   await P.p.fill('#notebook .nb-text', '- [ ] Milk');
   await nb(P.p, 'edit').click();
-  await P.p.waitForSelector('#nb-key[open]');
-  await P.p.click('#nb-key [data-close]');
   ok(await P.p.isVisible('#notebook .nb-body') && await P.p.isHidden('#notebook .nb-list') && await P.p.isHidden('#tabs'), '12. a page takes the whole screen');
   await shot(P.p, 'phone');
   await nb(P.p, 'back').click();
@@ -302,8 +349,26 @@ try {
   ok(await P.p.isVisible('#notebook .nb-body') && /Milk/.test(await P.p.textContent('#notebook .nb-body')), '12. and the page opens from it');
   await nb(P.p, 'back').click();
   await shot(P.p, 'phone-list');
+  // A page larger than the den takes (note_max): kept here, not sent, and said so.
+  const long = await P.p.evaluate(async () => { const n = window.__den.notebook; const id = await n.newPage({ title: 'Long', text: 'x'.repeat(1_100_000) }); await n.flush(); return id; });
+  ok(await until(P.p, () => /Kept on this device; not on the den yet/.test(document.querySelector('#notebook .nb-status')?.textContent || ''), null, 10000), '12. a page over the den\'s 1 MB stays on the device, and the status line says so');
+  await P.p.click('#notebook .nb-status .tip');
+  ok(/This page is too large for the den \(1 MB\)\. “Long”/.test(await P.p.textContent('#notebook .bubble')) && host(`IO.puts(Den.Notes.latest([${JSON.stringify(long)}]) == %{})`) === 'true', '12. its "i" says the page is too large for the den (1 MB); the den has none of it');
+  await P.p.evaluate(async ([i]) => { const n = window.__den.notebook; await n.edit(i, { text: 'short now' }); await n.flush(); }, [long]);
+  ok(await until(P.p, () => window.__den.notebook.unsent() === 0 && /Saved/.test(document.querySelector('#notebook .nb-status')?.textContent || ''), null, 10000), '12. shortened, it goes up and the status says "Saved"');
   await P.p.click('#tabs [data-screen="list"]');
   ok(await P.p.isVisible('#chats') && await P.p.isHidden('#notebook'), '12. the Chats tab leaves the notebook');
+  // No recovery key saved, no linked device: Forget says the notebook cannot be opened again, with "Export".
+  await P.p.evaluate(() => document.getElementById('forget').click());
+  await P.p.waitForSelector('#ask[open]');
+  ok(/No recovery key is saved and no other device holds your notebook: it cannot be opened again\./.test(await P.p.textContent('#ask')) && /Export/.test(await P.p.textContent('#ask [data-more]')), '12. "Forget this device" says the notebook cannot be opened again, and offers "Export"');
+  await P.p.click('#ask [data-close]');
+  // Offline with a change not sent: it says that too.
+  await P.p.evaluate(async () => { const n = window.__den.notebook; n.http = () => Promise.reject(new TypeError('offline')); await n.newPage({ title: 'Unsent', text: 'u' }); });
+  await P.p.evaluate(() => document.getElementById('forget').click());
+  await P.p.waitForSelector('#ask[open]');
+  ok(/Changes to your notebook that are not on the den yet are deleted with this device\./.test(await P.p.textContent('#ask')), '12. and that changes not on the den yet go with it');
+  await P.p.click('#ask [data-close]');
   await P.ctx.close();
 } catch (e) {
   ok(false, `stopped: ${e.message.split('\n')[0]}`);

@@ -15,6 +15,9 @@ const REASON = {
   full: 'The den\'s store is full. Your changes are kept here and go up once its host makes room.',
   unsent: 'The den cannot be reached now, or did not take a change. It is kept here and goes up on the next try.',
 };
+const ELSEWHERE = 'The notebook is open in another tab.';
+// What a tab that does not hold the notebook cannot do (notebook.js hold).
+const WRITES = '[data-nb="new-page"], [data-nb="new-shelf"], [data-nb="recover"], [data-nb="folder"], [data-nb="edit"], [data-nb="tags"], [data-nb="move"], [data-nb="bin-page"], [data-restore], [data-restore-version], [data-shelf-acts], .nb-body input[type="checkbox"]';
 const FOLDER_TIP = 'Pages are written there as Markdown files, a folder for each shelf, with tags in each page\'s front matter. A file you change there is not read back: your version is kept beside the page as “(edited in folder)”.';
 const BACK = '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M10 2.5 4.5 8l5.5 5.5" fill="none" stroke="currentColor" stroke-width="1.6"/></svg>';
 const CARET = '<svg class="caret" viewBox="0 0 10 10" aria-hidden="true"><path d="M3 1.5 6.5 5 3 8.5" fill="none" stroke="currentColor" stroke-width="1.4"/></svg>';
@@ -55,9 +58,10 @@ export function mountNotebook(den, root, { phone, ask, denName = () => location.
   let binView = false;
   let tag = null; // the tag chip pressed
   let query = '';
-  let trouble = null; // 'quota' | 'full' | 'unsent' until everything is on the den again
+  let trouble = null; // 'quota' | 'full' | 'unsent' | 'large' until everything is on the den again
+  let troubleId = null; // for 'large': the item the den would not take
   let lastStatus = null;
-  let prompted = false; // the recovery prompt, once a session
+  let promptedFor = null; // the notebook (its index id) the recovery prompt was shown for this session
   const folded = new Set();
   // The editor's changes, saved one at a time, the newest last; never dropped:
   // one this device could not keep stays pending and is tried again.
@@ -130,15 +134,33 @@ export function mountNotebook(den, root, { phone, ask, denName = () => location.
 
   // ---- The status line ------------------------------------------------------
 
+  /// Why a change waits: the den's limit for one item, or REASON.
+  function why() {
+    if (trouble !== 'large') return REASON[trouble] || REASON.unsent;
+    if (troubleId === nbook.ix?.id) return 'The notebook\'s index is too large for the den.';
+    const mb = Number.isFinite(nbook.max) ? `${+(nbook.max / 1e6).toFixed(1)} MB` : '1 MB';
+    const title = nbook.index.pages[troubleId]?.title;
+    return `This page is too large for the den (${mb}).${title ? ` “${title}”` : ''}`;
+  }
+
   function drawStatus() {
-    const s = !nbook.nbKey ? '' : localTrouble ? `local:${localTrouble}` : trouble ? `kept:${trouble}` : nbook.unsent() || pending ? 'saving' : 'saved';
+    const s = nbook.readOnly ? 'elsewhere' : !nbook.nbKey ? '' : localTrouble ? `local:${localTrouble}` : trouble ? `kept:${trouble}:${troubleId}` : nbook.unsent() || pending ? 'saving' : 'saved';
     if (s === lastStatus) return;
     lastStatus = s;
     const p = $('.nb-status');
     if (p.nextElementSibling?.classList.contains('bubble')) p.nextElementSibling.remove();
-    p.classList.toggle('bad', !!(trouble || localTrouble));
-    p.innerHTML = localTrouble ? `Not saved on this device yet${tip(`This device could not keep the last change (${localTrouble}). The editor keeps your words and tries again every few seconds; keep this page open.`)}`
-      : trouble ? `Kept on this device; not on the den yet${tip(REASON[trouble] || REASON.unsent)}` : s === 'saving' ? 'Saving…' : s === 'saved' ? 'Saved' : '';
+    p.classList.toggle('bad', !nbook.readOnly && !!(trouble || localTrouble));
+    p.innerHTML = nbook.readOnly ? esc(ELSEWHERE)
+      : localTrouble ? `Not saved on this device yet${tip(`This device could not keep the last change (${localTrouble}). The editor keeps your words and tries again every few seconds; keep this page open.`)}`
+      : trouble ? `Kept on this device; not on the den yet${tip(why())}` : s === 'saving' ? 'Saving…' : s === 'saved' ? 'Saved' : '';
+  }
+
+  /// In a tab that does not hold the notebook: nothing that writes can be pressed.
+  function drawLock() {
+    const ro = nbook.readOnly;
+    root.classList.toggle('nb-readonly', ro);
+    for (const b of root.querySelectorAll(WRITES)) b.disabled = ro;
+    for (const r of root.querySelectorAll('[draggable]')) r.draggable = !ro;
   }
 
   // ---- The list: shelves, pages, tags, search, the bin -------------------------
@@ -210,6 +232,7 @@ export function mountNotebook(den, root, { phone, ask, denName = () => location.
     else if (query) drawFound();
     else drawTree();
     drawStatus();
+    drawLock();
   }
 
   // ---- A page ---------------------------------------------------------------
@@ -328,7 +351,8 @@ export function mountNotebook(den, root, { phone, ask, denName = () => location.
         // editor just shows the page (below).
         const t = $('.nb-text');
         const ti = $('.nb-title-in');
-        if (saving || pending || !editorBase || !t || t.value !== editorBase.text || ti.value !== editorBase.title) copyFor.set(openId, d.id);
+        // An editor not drawn yet holds nothing unsaved: drawPage fills it with the page.
+        if (t && (saving || pending || !editorBase || t.value !== editorBase.text || ti.value !== editorBase.title)) copyFor.set(openId, d.id);
       } else {
         // The den refused the page outright: its copy is the page now.
         openId = d.id;
@@ -407,7 +431,10 @@ export function mountNotebook(den, root, { phone, ask, denName = () => location.
       $('.nb-title-in').value = p.title || '';
       $('.nb-text').value = p.text || '';
       editorBase = { id, title: p.title || '', text: p.text || '' };
+      // The editor shows the page as it is: a divergence after this gets a copy of its own.
+      copyFor.delete(id);
     } else drawBody($('.nb-body'), p.text || '');
+    drawLock();
   }
 
   const unsaved = () => say('Not saved on this device yet. The editor keeps your words and tries again; keep this page open.', true);
@@ -433,8 +460,10 @@ export function mountNotebook(den, root, { phone, ask, denName = () => location.
 
   function back() {
     if (pending || localTrouble) return unsaved();
+    const wrote = editing;
     closePage();
     if (history.state?.den === 'nb-page') history.back();
+    if (wrote) askForKey().catch(() => {});
   }
   // A page reloaded on a phone starts at the list, with nothing to go back to.
   if (history.state?.den === 'nb-page') history.replaceState(null, '');
@@ -447,6 +476,17 @@ export function mountNotebook(den, root, { phone, ask, denName = () => location.
     else say(`No page is called “${title}”.`);
   }
 
+  /// After the first change kept on this device (a page made, a change
+  /// written, Done): the recovery key, before anything can be lost. Once per
+  /// notebook key, until a key is saved; not mid-sentence in the editor.
+  async function askForKey() {
+    const id = nbook.ix?.id;
+    if (!id || promptedFor === id || nbook.readOnly || keyBox.open) return;
+    if (await den.kv.get('nb:keyed')) return;
+    promptedFor = id;
+    recoveryKey();
+  }
+
   async function done() {
     queueSave();
     if (!await settle()) return unsaved();
@@ -454,11 +494,7 @@ export function mountNotebook(den, root, { phone, ask, denName = () => location.
     await drawPage();
     drawList();
     nbook.flush().catch(() => {});
-    // The first page written: the recovery key, before anything can be lost.
-    if (!prompted && !(await den.kv.get('nb:keyed'))) {
-      prompted = true;
-      recoveryKey();
-    }
+    await askForKey();
   }
 
   async function tick(n) {
@@ -467,16 +503,18 @@ export function mountNotebook(den, root, { phone, ask, denName = () => location.
       const p = await nbook.read(openId);
       await nbook.edit(openId, { text: toggleCheck(p.text, n) });
       if (!editing) await drawPage();
+      await askForKey();
     } catch (e) { fail(e); }
   }
 
   async function setTags() {
     const p = await nbook.read(openId);
-    const typed = await ask({ heading: 'Tags', text: 'Separated by commas. A tag shows its pages from every shelf.', field: 'Tags', value: (p.tags || []).join(', '), yes: 'Save', empty: true, max: 300 });
+    const typed = await ask({ heading: 'Tags', text: 'Separated by commas.', tip: 'A tag shows its pages from every shelf.', field: 'Tags', value: (p.tags || []).join(', '), yes: 'Save', empty: true, max: 300 });
     if (typed === null) return;
     await settle();
     await nbook.edit(openId, { tags: tagsOf(typed) });
     await drawPage();
+    await askForKey();
   }
 
   /// Every shelf as a line to pick, nested; `but` and the shelves inside it left out.
@@ -556,6 +594,7 @@ export function mountNotebook(den, root, { phone, ask, denName = () => location.
     await drawPage();
     nbook.flush().catch(() => {});
     say('Restored. The text before it is kept as a version too.');
+    await askForKey();
   }
 
   async function binPage() {
@@ -576,6 +615,7 @@ export function mountNotebook(den, root, { phone, ask, denName = () => location.
     query = '';
     $('#nb-search').value = '';
     await openPage(id, true);
+    await askForKey();
   }
 
   async function newShelf(parent = null) {
@@ -583,6 +623,7 @@ export function mountNotebook(den, root, { phone, ask, denName = () => location.
     if (name === null) return;
     if (parent !== null) folded.delete(parent);
     await nbook.newShelf(name, parent);
+    await askForKey();
   }
 
   async function shelfActs(id) {
@@ -734,6 +775,7 @@ export function mountNotebook(den, root, { phone, ask, denName = () => location.
     keyBox.querySelector('.nb-code-field').hidden = true;
     keyBox.querySelector('.nb-code').value = '';
     keyBox.querySelector('.nb-key-out').textContent = '';
+    keyBox.querySelector('[data-nb="recover-other"]').disabled = nbook.readOnly;
     if (!keyBox.open) keyBox.showModal();
   }
   keyBox.addEventListener('click', async (e) => {
@@ -762,7 +804,7 @@ export function mountNotebook(den, root, { phone, ask, denName = () => location.
 
   async function recover() {
     const code = await ask({
-      heading: 'Open with a recovery key', text: 'The code you saved: 11 groups of 5. Pages on this device move into that notebook.', field: 'Code', yes: 'Open', max: 120,
+      heading: 'Open with a recovery key', text: 'Pages on this device move into that notebook.', tip: 'The code you saved: 11 groups of 5.', field: 'Code', yes: 'Open', max: 120,
       more: passkeys() ? { text: 'Saved it to a passkey?', button: 'Use a passkey', run: () => { document.getElementById('ask')?.close(); fromPasskey(); } } : null,
     });
     if (!code) return;
@@ -836,6 +878,7 @@ export function mountNotebook(den, root, { phone, ask, denName = () => location.
     folderState = await folder.state().catch(() => 'none');
     const b = $('[data-nb="folder"]');
     b.hidden = false;
+    b.disabled = nbook.readOnly;
     b.textContent = folderState === 'reconnect' ? 'Reconnect folder' : 'Keep a folder';
     $('.nb-folder').hidden = folderState !== 'ok';
   }
@@ -862,8 +905,20 @@ export function mountNotebook(den, root, { phone, ask, denName = () => location.
 
   let drawTimer;
   async function on(d) {
+    if (d.what === 'large') {
+      // Said once in the open too: it waits until the page is shorter.
+      const fresh = trouble !== 'large' || troubleId !== d.id;
+      trouble = 'large';
+      troubleId = d.id;
+      if (fresh) say(why(), true);
+    }
     if (d.what === 'quota' || d.what === 'full' || d.what === 'unsent') trouble = d.what;
-    if (d.what === 'changed' && !nbook.unsent()) trouble = null;
+    if (d.what === 'changed' && !nbook.unsent()) { trouble = null; troubleId = null; }
+    if (d.what === 'lock') {
+      // This tab holds the notebook now: what the other tab kept, read again.
+      lastStatus = null;
+      if (shown) { drawList(); drawPage(); nbook.sync().catch(() => {}); }
+    }
     drawStatus();
     if (d.what === 'conflict') {
       say('Another device changed this page first. Your text is kept beside it as a copy “(copy from this device)”.');
@@ -890,6 +945,8 @@ export function mountNotebook(den, root, { phone, ask, denName = () => location.
     recoveryKey,
     async open() {
       shown = true;
+      // Read-only (another tab holds it): the notebook as that tab last kept it.
+      if (nbook.readOnly) await nbook.load().catch(() => {});
       drawList();
       drawPage();
       drawFolder();

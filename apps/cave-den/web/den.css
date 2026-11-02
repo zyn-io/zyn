@@ -619,3 +619,5 @@ kbd { font: 11px ui-monospace, Menlo, monospace; border: 1px solid var(--line); 
   .nb-text { margin: 10px 12px 12px; font-size: 16px; min-height: 50vh; }
   .nb-body { padding: 6px 16px 24px; font-size: 16px; }
 }
+/* A tab that does not hold the notebook: what would write is shown, not pressed. */
+.notebook button:disabled, .notebook input:disabled, #nb-key button:disabled { opacity: 0.45; cursor: not-allowed; }
