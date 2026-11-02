@@ -109,7 +109,10 @@ once in either case.
   travels), and each then says, sealed, that the other is the same
   person's. Devices count as one person only while each says so of the
   other; a device can claim another, but not be claimed into a link it never
-  agreed to.
+  agreed to. The link code is 10 characters (about 49 bits) and now also
+  protects the notebook key during linking. A member of a shared room who
+  sees the link messages could try to guess the code offline until the first
+  device has answered: answer promptly, and link in a room you trust.
 - Commits (who is in a room) are sent as MLS PublicMessages: signed, not
   encrypted. The den keeps each room's public state (OpenMLS's PublicGroup,
   in `server/native/`) and orders a commit only if it verifies against that
@@ -179,6 +182,36 @@ authenticated (none can be reordered or dropped), and the key travels inside
 an MLS message. The den stores an opaque blob (at most the host's `file_max`,
 100 MB by default) and sees its size, when it was sent, and which devices
 download it.
+
+## Notebook
+
+A member can keep notes: pages, and an index that holds their shelves, tags
+and order. The den stores each of these items (the index, and each page) as
+AES-256-GCM ciphertext under a random 64-hex id, with numbered versions (the
+last `note_versions`, 50 by default, are kept) and a write secret that the
+den knows only as a SHA-256 hash. An item has no owner on the den's side.
+
+- **Keys.** There is one 32-byte notebook key per person per den, kept on the
+  device. A linked device receives it while linking, sealed to a key the new
+  device sends with its link request and bound to the link code. A recovery
+  key (a 55-character code, or a passkey) opens it on a new device. The host
+  can never recover it: if every device and the recovery key are lost, the
+  notebook is gone.
+- **What the den sees.** Ids, sizes, version numbers and times, and which
+  device (by its day session) writes or reads which item. Devices that read
+  the same notebook items can therefore be told to belong together.
+- **What the den does not see.** Titles, text, tags, shelf names, search
+  words and the arrangement. Search runs on the device.
+- **On the device.** Every change is kept in the browser first. A live folder
+  of Markdown files (Chrome and Edge on a desktop) and Export (a zip, which
+  includes the Bin) work anywhere. A member who wants a copy the host cannot
+  touch should keep one of these.
+- **Limits.** `note_max` (1 MB an item), `note_bytes` (100 MB a device a
+  day), `note_writes` (5,000 a device a day), `notes_bytes` (5 GB for the
+  whole den) and `note_versions` (50); `min_free_bytes` applies as well.
+  Hitting one stops a write, not a read.
+- **Delete account** removes the notebook's items from the den. Export first
+  to keep a copy.
 
 ## Voice
 
@@ -371,6 +404,10 @@ within its own caps, and shows them before a wallet signs.
   wants pushes for every room or private ones only, and which of its
   documents are words (a page marks those, so they alone send pushes);
   whose pushes are sent when.
+- for the Notebook: item ids, sizes, version numbers and times, and which
+  device writes or reads which item (so devices reading the same notebook can
+  be told to belong together); never titles, text, tags, shelf names, search
+  words or the arrangement.
 
 ## What nobody but members can see
 
@@ -384,6 +421,10 @@ Ciphertext and blobs are kept 30 days, then deleted (SQLite overwrites what
 it deletes). A device whose day ended without a new token is removed from its
 rooms by the members' own devices. Backups, if the host keeps any, should
 follow the same 30 days.
+
+Notebook items are outside this: nothing expires, and `retention_days` and
+the day sweep do not touch them. They stay until the member deletes them
+(older versions beyond `note_versions` are dropped) or deletes the account.
 
 ## The release
 

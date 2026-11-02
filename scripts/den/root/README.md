@@ -27,6 +27,14 @@ you trust it with anything that matters.
   A member's devices can be linked, so others see one person.
 - **Files and images** are encrypted in the browser in 1 MiB pieces and
   stored as opaque blobs, up to 100 MB each by default.
+- **Notebook**: pages and shelves a member keeps for themselves, encrypted
+  in the browser under a key that stays on their devices and is shared
+  to linked devices while linking; a recovery key (a code or a passkey)
+  restores it on a new device. The den stores ciphertext under random ids and
+  sees sizes, versions, times and which device reads or writes which item,
+  not titles, text, tags or shelf names. Nothing expires. A live folder of
+  Markdown files (Chrome and Edge on a desktop) and Export (a zip) keep a
+  copy outside the den. See `THREAT_MODEL.md`.
 - **Voice rooms** forward audio the server cannot hear: each frame is
   encrypted in the browser under a key from the room's MLS group. Up to 50
   people in one voice room; each hears the eight who spoke most recently.
@@ -232,11 +240,16 @@ optional. They are per device per day unless noted:
 | `invites` | 200 | invitations sent |
 | `inbox` | 100 | invitations waiting for one device at once |
 | `history_bytes` | 4 MB | ciphertext in one history reply |
+| `note_max` | 1 MB | one Notebook item, encrypted (not per day) |
+| `note_bytes` | 100 MB | bytes of Notebook items written |
+| `note_writes` | 5,000 | Notebook writes |
+| `notes_bytes` | 5 GB | bytes of Notebook items stored, in the whole den (not per day) |
+| `note_versions` | 50 | versions kept of one Notebook item (not per day) |
 | `min_free_bytes` | 2 GB | free disk below which nothing more is taken |
 | `sockets` | 10 | connections one device holds open at once |
 | `connects_per_minute` | 300 | connections opened from one address a minute (a crowd behind one address may need more) |
 
-Ciphertext and files are kept `retention_days` (30) days.
+Ciphertext and files are kept `retention_days` (30) days. Notebook items are not: nothing expires.
 
 Voice needs UDP ports 50000–50199 open to the internet. A device whose
 network lets no UDP through (some offices and hotels) gets no WebRTC
