@@ -528,13 +528,17 @@ test('the Notebook says plainly what it does, and what is at stake, before anyon
   // Delete account is per device: the notebook leaves the den only when no linked device uses it.
   assert.match(den, /const NOTEBOOK_STAYS = 'Your linked devices keep the notebook\.';/);
   const del = den.slice(den.indexOf('deleteButton.onclick'), den.indexOf("heading: 'Delete your account?'"));
-  assert.match(del, /const linked = den\.linkedTo\(den\.me\.key\)\.length > 0;\s*(\/\/[^\n]*\n\s*)*const asked = den\.notebook\?\.ix\?\.id;\s*(\/\/[^\n]*\n\s*)*const waiting = await settleNotebook\(linked, deleteButton\);\s*(\/\/[^\n]*\n\s*)*const shared = linked && !waiting;\s*const has = !!\(notebook && den\.notebook\?\.nbKey\);/, 'with a linked device, sent first; with a key still waiting, not shared');
+  assert.match(del, /const linked = den\.linkedTo\(den\.me\.key\)\.length > 0;\s*(\/\/[^\n]*\n\s*)*const asked = den\.notebook\?\.ix\?\.id \?\? null;\s*(\/\/[^\n]*\n\s*)*const waiting = await settleNotebook\(linked, deleteButton\);\s*(\/\/[^\n]*\n\s*)*const shared = linked && !waiting;\s*const has = !!\(notebook && den\.notebook\?\.nbKey\);/, 'with a linked device, sent first; with a key still waiting, not shared');
   // The notebook deleted is the one the dialog was about, never one taken since.
-  assert.match(del, /const asked = den\.notebook\?\.ix\?\.id;/);
+  assert.match(del, /const asked = den\.notebook\?\.ix\?\.id \?\? null;/);
   assert.ok(del.indexOf('const asked = ') < del.indexOf('await settleNotebook('), 'read before the settle, so a key taken during it is refused');
+  // create()'s own load in the queue too, so it never runs inside an adopt or take.
+  assert.match(await read('../notebook.js'), /if \(await this\.serial\(\(\) => this\.load\(\)\)\) return;/);
   // The start-up load in the notebook's queue, like the lock handover's.
   assert.match(await read('../den.js'), /await this\.notebook\.serial\(\(\) => this\.notebook\.load\(\)\);/);
   assert.match(den, /if \(goes\) \{ gone = true; await den\.notebook\.deleteAll\(asked\); \}/);
+  // No notebook before the settle is said as null, so one taken during it is refused too.
+  assert.match(del, /const asked = den\.notebook\?\.ix\?\.id \?\? null;/);
   // With a linked device, changes not on the den yet are said to go: the linked devices never get them.
   assert.match(del, /const lines = has \? \[shared \? NOTEBOOK_STAYS : NOTEBOOK_GOES, \.\.\.\(shared && den\.notebook\.unsent\(\) > 0 \? \[UNSENT_GOES\] : \[\]\)\] : \[\];/);
   assert.match(del, /more = has \? \{ text: lines\.join\(' '\), button: 'Export'/);

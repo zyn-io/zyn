@@ -1509,7 +1509,7 @@ export function mountDen(den, el, me, apps = {}) {
       // alone). Export first, from the dialog itself.
       const linked = den.linkedTo(den.me.key).length > 0;
       // The notebook this dialog is about, read first: one taken during the settle is refused.
-      const asked = den.notebook?.ix?.id;
+      const asked = den.notebook?.ix?.id ?? null;
       // The linked devices get only what is on the den: this device's changes sent first.
       const waiting = await settleNotebook(linked, deleteButton);
       // A key a linked device sent and still waiting: they do not hold this device's pages yet.

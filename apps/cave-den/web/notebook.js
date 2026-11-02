@@ -190,10 +190,17 @@ export class Notebook {
     if (this.nbKey) return Promise.resolve();
     this.mine();
     this.creating ??= (async () => {
-      if (await this.load()) return;
+      // In the queue: never inside an adopt or take on its way (create is never called from it).
+      if (await this.serial(() => this.load())) return;
       const waiting = await this.kv.get('nb:pending-key');
-      if (waiting) await this.adopt(unb64(waiting));
-      else await this.take(newKey(), emptyIndex(), 0, true);
+      if (!waiting) { await this.take(newKey(), emptyIndex(), 0, true); return; }
+      try {
+        await this.adopt(unb64(waiting));
+      } catch (e) {
+        // Taken, then the den failed: the page is made all the same and goes up later.
+        if (!this.nbKey) throw e;
+        this.emit('unsent');
+      }
     })().finally(() => { this.creating = null; });
     return this.creating;
   }
@@ -754,13 +761,13 @@ export class Notebook {
   /// devices added is fetched first, so it goes too. This device's copy stays
   /// until the device itself is wiped (resend puts it back up). A failure
   /// part way puts all of it back up: the den may have lost some already.
-  /// `only`: the index id the person was asked about; another (a waiting key
-  /// taken since) deletes nothing.
+  /// `only`: the index id the person was asked about (null: there was none);
+  /// another (a waiting key taken since) deletes nothing.
   deleteAll(only) {
     return this.serial(async () => {
       if (!this.nbKey) return;
       this.mine();
-      if (only && this.ix.id !== only) throw new Error('The notebook changed meanwhile: try again.');
+      if (only !== undefined && this.ix?.id !== only) throw new Error('The notebook changed meanwhile: try again.');
       clearTimeout(this.timer);
       try {
         await this.pull();

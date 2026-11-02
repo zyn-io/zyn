@@ -30,6 +30,7 @@ function fakeDen() {
     const method = init.method || 'GET';
     let m;
     if (method === 'POST' && u.pathname === '/notes/versions') {
+      if (den.versionsStatus) return json(den.versionsStatus, { error: 'try again later' });
       const { ids } = JSON.parse(init.body);
       assert.ok(ids.length <= 500);
       const versions = {};
@@ -1122,4 +1123,45 @@ test('a first write in the holding tab goes into the notebook a linked device se
   const fresh = device(den);
   await fresh.nb.newPage({ title: 'x' });
   assert.notEqual(await fresh.kv.get('nb:key'), await k1.kv.get('nb:key'));
+});
+
+test('deleteAll asked about no notebook refuses one taken since', async () => {
+  const den = fakeDen();
+  const a = device(den);
+  await a.nb.newPage({ title: 'A', text: 'a' });
+  await a.nb.flush();
+  const b = device(den);
+  // The dialog saw no notebook (asked = null); a waiting key was taken meanwhile.
+  await b.nb.adopt(await keyOf(a));
+  const before = den.items.size;
+  await assert.rejects(b.nb.deleteAll(null), { message: 'The notebook changed meanwhile: try again.' });
+  assert.equal(den.deletes.length, 0);
+  assert.equal(den.items.size, before);
+  // Still no notebook: nothing to do, no error.
+  const c = device(den);
+  await c.nb.deleteAll(null);
+});
+
+test('a first write that takes a waiting key keeps its page when the den then fails', async () => {
+  const den = fakeDen();
+  const locks = fakeLocks();
+  const L = 'epeaky-notebook:den:den';
+  const k1 = device(den);
+  await k1.nb.newPage({ title: 'Theirs', text: 't' });
+  await k1.nb.flush();
+  const one = device(den);
+  await one.nb.hold(L, locks);
+  const two = new Notebook(one.client, { fetch: den.fetch, flushMs: 0 });
+  await two.hold(L, locks);
+  await two.adopt(await keyOf(k1));
+  den.versionsStatus = 503;
+  const id = await one.nb.newPage({ title: 'Typed in the dialog', text: '' });
+  assert.equal(one.nb.index.pages[id].title, 'Typed in the dialog', 'the page is made');
+  assert.equal(await one.kv.get('nb:key'), await k1.kv.get('nb:key'), 'under the waiting key');
+  assert.ok(one.saw('unsent'), 'and the failure is said as unsent');
+  den.versionsStatus = 0;
+  await one.nb.sync();
+  assert.equal(one.nb.unsent(), 0);
+  await k1.nb.sync();
+  assert.equal(k1.nb.index.pages[id].title, 'Typed in the dialog');
 });
