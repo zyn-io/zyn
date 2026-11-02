@@ -1450,13 +1450,25 @@ export function mountDen(den, el, me, apps = {}) {
     };
   }
   /// The notebook as this device keeps it, before a dialog says what of it
-  /// goes: read again from kv in a tab that does not hold it; in the one that
-  /// does, its changes sent first when `send` (waited on 5 s at most).
-  async function settleNotebook(send) {
+  /// goes. In a tab that does not hold it: read again from kv. In the one that
+  /// does: a key a linked device sent and still waiting taken first, then its
+  /// changes sent when `send`; 5 s at most, the button held meanwhile. True
+  /// while a key still waits: this device's pages are under its own key only.
+  async function settleNotebook(send, button) {
     const n = den.notebook;
-    if (!notebook || !n) return;
-    if (n.readOnly) await n.load().catch(() => {});
-    else if (send && n.nbKey) await Promise.race([n.flush().catch(() => {}), new Promise((r) => setTimeout(r, 5000))]);
+    if (!notebook || !n) return false;
+    button.disabled = true;
+    status('Checking the notebook…', true);
+    try {
+      if (n.readOnly) await n.reload();
+      else {
+        await Promise.race([(async () => {
+          await n.takePending().catch(() => {});
+          if (send && n.nbKey) await n.flush().catch(() => {});
+        })(), new Promise((r) => setTimeout(r, 5000))]);
+      }
+    } catch { /* what kv holds is said below */ } finally { button.disabled = false; status(''); }
+    return !!(await n.kv.get('nb:pending-key'));
   }
   const forgetButton = el('forget');
   if (forgetButton) {
@@ -1464,10 +1476,11 @@ export function mountDen(den, el, me, apps = {}) {
       // What of the notebook goes with it, said before: words not on the den
       // yet, or a notebook nothing else opens. Export first, from the dialog.
       const lost = [];
-      await settleNotebook(true);
+      const waiting = await settleNotebook(true, forgetButton);
       if (notebook && den.notebook?.nbKey) {
         if (den.notebook.unsent() > 0) lost.push(UNSENT_GOES);
-        if (!(await den.kv.get('nb:keyed')) && !den.linkedTo(den.me.key).length) lost.push(NO_KEY_GOES);
+        // A linked device holds this device's pages only once a key it sent is taken.
+        if (!(await den.kv.get('nb:keyed')) && (waiting || !den.linkedTo(den.me.key).length)) lost.push(NO_KEY_GOES);
       }
       const more = lost.length ? { text: lost.join(' '), button: 'Export', run: () => notebook.exportZip().catch((e) => status(e.message)) } : null;
       if (!(await ask({ heading: 'Forget this device?', text: 'Its chat name, its pass, its rooms and every word it keeps are deleted from this browser. A passkey you saved the pass to stays in your password manager. To come back it needs a new way in.', yes: 'Forget', danger: true, more }))) return;
@@ -1494,10 +1507,13 @@ export function mountDen(den, el, me, apps = {}) {
       // Delete account is this device's. Its notebook leaves the den only when
       // no linked device still uses it (a page without the notebook leaves it
       // alone). Export first, from the dialog itself.
-      const shared = den.linkedTo(den.me.key).length > 0;
+      const linked = den.linkedTo(den.me.key).length > 0;
       // The linked devices get only what is on the den: this device's changes sent first.
-      await settleNotebook(shared);
+      const waiting = await settleNotebook(linked, deleteButton);
+      // A key a linked device sent and still waiting: they do not hold this device's pages yet.
+      const shared = linked && !waiting;
       const has = !!(notebook && den.notebook?.nbKey);
+      const asked = den.notebook?.ix?.id;
       // What did not go up stays nowhere: said, beside the line that the notebook stays.
       const lines = has ? [shared ? NOTEBOOK_STAYS : NOTEBOOK_GOES, ...(shared && den.notebook.unsent() > 0 ? [UNSENT_GOES] : [])] : [];
       const more = has ? { text: lines.join(' '), button: 'Export', run: () => notebook.exportZip().catch((e) => status(e.message)) } : null;
@@ -1508,7 +1524,7 @@ export function mountDen(den, el, me, apps = {}) {
       try {
         // The notebook's pages off the den first: nothing opens them once the device is wiped.
         // Marked before: a deleteAll that fails part way is put back up too.
-        if (goes) { gone = true; await den.notebook.deleteAll(); }
+        if (goes) { gone = true; await den.notebook.deleteAll(asked); }
         await den.deleteAccount();
         location.reload();
       } catch (e) {

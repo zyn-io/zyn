@@ -328,6 +328,19 @@ try {
   await B2.waitForSelector('#ask[open]');
   ok(stale === 0 && /Changes to your notebook that are not on the den yet are deleted with this device\./.test(await B2.textContent('#ask')), '11b. "Forget this device" there says the first tab\'s unsent change goes with it');
   await B2.click('#ask [data-close]');
+  // A key from a linked device waiting in this read-only tab: this device's pages are still under its own key only.
+  await B2.evaluate(async () => { const d = window.__den; d.linkedTo = () => ['f'.repeat(64)]; await d.notebook.adopt(crypto.getRandomValues(new Uint8Array(32))); });
+  ok(await until(B2, () => /A notebook from your other device is waiting; it opens when this tab has the notebook\./.test(document.querySelector('#notebook .nb-status')?.textContent || ''), null, 5000), '11b. a key linked in there waits, and the status line says so');
+  await B2.evaluate(() => document.getElementById('forget').click());
+  await B2.waitForSelector('#ask[open]');
+  ok(/No recovery key is saved and no other device holds your notebook: it cannot be opened again\./.test(await B2.textContent('#ask')), '11b. with the key waiting, Forget says the notebook cannot be opened again, linked device or not');
+  await B2.click('#ask [data-close]');
+  await B2.evaluate(() => document.getElementById('delete-account').click());
+  await B2.waitForSelector('#ask[open]');
+  const waitSays = await B2.textContent('#ask');
+  ok(/deleted from the den too/.test(waitSays) && !/Your linked devices keep the notebook/.test(waitSays), '11b. and Delete account does not say the linked devices keep it');
+  await B2.click('#ask [data-close]');
+  await B2.evaluate(async () => { const d = window.__den; delete d.linkedTo; await d.kv.del('nb:pending-key'); d.notebook.pending = false; });
   await shot(B2, 'second-tab');
   await B.p.close();
   ok(await until(B2, () => !window.__den.notebook.readOnly && !document.querySelector('#notebook [data-nb="new-page"]').disabled && !/another tab/.test(document.querySelector('#notebook .nb-status')?.textContent || ''), null, 15000), '11b. the first tab closed: the second one holds the notebook and can write');
@@ -389,6 +402,7 @@ try {
   await P.p.evaluate(async () => { const n = window.__den.notebook; n.http = () => new Promise(() => {}); await n.newPage({ title: 'Hanging', text: 'h' }); });
   const t0 = Date.now();
   await P.p.evaluate(() => document.getElementById('forget').click());
+  ok(await until(P.p, () => document.getElementById('forget').disabled && /Checking the notebook…/.test(document.getElementById('den-status').textContent), null, 3000), '12. meanwhile "Forget this device" cannot be pressed again, and the status says "Checking the notebook…"');
   const shown = await P.p.waitForSelector('#ask[open]', { timeout: 9000 }).then(() => true, () => false);
   const waited = Date.now() - t0;
   ok(shown && waited < 9000 && /Changes to your notebook that are not on the den yet are deleted with this device\./.test(await P.p.textContent('#ask')), `12. with a den that never answers, Forget still asks, after ${waited} ms`);

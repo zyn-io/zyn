@@ -948,7 +948,7 @@ export function mountNotebook(den, root, { phone, ask, denName = () => location.
     async open() {
       shown = true;
       // Read-only (another tab holds it): the notebook as that tab last kept it.
-      if (nbook.readOnly) await nbook.load().catch(() => {});
+      if (nbook.readOnly) await nbook.reload().catch(() => {});
       drawList();
       drawPage();
       drawFolder();

@@ -1023,3 +1023,74 @@ test('a waiting notebook key is taken by the tab that holds the notebook on its 
   await again.sync();
   assert.equal((await again.read(theirs)).text, 't');
 });
+
+test('a key this tab takes itself drops a waiting one, so a stale key never replaces it', async () => {
+  const den = fakeDen();
+  const locks = fakeLocks();
+  const L = 'epeaky-notebook:den:den';
+  const k1 = device(den);
+  await k1.nb.newPage({ title: 'K1', text: 'one' });
+  await k1.nb.flush();
+  const k2 = device(den);
+  const p2 = await k2.nb.newPage({ title: 'K2', text: 'two' });
+  await k2.nb.flush();
+  const one = device(den);
+  await one.nb.hold(L, locks);
+  await one.nb.newPage({ title: 'Mine', text: 'm' });
+  const two = new Notebook(one.client, { fetch: den.fetch, flushMs: 0 });
+  await two.hold(L, locks);
+  await two.adopt(await keyOf(k1));
+  assert.equal(await one.kv.get('nb:pending-key'), await k1.kv.get('nb:key'));
+  // The holding tab opens K2 with its recovery code: the waiting K1 goes.
+  await one.nb.recover(await recoveryCode(await keyOf(k2)));
+  assert.equal(await one.kv.get('nb:pending-key'), undefined);
+  const again = new Notebook(one.client, { fetch: den.fetch, flushMs: 0 });
+  await again.load();
+  await again.takePending();
+  assert.equal(await one.kv.get('nb:key'), await k2.kv.get('nb:key'), 'the next start keeps K2');
+  assert.equal((await again.read(p2)).text, 'two');
+});
+
+test('reload reads kv again only while read-only, one at a time with the lock handover', async () => {
+  const den = fakeDen();
+  const locks = fakeLocks();
+  const L = 'epeaky-notebook:den:den';
+  const one = device(den);
+  await one.nb.hold(L, locks);
+  const ids = [];
+  for (let i = 0; i < 20; i++) ids.push(await one.nb.newPage({ title: `P${i}`, text: `t${i}` }));
+  const two = new Notebook(one.client, { fetch: den.fetch, flushMs: 0 });
+  await two.hold(L, locks);
+  await two.load();
+  await one.nb.edit(ids[0], { text: 'newer' });
+  // A dialog's reload and the lock handover at once: both read kv whole, never interleaved.
+  const r = two.reload();
+  locks.drop(L);
+  await r;
+  await until(() => !two.readOnly);
+  await two.reload();
+  assert.equal(two.texts.size, 20, 'every page read');
+  assert.equal((await two.read(ids[0])).text, 'newer');
+  // Holding the notebook, reload leaves what is in memory alone.
+  two.texts.get(ids[1]).text = 'in memory';
+  await two.reload();
+  assert.equal(two.texts.get(ids[1]).text, 'in memory');
+});
+
+test('deleteAll for an index this device no longer holds deletes nothing', async () => {
+  const den = fakeDen();
+  const a = device(den);
+  await a.nb.newPage({ title: 'A', text: 'a' });
+  await a.nb.flush();
+  const b = device(den);
+  await b.nb.newPage({ title: 'B', text: 'b' });
+  await b.nb.flush();
+  const asked = b.nb.ix.id;
+  // A waiting key was taken between the dialog and the click.
+  await b.nb.adopt(await keyOf(a));
+  const before = den.items.size;
+  den.deletes.length = 0;
+  await assert.rejects(b.nb.deleteAll(asked), { message: 'The notebook changed meanwhile: try again.' });
+  assert.equal(den.deletes.length, 0);
+  assert.equal(den.items.size, before);
+});

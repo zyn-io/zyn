@@ -76,8 +76,8 @@ export class Notebook {
         this.readOnly = true;
         resolve();
         ask({}, async () => {
-          await this.load();
-          this.readOnly = false;
+          // In the queue, so a dialog's reload (below) never runs inside it.
+          await this.serial(async () => { await this.load(); this.readOnly = false; });
           this.emit('lock');
           this.emit('changed');
           if (this.outbox.size) this.schedule();
@@ -112,6 +112,12 @@ export class Notebook {
       if (p) this.texts.set(id, p);
     }
     return true;
+  }
+
+  /// Read again from kv, in a tab that does not hold the notebook; one at a
+  /// time with the lock handover, which reads it in the same queue.
+  reload() {
+    return this.serial(async () => { if (this.readOnly) await this.load(); });
   }
 
   mark(id) {
@@ -167,6 +173,9 @@ export class Notebook {
     await this.kv.put('nb:index', clone(this.index));
     // The key last: once it is kept, everything it opens is kept too.
     await this.kv.put('nb:key', b64(nbKey));
+    // A key a linked device sent earlier is older than this one: it is not taken later.
+    await this.kv.del('nb:pending-key');
+    this.pending = false;
     this.emit('changed');
     this.schedule();
   }
@@ -736,10 +745,13 @@ export class Notebook {
   /// devices added is fetched first, so it goes too. This device's copy stays
   /// until the device itself is wiped (resend puts it back up). A failure
   /// part way puts all of it back up: the den may have lost some already.
-  deleteAll() {
+  /// `only`: the index id the person was asked about; another (a waiting key
+  /// taken since) deletes nothing.
+  deleteAll(only) {
     return this.serial(async () => {
       if (!this.nbKey) return;
       this.mine();
+      if (only && this.ix.id !== only) throw new Error('The notebook changed meanwhile: try again.');
       clearTimeout(this.timer);
       try {
         await this.pull();

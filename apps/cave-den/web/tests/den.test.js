@@ -528,23 +528,31 @@ test('the Notebook says plainly what it does, and what is at stake, before anyon
   // Delete account is per device: the notebook leaves the den only when no linked device uses it.
   assert.match(den, /const NOTEBOOK_STAYS = 'Your linked devices keep the notebook\.';/);
   const del = den.slice(den.indexOf('deleteButton.onclick'), den.indexOf("heading: 'Delete your account?'"));
-  assert.match(del, /const shared = den\.linkedTo\(den\.me\.key\)\.length > 0;\s*(\/\/[^\n]*\n\s*)*await settleNotebook\(shared\);\s*const has = !!\(notebook && den\.notebook\?\.nbKey\);/, 'with a linked device, sent first');
+  assert.match(del, /const linked = den\.linkedTo\(den\.me\.key\)\.length > 0;\s*(\/\/[^\n]*\n\s*)*const waiting = await settleNotebook\(linked, deleteButton\);\s*(\/\/[^\n]*\n\s*)*const shared = linked && !waiting;\s*const has = !!\(notebook && den\.notebook\?\.nbKey\);/, 'with a linked device, sent first; with a key still waiting, not shared');
+  // The notebook deleted is the one the dialog was about, never one taken since.
+  assert.match(del, /const asked = den\.notebook\?\.ix\?\.id;/);
+  assert.match(den, /if \(goes\) \{ gone = true; await den\.notebook\.deleteAll\(asked\); \}/);
   // With a linked device, changes not on the den yet are said to go: the linked devices never get them.
   assert.match(del, /const lines = has \? \[shared \? NOTEBOOK_STAYS : NOTEBOOK_GOES, \.\.\.\(shared && den\.notebook\.unsent\(\) > 0 \? \[UNSENT_GOES\] : \[\]\)\] : \[\];/);
   assert.match(del, /more = has \? \{ text: lines\.join\(' '\), button: 'Export'/);
   assert.match(den, /const goes = has && !shared;/);
   // The flag before the wait: a deleteAll failing part way is put back up too.
-  assert.match(den, /if \(goes\) \{ gone = true; await den\.notebook\.deleteAll\(\); \}\s*await den\.deleteAccount\(\);/, 'the notebook leaves the den before the account does');
+  assert.match(den, /if \(goes\) \{ gone = true; await den\.notebook\.deleteAll\(asked\); \}\s*await den\.deleteAccount\(\);/, 'the notebook leaves the den before the account does');
   assert.match(den, /if \(gone\) await den\.notebook\.resend\(\)/, 'and goes back up when the account stays');
   // Read again from kv in a tab that does not hold the notebook; a flush waited on 5 s at most.
   const settle = den.slice(den.indexOf('async function settleNotebook('), den.indexOf('const forgetButton'));
-  assert.match(settle, /if \(n\.readOnly\) await n\.load\(\)\.catch/);
-  assert.match(settle, /await Promise\.race\(\[n\.flush\(\)\.catch\(\(\) => \{\}\), new Promise\(\(r\) => setTimeout\(r, 5000\)\)\]\)/);
+  assert.match(settle, /if \(n\.readOnly\) await n\.reload\(\);/, 'one at a time with the lock handover');
+  assert.match(settle, /await n\.takePending\(\)\.catch/, 'a waiting key taken first');
+  assert.match(settle, /new Promise\(\(r\) => setTimeout\(r, 5000\)\)/);
+  // The button held, and the wait said, meanwhile.
+  assert.match(settle, /button\.disabled = true;\s*status\('Checking the notebook…', true\);/);
+  assert.match(settle, /finally \{ button\.disabled = false; status\(''\); \}/);
+  assert.match(settle, /return !!\(await n\.kv\.get\('nb:pending-key'\)\);/);
   // Forget this device says what of the notebook goes with it, with Export at hand.
   const forget = den.slice(den.indexOf("forgetButton.onclick"), den.indexOf("heading: 'Forget this device?'"));
-  assert.match(forget, /await settleNotebook\(true\);\s*if \(notebook && den\.notebook\?\.nbKey\)/);
+  assert.match(forget, /const waiting = await settleNotebook\(true, forgetButton\);\s*if \(notebook && den\.notebook\?\.nbKey\)/);
   assert.match(forget, /if \(den\.notebook\.unsent\(\) > 0\) lost\.push\(UNSENT_GOES\);/);
-  assert.match(forget, /if \(!\(await den\.kv\.get\('nb:keyed'\)\) && !den\.linkedTo\(den\.me\.key\)\.length\) lost\.push\(NO_KEY_GOES\);/);
+  assert.match(forget, /if \(!\(await den\.kv\.get\('nb:keyed'\)\) && \(waiting \|\| !den\.linkedTo\(den\.me\.key\)\.length\)\) lost\.push\(NO_KEY_GOES\);/);
   assert.match(den, /heading: 'Forget this device\?'.*danger: true, more \}/);
   // Explanations in a dialog sit behind an "i", not in its text.
   assert.match(ui, /text: 'Separated by commas\.', tip: 'A tag shows its pages from every shelf\.'/);
