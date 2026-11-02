@@ -14,6 +14,11 @@ defmodule Den.Limits do
   * `:min_free_bytes` — free disk below which no message or file is taken (2 GB)
   * `:sockets` — connections one device holds open at once (10)
   * `:connects_per_minute` — connections opened from one address a minute (300)
+  * `:note_max` — bytes of one notebook version, sealed (1 MB)
+  * `:note_bytes` — bytes of notebook versions stored, per device per day (100 MB)
+  * `:note_writes` — notebook writes, per device per day (5000)
+  * `:notes_bytes` — bytes of all notebook versions the den keeps (5 GB)
+  * `:note_versions` — versions kept of one notebook item (50)
   """
 
   @defaults %{
@@ -27,7 +32,12 @@ defmodule Den.Limits do
     history_bytes: 4_000_000,
     min_free_bytes: 2_000_000_000,
     sockets: 10,
-    connects_per_minute: 300
+    connects_per_minute: 300,
+    note_max: 1_000_000,
+    note_bytes: 100_000_000,
+    note_writes: 5_000,
+    notes_bytes: 5_000_000_000,
+    note_versions: 50
   }
 
   # A map or a keyword list in config; DEN_LIMITS="files=100,file_bytes=…".
