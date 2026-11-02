@@ -70,7 +70,7 @@ defmodule Den.Notes do
         n when is_integer(n) -> from v in "note_versions", where: v.id == ^id and v.version == ^n
       end
 
-    case Repo.one(from v in q, select: %{version: v.version, bytes: v.bytes, at: v.made_at}) do
+    case Repo.one(from v in q, select: %{version: v.version, bytes: v.bytes, at: type(v.made_at, :utc_datetime)}) do
       nil -> :error
       row -> {:ok, row}
     end
@@ -78,7 +78,7 @@ defmodule Den.Notes do
 
   @doc "The kept versions of `id`, newest first."
   def versions(id) do
-    Repo.all(from v in "note_versions", where: v.id == ^id, order_by: [desc: v.version], select: %{version: v.version, size: v.size, at: v.made_at})
+    Repo.all(from v in "note_versions", where: v.id == ^id, order_by: [desc: v.version], select: %{version: v.version, size: v.size, at: type(v.made_at, :utc_datetime)})
   end
 
   @doc "The latest version of each of `ids` that exists."

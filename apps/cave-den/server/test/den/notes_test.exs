@@ -53,6 +53,12 @@ defmodule Den.NotesTest do
     assert Den.Notes.latest([@id, String.duplicate("cd", 32)]) == %{@id => 1}
   end
 
+  test "times come back as DateTimes" do
+    {:ok, 1} = Den.Notes.put(@id, @w, 0, "a")
+    assert {:ok, %{at: %DateTime{}}} = Den.Notes.get(@id, :latest)
+    assert [%{at: %DateTime{}}] = Den.Notes.versions(@id)
+  end
+
   test "the sweeper leaves notes alone" do
     {:ok, 1} = Den.Notes.put(@id, @w, 0, "a")
     Den.Sweeper.run()
