@@ -1,0 +1,628 @@
+// The notebook on this device. Every change is kept here first (kv: nb:key,
+// nb:index, nb:page:<id>, nb:ver, nb:outbox) and only then sealed and sent to
+// the den, which sees ids, sizes, versions and times, never words. Nothing
+// written is dropped: a refused write stays in the outbox, and a page another
+// device changed first keeps both texts.
+import { newKey, indexOf, newPageRef, seal, open, fromRecoveryCode, emptyIndex, mergeIndex } from './notebook-core.js';
+
+const DAY = 86_400_000;
+const BIN_DAYS = 30;
+const INDEX_TRIES = 5;
+const NO_NOTEBOOK = 'No notebook on this den opens with that key.';
+const NO_DEN = 'The den cannot be reached now; try again once you are in.';
+const COPY = '(copy from this device)';
+
+const b64 = (u8) => { let s = ''; for (const x of u8) s += String.fromCharCode(x); return btoa(s); };
+const unb64 = (s) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
+const clone = (x) => JSON.parse(JSON.stringify(x));
+const same = (a, b) => a.length === b.length && a.every((x, i) => x === b[i]);
+const byOrder = (a, b) => (a.order - b.order) || (a.at - b.at) || (a.id < b.id ? -1 : 1);
+/// A time for an entry that is later than its last one, so the newest change wins a merge.
+const stamp = (e) => Math.max(Date.now(), (e?.at ?? 0) + 1);
+const offline = (e) => Object.assign(new Error(NO_DEN), { offline: true, cause: e });
+
+export class Notebook {
+  /// client: the DenClient (kv, base, sessionToken, on). flushMs: how long
+  /// after the last change the den copy goes up; 0 leaves it to flush().
+  constructor(client, { fetch = globalThis.fetch, flushMs = 2000 } = {}) {
+    this.client = client;
+    this.http = (url, init) => fetch(url, init);
+    this.flushMs = flushMs;
+    this.queue = Promise.resolve();
+    this.clear();
+  }
+
+  clear() {
+    clearTimeout(this.timer);
+    this.nbKey = null;
+    this.ix = null; // the index's own { id, key, write }
+    this.index = emptyIndex();
+    this.texts = new Map(); // page id → Page, as kept in kv
+    this.ver = {}; // item id → the den's version this device last saw
+    this.outbox = new Set(); // ids changed here and not yet on the den
+    this.gen = new Map(); // id → how many changes this session, so a send never clears a newer one
+    this.old = []; // indexes of notebooks this device left, deleted once the new one is up
+  }
+
+  get kv() { return this.client.kv; }
+
+  emit(what, id) { this.client.on('notebook', id ? { what, id } : { what }); }
+
+  /// One flush, sync, purge or deleteAll at a time.
+  serial(f) {
+    const run = this.queue.then(f, f);
+    this.queue = run.catch(() => {});
+    return run;
+  }
+
+  // ---- Kept on this device ------------------------------------------------
+
+  async load() {
+    this.clear();
+    const k = await this.kv.get('nb:key');
+    if (!k) return false;
+    this.nbKey = unb64(k);
+    this.ix = await indexOf(this.nbKey);
+    this.index = mergeIndex(emptyIndex(), (await this.kv.get('nb:index')) || emptyIndex());
+    this.ver = (await this.kv.get('nb:ver')) || {};
+    this.outbox = new Set((await this.kv.get('nb:outbox')) || []);
+    this.old = (await this.kv.get('nb:old')) || [];
+    for (const id of Object.keys(this.index.pages)) {
+      const p = await this.kv.get(`nb:page:${id}`);
+      if (p) this.texts.set(id, p);
+    }
+    return true;
+  }
+
+  mark(id) {
+    this.outbox.add(id);
+    this.gen.set(id, (this.gen.get(id) || 0) + 1);
+  }
+
+  /// Sent: off the outbox, unless it changed again while on its way.
+  sent(id, gen) {
+    if (this.gen.get(id) === gen) this.outbox.delete(id);
+  }
+
+  /// The outbox first, then what it names: a crash between them sends an older copy, never nothing.
+  async persist(pages = [], index = false) {
+    await this.kv.put('nb:outbox', [...this.outbox]);
+    for (const id of pages) await this.kv.put(`nb:page:${id}`, clone(this.texts.get(id)));
+    if (index) await this.kv.put('nb:index', clone(this.index));
+    this.emit('changed');
+    this.schedule();
+  }
+
+  async saveState() {
+    await this.kv.put('nb:ver', { ...this.ver });
+    await this.kv.put('nb:outbox', [...this.outbox]);
+  }
+
+  schedule() {
+    if (!this.flushMs) return;
+    clearTimeout(this.timer);
+    this.timer = setTimeout(() => this.flush().catch(() => {}), this.flushMs);
+  }
+
+  /// Hold nbKey, with index (at the den's version base) as its index.
+  async take(nbKey, index, base, dirty) {
+    const ix = await indexOf(nbKey);
+    if (this.ix && this.ix.id !== ix.id) {
+      if (this.ver[this.ix.id]) this.old.push({ id: this.ix.id, write: this.ix.write });
+      this.outbox.delete(this.ix.id);
+      delete this.ver[this.ix.id];
+    }
+    this.nbKey = nbKey;
+    this.ix = ix;
+    await this.absorb(index);
+    this.ver[ix.id] = base;
+    if (dirty) this.mark(ix.id);
+    await this.kv.put('nb:old', this.old);
+    await this.saveState();
+    await this.kv.put('nb:index', clone(this.index));
+    // The key last: once it is kept, everything it opens is kept too.
+    await this.kv.put('nb:key', b64(nbKey));
+    this.emit('changed');
+    this.schedule();
+  }
+
+  async create() {
+    if (this.nbKey) return;
+    if (await this.load()) return;
+    await this.take(newKey(), emptyIndex(), 0, true);
+  }
+
+  /// This device's notebook joins the one nbKey opens: its pages keep their
+  /// own keys, so only the index changes.
+  async adopt(nbKey) {
+    if (this.nbKey && same(this.nbKey, nbKey)) return;
+    let got = null;
+    try { got = await this.fetchIndex(await indexOf(nbKey)); } catch { /* offline: merged on the next flush */ }
+    const mine = Object.keys(this.index.pages).length + Object.keys(this.index.shelves).length > 0;
+    await this.take(nbKey, got ? got.index : emptyIndex(), got ? got.version : 0, !got || mine);
+    await this.sync();
+  }
+
+  /// Opens the notebook a recovery code names. It never makes one: a key with
+  /// no index on the den is refused, and nothing is kept.
+  async recover(code) {
+    const nbKey = await fromRecoveryCode(code);
+    const got = await this.fetchIndex(await indexOf(nbKey));
+    if (!got) throw new Error(NO_NOTEBOOK);
+    if (this.nbKey && same(this.nbKey, nbKey)) return;
+    await this.take(nbKey, got.index, got.version, this.nbKey !== null);
+    await this.sync();
+  }
+
+  /// Merge another index into this one. A page purged elsewhere while this
+  /// device still had words to send comes back rather than losing them.
+  async absorb(remote) {
+    const before = this.index;
+    const merged = mergeIndex(before, remote);
+    for (const [id, e] of Object.entries(before.pages)) {
+      if (merged.pages[id] || !this.outbox.has(id)) continue;
+      merged.pages[id] = { ...e, binned: null, at: Math.max(Date.now(), (merged.gone[id] ?? 0) + 1) };
+      this.ver[id] = 0;
+      if (this.ix) this.mark(this.ix.id);
+    }
+    this.index = merged;
+    for (const id of [...this.texts.keys()]) {
+      if (merged.pages[id]) continue;
+      this.texts.delete(id);
+      delete this.ver[id];
+      await this.kv.del(`nb:page:${id}`);
+    }
+  }
+
+  // ---- Reading the index --------------------------------------------------
+
+  shelves() {
+    return Object.entries(this.index.shelves).map(([id, s]) => ({ id, ...clone(s) })).sort(byOrder);
+  }
+
+  /// binned: false (the default) leaves binned pages out, true gives only them.
+  pages({ shelf, tag, binned = false } = {}) {
+    return Object.entries(this.index.pages).map(([id, p]) => ({ id, ...clone(p) }))
+      .filter((p) => !!p.binned === binned
+        && (shelf === undefined || p.shelf === shelf)
+        && (tag === undefined || p.tags.includes(tag)))
+      .sort(byOrder);
+  }
+
+  tags() {
+    return [...new Set(this.pages().flatMap((p) => p.tags))].sort();
+  }
+
+  entry(id) {
+    const e = this.index.pages[id];
+    if (!e) throw new Error('That page is not in this notebook.');
+    return e;
+  }
+
+  shelf(id) {
+    const s = this.index.shelves[id];
+    if (!s) throw new Error('That shelf is not in this notebook.');
+    return s;
+  }
+
+  nextOrder(things, field, parent) {
+    return Math.max(-1, ...Object.values(things).filter((x) => x[field] === parent).map((x) => x.order)) + 1;
+  }
+
+  // ---- Shelves --------------------------------------------------------------
+
+  async changeIndex() {
+    this.mark(this.ix.id);
+    await this.persist([], true);
+  }
+
+  async newShelf(name, parent = null) {
+    if (!this.nbKey) await this.create();
+    if (parent !== null) this.shelf(parent);
+    const id = newPageRef().id;
+    this.index.shelves[id] = { name, parent, order: this.nextOrder(this.index.shelves, 'parent', parent), at: Date.now() };
+    await this.changeIndex();
+    return id;
+  }
+
+  async renameShelf(id, name) {
+    const s = this.shelf(id);
+    Object.assign(s, { name, at: stamp(s) });
+    await this.changeIndex();
+  }
+
+  async moveShelf(id, parent, order) {
+    const s = this.shelf(id);
+    for (let p = parent; p !== null; p = this.shelf(p).parent) {
+      if (p === id) throw new Error('A shelf cannot go inside itself.');
+    }
+    Object.assign(s, { parent, order: order ?? this.nextOrder(this.index.shelves, 'parent', parent), at: stamp(s) });
+    await this.changeIndex();
+  }
+
+  /// Its pages and shelves move to its parent.
+  async removeShelf(id) {
+    const s = this.shelf(id);
+    for (const x of Object.values(this.index.shelves)) if (x.parent === id) Object.assign(x, { parent: s.parent, at: stamp(x) });
+    for (const p of Object.values(this.index.pages)) if (p.shelf === id) Object.assign(p, { shelf: s.parent, at: stamp(p) });
+    delete this.index.shelves[id];
+    this.index.gone[id] = stamp(s);
+    await this.changeIndex();
+  }
+
+  // ---- Pages --------------------------------------------------------------
+
+  async newPage({ title = '', text = '', shelf = null, tags = [] } = {}) {
+    if (!this.nbKey) await this.create();
+    const id = this.addPage({ title, text, shelf, tags });
+    await this.persist([id], true);
+    return id;
+  }
+
+  addPage({ title, text, shelf, tags, order }) {
+    const ref = newPageRef();
+    const at = Date.now();
+    this.texts.set(ref.id, { v: 1, title, text, tags: [...tags], at });
+    this.index.pages[ref.id] = {
+      key: ref.key, write: ref.write, title, shelf, tags: [...tags],
+      order: order ?? this.nextOrder(this.index.pages, 'shelf', shelf), at, binned: null,
+    };
+    this.mark(ref.id);
+    this.mark(this.ix.id);
+    return ref.id;
+  }
+
+  async edit(id, { title, text, tags } = {}) {
+    const e = this.entry(id);
+    await this.read(id);
+    const page = this.texts.get(id);
+    const next = { ...page, v: 1, at: stamp(page) };
+    if (title !== undefined) next.title = title;
+    if (text !== undefined) next.text = text;
+    if (tags !== undefined) next.tags = [...tags];
+    this.texts.set(id, next);
+    this.mark(id);
+    const listed = e.title !== next.title || JSON.stringify(e.tags) !== JSON.stringify(next.tags);
+    if (listed) {
+      Object.assign(e, { title: next.title, tags: [...next.tags], at: stamp(e) });
+      this.mark(this.ix.id);
+    }
+    await this.persist([id], listed);
+  }
+
+  async move(id, shelf, order) {
+    const e = this.entry(id);
+    if (shelf !== null) this.shelf(shelf);
+    Object.assign(e, { shelf, order: order ?? this.nextOrder(this.index.pages, 'shelf', shelf), at: stamp(e) });
+    await this.changeIndex();
+  }
+
+  async bin(id) {
+    const e = this.entry(id);
+    Object.assign(e, { binned: Date.now(), at: stamp(e) });
+    await this.changeIndex();
+  }
+
+  async restore(id) {
+    const e = this.entry(id);
+    Object.assign(e, { binned: null, at: stamp(e) });
+    if (e.shelf !== null && !this.index.shelves[e.shelf]) e.shelf = null;
+    await this.changeIndex();
+  }
+
+  /// Deletes on the den what has been in the bin more than 30 days. One the den
+  /// cannot be asked about now stays in the bin for the next purge.
+  purge(now = Date.now()) {
+    return this.serial(async () => {
+      if (!this.nbKey || !this.session()) return;
+      let done = false;
+      try {
+        for (const p of this.pages({ binned: true })) {
+          if (now - p.binned <= BIN_DAYS * DAY) continue;
+          if (!await this.remove(p.id, p.write)) continue;
+          delete this.index.pages[p.id];
+          this.index.gone[p.id] = stamp(p);
+          this.texts.delete(p.id);
+          this.outbox.delete(p.id);
+          delete this.ver[p.id];
+          await this.kv.del(`nb:page:${p.id}`);
+          done = true;
+        }
+      } catch (e) {
+        if (!e.offline) throw e;
+        this.emit('unsent');
+      }
+      if (!done) return;
+      this.mark(this.ix.id);
+      await this.saveState();
+      await this.persist([], true);
+    });
+  }
+
+  async read(id) {
+    if (!this.texts.has(id)) {
+      const kept = await this.kv.get(`nb:page:${id}`);
+      if (kept && !this.texts.has(id)) this.texts.set(id, kept);
+    }
+    if (!this.texts.has(id)) {
+      const got = await this.fetchPage(id, this.entry(id));
+      if (!got) throw new Error('That page is not on the den yet.');
+      if (!this.texts.has(id)) await this.keepPage(id, got);
+    }
+    return clone(this.texts.get(id));
+  }
+
+  async keepPage(id, { page, version }) {
+    this.texts.set(id, page);
+    this.ver[id] = version;
+    await this.kv.put(`nb:page:${id}`, clone(page));
+    await this.kv.put('nb:ver', { ...this.ver });
+  }
+
+  async versions(id) {
+    this.entry(id);
+    const r = await this.req('GET', `/notes/${id}/versions`);
+    if (r.status === 404) return [];
+    if (!r.ok) throw await this.failure(r);
+    return (await r.json()).versions;
+  }
+
+  async readVersion(id, n) {
+    const got = await this.fetchPage(id, this.entry(id), n);
+    if (!got) throw new Error('That version is not on the den.');
+    return got.page;
+  }
+
+  async restoreVersion(id, n) {
+    const p = await this.readVersion(id, n);
+    await this.edit(id, { title: p.title, text: p.text, tags: p.tags });
+  }
+
+  /// Every word of q, in a page's title, text or tags, on this device.
+  search(q) {
+    const words = String(q).toLowerCase().split(/\s+/).filter(Boolean);
+    if (!words.length) return [];
+    const out = [];
+    for (const p of this.pages()) {
+      const body = this.texts.get(p.id)?.text || '';
+      const hay = `${p.title}\n${body}\n${p.tags.join(' ')}`.toLowerCase();
+      if (!words.every((w) => hay.includes(w))) continue;
+      const at = body.toLowerCase().indexOf(words[0]);
+      const snippet = at < 0 ? p.title : `${at > 40 ? '…' : ''}${body.slice(Math.max(0, at - 40), at + 80).replace(/\s+/g, ' ')}${at + 80 < body.length ? '…' : ''}`;
+      out.push({ id: p.id, title: p.title, snippet });
+    }
+    return out;
+  }
+
+  unsent() { return this.outbox.size; }
+
+  // ---- The den ------------------------------------------------------------
+
+  session() { return this.client.sessionToken?.session; }
+
+  async req(method, path, { body, json, headers = {} } = {}) {
+    if (!this.session()) throw offline(null);
+    const h = { authorization: `Bearer ${this.session()}`, ...headers };
+    if (json !== undefined) { h['content-type'] = 'application/json'; body = JSON.stringify(json); }
+    else if (body) h['content-type'] = 'application/octet-stream';
+    try {
+      return await this.http(`${this.client.base}${path}`, { method, headers: h, body, credentials: 'omit' });
+    } catch (e) {
+      throw offline(e);
+    }
+  }
+
+  async failure(r) {
+    let msg = `The den answered ${r.status}`;
+    try { msg = (await r.json()).error || msg; } catch { /* no body */ }
+    return Object.assign(new Error(msg), { status: r.status, offline: r.status === 401 });
+  }
+
+  /// A page as the den holds it (its newest version, or version v): null when it has none.
+  async fetchPage(id, e, v) {
+    const r = await this.req('GET', `/notes/${id}${v ? `?v=${v}` : ''}`);
+    if (r.status === 404) return null;
+    if (!r.ok) throw await this.failure(r);
+    const page = await open(unb64(e.key), id, new Uint8Array(await r.arrayBuffer()));
+    return { page, version: Number(r.headers.get('x-note-version')) };
+  }
+
+  async fetchIndex(ix) {
+    const got = await this.fetchPage(ix.id, { key: b64(ix.key) });
+    return got && { index: mergeIndex(emptyIndex(), got.page), version: got.version };
+  }
+
+  async put(id, write, obj, key) {
+    return this.req('POST', `/notes/${id}`, {
+      body: await seal(key, id, obj),
+      headers: { 'x-note-write': write, 'x-note-base': String(this.ver[id] ?? 0) },
+    });
+  }
+
+  /// Deletes an item on the den; false when the den refuses (another write secret).
+  async remove(id, write) {
+    const r = await this.req('POST', `/notes/${id}/delete`, { json: { write } });
+    if (r.ok) return true;
+    if (r.status === 403) return false;
+    throw await this.failure(r);
+  }
+
+  async versionsOf(ids) {
+    const out = {};
+    for (let i = 0; i < ids.length; i += 500) {
+      const r = await this.req('POST', '/notes/versions', { json: { ids: ids.slice(i, i + 500) } });
+      if (!r.ok) throw await this.failure(r);
+      Object.assign(out, (await r.json()).versions);
+    }
+    return out;
+  }
+
+  flush() { return this.serial(() => this.push()); }
+
+  /// What changed on the den, fetched; then what changed here, sent.
+  sync() {
+    return this.serial(async () => {
+      if (!this.nbKey || !this.session()) return;
+      try {
+        await this.pull();
+      } catch (e) {
+        if (!e.offline) throw e;
+        this.emit('unsent');
+        return;
+      }
+      await this.push();
+    });
+  }
+
+  async pull() {
+    let changed = false;
+    const iv = (await this.versionsOf([this.ix.id]))[this.ix.id] ?? 0;
+    if (iv > (this.ver[this.ix.id] ?? 0)) {
+      const got = await this.fetchIndex(this.ix);
+      if (got) {
+        await this.absorb(got.index);
+        this.ver[this.ix.id] = got.version;
+        await this.kv.put('nb:index', clone(this.index));
+        changed = true;
+      }
+    }
+    const ids = Object.keys(this.index.pages);
+    const vs = await this.versionsOf(ids);
+    for (const id of ids) {
+      if (!vs[id] || vs[id] <= (this.ver[id] ?? 0) || this.outbox.has(id) || !this.index.pages[id]) continue;
+      const got = await this.fetchPage(id, this.index.pages[id]);
+      // Changed here while it was on its way: the next flush settles it.
+      if (!got || this.outbox.has(id)) continue;
+      await this.keepPage(id, got);
+      changed = true;
+    }
+    await this.saveState();
+    if (changed) this.emit('changed');
+  }
+
+  /// Pages first, then the index that lists them.
+  async push() {
+    if (!this.nbKey || !this.session() || !this.outbox.size) return;
+    clearTimeout(this.timer);
+    const before = this.outbox.size;
+    try {
+      const tried = new Set();
+      for (let id; (id = [...this.outbox].find((x) => x !== this.ix.id && !tried.has(x)));) {
+        tried.add(id);
+        if (await this.pushPage(id) === 'stop') return;
+        await this.saveState();
+      }
+      if (this.outbox.has(this.ix.id)) await this.pushIndex();
+      if (!this.outbox.has(this.ix.id)) await this.dropOld();
+    } catch (e) {
+      if (!e.offline) throw e;
+      this.emit('unsent');
+    } finally {
+      await this.saveState();
+    }
+    if (this.outbox.size !== before) this.emit('changed');
+  }
+
+  async pushPage(id) {
+    const e = this.index.pages[id];
+    const page = this.texts.get(id);
+    if (!e || !page) { this.outbox.delete(id); return; }
+    const gen = this.gen.get(id);
+    const r = await this.put(id, e.write, page, unb64(e.key));
+    if (r.ok) {
+      this.ver[id] = (await r.json()).version;
+      this.sent(id, gen);
+      return;
+    }
+    if (r.status === 409 || r.status === 403) return this.conflict(id, r.status);
+    if (r.status === 429 || r.status === 507) {
+      this.emit(r.status === 429 ? 'quota' : 'full');
+      return 'stop';
+    }
+    // Too large, or anything else: kept here, tried again on the next flush.
+    this.emit('unsent', id);
+  }
+
+  /// Another device wrote this page first. The den's text stays as the page;
+  /// this device's text becomes "<title> (copy from this device)" beside it.
+  async conflict(id, status) {
+    const e = this.index.pages[id];
+    const theirs = status === 409 ? await this.fetchPage(id, e) : null;
+    const mine = this.texts.get(id);
+    if (status === 409 && !theirs) {
+      // The den no longer has it: it goes up again as a new item.
+      this.ver[id] = 0;
+      return;
+    }
+    if (theirs && theirs.page.text === mine.text && theirs.page.title === mine.title
+        && JSON.stringify(theirs.page.tags) === JSON.stringify(mine.tags)) {
+      // The den kept this device's last write; only its answer was lost.
+      this.ver[id] = theirs.version;
+      this.outbox.delete(id);
+      return;
+    }
+    const copy = this.addPage({ title: [mine.title, COPY].filter(Boolean).join(' '), text: mine.text, shelf: e.shelf, tags: mine.tags, order: e.order });
+    this.outbox.delete(id);
+    if (theirs) {
+      this.texts.set(id, theirs.page);
+      this.ver[id] = theirs.version;
+      Object.assign(e, { title: theirs.page.title, tags: [...theirs.page.tags], at: stamp(e) });
+    } else {
+      // Refused outright (403): the id is not this notebook's to write, so the copy takes its place.
+      delete this.index.pages[id];
+      this.index.gone[id] = stamp(e);
+      this.texts.delete(id);
+      delete this.ver[id];
+      await this.kv.del(`nb:page:${id}`);
+    }
+    await this.persist(theirs ? [copy, id] : [copy], true);
+    this.emit('conflict', copy);
+  }
+
+  async pushIndex() {
+    for (let i = 0; i < INDEX_TRIES; i++) {
+      const gen = this.gen.get(this.ix.id);
+      const r = await this.put(this.ix.id, this.ix.write, this.index, this.ix.key);
+      if (r.ok) {
+        this.ver[this.ix.id] = (await r.json()).version;
+        this.sent(this.ix.id, gen);
+        return;
+      }
+      if (r.status === 429 || r.status === 507) return this.emit(r.status === 429 ? 'quota' : 'full');
+      if (r.status !== 409) return this.emit('unsent', this.ix.id);
+      // Another device changed the index: both, merged, then try again.
+      const got = await this.fetchIndex(this.ix);
+      if (got) await this.absorb(got.index);
+      this.ver[this.ix.id] = got ? got.version : 0;
+      await this.kv.put('nb:index', clone(this.index));
+    }
+    this.emit('unsent', this.ix.id);
+  }
+
+  /// The index of a notebook this device left, deleted once the new one is on the den.
+  async dropOld() {
+    while (this.old.length) {
+      const o = this.old[0];
+      await this.remove(o.id, o.write);
+      this.old.shift();
+      await this.kv.put('nb:old', this.old);
+    }
+  }
+
+  /// Every page and the index, deleted on the den (Delete account). This
+  /// device's copy stays until the device itself is wiped.
+  deleteAll() {
+    return this.serial(async () => {
+      if (!this.nbKey) return;
+      clearTimeout(this.timer);
+      await this.dropOld();
+      for (const [id, e] of Object.entries(this.index.pages)) {
+        if (!await this.remove(id, e.write)) throw new Error('The den would not delete a page of this notebook.');
+      }
+      await this.remove(this.ix.id, this.ix.write);
+      this.outbox.clear();
+      this.ver = {};
+      await this.saveState();
+    });
+  }
+}

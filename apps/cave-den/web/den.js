@@ -20,6 +20,7 @@
 
 import { Socket } from './den/phoenix.mjs';
 import init, { Den, token_blind as tokenBlind, token_finalize as tokenFinalize } from './den/den_mls.js';
+import { Notebook } from './notebook.js';
 
 const KEEP = 1000;
 /// A task's states (A2A's, without auth-required); the last four are final.
@@ -268,8 +269,13 @@ export class DenClient {
     // An agent (epeaky-agent): it says so, and names its owner once confirmed.
     this.agent = (await this.kv.get('agent')) ? { owner: (await this.kv.get('owner')) || null, since: (await this.kv.get('ownerSince')) || null } : null;
     this.me = { name: this.den.name(), key: this.den.key(), nick: (await this.kv.get('nick')) || '' };
+    // The notebook as this device keeps it; nothing is asked of the den yet.
+    this.notebook = new Notebook(this);
+    await this.notebook.load();
     // Leaving the page: what was read since the last write, written.
     if (typeof addEventListener === 'function') addEventListener('pagehide', () => { if (this.saveTimer) this.save().catch(() => {}); });
+    // And the notebook's changes not yet on the den, sent (they are kept here either way).
+    if (typeof addEventListener === 'function') addEventListener('pagehide', () => { this.notebook.flush().catch(() => {}); });
     return this.me;
   }
 
@@ -465,7 +471,8 @@ export class DenClient {
     // The session goes in the WebSocket's protocol header, never in its URL.
     this.socket = new Socket(`${this.base.replace(/^http/, 'ws')}/socket`, { authToken: session.session });
     this.socket.onError(() => this.on('offline'));
-    this.socket.onOpen(() => this.on('online'));
+    // Back online: the notebook fetches what changed and sends what waited.
+    this.socket.onOpen(() => { this.on('online'); this.notebook?.sync().catch(() => {}); });
     this.socket.connect();
     this.scheduleRefill();
 
