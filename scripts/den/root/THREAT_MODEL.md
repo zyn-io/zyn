@@ -188,8 +188,9 @@ download it.
 A member can keep notes: pages, and an index that holds their shelves, tags
 and order. The den stores each of these items (the index, and each page) as
 AES-256-GCM ciphertext under a random 64-hex id, with numbered versions (the
-last `note_versions`, 50 by default, are kept) and a write secret that the
-den knows only as a SHA-256 hash. An item has no owner on the den's side.
+newest `note_versions`, 50 by default, plus the newest of each hour of the
+last 48 hours and of each day of the last 90 days) and a write secret that
+the den knows only as a SHA-256 hash. An item has no owner on the den's side.
 
 - **Keys.** There is one 32-byte notebook key per person per den, kept on the
   device. A linked device receives it while linking, sealed to a key the new
@@ -202,16 +203,25 @@ den knows only as a SHA-256 hash. An item has no owner on the den's side.
   the same notebook items can therefore be told to belong together.
 - **What the den does not see.** Titles, text, tags, shelf names, search
   words and the arrangement. Search runs on the device.
-- **On the device.** Every change is kept in the browser first. A live folder
-  of Markdown files (Chrome and Edge on a desktop) and Export (a zip, which
-  includes the Bin) work anywhere. A member who wants a copy the host cannot
-  touch should keep one of these.
+- **On the device.** Every change is kept in the browser first; one tab at a
+  time writes it (another tab of the same browser only reads). A live folder
+  of Markdown files works in Chrome and Edge on a desktop; Export (a zip,
+  which includes the Bin) works anywhere. A member who wants a copy the host
+  cannot touch should keep one of these.
+- **What the host can do.** It cannot forge an item (each is sealed and
+  bound to its id), but it can withhold one or serve an older version. That
+  is why the folder and Export matter.
 - **Limits.** `note_max` (1 MB an item), `note_bytes` (100 MB a device a
   day), `note_writes` (5,000 a device a day), `notes_bytes` (5 GB for the
-  whole den) and `note_versions` (50); `min_free_bytes` applies as well.
-  Hitting one stops a write, not a read.
-- **Delete account** removes the notebook's items from the den. Export first
-  to keep a copy.
+  whole den) and `note_versions` (50, beyond the hourly and daily ones);
+  `min_free_bytes` applies as well. Hitting one stops a write, not a read; an
+  item over `note_max` stays on the device, and the page says so.
+- **Delete account** is one device's. When no linked device uses the
+  notebook, it removes the notebook's items from the den (Export first to
+  keep a copy); otherwise the den keeps them for the linked devices. A device
+  that had the notebook and finds it gone from the den sends its own copy up
+  again. **Forget this device** says first when it would delete changes not on
+  the den yet, or the only copy of a notebook with no recovery key.
 
 ## Voice
 
@@ -424,7 +434,9 @@ follow the same 30 days.
 
 Notebook items are outside this: nothing expires, and `retention_days` and
 the day sweep do not touch them. They stay until the member deletes them
-(older versions beyond `note_versions` are dropped) or deletes the account.
+(older versions are thinned: the newest `note_versions`, and the newest of
+each hour for 48 hours and of each day for 90 days, are kept) or deletes the
+account from the last device that holds the notebook.
 
 ## The release
 

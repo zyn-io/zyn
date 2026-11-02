@@ -54,7 +54,8 @@ you trust it with anything that matters.
   log. The den enforces all of it without reading a word. Members **report**
   a message to the moderators (its words go with it only if they say so) and
   **block** a member on their own device; **Delete account** takes a member's
-  pass off the den's list and their device out of it.
+  pass off the den's list and their device out of it (and their notebook off
+  the den, unless a linked device still uses it).
 - **Installable**: the page installs to a phone's home screen or as a desktop
   app, and wakes with a notification when its page is closed: a push that
   names the room, never the words. On a phone it works as chat apps do: the
@@ -244,7 +245,7 @@ optional. They are per device per day unless noted:
 | `note_bytes` | 100 MB | bytes of Notebook items written |
 | `note_writes` | 5,000 | Notebook writes |
 | `notes_bytes` | 5 GB | bytes of Notebook items stored, in the whole den (not per day) |
-| `note_versions` | 50 | versions kept of one Notebook item (not per day) |
+| `note_versions` | 50 | newest versions kept of one Notebook item, besides the newest of each hour for 48 h and of each day for 90 days (not per day) |
 | `min_free_bytes` | 2 GB | free disk below which nothing more is taken |
 | `sockets` | 10 | connections one device holds open at once |
 | `connects_per_minute` | 300 | connections opened from one address a minute (a crowd behind one address may need more) |
