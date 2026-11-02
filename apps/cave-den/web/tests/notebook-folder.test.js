@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { layout, zip, LiveFolder } from '../notebook-folder.js';
 
+const H = (c) => c.repeat(64);
 const idx = (pages = {}, shelves = {}) => ({ v: 1, shelves, pages, gone: {} });
 const ent = (title, o = {}) => ({ key: 'k', write: 'w', title, shelf: null, tags: [], order: 0, at: 1, binned: null, ...o });
 const pg = (title, text = '', tags = [], at = 1700000000000) => ({ v: 1, title, text, tags, at });
@@ -9,7 +10,7 @@ const pg = (title, text = '', tags = [], at = 1700000000000) => ({ v: 1, title, 
 test('paths are safe and unique', () => {
   const titles = ['/etc/x', '..', 'a:b', '🙂 plan', 'Same', 'Same', 'x'.repeat(300), ''];
   const pages = {}; const texts = new Map();
-  titles.forEach((t, i) => { pages['p' + i] = ent(t, { order: i }); texts.set('p' + i, pg(t)); });
+  titles.forEach((t, i) => { pages[H(String(i))] = ent(t, { order: i }); texts.set(H(String(i)), pg(t)); });
   const out = layout(idx(pages), texts);
   const paths = [...out.keys()];
   assert.equal(paths.length, 8);
@@ -30,13 +31,13 @@ test('paths are safe and unique', () => {
 test('nested shelves are folders; front matter carries id, tags, updated', () => {
   const shelves = { s1: { name: 'Work', parent: null, order: 0, at: 1 }, s2: { name: 'Plans/2026', parent: 's1', order: 0, at: 1 } };
   const pages = {
-    a: ent('One', { shelf: 's2' }), b: ent('Two', { tags: ['x'] }), c: ent('Gone', { binned: 5 }),
+    [H('a')]: ent('One', { shelf: 's2' }), [H('b')]: ent('Two', { tags: ['x'] }), [H('c')]: ent('Gone', { binned: 5 }),
   };
-  const texts = new Map([['a', pg('One', 'hello', ['a', 'b,c', 'q"r'], Date.UTC(2026, 10, 1))], ['b', pg('Two', 't')]]);
+  const texts = new Map([[H('a'), pg('One', 'hello', ['a', 'b,c', 'q"r', 'x\ny: z'], Date.UTC(2026, 10, 1))], [H('b'), pg('Two', 't')]]);
   const out = layout(idx(pages, shelves), texts);
   assert.deepEqual([...out.keys()].sort(), ['Two.md', 'Work/Plans_2026/One.md'].sort());
-  assert.equal(out.get('Work/Plans_2026/One.md'), '---\nid: a\ntags: [a, "b,c", "q\\"r"]\nupdated: 2026-11-01T00:00:00.000Z\n---\n\nhello');
-  assert.match(out.get('Two.md'), /^---\nid: b\ntags: \[\]\n/);
+  assert.equal(out.get('Work/Plans_2026/One.md'), `---\nid: ${H('a')}\ntags: ["a", "b,c", "q\\"r", "x\\ny: z"]\nupdated: 2026-11-01T00:00:00.000Z\n---\n\nhello`);
+  assert.match(out.get('Two.md'), /^---\nid: b{64}\ntags: \[\]\n/);
 });
 
 function unzip(u8) {
@@ -64,48 +65,105 @@ test('zip: a reader sees the same files back', () => {
   assert.equal(new DataView(one.buffer).getUint32(14, true), 0x352441c2);
 });
 
-// An in-memory stand-in for FileSystemDirectoryHandle.
-function dir() {
+test('a shelf and a page never take the same name', () => {
+  const shelves = { s1: { name: 'Notes.md', parent: null, order: 0, at: 1 } };
+  const out = layout(idx({ [H('a')]: ent('Notes') }, shelves), new Map([[H('a'), pg('Notes')]]));
+  assert.deepEqual([...out.keys()], ['Notes (2).md']);
+  const inner = layout(idx({ [H('a')]: ent('x', { shelf: 's1' }) }, shelves), new Map([[H('a'), pg('x')]]));
+  assert.deepEqual([...inner.keys()], ['Notes.md/x.md']);
+});
+
+test('a page id that is not 64 hex is refused', () => {
+  assert.throws(() => layout(idx({ 'a\nb': ent('x') }), new Map()));
+});
+
+// An in-memory stand-in for FileSystemDirectoryHandle. With ci, names ignore case.
+function dir(ci = false) {
   const kids = new Map();
+  const k = (n) => (ci ? n.toLowerCase() : n);
   const nf = () => Object.assign(new Error('nf'), { name: 'NotFoundError' });
   return {
     kids,
-    async getDirectoryHandle(n, { create } = {}) { if (!kids.has(n)) { if (!create) throw nf(); kids.set(n, dir()); } return kids.get(n); },
+    async getDirectoryHandle(n, { create } = {}) { if (!kids.has(k(n))) { if (!create) throw nf(); kids.set(k(n), dir(ci)); } return kids.get(k(n)); },
     async getFileHandle(n, { create } = {}) {
-      if (!kids.has(n)) { if (!create) throw nf(); kids.set(n, { bytes: new Uint8Array(0) }); }
-      const f = kids.get(n);
+      if (!kids.has(k(n))) { if (!create) throw nf(); kids.set(k(n), { bytes: new Uint8Array(0) }); }
+      const f = kids.get(k(n));
+      if (!f.bytes) throw Object.assign(new Error('type'), { name: 'TypeMismatchError' });
       return {
         async getFile() { return { text: async () => new TextDecoder().decode(f.bytes), arrayBuffer: async () => f.bytes.slice().buffer }; },
         async createWritable() { let buf; return { async write(d) { buf = typeof d === 'string' ? new TextEncoder().encode(d) : d; }, async close() { f.bytes = buf; } }; },
       };
     },
-    async removeEntry(n) { if (!kids.has(n)) throw nf(); kids.delete(n); },
+    async removeEntry(n) { if (!kids.has(k(n))) throw nf(); kids.delete(k(n)); },
   };
 }
 const kvOf = () => { const m = new Map(); return { get: async (k) => m.get(k), put: async (k, v) => { m.set(k, v); }, del: async (k) => { m.delete(k); } }; };
+const text = (d, n) => new TextDecoder().decode(d.kids.get(n).bytes);
+async function connected(root) {
+  const kv = kvOf(); const lf = new LiveFolder(kv);
+  globalThis.showDirectoryPicker = async () => root;
+  await lf.connect();
+  return { kv, lf };
+}
 
 test('LiveFolder never removes a file someone changed', async () => {
-  const kv = kvOf(); const root = dir();
-  const lf = new LiveFolder(kv);
+  const root = dir();
+  const kv = kvOf(); const lf = new LiveFolder(kv);
   assert.equal(await lf.state(), 'none');
   globalThis.showDirectoryPicker = async () => root;
   await lf.connect();
   assert.equal(await lf.state(), 'ok');
   await lf.write(new Map([['Plan.md', 'v1'], ['Work/Other.md', 'o1'], ['Stale.md', 's']]));
-  assert.equal(root.kids.get('Work').kids.has('Other.md'), true);
+  assert.equal(text(root.kids.get('Work'), 'Other.md'), 'o1');
   root.kids.get('Plan.md').bytes = new TextEncoder().encode('edited by hand');
-  // unchanged file is not rewritten
-  root.kids.get('Other.md')?.bytes;
   await lf.write(new Map([['Renamed.md', 'v1'], ['Work/Other.md', 'o1']]));
-  assert.ok(root.kids.has('Renamed.md'));
-  assert.ok(root.kids.has('Plan.md'), 'hand-edited file stays');
+  assert.equal(text(root, 'Renamed.md'), 'v1');
+  assert.equal(text(root, 'Plan.md'), 'edited by hand', 'hand-edited file stays');
   assert.ok(!root.kids.has('Stale.md'), 'untouched old file goes');
-  assert.ok(root.kids.get('Work') && !root.kids.has('Work/Other.md'));
-  const w = await kv.get('nb:folder:written');
-  assert.deepEqual(Object.keys(w).sort(), ['Renamed.md', 'Work/Other.md']);
-  // permission states
+  assert.equal(text(root.kids.get('Work'), 'Other.md'), 'o1', 'unchanged nested file stays');
+  await lf.write(new Map([['Renamed.md', 'v1']]));
+  assert.ok(!root.kids.get('Work').kids.has('Other.md'), 'nested file removed when untouched');
+  assert.ok(root.kids.has('Work'), 'directories stay');
+  assert.deepEqual(Object.keys(await kv.get('nb:folder:written')), ['Renamed.md']);
   root.queryPermission = async () => 'prompt';
   root.requestPermission = async () => 'granted';
   assert.equal(await lf.state(), 'reconnect');
   assert.equal(await lf.resume(), true);
+});
+
+test('LiveFolder keeps a hand edit beside the new version', async () => {
+  const root = dir();
+  const { lf } = await connected(root);
+  await lf.write(new Map([['Plan.md', 'v1']]));
+  root.kids.get('Plan.md').bytes = new TextEncoder().encode('mine');
+  await lf.write(new Map([['Plan.md', 'v2']]));
+  assert.equal(text(root, 'Plan.md'), 'v2');
+  assert.equal(text(root, 'Plan (edited in folder).md'), 'mine');
+  root.kids.get('Plan.md').bytes = new TextEncoder().encode('mine again');
+  await lf.write(new Map([['Plan.md', 'v3']]));
+  assert.equal(text(root, 'Plan (edited in folder).md'), 'mine');
+  assert.equal(text(root, 'Plan (edited in folder 2).md'), 'mine again');
+  assert.equal(text(root, 'Plan.md'), 'v3');
+});
+
+test('LiveFolder keeps a file that was there before connecting', async () => {
+  const root = dir();
+  const f = await root.getFileHandle('Plan.md', { create: true });
+  const w = await f.createWritable(); await w.write('old'); await w.close();
+  const { lf } = await connected(root);
+  await lf.write(new Map([['Plan.md', 'new']]));
+  assert.equal(text(root, 'Plan.md'), 'new');
+  assert.equal(text(root, 'Plan (edited in folder).md'), 'old');
+});
+
+test('LiveFolder on a disk that ignores case keeps a renamed file', async () => {
+  const root = dir(true);
+  const { lf } = await connected(root);
+  await lf.write(new Map([['Plan.md', 'v1']]));
+  await lf.write(new Map([['plan.md', 'v1']]));
+  assert.equal(text(root, 'plan.md'), 'v1');
+  assert.equal(root.kids.size, 1);
+  await lf.write(new Map([['plan.md', 'v2']]));
+  assert.equal(root.kids.size, 1);
+  assert.equal(text(root, 'plan.md'), 'v2');
 });

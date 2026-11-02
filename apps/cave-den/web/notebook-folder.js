@@ -33,10 +33,10 @@ function unique(taken, base, ext) {
 
 const byOrder = (a, b) => (a.order - b.order) || (a.title ?? a.name ?? '').localeCompare(b.title ?? b.name ?? '') || (a.id < b.id ? -1 : 1);
 
-const quote = (t) => (/[,\]:"\\]/.test(t) ? `"${t.replace(/[\\"]/g, '\\$&')}"` : t);
-
 function front(id, page) {
-  const tags = (page.tags || []).map(quote).join(', ');
+  if (!/^[0-9a-f]{64}$/.test(id)) throw new Error('A page id is not 64 hex characters.');
+  // Each tag is a JSON string, so a newline or quote cannot leave its line.
+  const tags = (page.tags || []).map((t) => JSON.stringify(String(t))).join(', ');
   return `---\nid: ${id}\ntags: [${tags}]\nupdated: ${new Date(page.at).toISOString()}\n---\n\n${page.text ?? ''}`;
 }
 
@@ -48,8 +48,11 @@ export function layout(index, pages) {
   const known = new Set(shelves.map((s) => s.id));
   const place = (parent) => (parent && known.has(parent) ? parent : null);
   const dirOf = new Map(); // shelf id → path prefix
+  // One name set per directory, shared by its shelves and its pages.
+  const takenIn = new Map();
+  const names = (prefix) => { if (!takenIn.has(prefix)) takenIn.set(prefix, new Set()); return takenIn.get(prefix); };
   const walk = (parent, prefix) => {
-    const taken = new Set();
+    const taken = names(prefix);
     for (const s of shelves.filter((x) => place(x.parent) === parent).sort(byOrder)) {
       const p = prefix + unique(taken, clean(s.name, 'Untitled'), '');
       dirOf.set(s.id, `${p}/`);
@@ -57,13 +60,11 @@ export function layout(index, pages) {
     }
   };
   walk(null, '');
-  const takenIn = new Map();
   for (const e of entries.sort(byOrder)) {
     const page = pages.get(e.id);
     const prefix = dirOf.get(place(e.shelf)) ?? '';
-    if (!takenIn.has(prefix)) takenIn.set(prefix, new Set());
     const title = page?.title ?? e.title;
-    out.set(prefix + unique(takenIn.get(prefix), clean(title, 'Untitled'), '.md'), front(e.id, { ...page, text: page?.text ?? '', tags: page?.tags ?? e.tags ?? [], at: page?.at ?? e.at ?? 0 }));
+    out.set(prefix + unique(names(prefix), clean(title, 'Untitled'), '.md'), front(e.id, { ...page, text: page?.text ?? '', tags: page?.tags ?? e.tags ?? [], at: page?.at ?? e.at ?? 0 }));
   }
   return out;
 }
@@ -157,28 +158,67 @@ export class LiveFolder {
     return { d, file };
   }
 
+  async #read(root, path) {
+    try {
+      const { d, file } = await this.#dirFor(root, path, false);
+      return new Uint8Array(await (await (await d.getFileHandle(file)).getFile()).arrayBuffer());
+    } catch { return null; }
+  }
+
+  // A name beside `path` that nothing holds yet: "Plan (edited in folder).md", then "... 2).md".
+  async #sibling(root, path, taken) {
+    const stem = path.replace(/\.md$/, '');
+    for (let n = 1; ; n++) {
+      const cand = `${stem} (edited in folder${n === 1 ? '' : ` ${n}`}).md`;
+      if (taken.has(cand.toLowerCase())) continue;
+      if ((await this.#read(root, cand)) === null) { taken.add(cand.toLowerCase()); return cand; }
+    }
+  }
+
   async write(files) {
     const root = await this.kv.get('nb:folder');
     if (!root) throw new Error('No folder is connected.');
     const written = { ...((await this.kv.get('nb:folder:written')) || {}) };
     const next = {};
+    // What we wrote at a path, matching names the way the disk may.
+    const wroteAt = (path) => written[path] ?? Object.entries(written).find(([k]) => k.toLowerCase() === path.toLowerCase())?.[1];
+    const taken = new Set([...files.keys()].map((p) => p.toLowerCase()));
     for (const [path, data] of files) {
       const body = bytesOf(data);
       const h = await sha(body);
       next[path] = h;
       if (written[path] === h) continue;
+      // Something else already sits here (edited by hand, or there before us):
+      // keep its content beside it before ours goes in.
+      const there = await this.#read(root, path);
+      if (there !== null) {
+        const hh = await sha(there);
+        if (hh === h) continue;
+        const mine = wroteAt(path);
+        if (mine === undefined || hh !== mine) {
+          const copy = await this.#sibling(root, path, taken);
+          const c = await this.#dirFor(root, copy, true);
+          const cw = await (await c.d.getFileHandle(c.file, { create: true })).createWritable();
+          await cw.write(there);
+          await cw.close();
+        }
+      }
       const { d, file } = await this.#dirFor(root, path, true);
       const w = await (await d.getFileHandle(file, { create: true })).createWritable();
       await w.write(body);
       await w.close();
     }
+    // On a disk that ignores case, "Plan.md" and "plan.md" are one file: never
+    // remove an old path that a new one now names.
+    const keep = new Set(Object.keys(next).map((p) => p.toLowerCase()));
     for (const [path, h] of Object.entries(written)) {
-      if (path in next) continue;
+      if (path in next || keep.has(path.toLowerCase())) continue;
+      const buf = await this.#read(root, path);
+      if (buf === null || (await sha(buf)) !== h) continue;
       try {
         const { d, file } = await this.#dirFor(root, path, false);
-        const buf = new Uint8Array(await (await (await d.getFileHandle(file)).getFile()).arrayBuffer());
-        if ((await sha(buf)) === h) await d.removeEntry(file);
-      } catch { /* already gone, or not reachable: nothing to remove */ }
+        await d.removeEntry(file);
+      } catch { /* already gone */ }
     }
     await this.kv.put('nb:folder:written', next);
   }
