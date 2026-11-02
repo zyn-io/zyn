@@ -11,7 +11,6 @@ import { createRequire } from 'node:module';
 import { execFileSync } from 'node:child_process';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { toggleCheck } from '../notebook-md.js';
 
 // playwright-core from this package (npm install), or from PLAYWRIGHT_FROM, a folder that has it.
 const require = createRequire(process.env.PLAYWRIGHT_FROM ? `${process.env.PLAYWRIGHT_FROM.replace(/\/$/, '')}/package.json` : import.meta.url);
@@ -64,7 +63,8 @@ async function answer(p, value) {
 const nb = (p, what) => p.locator(`#notebook [data-nb="${what}"]`).first();
 const pageId = (p, title) => p.evaluate(([t]) => window.__den.notebook.pages().find((x) => x.title === t)?.id, [title]);
 const textOf = (p, id) => p.evaluate(([i]) => window.__den.notebook.read(i).then((x) => x.text), [id]);
-const row = (p, title) => p.locator('#notebook .nb-tree [data-page]', { hasText: title }).first();
+// A page's row by its whole title ("Plans", not "Plans (copy from this device)").
+const row = (p, title) => p.locator('#notebook .nb-tree [data-page]').filter({ hasText: new RegExp(`^${title}$`) }).first();
 
 const PLANS = ['# Trip', '```', '- [ ] not a box', '```', '- [ ] Book flights', '- [ ] Pack', '- [x] Visa', '', 'See [x](javascript:alert(1)) and [the map](https://example.org/map).'].join('\n');
 
@@ -88,9 +88,13 @@ try {
   const plans = await pageId(A.p, 'Plans');
   ok(await A.p.locator('#notebook .nb-body input[type="checkbox"]').count() === 3, '1. the page reads as Markdown: three boxes, the one in code is not one');
   ok(await A.p.locator('#notebook .nb-body a').count() === 1 && /example\.org/.test(await A.p.getAttribute('#notebook .nb-body a', 'href')), '1. a javascript: link renders no link; an https one does');
-  await A.p.click('#notebook .nb-body input[data-n="1"]');
-  ok(await until(A.p, ([i, want]) => window.__den.notebook.read(i).then((x) => x.text === want), [plans, toggleCheck(PLANS, 1)], 5000), '1. ticking box 1 changes exactly the second "[ ]" in the text (data-n follows toggleCheck)');
-  ok((await textOf(A.p, plans)).includes('- [x] Pack') && (await textOf(A.p, plans)).includes('- [ ] not a box'), '1. Pack is ticked, the line in code is not');
+  // The box drawn beside "Pack" ticks "Pack" in the text: the boxes' numbers
+  // and the text's boxes agree, the "[ ]" in code counting for neither.
+  await A.p.locator('#notebook .nb-body li', { hasText: 'Pack' }).locator('input[type="checkbox"]').click();
+  const ticked = PLANS.replace('- [ ] Pack', '- [x] Pack');
+  ok(await until(A.p, ([i, want]) => window.__den.notebook.read(i).then((x) => x.text === want), [plans, ticked], 5000), '1. ticking the box beside "Pack" changes exactly "- [ ] Pack" in the text');
+  const t1 = await textOf(A.p, plans);
+  ok(t1.includes('- [x] Pack') && t1.includes('- [ ] Book flights') && t1.includes('- [x] Visa') && t1.includes('```\n- [ ] not a box\n```'), '1. Book flights stays open, Visa ticked, the line in code untouched');
 
   // 2. A line typed, then a reload at once: the line is there.
   await nb(A.p, 'edit').click();
@@ -141,9 +145,58 @@ try {
   await answer(A2.p, linkCode);
   ok(await until(A2.p, () => window.__den.notebook.pages().some((x) => x.title === 'Plans'), null, 30000), '5. the linked device holds the notebook');
   await A2.p.click('#notebook-go');
-  ok(await until(A2.p, ([w]) => [...document.querySelectorAll(`#notebook .nb-tree [data-shelf="${w}"] [data-page]`)].some((x) => x.textContent.includes('Plans')), [work], 10000), '5. its Notebook shows "Plans" on "Work"');
+  ok(await until(A2.p, ([w]) => [...document.querySelectorAll(`#notebook .nb-tree [data-shelf="${w}"] [data-page]`)].some((x) => x.textContent === 'Plans'), [work], 10000), '5. its Notebook shows "Plans" on "Work"');
   await row(A2.p, 'Plans').click();
   ok(await until(A2.p, () => /Book flights/.test(document.querySelector('#notebook .nb-body')?.textContent || ''), null, 10000), '5. and the page opens there');
+
+  // 5b. A has "Plans" open in the editor while A2 changes it.
+  await row(A.p, 'Plans').click();
+  await nb(A.p, 'edit').click();
+  await A.p.waitForSelector('#notebook .nb-text');
+  const a2Edit = (p, line) => p.evaluate(async ([i, l]) => { const n = window.__den.notebook; await n.sync(); const x = await n.read(i); await n.edit(i, { text: `${x.text}\n${l}` }); await n.flush(); return n.unsent(); }, [plans, line]);
+  const editorText = () => A.p.inputValue('#notebook .nb-text');
+  ok(await a2Edit(A2.p, 'From A2') === 0, '5b. A2 changes "Plans" and it is on the den');
+  await A.p.evaluate(() => window.__den.notebook.sync());
+  ok(await until(A.p, () => /From A2/.test(document.querySelector('#notebook .nb-text')?.value || ''), null, 5000), "5b. with nothing unsaved, A's open editor shows A2's text");
+  // Words in A's editor not yet saved when A2's next change arrives.
+  ok(await a2Edit(A2.p, 'From A2 again') === 0, '5b. A2 changes it again');
+  await A.p.evaluate(() => { const t = document.querySelector('#notebook .nb-text'); t.value += '\nA was typing'; });
+  await A.p.evaluate(() => window.__den.notebook.sync());
+  await A.p.waitForTimeout(400);
+  ok((await editorText()).includes('A was typing'), "5b. the change arriving does not take A's unsaved words out of the editor");
+  await A.p.press('#notebook .nb-text', 'End');
+  await A.p.keyboard.type('!');
+  const copies = () => A.p.evaluate(() => Promise.all(window.__den.notebook.pages().filter((x) => x.title.startsWith('Plans (copy from this device)')).map((x) => window.__den.notebook.read(x.id).then((y) => y.text))));
+  ok(await until(A.p, ([i]) => window.__den.notebook.read(i).then((x) => x.text.includes('From A2 again') && !x.text.includes('A was typing')), [plans], 5000), "5b. A typing then does not write over A2's text: it stays on the page");
+  ok(await until(A.p, () => Promise.all(window.__den.notebook.pages().filter((x) => x.title === 'Plans (copy from this device)').map((x) => window.__den.notebook.read(x.id))).then((cs) => cs.some((c) => c.text.includes('A was typing!'))), null, 5000), '5b. and what A typed is kept in "Plans (copy from this device)"');
+  ok(await until(A.p, () => { const v = document.querySelector('#notebook .nb-text')?.value || ''; return v.includes('From A2 again') && !v.includes('A was typing'); }, null, 5000), '5b. the editor then shows the page as it is, and the status line says why');
+  // A's own send meets A2's newer version (409) while words wait in A's editor.
+  await A.p.evaluate(() => window.__den.notebook.flush());
+  ok(await a2Edit(A2.p, 'Conflict from A2') === 0, '5b. A2 changes it a third time, A not having fetched it');
+  await A.p.press('#notebook .nb-text', 'End');
+  await A.p.keyboard.type('#');
+  await A.p.waitForTimeout(200);
+  await A.p.evaluate(() => { const t = document.querySelector('#notebook .nb-text'); t.value += '\nunsaved during conflict'; });
+  await A.p.evaluate(() => window.__den.notebook.flush());
+  ok((await editorText()).includes('unsaved during conflict'), "5b. the conflict does not take A's unsaved words out of the editor");
+  await A.p.keyboard.type('?');
+  ok(await until(A.p, ([i]) => window.__den.notebook.read(i).then((x) => x.text.includes('Conflict from A2') && !x.text.includes('unsaved during conflict')), [plans], 5000), "5b. after the conflict the page keeps A2's text");
+  ok(await until(A.p, async () => (await Promise.all(window.__den.notebook.pages().filter((x) => x.title.startsWith('Plans')).map((x) => window.__den.notebook.read(x.id)))).some((c) => c.text.includes('unsaved during conflict?')), null, 5000), "5b. and A's words, the ones in flight and the ones typed after, are in a copy");
+  ok(await until(A.p, () => { const v = document.querySelector('#notebook .nb-text')?.value || ''; return v.includes('Conflict from A2') && !v.includes('unsaved during conflict'); }, null, 5000), '5b. and the editor shows the page as it is');
+  ok((await copies()).length <= 2, `5b. one copy per time the page changed under the editor (${(await copies()).length})`);
+  // This device cannot keep a change: the editor keeps the words and tries again.
+  await A.p.evaluate(() => { const kv = window.__den.kv; window.__put = kv.put; kv.put = (k, v) => (String(k).startsWith('nb:') ? Promise.reject(new Error('the disk is full')) : window.__put(k, v)); });
+  await A.p.press('#notebook .nb-text', 'End');
+  await A.p.keyboard.type(' kept through a failed write');
+  ok(await until(A.p, () => /Not saved on this device yet/.test(document.querySelector('#notebook .nb-status')?.textContent || ''), null, 5000), '5b. a change this device cannot keep says so in the status line');
+  await nb(A.p, 'edit').click();
+  ok(await A.p.isVisible('#notebook .nb-text') && (await editorText()).endsWith('kept through a failed write'), '5b. "Done" keeps the editor open with the words in it');
+  await A.p.evaluate(() => { window.__den.kv.put = window.__put; });
+  const keptOk = await until(A.p, ([i]) => Promise.all([window.__den.notebook.read(i), window.__den.kv.get(`nb:page:${i}`)]).then(([x, kept]) => x.text.endsWith('kept through a failed write') && !!kept?.text.endsWith('kept through a failed write')), [plans], 10000);
+  ok(keptOk, `5b. once it can, the device keeps them (tried again)${keptOk ? '' : `: ${JSON.stringify(await A.p.evaluate(async ([i]) => [(await window.__den.notebook.read(i)).text.slice(-60), (await window.__den.kv.get(`nb:page:${i}`))?.text.slice(-60), document.querySelector('#notebook .nb-text')?.value.slice(-60), document.querySelector('#notebook .nb-status')?.textContent, document.querySelector('#notebook .nb-say')?.textContent, (await Promise.all(window.__den.notebook.pages().filter((x) => x.title.startsWith('Plans (')).map((x) => window.__den.notebook.read(x.id)))).map((c) => c.text.slice(-40))], [plans]))}`}`);
+  ok(await until(A.p, () => !/Not saved/.test(document.querySelector('#notebook .nb-status')?.textContent || ''), null, 5000), '5b. and the status line says so');
+  await nb(A.p, 'edit').click();
+  await A.p.waitForSelector('#notebook .nb-body');
 
   // 6. A3, a fresh device by another invite, opens the notebook with A's recovery code.
   const A3 = await person('A3', `${DEN}/#invite=${invite()}`);
@@ -151,18 +204,18 @@ try {
   await A3.p.click('#notebook-go');
   await nb(A3.p, 'recover').click();
   await answer(A3.p, code.toLowerCase().replace(/-/g, ' '));
-  ok(await until(A3.p, () => [...document.querySelectorAll('#notebook .nb-tree [data-page]')].some((x) => x.textContent.includes('Plans')), null, 20000), '6. "Open with a recovery key" (typed loosely) shows "Plans" on the fresh device');
+  ok(await until(A3.p, () => [...document.querySelectorAll('#notebook .nb-tree [data-page]')].some((x) => x.textContent === 'Plans'), null, 20000), '6. "Open with a recovery key" (typed loosely) shows "Plans" on the fresh device');
   await A2.ctx.close();
   await A3.ctx.close();
 
   // 7. The bin.
   await row(A.p, 'Plans').click();
   await nb(A.p, 'bin-page').click();
-  ok(await until(A.p, () => ![...document.querySelectorAll('#notebook .nb-tree [data-page]')].some((x) => x.textContent.includes('Plans')), null, 5000), '7. a binned page leaves the shelves');
+  ok(await until(A.p, () => ![...document.querySelectorAll('#notebook .nb-tree [data-page]')].some((x) => x.textContent === 'Plans'), null, 5000), '7. a binned page leaves the shelves');
   await nb(A.p, 'bin').click();
-  ok(await until(A.p, () => [...document.querySelectorAll('#notebook .nb-binned [data-page]')].some((x) => x.textContent.includes('Plans')), null, 5000), '7. and is in the Bin');
+  ok(await until(A.p, () => [...document.querySelectorAll('#notebook .nb-binned [data-page] > span')].some((x) => x.textContent === 'Plans'), null, 5000), '7. and is in the Bin');
   await A.p.locator('#notebook .nb-binned [data-page]', { hasText: 'Plans' }).locator('[data-restore]').click();
-  ok(await until(A.p, ([w]) => [...document.querySelectorAll(`#notebook .nb-tree [data-shelf="${w}"] [data-page]`)].some((x) => x.textContent.includes('Plans')), [work], 5000), '7. "Restore" brings it back on "Work"');
+  ok(await until(A.p, ([w]) => [...document.querySelectorAll(`#notebook .nb-tree [data-shelf="${w}"] [data-page]`)].some((x) => x.textContent === 'Plans'), [work], 5000), '7. "Restore" brings it back on "Work"');
 
   // 8. Versions: written, then edited twice; the first one restored.
   await nb(A.p, 'new-page').click();
@@ -198,10 +251,11 @@ try {
     } catch { return false; }
   }, null, 10000), '9. the folder holds Work/Plans.md with tags: ["q4"] in its front matter');
 
-  // 10. Export.
+  // 10. Export, the Bin included.
+  await A.p.evaluate(async () => { const n = window.__den.notebook; await n.bin(await n.newPage({ title: 'Scrap', text: 'binned words' })); });
   const [dl] = await Promise.all([A.p.waitForEvent('download'), nb(A.p, 'export').click()]);
   const zipped = readFileSync(await dl.path());
-  ok(/^notebook-.+-\d{4}-\d{2}-\d{2}\.zip$/.test(dl.suggestedFilename()) && zipped.includes(Buffer.from('Work/Plans.md')) && zipped.includes(Buffer.from('Work/Log.md')), `10. "Export" downloads ${dl.suggestedFilename()} holding Work/Plans.md`);
+  ok(/^notebook-.+-\d{4}-\d{2}-\d{2}\.zip$/.test(dl.suggestedFilename()) && zipped.includes(Buffer.from('Work/Plans.md')) && zipped.includes(Buffer.from('Work/Log.md')) && zipped.includes(Buffer.from('Bin/Scrap.md')) && zipped.includes(Buffer.from('binned words')), `10. "Export" downloads ${dl.suggestedFilename()} holding Work/Plans.md and Bin/Scrap.md`);
 
   // 11. Delete account: the dialog names the notebook, and its items leave the den.
   const ids = await A.p.evaluate(() => { const n = window.__den.notebook; return [n.ix.id, ...Object.keys(n.index.pages), ...n.former.map((f) => f.id)]; });

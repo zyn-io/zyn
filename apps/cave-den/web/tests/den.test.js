@@ -518,9 +518,19 @@ test('the Notebook says plainly what it does, and what is at stake, before anyon
   assert.match(den, /if \(event === 'notebook'\) notebook\?\.on\(d\);/, "the notebook's events reach its screen");
 });
 
-test('a conflict reloads the page in front from the den, so older editor words are never saved over it', async () => {
+test('the editor never saves over a page changed elsewhere, and never drops what was typed', async () => {
   const ui = await read('../notebook-ui.js');
-  const c = ui.slice(ui.indexOf("if (d.what === 'conflict') {"));
-  assert.match(c, /if \(d\.page && d\.page === openId\) \{\s*pending = null;/);
-  assert.match(c, /await nbook\.read\(openId\)/);
+  const save = ui.slice(ui.indexOf('async function saveOne('), ui.indexOf('async function followEditor('));
+  // Written only while the page is as the editor last saw or wrote it; otherwise beside it.
+  assert.match(save, /if \(now && \(same\(editorBase, id, now\) \|\| same\(tried, id, now\)\)\) \{/);
+  assert.match(save, /'\(copy from this device\)'/);
+  // A conflict while editing marks the copy the editor's words go to; it drops nothing pending.
+  const follow = ui.slice(ui.indexOf('async function followEditor('));
+  assert.match(follow, /copyFor\.set\(openId, d\.id\)/);
+  assert.doesNotMatch(ui, /pending = null;\s*if \(!nbook\.index/);
+  // A failed save stays pending and is tried again.
+  assert.match(ui, /retryTimer = setTimeout\(runSaves, 3000\);/);
+  assert.match(ui, /if \(pending === job\) pending = null;/);
+  // Version numbers from the den reach the page only as whole numbers.
+  assert.match(ui, /filter\(\(v\) => Number\.isInteger\(v\.version\) && v\.version > 0\)/);
 });

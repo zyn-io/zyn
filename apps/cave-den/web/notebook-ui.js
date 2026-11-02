@@ -59,9 +59,18 @@ export function mountNotebook(den, root, { phone, ask, denName = () => location.
   let lastStatus = null;
   let prompted = false; // the recovery prompt, once a session
   const folded = new Set();
-  // The editor's changes, saved one at a time, the newest last.
-  let pending = null;
+  // The editor's changes, saved one at a time, the newest last; never dropped:
+  // one this device could not keep stays pending and is tried again.
+  let pending = null; // { id, title, text }: the editor as it is
   let saving = null;
+  let tried = null; // the last write asked of the notebook, kept or not
+  let localTrouble = null; // why this device could not keep the editor's last words
+  let retryTimer;
+  // What the editor shows as the page: what it loaded or last saved. A page
+  // that no longer matches it was changed elsewhere, and the editor's words go
+  // beside it instead of over it.
+  let editorBase = null; // { id, title, text }
+  const copyFor = new Map(); // page id → its "(copy from this device)" page, made from this editor
 
   root.classList.add('notebook');
   root.innerHTML = `<div class="nb-list">
@@ -122,13 +131,14 @@ export function mountNotebook(den, root, { phone, ask, denName = () => location.
   // ---- The status line ------------------------------------------------------
 
   function drawStatus() {
-    const s = !nbook.nbKey ? '' : trouble ? `kept:${trouble}` : nbook.unsent() ? 'saving' : 'saved';
+    const s = !nbook.nbKey ? '' : localTrouble ? `local:${localTrouble}` : trouble ? `kept:${trouble}` : nbook.unsent() || pending ? 'saving' : 'saved';
     if (s === lastStatus) return;
     lastStatus = s;
     const p = $('.nb-status');
     if (p.nextElementSibling?.classList.contains('bubble')) p.nextElementSibling.remove();
-    p.classList.toggle('bad', !!trouble);
-    p.innerHTML = trouble ? `Kept on this device; not on the den yet${tip(REASON[trouble] || REASON.unsent)}` : s === 'saving' ? 'Saving…' : s === 'saved' ? 'Saved' : '';
+    p.classList.toggle('bad', !!(trouble || localTrouble));
+    p.innerHTML = localTrouble ? `Not saved on this device yet${tip(`This device could not keep the last change (${localTrouble}). The editor keeps your words and tries again every few seconds; keep this page open.`)}`
+      : trouble ? `Kept on this device; not on the den yet${tip(REASON[trouble] || REASON.unsent)}` : s === 'saving' ? 'Saving…' : s === 'saved' ? 'Saved' : '';
   }
 
   // ---- The list: shelves, pages, tags, search, the bin -------------------------
@@ -204,20 +214,122 @@ export function mountNotebook(den, root, { phone, ask, denName = () => location.
 
   // ---- A page ---------------------------------------------------------------
 
-  /// Waits for the editor's changes to be kept on this device.
-  async function settle() { while (saving) await saving; }
+  /// Waits for the editor's changes to be kept on this device: false when
+  /// this device could not keep them (they stay pending and are tried again).
+  async function settle() {
+    while (pending || saving) {
+      if (await runSaves() === false) return false;
+    }
+    return true;
+  }
 
-  function queueSave(change) {
-    pending = { ...(pending?.id === openId ? pending : {}), id: openId, ...change };
-    saving ??= (async () => {
+  /// The editor, as it is now, to be saved.
+  function queueSave() {
+    const text = $('.nb-text');
+    const title = $('.nb-title-in');
+    if (!openId || !editing || !text || !title) return;
+    pending = { id: openId, title: title.value, text: text.value };
+    runSaves();
+  }
+
+  function runSaves() {
+    if (saving || !pending) return saving;
+    saving = (async () => {
       try {
         while (pending) {
-          const { id, ...c } = pending;
-          pending = null;
-          await nbook.edit(id, c);
+          const job = pending;
+          await saveOne(job);
+          if (pending === job) pending = null;
         }
-      } catch (e) { fail(e); } finally { saving = null; }
-    })();
+        localTrouble = null;
+        return true;
+      } catch (e) {
+        localTrouble = e?.message || String(e);
+        clearTimeout(retryTimer);
+        retryTimer = setTimeout(runSaves, 3000);
+        return false;
+      }
+    })().finally(() => { saving = null; drawStatus(); });
+    return saving;
+  }
+
+  const same = (x, id, p) => !!x && x.id === id && x.title === p.title && x.text === p.text;
+
+  /// One save of the editor. The page still as the editor last saw it (or as
+  /// this editor last wrote it): the editor's words go on it. Changed
+  /// elsewhere since (another device, or the den kept another device's text):
+  /// they go to "<title> (copy from this device)" beside it, and the editor
+  /// shows the page as it now is.
+  async function saveOne(job) {
+    const { id, title, text } = job;
+    const e = nbook.index.pages[id];
+    const now = e ? await nbook.read(id) : null;
+    if (now && (same(editorBase, id, now) || same(tried, id, now))) {
+      if (same(editorBase, id, now) && same(editorBase, id, job)) return;
+      tried = { id, title, text };
+      await nbook.edit(id, { title, text });
+      editorBase = { id, title, text };
+      tried = null;
+      return;
+    }
+    if (now && now.title === title && now.text === text) { editorBase = { id, title, text }; return; }
+    // Changed under the editor: ours beside it, in the copy this editor made before if there is one.
+    const copy = copyFor.get(id);
+    const live = copy && nbook.index.pages[copy] && !nbook.index.pages[copy].binned;
+    tried = null;
+    let to = copy;
+    if (live) await nbook.edit(copy, { text });
+    else {
+      to = await nbook.newPage({ title: [title, '(copy from this device)'].filter(Boolean).join(' '), text, shelf: e?.shelf ?? null, tags: now?.tags || e?.tags || [] });
+      copyFor.set(id, to);
+    }
+    // Words typed while that copy was written go there too; from here the editor shows the page.
+    const later = pending?.id === id && pending !== job ? pending : null;
+    if (pending?.id === id) pending = null;
+    if (!now) {
+      // The page itself is gone: the editor goes on in its copy.
+      if (openId === id) openId = to;
+      editorBase = { id: to, ...await nbook.read(to) };
+    } else {
+      editorBase = { id, title: now.title, text: now.text };
+      if (openId === id && editing && $('.nb-text')) { $('.nb-text').value = now.text; $('.nb-title-in').value = now.title; }
+    }
+    if (later) await nbook.edit(to, { text: later.text });
+    say('This page was changed on another device first. Your words are kept beside it in “(copy from this device)”; the editor shows the page as it is now.');
+    drawList();
+  }
+
+  /// The page changed while the editor is open: with nothing unsaved in the
+  /// editor, it shows the new text; with words unsaved, the next save puts
+  /// them beside the page (saveOne).
+  async function followEditor(d) {
+    if (!editing || !openId) return;
+    if (d.what === 'conflict' && d.page && d.page === openId) {
+      if (nbook.index.pages[openId]) copyFor.set(openId, d.id);
+      else {
+        // The den refused the page outright: its copy is the page now.
+        openId = d.id;
+        if (pending?.id === d.page) pending = { ...pending, id: d.id };
+        const c = await nbook.read(d.id).catch(() => null);
+        if (c) {
+          editorBase = { id: d.id, title: c.title, text: c.text };
+          if (!pending && $('.nb-text')) { $('.nb-text').value = c.text; $('.nb-title-in').value = c.title; }
+        }
+        return;
+      }
+    }
+    if (saving || pending) return;
+    const id = openId;
+    const p = await nbook.read(id).catch(() => null);
+    const text = $('.nb-text');
+    const title = $('.nb-title-in');
+    if (!p || id !== openId || !editing || saving || pending || !text || !title || editorBase?.id !== id) return;
+    if (text.value !== editorBase.text || title.value !== editorBase.title) return;
+    if (p.text === editorBase.text && p.title === editorBase.title) return;
+    text.value = p.text;
+    title.value = p.title;
+    editorBase = { id, title: p.title, text: p.text };
+    say('This page was changed on another device. The editor shows its text now.');
   }
 
   function drawBody(box, text) {
@@ -273,11 +385,14 @@ export function mountNotebook(den, root, { phone, ask, denName = () => location.
     if (editing) {
       $('.nb-title-in').value = p.title || '';
       $('.nb-text').value = p.text || '';
+      editorBase = { id, title: p.title || '', text: p.text || '' };
     } else drawBody($('.nb-body'), p.text || '');
   }
 
+  const unsaved = () => say('Not saved on this device yet. The editor keeps your words and tries again; keep this page open.', true);
+
   async function openPage(id, edit = false) {
-    await settle();
+    if (!await settle()) return unsaved();
     openId = id;
     editing = edit;
     root.classList.add('nb-reading');
@@ -296,6 +411,7 @@ export function mountNotebook(den, root, { phone, ask, denName = () => location.
   }
 
   function back() {
+    if (pending || localTrouble) return unsaved();
     closePage();
     if (history.state?.den === 'nb-page') history.back();
   }
@@ -311,7 +427,8 @@ export function mountNotebook(den, root, { phone, ask, denName = () => location.
   }
 
   async function done() {
-    await settle();
+    queueSave();
+    if (!await settle()) return unsaved();
     editing = false;
     await drawPage();
     drawList();
@@ -393,7 +510,8 @@ export function mountNotebook(den, root, { phone, ask, denName = () => location.
     box.innerHTML = '<p class="none">Asking the den…</p>';
     try {
       await settle();
-      const vs = (await nbook.versions(openId)).sort((x, y) => y.version - x.version);
+      // Only whole numbers from the den's answer reach the page.
+      const vs = (await nbook.versions(openId)).map((v) => ({ ...v, version: Number(v.version) })).filter((v) => Number.isInteger(v.version) && v.version > 0).sort((x, y) => y.version - x.version);
       box.innerHTML = `<h3>Versions</h3>${vs.length
         ? `<ol>${vs.map((v) => `<li><span>${esc(when(v.at))} · ${esc(size(v.size))}</span><button type="button" class="mini ghost" data-show-version="${v.version}">Show</button><button type="button" class="mini" data-restore-version="${v.version}">Restore this version</button></li>`).join('')}</ol>`
         : '<p class="none">The den has no version of this page yet.</p>'}`;
@@ -578,8 +696,7 @@ export function mountNotebook(den, root, { phone, ask, denName = () => location.
   });
   page.addEventListener('input', (e) => {
     if (!openId || !editing) return;
-    if (e.target.classList.contains('nb-text')) queueSave({ text: e.target.value });
-    if (e.target.classList.contains('nb-title-in')) queueSave({ title: e.target.value });
+    if (e.target.classList.contains('nb-text') || e.target.classList.contains('nb-title-in')) queueSave();
   });
   page.addEventListener('change', (e) => {
     const n = e.target.closest?.('.nb-body input[type="checkbox"][data-n]');
@@ -653,9 +770,9 @@ export function mountNotebook(den, root, { phone, ask, denName = () => location.
   // ---- The folder, and the export ------------------------------------------------
 
   /// Every page this notebook lists, as kept here or fetched; one the den does not have yet keeps its title only.
-  async function allPages() {
+  async function allPages(binned = false) {
     const out = new Map();
-    for (const p of nbook.pages()) {
+    for (const p of [...nbook.pages(), ...(binned ? nbook.pages({ binned: true }) : [])]) {
       try { out.set(p.id, await nbook.read(p.id)); } catch { /* its title, from the index */ }
     }
     return out;
@@ -671,7 +788,19 @@ export function mountNotebook(den, root, { phone, ask, denName = () => location.
   async function exportZip() {
     if (!nbook.nbKey) return say('This device has no notebook yet.');
     await settle();
-    const bytes = zip(layout(nbook.index, await allPages()));
+    const pages = await allPages(true);
+    const files = layout(nbook.index, pages);
+    // The Bin too (layout leaves it out): its pages, as if on no shelf, in a
+    // top-level "Bin" folder (one no shelf already takes).
+    const binned = nbook.pages({ binned: true });
+    if (binned.length) {
+      const tops = new Set([...files.keys()].filter((f) => f.includes('/')).map((f) => f.split('/')[0].toLowerCase()));
+      let bin = 'Bin';
+      for (let n = 2; tops.has(bin.toLowerCase()); n++) bin = `Bin (${n})`;
+      const index = { shelves: {}, pages: Object.fromEntries(binned.map(({ id, ...e }) => [id, { ...e, shelf: null, binned: null }])) };
+      for (const [path, text] of layout(index, pages)) files.set(`${bin}/${path}`, text);
+    }
+    const bytes = zip(files);
     const url = URL.createObjectURL(new Blob([bytes], { type: 'application/zip' }));
     Object.assign(document.createElement('a'), { href: url, download: fileName() }).click();
     setTimeout(() => URL.revokeObjectURL(url), 60_000);
@@ -717,18 +846,12 @@ export function mountNotebook(den, root, { phone, ask, denName = () => location.
     drawStatus();
     if (d.what === 'conflict') {
       say('Another device changed this page first. Your text is kept beside it as a copy “(copy from this device)”.');
-      // The page in front now holds the den's text: the editor shows it, so
-      // its older words can never be saved over it.
-      if (d.page && d.page === openId) {
-        pending = null;
-        if (!nbook.index.pages[openId]) openId = d.id;
-        if (editing) {
-          await settle();
-          const p = await nbook.read(openId).catch(() => null);
-          if (p && $('.nb-text')) { $('.nb-text').value = p.text; $('.nb-title-in').value = p.title; }
-        }
-      }
+      // Out of the editor, the page in front is drawn again below.
+      if (d.page && d.page === openId && !editing && !nbook.index.pages[openId]) openId = d.id;
     }
+    // In the editor, the page's new text shows, or the editor's unsaved words
+    // go beside it: never over it (followEditor, saveOne).
+    if (d.what === 'changed' || d.what === 'conflict') followEditor(d).catch(fail);
     if (d.what === 'changed' || d.what === 'conflict') {
       clearTimeout(folderTimer);
       folderTimer = setTimeout(writeFolder, 400);
