@@ -55,7 +55,7 @@ defmodule DenWeb.DoorController do
   def ways(conn, _) do
     members = Den.Gate.module() == Members
     den = Den.Mod.public().den
-    json(conn, %{invite: members and Members.open?(:invite), approval: members and Members.open?(:approval), tomorrow_from: Den.Door.tomorrow_from(), file_max: Den.Blobs.max(), name: den.name, description: den.description, icon: den.icon})
+    json(conn, %{invite: members and Members.open?(:invite), approval: members and Members.open?(:approval), tomorrow_from: Den.Door.tomorrow_from(), file_max: Den.Blobs.max(), note_max: Den.Limits.get(:note_max), name: den.name, description: den.description, icon: den.icon})
   end
 
   @doc "The den's icon, set by Manage server (shown on the door page and in the header)."

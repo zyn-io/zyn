@@ -6,17 +6,7 @@ defmodule DenWeb.BlobController do
   """
   use DenWeb, :controller
 
-  defp device(conn) do
-    with ["Bearer " <> s] <- get_req_header(conn, "authorization"),
-         {:ok, %{key: key}} <- Phoenix.Token.verify(DenWeb.Endpoint, "den", s, max_age: 3 * 86_400),
-         %DateTime{} = until <- Den.Rooms.device_until(key),
-         :gt <- DateTime.compare(until, DateTime.utc_now()),
-         false <- Den.Mod.out?(key) do
-      {:ok, key}
-    else
-      _ -> :error
-    end
-  end
+  defp device(conn), do: DenWeb.Session.device(conn)
 
   # A file is refused by its declared size before a byte is read, its bytes
   # counted against the day's allowance up front, and streamed to disk in
