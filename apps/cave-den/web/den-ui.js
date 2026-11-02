@@ -1508,12 +1508,13 @@ export function mountDen(den, el, me, apps = {}) {
       // no linked device still uses it (a page without the notebook leaves it
       // alone). Export first, from the dialog itself.
       const linked = den.linkedTo(den.me.key).length > 0;
+      // The notebook this dialog is about, read first: one taken during the settle is refused.
+      const asked = den.notebook?.ix?.id;
       // The linked devices get only what is on the den: this device's changes sent first.
       const waiting = await settleNotebook(linked, deleteButton);
       // A key a linked device sent and still waiting: they do not hold this device's pages yet.
       const shared = linked && !waiting;
       const has = !!(notebook && den.notebook?.nbKey);
-      const asked = den.notebook?.ix?.id;
       // What did not go up stays nowhere: said, beside the line that the notebook stays.
       const lines = has ? [shared ? NOTEBOOK_STAYS : NOTEBOOK_GOES, ...(shared && den.notebook.unsent() > 0 ? [UNSENT_GOES] : [])] : [];
       const more = has ? { text: lines.join(' '), button: 'Export', run: () => notebook.exportZip().catch((e) => status(e.message)) } : null;

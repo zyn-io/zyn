@@ -173,19 +173,27 @@ export class Notebook {
     await this.kv.put('nb:index', clone(this.index));
     // The key last: once it is kept, everything it opens is kept too.
     await this.kv.put('nb:key', b64(nbKey));
-    // A key a linked device sent earlier is older than this one: it is not taken later.
-    await this.kv.del('nb:pending-key');
-    this.pending = false;
     this.emit('changed');
     this.schedule();
   }
 
-  /// Two first changes at once share one new key.
+  /// A key a linked device sent and still waiting, dropped: this tab took
+  /// one itself (adopt, recover), and the waiting one is not taken later.
+  async dropWaiting() {
+    await this.kv.del('nb:pending-key');
+    this.pending = false;
+  }
+
+  /// Two first changes at once share one new key. A key a linked device sent
+  /// while another tab held the notebook is taken instead of a new one.
   create() {
     if (this.nbKey) return Promise.resolve();
     this.mine();
     this.creating ??= (async () => {
-      if (!await this.load()) await this.take(newKey(), emptyIndex(), 0, true);
+      if (await this.load()) return;
+      const waiting = await this.kv.get('nb:pending-key');
+      if (waiting) await this.adopt(unb64(waiting));
+      else await this.take(newKey(), emptyIndex(), 0, true);
     })().finally(() => { this.creating = null; });
     return this.creating;
   }
@@ -207,6 +215,7 @@ export class Notebook {
       try { got = await this.fetchIndex(await indexOf(nbKey)); } catch { /* offline: merged on the next flush */ }
       const mine = Object.keys(this.index.pages).length + Object.keys(this.index.shelves).length > 0;
       await this.take(nbKey, got ? got.index : emptyIndex(), got ? got.version : 0, !got || mine);
+      await this.dropWaiting();
       await this.syncNow();
     });
   }
@@ -218,8 +227,7 @@ export class Notebook {
     const k = await this.kv.get('nb:pending-key');
     if (!k) return;
     await this.adopt(unb64(k));
-    await this.kv.del('nb:pending-key');
-    this.pending = false;
+    await this.dropWaiting();
     this.emit('changed');
   }
 
@@ -233,6 +241,7 @@ export class Notebook {
       if (!got) throw new Error(NO_NOTEBOOK);
       if (this.nbKey && same(this.nbKey, nbKey)) return;
       await this.take(nbKey, got.index, got.version, this.nbKey !== null);
+      await this.dropWaiting();
       await this.syncNow();
     });
   }

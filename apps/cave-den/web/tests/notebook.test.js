@@ -1094,3 +1094,32 @@ test('deleteAll for an index this device no longer holds deletes nothing', async
   assert.equal(den.deletes.length, 0);
   assert.equal(den.items.size, before);
 });
+
+test('a first write in the holding tab goes into the notebook a linked device sent, still waiting', async () => {
+  const den = fakeDen();
+  const locks = fakeLocks();
+  const L = 'epeaky-notebook:den:den';
+  const k1 = device(den);
+  const theirs = await k1.nb.newPage({ title: 'Theirs', text: 'from K1' });
+  await k1.nb.flush();
+  // A new device: no notebook yet; it links from its second tab.
+  const one = device(den);
+  await one.nb.hold(L, locks);
+  const two = new Notebook(one.client, { fetch: den.fetch, flushMs: 0 });
+  await two.hold(L, locks);
+  await two.adopt(await keyOf(k1));
+  assert.equal(await one.kv.get('nb:pending-key'), await k1.kv.get('nb:key'));
+  assert.equal(one.nb.nbKey, null);
+  // Its first page, written in the first tab.
+  const mine = await one.nb.newPage({ title: 'First', text: 'first words' });
+  assert.equal(await one.kv.get('nb:key'), await k1.kv.get('nb:key'), 'the page is under K1, no new key made');
+  assert.equal(await one.kv.get('nb:pending-key'), undefined, 'and the waiting key is cleared once taken');
+  assert.equal((await one.nb.read(theirs)).text, 'from K1');
+  await one.nb.flush();
+  await k1.nb.sync();
+  assert.equal((await k1.nb.read(mine)).text, 'first words', 'the linked device reads it');
+  // With nothing waiting, a first write still makes a new notebook.
+  const fresh = device(den);
+  await fresh.nb.newPage({ title: 'x' });
+  assert.notEqual(await fresh.kv.get('nb:key'), await k1.kv.get('nb:key'));
+});

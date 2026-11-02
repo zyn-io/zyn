@@ -275,7 +275,8 @@ export class DenClient {
     // The notebook as this device keeps it; nothing is asked of the den yet.
     this.notebook = new Notebook(this);
     await this.notebook.hold(this.notebookLock);
-    await this.notebook.load();
+    // In the notebook's queue, like the lock handover's load.
+    await this.notebook.serial(() => this.notebook.load());
     // A notebook key a linked device sent while another tab held the notebook: taken now.
     this.notebook.takePending().catch(() => {});
     // Leaving the page: what was read since the last write, written.
