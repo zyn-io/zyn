@@ -88,6 +88,13 @@ function device(den) {
 
 const keyOf = async (d) => unb64(await d.kv.get('nb:key'));
 
+// Every device's clock, moved on by days (restored after the test).
+const realNow = Date.now;
+function clock(t) {
+  t.after(() => { Date.now = realNow; });
+  return (days) => { Date.now = () => realNow() + days * DAY; };
+}
+
 // What the den holds for a page, opened with the key the index gives it.
 async function denPage(den, nb, id) {
   return open(unb64(nb.index.pages[id].key), id, den.latest(id));
@@ -470,7 +477,8 @@ test('adopt while an index write is on its way still sends this device\'s pages 
   assert.equal(den.posts.filter((x) => x === ixA).length, 1, 'the new index went up once, from the version it was taken at');
 });
 
-test('a restore that races a purge on another device keeps the page', async () => {
+test('a restore that races a purge on another device keeps the page', async (t) => {
+  const day = clock(t);
   const den = fakeDen();
   const a = device(den);
   const p = await a.nb.newPage({ title: 'Old', text: 'last copy' });
@@ -478,8 +486,10 @@ test('a restore that races a purge on another device keeps the page', async () =
   await a.nb.flush();
   const b = device(den);
   await b.nb.adopt(await keyOf(a));
+  day(5);
   await a.nb.restore(p);
-  await b.nb.purge(Date.now() + 31 * DAY);
+  day(31);
+  await b.nb.purge();
   await b.nb.flush();
   assert.ok(!den.items.has(p), 'B deleted it on the den');
   await a.nb.sync();
@@ -528,4 +538,47 @@ test('a notebook recreated on the den with a lower version is still fetched', as
   await b.nb.sync();
   assert.equal(b.nb.index.pages[p].title, 'Plans again');
   assert.equal((await b.nb.read(p)).text, 'three');
+});
+
+test('a device back after a month does not bring back what was binned and purged elsewhere', async (t) => {
+  const day = clock(t);
+  const den = fakeDen();
+  const a = device(den);
+  const p = await a.nb.newPage({ title: 'Old', text: 'binned on purpose' });
+  const keep = await a.nb.newPage({ title: 'Keep', text: 'stays' });
+  await a.nb.flush();
+  const b = device(den);
+  await b.nb.adopt(await keyOf(a));
+  await b.nb.bin(p);
+  await b.nb.flush();
+  day(31);
+  await b.nb.purge();
+  await b.nb.flush();
+  assert.ok(!den.items.has(p));
+  await a.nb.sync();
+  assert.ok(!a.nb.index.pages[p], 'gone on A');
+  assert.equal(await a.kv.get(`nb:page:${p}`), undefined);
+  assert.ok(!den.items.has(p), 'still gone on the den');
+  assert.ok(!(await denIndex(den, await keyOf(a))).pages[p]);
+  assert.ok(a.nb.index.pages[keep]);
+  assert.equal(a.nb.unsent(), 0);
+});
+
+test('deleteAll also deletes the index of a notebook this device left', async () => {
+  const den = fakeDen();
+  const a = device(den);
+  await a.nb.newPage({ title: 'From A', text: 'a' });
+  await a.nb.flush();
+  const b = device(den);
+  await b.nb.newPage({ title: 'From B', text: 'b' });
+  await b.nb.flush();
+  const former = (await indexOf(await keyOf(b))).id;
+  await b.nb.adopt(await keyOf(a));
+  assert.ok(den.items.has(former), 'kept on the den until then');
+  const again = new Notebook(b.client, { fetch: den.fetch, flushMs: 0 });
+  await again.load();
+  await again.deleteAll();
+  assert.ok(!den.items.has(former), 'the former index is gone');
+  assert.ok(!den.items.has((await indexOf(await keyOf(a))).id), 'and the index in use');
+  assert.equal(den.items.size, 0);
 });

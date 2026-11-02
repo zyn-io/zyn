@@ -41,6 +41,7 @@ export class Notebook {
     this.ver = {}; // item id → the den's version this device last saw
     this.outbox = new Set(); // ids changed here and not yet on the den
     this.gen = new Map(); // id → how many changes this session, so a send never clears a newer one
+    this.former = []; // { id, write } of indexes this device left: deleted only by deleteAll
   }
 
   get kv() { return this.client.kv; }
@@ -65,6 +66,7 @@ export class Notebook {
     this.index = mergeIndex(emptyIndex(), (await this.kv.get('nb:index')) || emptyIndex());
     this.ver = (await this.kv.get('nb:ver')) || {};
     this.outbox = new Set((await this.kv.get('nb:outbox')) || []);
+    this.former = (await this.kv.get('nb:former')) || [];
     for (const id of Object.keys(this.index.pages)) {
       const p = await this.kv.get(`nb:page:${id}`);
       if (p) this.texts.set(id, p);
@@ -103,11 +105,13 @@ export class Notebook {
   }
 
   /// Hold nbKey, with index (at the den's version base) as its index. The
-  /// index of a notebook left behind stays on the den: its recovery code
-  /// still opens it.
+  /// index of a notebook left behind stays on the den (its recovery code
+  /// still opens it) until Delete account.
   async take(nbKey, index, base, dirty) {
     const ix = await indexOf(nbKey);
     if (this.ix && this.ix.id !== ix.id) {
+      if (!this.former.some((f) => f.id === this.ix.id)) this.former.push({ id: this.ix.id, write: this.ix.write });
+      await this.kv.put('nb:former', this.former);
       this.outbox.delete(this.ix.id);
       delete this.ver[this.ix.id];
     }
@@ -160,14 +164,18 @@ export class Notebook {
   }
 
   /// Merge another index into this one. A page purged elsewhere comes back
-  /// when this device still had words to send, or had it out of the bin (a
-  /// purge only takes binned pages, so a restore raced it): its text is
-  /// kept here and goes up again as a new item.
+  /// when this device still had words to send, or took it out of the bin
+  /// after it can have been binned (a purge takes only pages binned more than
+  /// 30 days before it, so such a restore raced the purge): its text is kept
+  /// here and goes up again as a new item. An entry merely older than the bin
+  /// stays gone: the deletion is honoured.
   async absorb(remote) {
     const before = this.index;
     const merged = mergeIndex(before, remote);
     for (const [id, e] of Object.entries(before.pages)) {
-      if (merged.pages[id] || !this.texts.has(id) || (e.binned && !this.outbox.has(id))) continue;
+      if (merged.pages[id] || !this.texts.has(id)) continue;
+      const restored = !e.binned && e.at > (merged.gone[id] ?? 0) - BIN_DAYS * DAY;
+      if (!this.outbox.has(id) && !restored) continue;
       merged.pages[id] = { ...e, binned: null, at: Math.max(Date.now(), (merged.gone[id] ?? 0) + 1) };
       this.ver[id] = 0;
       this.mark(id);
@@ -329,7 +337,7 @@ export class Notebook {
           if (now - p.binned <= BIN_DAYS * DAY) continue;
           if (!await this.remove(p.id, p.write)) continue;
           delete this.index.pages[p.id];
-          this.index.gone[p.id] = stamp(p);
+          this.index.gone[p.id] = Math.max(now, p.at + 1);
           this.texts.delete(p.id);
           this.outbox.delete(p.id);
           delete this.ver[p.id];
@@ -618,6 +626,9 @@ export class Notebook {
     return this.serial(async () => {
       if (!this.nbKey) return;
       clearTimeout(this.timer);
+      for (const f of this.former) await this.remove(f.id, f.write);
+      this.former = [];
+      await this.kv.put('nb:former', []);
       for (const [id, e] of Object.entries(this.index.pages)) {
         if (!await this.remove(id, e.write)) throw new Error('The den would not delete a page of this notebook.');
       }
