@@ -1449,14 +1449,23 @@ export function mountDen(den, el, me, apps = {}) {
       try { await savePasskey(code, location.host); status('Saved to a passkey.'); } catch (e) { status(e.message); }
     };
   }
+  /// The notebook as this device keeps it, before a dialog says what of it
+  /// goes: read again from kv in a tab that does not hold it; in the one that
+  /// does, its changes sent first when `send` (waited on 5 s at most).
+  async function settleNotebook(send) {
+    const n = den.notebook;
+    if (!notebook || !n) return;
+    if (n.readOnly) await n.load().catch(() => {});
+    else if (send && n.nbKey) await Promise.race([n.flush().catch(() => {}), new Promise((r) => setTimeout(r, 5000))]);
+  }
   const forgetButton = el('forget');
   if (forgetButton) {
     forgetButton.onclick = async () => {
       // What of the notebook goes with it, said before: words not on the den
       // yet, or a notebook nothing else opens. Export first, from the dialog.
       const lost = [];
+      await settleNotebook(true);
       if (notebook && den.notebook?.nbKey) {
-        await den.notebook.flush().catch(() => {});
         if (den.notebook.unsent() > 0) lost.push(UNSENT_GOES);
         if (!(await den.kv.get('nb:keyed')) && !den.linkedTo(den.me.key).length) lost.push(NO_KEY_GOES);
       }
@@ -1485,16 +1494,21 @@ export function mountDen(den, el, me, apps = {}) {
       // Delete account is this device's. Its notebook leaves the den only when
       // no linked device still uses it (a page without the notebook leaves it
       // alone). Export first, from the dialog itself.
-      const has = !!(notebook && den.notebook?.nbKey);
       const shared = den.linkedTo(den.me.key).length > 0;
-      const more = has ? { text: shared ? NOTEBOOK_STAYS : NOTEBOOK_GOES, button: 'Export', run: () => notebook.exportZip().catch((e) => status(e.message)) } : null;
+      // The linked devices get only what is on the den: this device's changes sent first.
+      await settleNotebook(shared);
+      const has = !!(notebook && den.notebook?.nbKey);
+      // What did not go up stays nowhere: said, beside the line that the notebook stays.
+      const lines = has ? [shared ? NOTEBOOK_STAYS : NOTEBOOK_GOES, ...(shared && den.notebook.unsent() > 0 ? [UNSENT_GOES] : [])] : [];
+      const more = has ? { text: lines.join(' '), button: 'Export', run: () => notebook.exportZip().catch((e) => status(e.message)) } : null;
       if (!(await ask({ heading: 'Delete your account?', text: 'This device leaves every room, your pass is removed from this den so it cannot be used again, and everything this device keeps is deleted. Messages others already received stay with them. This cannot be undone.', yes: 'Delete account', danger: true, more }))) return;
       deleteButton.disabled = true;
       const goes = has && !shared;
       let gone = false;
       try {
         // The notebook's pages off the den first: nothing opens them once the device is wiped.
-        if (goes) { await den.notebook.deleteAll(); gone = true; }
+        // Marked before: a deleteAll that fails part way is put back up too.
+        if (goes) { gone = true; await den.notebook.deleteAll(); }
         await den.deleteAccount();
         location.reload();
       } catch (e) {

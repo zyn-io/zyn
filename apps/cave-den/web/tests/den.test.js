@@ -514,6 +514,11 @@ test('the Notebook says plainly what it does, and what is at stake, before anyon
   assert.match(ui, /`This page is too large for the den \(\$\{mb\}\)\./);
   // A tab that does not hold the notebook says so, and cannot write.
   assert.match(ui, /const ELSEWHERE = 'The notebook is open in another tab\.';/);
+  // A notebook key linked in while another tab holds the notebook waits, and says so.
+  assert.match(ui, /const WAITING = 'A notebook from your other device is waiting; it opens when this tab has the notebook\.';/);
+  assert.match(ui, /nbook\.readOnly \? esc\(nbook\.pending \? `\$\{ELSEWHERE\} \$\{WAITING\}` : ELSEWHERE\)/);
+  // The versions list, drawn after the rest, is locked too.
+  assert.match(ui.slice(ui.indexOf('async function toggleVersions(')), /data-restore-version[^\n]*\n[^\n]*\n\s*drawLock\(\);/);
   // Nothing the page's policy refuses: no style attributes, no inline handlers.
   assert.doesNotMatch(ui, /style=|\.style\.|\son[a-z]+="/);
   // Markdown that cannot be drawn shows the page's words as they are.
@@ -522,14 +527,22 @@ test('the Notebook says plainly what it does, and what is at stake, before anyon
   assert.match(den, /const NOTEBOOK_GOES = "Your notebook's pages are deleted from the den too\. Export it first to keep a copy\.";/);
   // Delete account is per device: the notebook leaves the den only when no linked device uses it.
   assert.match(den, /const NOTEBOOK_STAYS = 'Your linked devices keep the notebook\.';/);
-  assert.match(den, /const has = !!\(notebook && den\.notebook\?\.nbKey\);\s*const shared = den\.linkedTo\(den\.me\.key\)\.length > 0;/);
-  assert.match(den, /more = has \? \{ text: shared \? NOTEBOOK_STAYS : NOTEBOOK_GOES, button: 'Export'/);
+  const del = den.slice(den.indexOf('deleteButton.onclick'), den.indexOf("heading: 'Delete your account?'"));
+  assert.match(del, /const shared = den\.linkedTo\(den\.me\.key\)\.length > 0;\s*(\/\/[^\n]*\n\s*)*await settleNotebook\(shared\);\s*const has = !!\(notebook && den\.notebook\?\.nbKey\);/, 'with a linked device, sent first');
+  // With a linked device, changes not on the den yet are said to go: the linked devices never get them.
+  assert.match(del, /const lines = has \? \[shared \? NOTEBOOK_STAYS : NOTEBOOK_GOES, \.\.\.\(shared && den\.notebook\.unsent\(\) > 0 \? \[UNSENT_GOES\] : \[\]\)\] : \[\];/);
+  assert.match(del, /more = has \? \{ text: lines\.join\(' '\), button: 'Export'/);
   assert.match(den, /const goes = has && !shared;/);
-  assert.match(den, /if \(goes\) \{ await den\.notebook\.deleteAll\(\); gone = true; \}\s*await den\.deleteAccount\(\);/, 'the notebook leaves the den before the account does');
+  // The flag before the wait: a deleteAll failing part way is put back up too.
+  assert.match(den, /if \(goes\) \{ gone = true; await den\.notebook\.deleteAll\(\); \}\s*await den\.deleteAccount\(\);/, 'the notebook leaves the den before the account does');
   assert.match(den, /if \(gone\) await den\.notebook\.resend\(\)/, 'and goes back up when the account stays');
+  // Read again from kv in a tab that does not hold the notebook; a flush waited on 5 s at most.
+  const settle = den.slice(den.indexOf('async function settleNotebook('), den.indexOf('const forgetButton'));
+  assert.match(settle, /if \(n\.readOnly\) await n\.load\(\)\.catch/);
+  assert.match(settle, /await Promise\.race\(\[n\.flush\(\)\.catch\(\(\) => \{\}\), new Promise\(\(r\) => setTimeout\(r, 5000\)\)\]\)/);
   // Forget this device says what of the notebook goes with it, with Export at hand.
   const forget = den.slice(den.indexOf("forgetButton.onclick"), den.indexOf("heading: 'Forget this device?'"));
-  assert.match(forget, /await den\.notebook\.flush\(\)\.catch/);
+  assert.match(forget, /await settleNotebook\(true\);\s*if \(notebook && den\.notebook\?\.nbKey\)/);
   assert.match(forget, /if \(den\.notebook\.unsent\(\) > 0\) lost\.push\(UNSENT_GOES\);/);
   assert.match(forget, /if \(!\(await den\.kv\.get\('nb:keyed'\)\) && !den\.linkedTo\(den\.me\.key\)\.length\) lost\.push\(NO_KEY_GOES\);/);
   assert.match(den, /heading: 'Forget this device\?'.*danger: true, more \}/);

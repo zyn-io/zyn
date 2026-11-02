@@ -16,6 +16,7 @@ const REASON = {
   unsent: 'The den cannot be reached now, or did not take a change. It is kept here and goes up on the next try.',
 };
 const ELSEWHERE = 'The notebook is open in another tab.';
+const WAITING = 'A notebook from your other device is waiting; it opens when this tab has the notebook.';
 // What a tab that does not hold the notebook cannot do (notebook.js hold).
 const WRITES = '[data-nb="new-page"], [data-nb="new-shelf"], [data-nb="recover"], [data-nb="folder"], [data-nb="edit"], [data-nb="tags"], [data-nb="move"], [data-nb="bin-page"], [data-restore], [data-restore-version], [data-shelf-acts], .nb-body input[type="checkbox"]';
 const FOLDER_TIP = 'Pages are written there as Markdown files, a folder for each shelf, with tags in each page\'s front matter. A file you change there is not read back: your version is kept beside the page as “(edited in folder)”.';
@@ -144,13 +145,13 @@ export function mountNotebook(den, root, { phone, ask, denName = () => location.
   }
 
   function drawStatus() {
-    const s = nbook.readOnly ? 'elsewhere' : !nbook.nbKey ? '' : localTrouble ? `local:${localTrouble}` : trouble ? `kept:${trouble}:${troubleId}` : nbook.unsent() || pending ? 'saving' : 'saved';
+    const s = nbook.readOnly ? `elsewhere:${nbook.pending}` : !nbook.nbKey ? '' : localTrouble ? `local:${localTrouble}` : trouble ? `kept:${trouble}:${troubleId}` : nbook.unsent() || pending ? 'saving' : 'saved';
     if (s === lastStatus) return;
     lastStatus = s;
     const p = $('.nb-status');
     if (p.nextElementSibling?.classList.contains('bubble')) p.nextElementSibling.remove();
     p.classList.toggle('bad', !nbook.readOnly && !!(trouble || localTrouble));
-    p.innerHTML = nbook.readOnly ? esc(ELSEWHERE)
+    p.innerHTML = nbook.readOnly ? esc(nbook.pending ? `${ELSEWHERE} ${WAITING}` : ELSEWHERE)
       : localTrouble ? `Not saved on this device yet${tip(`This device could not keep the last change (${localTrouble}). The editor keeps your words and tries again every few seconds; keep this page open.`)}`
       : trouble ? `Kept on this device; not on the den yet${tip(why())}` : s === 'saving' ? 'Saving…' : s === 'saved' ? 'Saved' : '';
   }
@@ -574,6 +575,7 @@ export function mountNotebook(den, root, { phone, ask, denName = () => location.
       box.innerHTML = `<h3>Versions</h3>${vs.length
         ? `<ol>${vs.map((v) => `<li><span>${esc(when(v.at))} · ${esc(size(v.size))}</span><button type="button" class="mini ghost" data-show-version="${v.version}">Show</button><button type="button" class="mini" data-restore-version="${v.version}">Restore this version</button></li>`).join('')}</ol>`
         : '<p class="none">The den has no version of this page yet.</p>'}`;
+      drawLock();
     } catch (e) { box.innerHTML = `<p class="none">${esc(e.message)}</p>`; }
   }
 

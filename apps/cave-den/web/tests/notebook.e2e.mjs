@@ -281,10 +281,13 @@ try {
   const aIds = await itemsOf(A.p);
   const aSize = sizeOf(aIds);
   ok(await A.p.evaluate(() => window.__den.linkedTo(window.__den.me.key).length) > 0, '11. A has a linked device');
+  // A change the den cannot take now: the linked devices never get it, and the dialog says so.
+  await A.p.evaluate(async () => { const n = window.__den.notebook; n.http = () => Promise.reject(new TypeError('offline')); await n.newPage({ title: 'Offline on A', text: 'not sent' }); });
   await A.p.click('#delete-account');
   await A.p.waitForSelector('#ask[open]');
   const aSays = await A.p.textContent('#ask');
   ok(/Your linked devices keep the notebook\./.test(aSays) && !/deleted from the den too/.test(aSays) && /Export/.test(await A.p.textContent('#ask [data-more]')), '11. its dialog says the linked devices keep the notebook');
+  ok(/Changes to your notebook that are not on the den yet are deleted with this device\./.test(aSays), '11. and that changes not on the den yet are deleted with this device');
   await shot(A.p, 'delete');
   await A.p.click('#ask [data-yes]');
   ok(await until(A.p, () => !!document.querySelector('#den[hidden]'), null, 30000), '11. A is outside after deleting');
@@ -312,11 +315,24 @@ try {
   await row(B2, 'Solo').click();
   ok(await until(B2, () => /only on B/.test(document.querySelector('#notebook .nb-body')?.textContent || ''), null, 10000) && await nb(B2, 'edit').isDisabled() && await nb(B2, 'tags').isDisabled(), '11b. it reads "Solo", and "Edit" cannot be pressed');
   ok(await B2.evaluate(() => window.__den.notebook.newPage({ title: 'x' }).then(() => false, (e) => /another tab/.test(e.message))), '11b. a write there is refused');
+  // Its versions, drawn after the page: "Restore this version" cannot be pressed either.
+  await nb(B2, 'versions').click();
+  ok(await until(B2, () => document.querySelectorAll('#notebook .nb-versions [data-restore-version]').length > 0, null, 10000)
+    && await B2.evaluate(() => [...document.querySelectorAll('#notebook .nb-versions [data-restore-version]')].every((x) => x.disabled)), '11b. "Restore this version" cannot be pressed there');
+  // Forget there reads the notebook again from kv: a change the first tab could not send is said.
+  await B.p.evaluate(() => window.__den.notebook.flush());
+  await B2.evaluate(() => window.__den.notebook.load());
+  await B.p.evaluate(async () => { const n = window.__den.notebook; n.http = () => Promise.reject(new TypeError('offline')); await n.newPage({ title: 'Offline on B', text: 'kept by the first tab' }); });
+  const stale = await B2.evaluate(() => window.__den.notebook.unsent());
+  await B2.evaluate(() => document.getElementById('forget').click());
+  await B2.waitForSelector('#ask[open]');
+  ok(stale === 0 && /Changes to your notebook that are not on the den yet are deleted with this device\./.test(await B2.textContent('#ask')), '11b. "Forget this device" there says the first tab\'s unsent change goes with it');
+  await B2.click('#ask [data-close]');
   await shot(B2, 'second-tab');
   await B.p.close();
   ok(await until(B2, () => !window.__den.notebook.readOnly && !document.querySelector('#notebook [data-nb="new-page"]').disabled && !/another tab/.test(document.querySelector('#notebook .nb-status')?.textContent || ''), null, 15000), '11b. the first tab closed: the second one holds the notebook and can write');
   await B2.evaluate(async () => { const n = window.__den.notebook; await n.newPage({ title: 'From the second tab', text: 'two' }); await n.flush(); });
-  ok(await until(B2, () => window.__den.notebook.unsent() === 0, null, 10000), '11b. and what it writes goes up');
+  ok(await until(B2, () => window.__den.notebook.unsent() === 0, null, 10000) && await B2.evaluate(() => window.__den.notebook.pages().some((x) => x.title === 'Offline on B')), '11b. and what it writes goes up, with what the first tab could not send');
   const bIds = await itemsOf(B2);
   const bSize = sizeOf(bIds);
   const before = Number(host('IO.puts(Den.Notes.total())'));
@@ -369,6 +385,14 @@ try {
   await P.p.waitForSelector('#ask[open]');
   ok(/Changes to your notebook that are not on the den yet are deleted with this device\./.test(await P.p.textContent('#ask')), '12. and that changes not on the den yet go with it');
   await P.p.click('#ask [data-close]');
+  // A den that never answers: Forget waits 5 s at most, then says what goes.
+  await P.p.evaluate(async () => { const n = window.__den.notebook; n.http = () => new Promise(() => {}); await n.newPage({ title: 'Hanging', text: 'h' }); });
+  const t0 = Date.now();
+  await P.p.evaluate(() => document.getElementById('forget').click());
+  const shown = await P.p.waitForSelector('#ask[open]', { timeout: 9000 }).then(() => true, () => false);
+  const waited = Date.now() - t0;
+  ok(shown && waited < 9000 && /Changes to your notebook that are not on the den yet are deleted with this device\./.test(await P.p.textContent('#ask')), `12. with a den that never answers, Forget still asks, after ${waited} ms`);
+  if (shown) await P.p.click('#ask [data-close]');
   await P.ctx.close();
 } catch (e) {
   ok(false, `stopped: ${e.message.split('\n')[0]}`);
