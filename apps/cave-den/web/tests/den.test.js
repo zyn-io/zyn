@@ -480,3 +480,47 @@ test('a link still sends the tag older devices check, and binds the notebook key
   const take = den.slice(den.indexOf('async takeNotebook('));
   assert.ok(take.indexOf('den-link-nb-ok|') > 0 && take.indexOf('den-link-nb-ok|') < take.indexOf('linkOpen('), 'nb_ok is checked before linkOpen');
 });
+
+test('the Notebook: a tab between Chats and Settings, a button above the rooms, its own section', async () => {
+  const html = await read('../index.html');
+  const tabs = html.slice(html.indexOf('id="tabs"'), html.indexOf('</nav>', html.indexOf('id="tabs"')));
+  assert.deepEqual([...tabs.matchAll(/data-screen="([a-z]+)"/g)].map((m) => m[1]), ['list', 'notebook', 'me']);
+  assert.match(tabs, /<span>Notebook<\/span>/);
+  assert.ok(html.indexOf('id="notebook-go"') < html.indexOf('id="rooms"'), 'the desktop button sits above the rooms');
+  assert.match(html, /<section class="notebook" id="notebook" aria-label="Notebook" hidden><\/section>/);
+  assert.match(html, /id="nb-recovery">Recovery key</, 'Settings has the recovery key');
+  const build = await read('../build.sh');
+  for (const f of ['notebook.js', 'notebook-core.js', 'notebook-md.js', 'notebook-folder.js', 'notebook-ui.js']) assert.match(build, new RegExp(`[,{]${f.replace('.', '\\.')}[,}]`), `build.sh copies ${f}`);
+  const agent = await read('../../agent/build.sh');
+  assert.match(agent, /\{notebook\.js,notebook-core\.js\}/, 'the agent takes the notebook and its core, no screen');
+});
+
+test('the Notebook says plainly what it does, and what is at stake, before anyone acts', async () => {
+  const ui = await read('../notebook-ui.js');
+  for (const label of ['Notebook', 'New page', 'New shelf', 'Edit', 'Done', 'Move to…', 'Tags', 'Search', 'Bin', 'Restore', 'Versions', 'Restore this version',
+    'Keep a folder', 'Reconnect folder', 'Export', 'Recovery key', 'Save to a passkey', 'Show the code', 'Open with a recovery key',
+    'Saved', 'Saving…', 'Kept on this device; not on the den yet']) {
+    assert.ok(ui.includes(`>${label}<`) || ui.includes(`'${label}'`) || ui.includes(`? '${label}'`) || ui.includes(`${label}\${tip(`), `label: ${label}`);
+  }
+  // The recovery prompt's disclosure, inline (not behind an "i").
+  assert.match(ui, /export const DISCLOSE = 'The den cannot read your notebook and cannot open it for you\. If you lose every device and have no recovery key, your notebook is gone\.';/);
+  assert.match(ui, /<p class="nb-disclose">\$\{esc\(DISCLOSE\)\}<\/p>/);
+  // Why changes wait (429, 507, offline) is behind the status line's "i".
+  assert.match(ui, /Kept on this device; not on the den yet\$\{tip\(REASON\[trouble\]/);
+  // Nothing the page's policy refuses: no style attributes, no inline handlers.
+  assert.doesNotMatch(ui, /style=|\.style\.|\son[a-z]+="/);
+  // Markdown that cannot be drawn shows the page's words as they are.
+  assert.match(ui, /catch \{[^}]*box\.textContent = text;/s);
+  const den = await read('../den-ui.js');
+  assert.match(den, /const NOTEBOOK_GOES = "Your notebook's pages are deleted from the den too\. Export it first to keep a copy\.";/);
+  assert.match(den, /more = notebook && den\.notebook\?\.nbKey \? \{ text: NOTEBOOK_GOES, button: 'Export'/);
+  assert.match(den, /await den\.notebook\.deleteAll\(\);\s*await den\.deleteAccount\(\);/, 'the notebook leaves the den before the account does');
+  assert.match(den, /if \(event === 'notebook'\) notebook\?\.on\(d\);/, "the notebook's events reach its screen");
+});
+
+test('a conflict reloads the page in front from the den, so older editor words are never saved over it', async () => {
+  const ui = await read('../notebook-ui.js');
+  const c = ui.slice(ui.indexOf("if (d.what === 'conflict') {"));
+  assert.match(c, /if \(d\.page && d\.page === openId\) \{\s*pending = null;/);
+  assert.match(c, /await nbook\.read\(openId\)/);
+});

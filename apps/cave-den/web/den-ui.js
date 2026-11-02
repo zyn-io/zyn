@@ -6,7 +6,9 @@ import { REACTIONS as EMOJI, imageSize, inviteLink } from './den.js';
 import { mountAdmin, slowName } from './den-admin.js';
 import { passkeys, savePasskey } from './passkey.js';
 import { CASHBOARD_EMBED, boardFile, boardName, connectCashboard, isBoard } from './cashboard.js';
+import { mountNotebook } from './notebook-ui.js';
 const GROUP_MS = 5 * 60_000;
+const NOTEBOOK_GOES = "Your notebook's pages are deleted from the den too. Export it first to keep a copy.";
 // One line of text with nothing hidden in it: no bidirectional or zero-width
 // controls (which can make a name or a file name read backwards), and
 // whitespace collapsed, for names, titles and notifications.
@@ -88,11 +90,13 @@ const ICON = {
 /// `apps.cashboard`: the host's Cashboard settings ({ codes }), when it turned Cashboard on.
 export function mountDen(den, el, me, apps = {}) {
   let room = 'general';
-  // On a phone, one screen at a time: the chat list, a chat, or settings.
+  // On a phone, one screen at a time: the chat list, a chat, the notebook, or settings.
   const phone = matchMedia('(max-width: 760px)');
   let screen = 'list';
+  // The notebook, in place of the room (a desktop) or on its own tab (a phone).
+  let nbOpen = false;
   /// Whether the open room is in front of its reader: on a phone, only in a chat.
-  const looking = () => !phone.matches || screen === 'chat';
+  const looking = () => !nbOpen && (!phone.matches || screen === 'chat');
   // Epeaky's iPhone app, when this page runs in it: its push address, and switching dens.
   const app = typeof globalThis.epeakyApp?.call === 'function' ? globalThis.epeakyApp : null;
   // Cashboard: whether it is on screen, its connection once framed, and boards waiting for it.
@@ -334,14 +338,28 @@ export function mountDen(den, el, me, apps = {}) {
   /// A small form in a dialog: a heading, a line, an optional field; resolves
   /// with the field's value (or true), or null when closed.
   /// With `check`, a box under the field: resolves with { value, check }.
-  function ask({ heading, text = '', field = null, yes, danger = false, value = '', empty = false, readonly = false, check = null }) {
+  /// With `more` ({ text, button, run }), a line and a button that runs
+  /// without closing the dialog (Export, before Delete account).
+  function ask({ heading, text = '', field = null, yes, danger = false, value = '', empty = false, readonly = false, check = null, more = null, max = 60 }) {
     const d = el('ask');
     d.querySelector('h2').textContent = heading;
-    d.querySelector('.ask-text').textContent = text;
-    d.querySelector('.ask-text').hidden = !text;
+    const extra = d.querySelector('.ask-more');
+    // A page of a host's own without the line: said in the text instead.
+    const said = more && !extra ? `${text} ${more.text}` : text;
+    d.querySelector('.ask-text').textContent = said;
+    d.querySelector('.ask-text').hidden = !said;
+    if (extra) {
+      extra.hidden = !more;
+      if (more) {
+        extra.querySelector('span').textContent = more.text;
+        extra.querySelector('[data-more]').textContent = more.button;
+        extra.querySelector('[data-more]').onclick = () => more.run();
+      }
+    }
     const label = d.querySelector('.ask-field');
     label.hidden = !field;
     const input = label.querySelector('input');
+    input.maxLength = max;
     if (field) { label.querySelector('span').textContent = field; input.value = value; }
     input.readOnly = !!readonly;
     const box = d.querySelector('.ask-check');
@@ -986,7 +1004,8 @@ export function mountDen(den, el, me, apps = {}) {
   function show(s, quiet = false) {
     if (s === 'chat' && screen !== 'chat' && phone.matches && history.state?.den !== 'chat') history.pushState({ den: 'chat' }, '');
     screen = s;
-    for (const x of ['list', 'chat', 'me']) el('den').classList.toggle(`screen-${x}`, s === x);
+    for (const x of ['list', 'chat', 'me', 'notebook']) el('den').classList.toggle(`screen-${x}`, s === x);
+    if (s === 'notebook') openNotebook(); else closeNotebook();
     el('tabs').querySelectorAll('[data-screen]').forEach((b) => (b.dataset.screen === s ? b.setAttribute('aria-current', 'page') : b.removeAttribute('aria-current')));
     closeMore();
     if (s === 'chat' && !quiet && !appOpen && nearBottom()) { den.markRead(room); drawRooms(); }
@@ -1019,6 +1038,36 @@ export function mountDen(den, el, me, apps = {}) {
   };
   document.addEventListener('click', closeMore);
   phone.addEventListener('change', () => { drawDenHead(); fit(); });
+
+  // ---- The notebook -----------------------------------------------------------
+
+  const notebook = el('notebook') && den.notebook
+    ? mountNotebook(den, el('notebook'), { phone, ask, denName: () => plain(den.mod.den?.name) || location.hostname })
+    : null;
+  function openNotebook() {
+    if (!notebook) return;
+    closeApp();
+    nbOpen = true;
+    el('den-main').hidden = true;
+    el('notebook').hidden = false;
+    el('notebook-go')?.setAttribute('aria-current', 'true');
+    document.title = 'Notebook';
+    notebook.open();
+  }
+  function closeNotebook() {
+    if (!nbOpen) return;
+    nbOpen = false;
+    el('notebook').hidden = true;
+    el('den-main').hidden = false;
+    el('notebook-go')?.setAttribute('aria-current', 'false');
+    notebook.close();
+    drawHead();
+  }
+  if (el('notebook-go')) el('notebook-go').onclick = () => show('notebook');
+  if (el('nb-recovery')) {
+    if (notebook) el('nb-recovery').onclick = () => notebook.recoveryKey();
+    else el('nb-recovery').hidden = true;
+  }
   show('list', true);
 
   // ---- Search, notifications -----------------------------------------------
@@ -1243,6 +1292,7 @@ export function mountDen(den, el, me, apps = {}) {
   let nickTimer;
   let modTimer;
   den.on = (event, d) => {
+    if (event === 'notebook') notebook?.on(d);
     if (event === 'rooms' || event === 'invites') drawRooms();
     if (event === 'ready' || event === 'members') {
       counts[d.room] = people(d.members);
@@ -1405,9 +1455,13 @@ export function mountDen(den, el, me, apps = {}) {
   const deleteButton = el('delete-account');
   if (deleteButton) {
     deleteButton.onclick = async () => {
-      if (!(await ask({ heading: 'Delete your account?', text: 'This device leaves every room, your pass is removed from this den so it cannot be used again, and everything this device keeps is deleted. Messages others already received stay with them. This cannot be undone.', yes: 'Delete account', danger: true }))) return;
+      // Its notebook goes too: Export first, from the dialog itself.
+      const more = notebook && den.notebook?.nbKey ? { text: NOTEBOOK_GOES, button: 'Export', run: () => notebook.exportZip().catch((e) => status(e.message)) } : null;
+      if (!(await ask({ heading: 'Delete your account?', text: 'This device leaves every room, your pass is removed from this den so it cannot be used again, and everything this device keeps is deleted. Messages others already received stay with them. This cannot be undone.', yes: 'Delete account', danger: true, more }))) return;
       deleteButton.disabled = true;
       try {
+        // The notebook's pages off the den first: nothing opens them once the device is wiped.
+        if (den.notebook?.nbKey) await den.notebook.deleteAll();
         await den.deleteAccount();
         location.reload();
       } catch (e) { deleteButton.disabled = false; status(e.message); }

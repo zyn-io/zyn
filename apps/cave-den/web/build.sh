@@ -12,7 +12,7 @@ WEB=$(cd "$(dirname "$0")" && pwd)
 OUT=${1:-$WEB/../server/priv/page}
 ADDON=${2:-}
 rm -rf "$OUT" && mkdir -p "$OUT/den"
-cp "$WEB"/{index.html,base.css,den.css,app.js,gate.js,passkey.js,cashboard.js,den.js,notebook.js,notebook-core.js,den-ui.js,den-admin.js,config.json} "$OUT/"
+cp "$WEB"/{index.html,base.css,den.css,app.js,gate.js,passkey.js,cashboard.js,den.js,notebook.js,notebook-core.js,notebook-md.js,notebook-folder.js,notebook-ui.js,den-ui.js,den-admin.js,config.json} "$OUT/"
 cp "$WEB"/{manifest.webmanifest,sw.js} "$OUT/"
 cp -R "$WEB/icons" "$OUT/icons"
 cp "$WEB/voice-worker.js" "$OUT/den/voice-worker.js"
@@ -29,14 +29,15 @@ if [ -n "$ADDON" ]; then
   "$ADDON/build.sh" "$OUT"
   # An add-on's own page must keep every element the scripts look up that
   # the core page has: most are used without a check, so one missing breaks
-  # the page. Only the ways in a den may leave out are optional.
-  optional=" way-ask ask-note way-invite enter passkey-enter save-passkey "
+  # the page. Only the ways in a den may leave out, and the notebook (a page
+  # without it has none), are optional.
+  optional=" way-ask ask-note way-invite enter passkey-enter save-passkey notebook notebook-go nb-recovery "
   used=$(grep -ohE "el\('[a-z0-9-]+'\)|getElementById\('[a-z0-9-]+'\)" "$WEB"/app.js "$WEB"/den-ui.js "$WEB"/den-admin.js | grep -oE "'[a-z0-9-]+'" | tr -d "'" | sort -u)
   missing=()
   for id in $used; do
     if grep -q "id=\"$id\"" "$WEB/index.html" && ! grep -q "id=\"$id\"" "$OUT/index.html"; then
       case "$optional" in
-        *" $id "*) echo "note: $ADDON/index.html has no #$id (a way in this page does not offer)" >&2 ;;
+        *" $id "*) echo "note: $ADDON/index.html has no #$id (a part this page does not offer)" >&2 ;;
         *) missing+=("#$id") ;;
       esac
     fi
