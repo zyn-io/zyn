@@ -249,7 +249,12 @@ export function mountNotebook(den, root, { phone, ask, denName = () => location.
         retryTimer = setTimeout(runSaves, 3000);
         return false;
       }
-    })().finally(() => { saving = null; drawStatus(); });
+    })().finally(() => {
+      saving = null;
+      drawStatus();
+      // A change that came while saving: the editor follows it now.
+      if (!pending && !localTrouble) followEditor({ what: 'changed' }).catch(fail);
+    });
     return saving;
   }
 
@@ -273,30 +278,42 @@ export function mountNotebook(den, root, { phone, ask, denName = () => location.
       return;
     }
     if (now && now.title === title && now.text === text) { editorBase = { id, title, text }; return; }
-    // Changed under the editor: ours beside it, in the copy this editor made before if there is one.
-    const copy = copyFor.get(id);
-    const live = copy && nbook.index.pages[copy] && !nbook.index.pages[copy].binned;
+    // Changed under the editor, which holds no words of its own since: it just shows the page.
+    if (now && same(editorBase, id, job)) { refill(id, now); return; }
+    // Changed under the editor: its words beside it, in a copy. One copy per
+    // time this happens (reused only until the editor shows the page again),
+    // so words kept in an earlier copy are never written over.
+    const into = (j) => ({ title: [j.title, '(copy from this device)'].filter(Boolean).join(' '), text: j.text });
     tried = null;
-    let to = copy;
-    if (live) await nbook.edit(copy, { text });
+    let to = copyFor.get(id);
+    if (to && nbook.index.pages[to] && !nbook.index.pages[to].binned) await nbook.edit(to, into(job));
     else {
-      to = await nbook.newPage({ title: [title, '(copy from this device)'].filter(Boolean).join(' '), text, shelf: e?.shelf ?? null, tags: now?.tags || e?.tags || [] });
+      to = await nbook.newPage({ ...into(job), shelf: e?.shelf ?? null, tags: now?.tags || e?.tags || [] });
       copyFor.set(id, to);
     }
-    // Words typed while that copy was written go there too; from here the editor shows the page.
-    const later = pending?.id === id && pending !== job ? pending : null;
-    if (pending?.id === id) pending = null;
+    // Words typed while that copy was written go there too, each pending until it is kept.
+    while (pending && pending !== job && pending.id === id) {
+      const later = pending;
+      await nbook.edit(to, into(later));
+      if (pending === later) pending = null;
+    }
     if (!now) {
       // The page itself is gone: the editor goes on in its copy.
+      const c = await nbook.read(to);
+      copyFor.delete(id);
       if (openId === id) openId = to;
-      editorBase = { id: to, ...await nbook.read(to) };
-    } else {
-      editorBase = { id, title: now.title, text: now.text };
-      if (openId === id && editing && $('.nb-text')) { $('.nb-text').value = now.text; $('.nb-title-in').value = now.title; }
-    }
-    if (later) await nbook.edit(to, { text: later.text });
+      editorBase = { id: to, title: c.title, text: c.text };
+      if (openId === to && editing && $('.nb-title-in')) $('.nb-title-in').value = c.title;
+    } else refill(id, now);
     say('This page was changed on another device first. Your words are kept beside it in “(copy from this device)”; the editor shows the page as it is now.');
     drawList();
+  }
+
+  /// The editor shows the page as it is; a divergence after this gets a copy of its own.
+  function refill(id, p) {
+    editorBase = { id, title: p.title, text: p.text };
+    copyFor.delete(id);
+    if (openId === id && editing && $('.nb-text')) { $('.nb-text').value = p.text; $('.nb-title-in').value = p.title; }
   }
 
   /// The page changed while the editor is open: with nothing unsaved in the
@@ -305,8 +322,14 @@ export function mountNotebook(den, root, { phone, ask, denName = () => location.
   async function followEditor(d) {
     if (!editing || !openId) return;
     if (d.what === 'conflict' && d.page && d.page === openId) {
-      if (nbook.index.pages[openId]) copyFor.set(openId, d.id);
-      else {
+      if (nbook.index.pages[openId]) {
+        // The copy notebook.js made holds what this device sent. Words the
+        // editor holds beyond that go into the same copy; with none, the
+        // editor just shows the page (below).
+        const t = $('.nb-text');
+        const ti = $('.nb-title-in');
+        if (saving || pending || !editorBase || !t || t.value !== editorBase.text || ti.value !== editorBase.title) copyFor.set(openId, d.id);
+      } else {
         // The den refused the page outright: its copy is the page now.
         openId = d.id;
         if (pending?.id === d.page) pending = { ...pending, id: d.id };
@@ -326,9 +349,7 @@ export function mountNotebook(den, root, { phone, ask, denName = () => location.
     if (!p || id !== openId || !editing || saving || pending || !text || !title || editorBase?.id !== id) return;
     if (text.value !== editorBase.text || title.value !== editorBase.title) return;
     if (p.text === editorBase.text && p.title === editorBase.title) return;
-    text.value = p.text;
-    title.value = p.title;
-    editorBase = { id, title: p.title, text: p.text };
+    refill(id, p);
     say('This page was changed on another device. The editor shows its text now.');
   }
 

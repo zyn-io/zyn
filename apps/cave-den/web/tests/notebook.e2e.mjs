@@ -183,7 +183,17 @@ try {
   ok(await until(A.p, ([i]) => window.__den.notebook.read(i).then((x) => x.text.includes('Conflict from A2') && !x.text.includes('unsaved during conflict')), [plans], 5000), "5b. after the conflict the page keeps A2's text");
   ok(await until(A.p, async () => (await Promise.all(window.__den.notebook.pages().filter((x) => x.title.startsWith('Plans')).map((x) => window.__den.notebook.read(x.id)))).some((c) => c.text.includes('unsaved during conflict?')), null, 5000), "5b. and A's words, the ones in flight and the ones typed after, are in a copy");
   ok(await until(A.p, () => { const v = document.querySelector('#notebook .nb-text')?.value || ''; return v.includes('Conflict from A2') && !v.includes('unsaved during conflict'); }, null, 5000), '5b. and the editor shows the page as it is');
-  ok((await copies()).length <= 2, `5b. one copy per time the page changed under the editor (${(await copies()).length})`);
+  // A third time, later in the same session: a copy of its own; the earlier copies keep their words.
+  ok(await a2Edit(A2.p, 'Third change from A2') === 0, '5b. A2 changes it once more');
+  await A.p.evaluate(() => { const t = document.querySelector('#notebook .nb-text'); t.value += '\nsecond divergence'; });
+  await A.p.evaluate(() => window.__den.notebook.sync());
+  await A.p.press('#notebook .nb-text', 'End');
+  await A.p.keyboard.type('%');
+  ok(await until(A.p, () => { const v = document.querySelector('#notebook .nb-text')?.value || ''; return v.includes('Third change from A2') && !v.includes('second divergence'); }, null, 5000), '5b. after the third change the editor shows the page again');
+  const cs = await copies();
+  ok(cs.length === 3 && cs.filter((t) => t.includes('A was typing!')).length === 1 && cs.filter((t) => t.includes('unsaved during conflict?')).length === 1 && cs.filter((t) => t.includes('second divergence%')).length === 1
+    && !cs.some((t) => t.includes('A was typing!') && t.includes('second divergence')), `5b. three times changed under the editor: three copies, each with its own words (${cs.length})`);
+  ok(await until(A.p, ([i]) => window.__den.notebook.read(i).then((x) => x.text.includes('Third change from A2') && !x.text.includes('second divergence')), [plans], 5000), "5b. and the page keeps A2's text");
   // This device cannot keep a change: the editor keeps the words and tries again.
   await A.p.evaluate(() => { const kv = window.__den.kv; window.__put = kv.put; kv.put = (k, v) => (String(k).startsWith('nb:') ? Promise.reject(new Error('the disk is full')) : window.__put(k, v)); });
   await A.p.press('#notebook .nb-text', 'End');

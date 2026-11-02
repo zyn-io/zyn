@@ -524,9 +524,14 @@ test('the editor never saves over a page changed elsewhere, and never drops what
   // Written only while the page is as the editor last saw or wrote it; otherwise beside it.
   assert.match(save, /if \(now && \(same\(editorBase, id, now\) \|\| same\(tried, id, now\)\)\) \{/);
   assert.match(save, /'\(copy from this device\)'/);
+  // With no words of its own since, a page changed elsewhere is just shown: no copy of old text.
+  assert.ok(save.indexOf('if (now && same(editorBase, id, job)) { refill(id, now); return; }') < save.indexOf('nbook.newPage('));
+  // A copy is reused only until the editor shows the page again; words typed meanwhile stay pending until kept there.
+  assert.match(ui, /function refill\(id, p\) \{\s*editorBase = \{ id, title: p\.title, text: p\.text \};\s*copyFor\.delete\(id\);/);
+  assert.match(save, /await nbook\.edit\(to, into\(later\)\);\s*if \(pending === later\) pending = null;/);
   // A conflict while editing marks the copy the editor's words go to; it drops nothing pending.
   const follow = ui.slice(ui.indexOf('async function followEditor('));
-  assert.match(follow, /copyFor\.set\(openId, d\.id\)/);
+  assert.match(follow, /if \(saving \|\| pending \|\| !editorBase \|\| !t \|\| t\.value !== editorBase\.text \|\| ti\.value !== editorBase\.title\) copyFor\.set\(openId, d\.id\);/);
   assert.doesNotMatch(ui, /pending = null;\s*if \(!nbook\.index/);
   // A failed save stays pending and is tried again.
   assert.match(ui, /retryTimer = setTimeout\(runSaves, 3000\);/);
