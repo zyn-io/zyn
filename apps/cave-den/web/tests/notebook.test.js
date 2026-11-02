@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { test } from 'node:test';
 import { Notebook } from '../notebook.js';
-import { newKey, indexOf, open, recoveryCode } from '../notebook-core.js';
+import { newKey, indexOf, open, recoveryCode, linkPair, linkSeal } from '../notebook-core.js';
 
 const DAY = 86_400_000;
 const unb64 = (s) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
@@ -581,4 +581,144 @@ test('deleteAll also deletes the index of a notebook this device left', async ()
   assert.ok(!den.items.has(former), 'the former index is gone');
   assert.ok(!den.items.has((await indexOf(await keyOf(a))).id), 'and the index in use');
   assert.equal(den.items.size, 0);
+});
+
+// Device linking, as den.js runs it: useLink and onLink on DenClient-shaped
+// stubs holding only what they use. Each one's send is kept, not sent; a test
+// hands it to the other device with its sender's key, as MLS would.
+async function linker(den, key) {
+  const { DenClient } = await import('../dist/den.js');
+  const d = device(den);
+  const c = Object.create(DenClient.prototype);
+  Object.assign(c, {
+    me: { key, nick: 'Ada' }, notebook: d.nb, sent: [], claimed: [],
+    send: async (room, doc) => { c.sent.push(doc); },
+    claim: async (k) => { c.claimed.push(k); },
+    on: d.client.on,
+    den: { rooms: () => ['r'] }, rooms: new Map(),
+  });
+  d.adopted = [];
+  const adopt = d.nb.adopt.bind(d.nb);
+  d.nb.adopt = (k) => { d.adopted.push(k); return adopt(k); };
+  return { ...d, c, key, linked: () => d.events.some(([e]) => e === 'linked') };
+}
+
+const until = async (f) => {
+  for (let i = 0; i < 400 && !(await f()); i++) await new Promise((r) => setTimeout(r, 5));
+  assert.ok(await f(), 'in time');
+};
+const settle = () => new Promise((r) => setTimeout(r, 30));
+const A = 'a'.repeat(64);
+const B = 'b'.repeat(64);
+
+// B types A's code; A answers. The ask and the answer as sent.
+async function link(a, b) {
+  const shown = a.c.startLink();
+  const code = shown.replace('-', '');
+  await b.c.useLink(shown);
+  const ask = b.c.sent.at(-1);
+  await a.c.onLink('r', { ...ask, key: b.key });
+  await until(() => a.c.sent.length > 0);
+  return { code, ask, answer: a.c.sent.at(-1) };
+}
+
+test('a linked device gets the notebook key, and its own pages join that notebook', async () => {
+  const den = fakeDen();
+  const a = await linker(den, A);
+  const pa = await a.nb.newPage({ title: 'From A', text: 'a words' });
+  await a.nb.flush();
+  const b = await linker(den, B);
+  const pb = await b.nb.newPage({ title: 'From B', text: 'b words' });
+  await b.nb.flush();
+
+  const { code, ask, answer } = await link(a, b);
+  assert.equal(ask.t, 'link-ask');
+  assert.equal(ask.tag, sha(`den-link-ask|${code}|${B}`), 'the tag older devices check is unchanged');
+  assert.equal(typeof ask.nb_pub, 'string');
+  assert.equal(ask.nb_tag, sha(`den-link-nb|${code}|${B}|${ask.nb_pub}`));
+  assert.ok(b.c.linkAsk.priv, 'the private half stays in memory beside the ask');
+  assert.equal(JSON.stringify(ask).includes('priv'), false, 'and is never sent');
+  assert.equal(answer.t, 'link');
+  assert.equal(answer.to, B);
+  assert.equal(answer.tag, sha(`den-link-ok|${code}|${A}|${B}`));
+  assert.equal(answer.nb_ok, sha(`den-link-nb-ok|${code}|${A}|${B}|${answer.nb.eph}|${answer.nb.iv}|${answer.nb.sealed}`));
+
+  await b.c.onLink('r', { ...answer, key: A });
+  assert.equal(b.c.linkAsk, null, 'the ask, and its private key, are dropped once used');
+  await until(async () => (await b.kv.get('nb:key')) === (await a.kv.get('nb:key')));
+  await b.nb.sync();
+  assert.ok(b.linked() && a.linked());
+  assert.deepEqual(b.c.claimed, [A]);
+  assert.deepEqual(a.c.claimed, [B]);
+
+  await a.nb.sync();
+  assert.ok(a.nb.index.pages[pb], "B's page is in A's index");
+  assert.equal((await a.nb.read(pb)).text, 'b words');
+  assert.equal((await b.nb.read(pa)).text, 'a words');
+});
+
+test('a first device with no notebook makes one to answer a link', async () => {
+  const den = fakeDen();
+  const a = await linker(den, A);
+  const b = await linker(den, B);
+  const { answer } = await link(a, b);
+  assert.ok(answer.nb && a.nb.nbKey, 'made, and sealed');
+  await b.c.onLink('r', { ...answer, key: A });
+  await until(async () => (await b.kv.get('nb:key')) === (await a.kv.get('nb:key')));
+  await b.nb.sync();
+  const p = await b.nb.newPage({ title: 'Later', text: 'on B' });
+  await b.nb.flush();
+  await a.nb.sync();
+  assert.equal((await a.nb.read(p)).text, 'on B');
+});
+
+test('a link-ask whose nb_tag was made with another code, or with none, gets no notebook key', async () => {
+  const den = fakeDen();
+  const pair = await linkPair();
+  const asks = [
+    (code) => ({ nb_pub: pair.pub, nb_tag: sha(`den-link-nb|zzzzzzzzzz|${B}|${pair.pub}`) }), // another code
+    (code) => ({ nb_pub: pair.pub, nb_tag: sha(`den-link-nb|${code}|${A}|${pair.pub}`) }), // another device's key
+    (code) => ({ nb_pub: pair.pub }), // no nb_tag
+    () => ({}), // an older device: neither
+  ];
+  for (const extra of asks) {
+    const a = await linker(den, A);
+    const code = a.c.startLink().replace('-', '');
+    await a.c.onLink('r', { t: 'link-ask', tag: sha(`den-link-ask|${code}|${B}`), ...extra(code), key: B });
+    await until(() => a.c.sent.length > 0);
+    const answer = a.c.sent[0];
+    assert.equal(answer.tag, sha(`den-link-ok|${code}|${A}|${B}`), 'the link itself goes ahead');
+    assert.equal('nb' in answer, false);
+    assert.equal('nb_ok' in answer, false);
+    assert.equal(a.nb.nbKey, null, 'and no notebook was made for it');
+  }
+});
+
+test('a box not bound to the link by nb_ok is ignored, and the link still goes ahead', async () => {
+  const den = fakeDen();
+  const other = newKey();
+  const variants = [
+    // Another notebook key, sealed to B's own public key, under the real nb_ok.
+    async (ans, ask) => ({ ...ans, nb: await linkSeal(ask.nb_pub, other) }),
+    // The real box, its nb_ok made with another code.
+    async (ans) => ({ ...ans, nb_ok: sha(`den-link-nb-ok|zzzzzzzzzz|${A}|${B}|${ans.nb.eph}|${ans.nb.iv}|${ans.nb.sealed}`) }),
+    // A byte of the sealed key changed.
+    async (ans) => ({ ...ans, nb: { ...ans.nb, sealed: btoa(String.fromCharCode(...unb64(ans.nb.sealed).map((x, i) => (i ? x : x ^ 1)))) } }),
+    // No nb_ok at all.
+    async (ans) => { const { nb_ok, ...rest } = ans; return rest; },
+  ];
+  for (const bend of variants) {
+    const a = await linker(den, A);
+    await a.nb.newPage({ title: 'A', text: 'a' });
+    const b = await linker(den, B);
+    await b.nb.newPage({ title: 'B', text: 'b' });
+    const keyB = await b.kv.get('nb:key');
+    const { ask, answer } = await link(a, b);
+    await b.c.onLink('r', { ...(await bend(answer, ask)), key: A });
+    await until(() => b.linked());
+    await settle();
+    assert.deepEqual(b.c.claimed, [A], 'linked all the same');
+    assert.deepEqual(b.adopted, [], 'no key adopted');
+    assert.equal(await b.kv.get('nb:key'), keyB, "B keeps its own notebook");
+  }
 });

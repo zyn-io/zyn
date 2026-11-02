@@ -86,3 +86,9 @@ test('a notebook key sealed to a linked device opens only there', async () => {
   await assert.rejects(linkOpen(other.priv, box));
   for (const f of ['eph', 'iv', 'sealed']) assert.equal(typeof box[f], 'string');
 });
+
+test('a link box that opens to anything but a 32 byte key is refused', async () => {
+  const b = await linkPair();
+  for (const n of [0, 16, 31, 33, 64]) await assert.rejects(linkOpen(b.priv, await linkSeal(b.pub, new Uint8Array(n))), `${n} bytes`);
+  assert.equal((await linkOpen(b.priv, await linkSeal(b.pub, newKey()))).length, 32);
+});

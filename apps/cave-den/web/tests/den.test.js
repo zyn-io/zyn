@@ -466,3 +466,17 @@ test('every module of the page parses', () => {
     execFileSync(process.execPath, ['--check', new URL(`../${f}`, import.meta.url).pathname]);
   }
 });
+
+test('a link still sends the tag older devices check, and binds the notebook key to the code', async () => {
+  const den = await read('../den.js');
+  // Unchanged, so an older first device still links a newer one, and the other way round.
+  assert.match(den, /const tag = await sha\(`den-link-ask\|\$\{code\}\|\$\{this\.me\.key\}`\);/);
+  assert.match(den, /\{ t: 'link-ask', tag, \.\.\.nb \}/);
+  assert.match(den, /sha\(`den-link-ok\|\$\{code\}\|\$\{this\.me\.key\}\|\$\{m\.key\}`\)/);
+  // The asking device's public key is bound to the code and its own key, and checked so.
+  assert.match(den, /nb_tag: await sha\(`den-link-nb\|\$\{code\}\|\$\{this\.me\.key\}\|\$\{pair\.pub\}`\)/);
+  assert.match(den, /m\.nb_tag !== await sha\(`den-link-nb\|\$\{code\}\|\$\{m\.key\}\|\$\{m\.nb_pub\}`\)/);
+  // The box is bound to the link, and checked before it is opened.
+  const take = den.slice(den.indexOf('async takeNotebook('));
+  assert.ok(take.indexOf('den-link-nb-ok|') > 0 && take.indexOf('den-link-nb-ok|') < take.indexOf('linkOpen('), 'nb_ok is checked before linkOpen');
+});

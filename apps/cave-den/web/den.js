@@ -21,6 +21,7 @@
 import { Socket } from './den/phoenix.mjs';
 import init, { Den, token_blind as tokenBlind, token_finalize as tokenFinalize } from './den/den_mls.js';
 import { Notebook } from './notebook.js';
+import { linkPair, linkSeal, linkOpen } from './notebook-core.js';
 
 const KEEP = 1000;
 /// A task's states (A2A's, without auth-required); the last four are final.
@@ -1525,15 +1526,22 @@ export class DenClient {
   }
 
   /// On the other device: the code from the first. The rooms hear a hash of
-  /// it with this device's key, which only the first device can check.
+  /// it with this device's key, which only the first device can check. With
+  /// it goes a public key, bound to the code, for the first device to seal the
+  /// notebook key to; its private half stays in memory beside the ask and goes
+  /// with it.
   async useLink(typed) {
     const code = String(typed || '').toLowerCase().replace(/[^a-z0-9]/g, '');
     if (code.length !== 10) throw new Error('A link code is ten letters and digits, as the other device shows it.');
-    this.linkAsk = { code, until: Date.now() + 10 * 60_000 };
+    const pair = await linkPair().catch(() => null);
+    const ask = this.linkAsk = { code, until: Date.now() + 10 * 60_000, priv: pair?.priv };
+    const t = setTimeout(() => { if (this.linkAsk === ask) this.linkAsk = null; }, 10 * 60_000);
+    t.unref?.();
     const tag = await sha(`den-link-ask|${code}|${this.me.key}`);
+    const nb = pair ? { nb_pub: pair.pub, nb_tag: await sha(`den-link-nb|${code}|${this.me.key}|${pair.pub}`) } : {};
     const rooms = this.den.rooms().filter((r) => this.rooms.get(r)?.kind !== 'private');
     if (!rooms.length) throw new Error('Enter a room first.');
-    for (const room of rooms) await this.send(room, { t: 'link-ask', tag }).catch(() => {});
+    for (const room of rooms) await this.send(room, { t: 'link-ask', tag, ...nb }).catch(() => {});
   }
 
   /// A link code's hash from another device (on the first), or the first
@@ -1547,13 +1555,13 @@ export class DenClient {
       this.linkCode = null;
       const tag = await sha(`den-link-ok|${code}|${this.me.key}|${m.key}`);
       later(async () => {
-        await this.send(room, { t: 'link', to: m.key, tag });
+        await this.send(room, { t: 'link', to: m.key, tag, ...await this.sealNotebook(code, m) });
         await this.claim(m.key);
         this.on('linked', { key: m.key });
       });
     }
     if (m.t === 'link' && m.to === this.me.key && this.linkAsk && Date.now() < this.linkAsk.until && typeof m.tag === 'string') {
-      const { code } = this.linkAsk;
+      const { code, priv } = this.linkAsk;
       if (m.tag !== await sha(`den-link-ok|${code}|${m.key}|${this.me.key}`)) return;
       this.linkAsk = null;
       later(async () => {
@@ -1562,7 +1570,36 @@ export class DenClient {
         if (!this.me.nick && this.nickFor(m.key)) await this.setNick(this.nickFor(m.key));
         this.on('linked', { key: m.key });
       });
+      later(() => this.takeNotebook(code, m, priv));
     }
+  }
+
+  /// On the first device: the notebook key sealed to the device being linked
+  /// (a notebook made first if there is none), when the public key it sent is
+  /// bound to the code and its own key. Nothing for an older device, which
+  /// sends none: it links as before.
+  async sealNotebook(code, m) {
+    if (!this.notebook || typeof m.nb_pub !== 'string' || typeof m.nb_tag !== 'string') return {};
+    if (m.nb_tag !== await sha(`den-link-nb|${code}|${m.key}|${m.nb_pub}`)) return {};
+    try {
+      await this.notebook.create();
+      const nb = await linkSeal(m.nb_pub, this.notebook.nbKey);
+      return { nb, nb_ok: await sha(`den-link-nb-ok|${code}|${this.me.key}|${m.key}|${nb.eph}|${nb.iv}|${nb.sealed}`) };
+    } catch { return {}; }
+  }
+
+  /// On the linked device: the notebook key from the first device's answer,
+  /// taken only when nb_ok binds the box to this link (code, both keys, the
+  /// box itself). This device's own pages move into that notebook.
+  async takeNotebook(code, m, priv) {
+    const nb = m.nb;
+    if (!priv || !this.notebook || !nb || typeof nb !== 'object') return;
+    if (![nb.eph, nb.iv, nb.sealed, m.nb_ok].every((x) => typeof x === 'string')) return;
+    if (m.nb_ok !== await sha(`den-link-nb-ok|${code}|${m.key}|${this.me.key}|${nb.eph}|${nb.iv}|${nb.sealed}`)) return;
+    let nbKey;
+    try { nbKey = await linkOpen(priv, nb); } catch { return; }
+    // Its own pages are kept either way; what did not reach the den is said so.
+    try { await this.notebook.adopt(nbKey); } catch { this.on('notebook', { what: 'unsent' }); }
   }
 
   /// Say, in every room, that `key` is this member's too.

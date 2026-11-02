@@ -140,5 +140,7 @@ export async function linkSeal(peerPub, nbKey) {
 
 export async function linkOpen(priv, box) {
   const k = await linkKey(priv, await importPub(box.eph), 'decrypt');
-  return new Uint8Array(await subtle.decrypt({ name: 'AES-GCM', iv: unb64(box.iv) }, k, unb64(box.sealed)));
+  const nbKey = new Uint8Array(await subtle.decrypt({ name: 'AES-GCM', iv: unb64(box.iv) }, k, unb64(box.sealed)));
+  if (nbKey.length !== 32) throw new Error('That is not a notebook key.');
+  return nbKey;
 }
