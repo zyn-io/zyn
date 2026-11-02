@@ -26,11 +26,35 @@ defmodule Den.NotesTest do
     assert {:error, :forbidden} = Den.Notes.put(@id, "short", 0, "a")
   end
 
-  test "at most :note_versions are kept, the oldest dropped" do
+  test "versions made within one hour: the newest :note_versions are kept" do
     Application.put_env(:den, :limits, %{note_versions: 3})
     for v <- 0..4, do: {:ok, _} = Den.Notes.put(@id, @w, v, "v#{v}")
     assert [5, 4, 3] = Enum.map(Den.Notes.versions(@id), & &1.version)
     assert :error = Den.Notes.get(@id, 1)
+  end
+
+  test "beyond the newest :note_versions, the newest of each hour (48 h) and of each day (90 days) are kept" do
+    Application.put_env(:den, :limits, %{note_versions: 3})
+    now = Den.Rooms.now()
+    day = DateTime.new!(Date.add(DateTime.to_date(now), -30), ~T[00:00:00])
+    hour = %{DateTime.add(now, -20, :hour) | minute: 0, second: 0}
+
+    made = [
+      {1, DateTime.add(now, -200, :day)},
+      {2, DateTime.add(day, 1, :hour)},
+      {3, DateTime.add(day, 3, :hour)},
+      {4, DateTime.add(hour, 5, :minute)},
+      {5, DateTime.add(hour, 30, :minute)},
+      {6, DateTime.add(now, -3, :hour)},
+      {7, now},
+      {8, now}
+    ]
+
+    Den.Repo.insert_all("notes", [%{id: @id, version: 8, write_hash: :crypto.hash(:sha256, @w) |> Base.encode16(case: :lower), updated_at: now}])
+    Den.Repo.insert_all("note_versions", for({v, t} <- made, do: %{id: @id, version: v, bytes: "v#{v}", size: 2, made_at: t}))
+    assert {:ok, 9} = Den.Notes.put(@id, @w, 8, "v9")
+    # 9, 8, 7 the newest; 6 and 5 the last of their hours; 3 the last of its day.
+    assert [9, 8, 7, 6, 5, 3] = Enum.map(Den.Notes.versions(@id), & &1.version)
   end
 
   test "one version is at most :note_max, the den at most :notes_bytes" do

@@ -51,15 +51,41 @@ defmodule Den.Notes do
   end
 
   # Inside the transaction: the den's room, the version row, the item row,
-  # then the oldest versions beyond `:note_versions` dropped.
+  # then the versions the thinning rule (`thin/3`) does not keep dropped.
   defp add(id, version, bytes, item) do
     if total() + byte_size(bytes) > Den.Limits.get(:notes_bytes), do: Repo.rollback(:full)
     now = Den.Rooms.now()
     item.(now)
     Repo.insert_all("note_versions", [%{id: id, version: version, bytes: bytes, size: byte_size(bytes), made_at: now}])
-    keep = Den.Limits.get(:note_versions)
-    Repo.delete_all(from v in "note_versions", where: v.id == ^id and v.version <= ^(version - keep))
+    made = Repo.all(from v in "note_versions", where: v.id == ^id, select: {v.version, type(v.made_at, :utc_datetime)})
+    drop = thin(made, now, Den.Limits.get(:note_versions))
+    if drop != [], do: Repo.delete_all(from v in "note_versions", where: v.id == ^id and v.version in ^drop)
     version
+  end
+
+  @doc """
+  Of an item's versions (`{version, made_at}`), the ones to drop: every one
+  but the newest `keep`, the newest of each hour of the last 48 hours and the
+  newest of each day of the last 90 days (by when each was made, UTC). A day
+  of edits keeps its last state, and a long session does not push out last
+  week.
+  """
+  def thin(made, now, keep) do
+    newest = made |> Enum.sort_by(&elem(&1, 0), :desc)
+    kept =
+      MapSet.new(Enum.take(newest, keep), &elem(&1, 0))
+      |> MapSet.union(last_of(newest, DateTime.add(now, -48, :hour), fn t -> {DateTime.to_date(t), t.hour} end))
+      |> MapSet.union(last_of(newest, DateTime.add(now, -90, :day), &DateTime.to_date/1))
+
+    for {v, _} <- newest, not MapSet.member?(kept, v), do: v
+  end
+
+  # The newest version in each bucket of those made since `since`.
+  defp last_of(newest, since, bucket) do
+    newest
+    |> Enum.filter(fn {_, t} -> DateTime.compare(t, since) != :lt end)
+    |> Enum.uniq_by(fn {_, t} -> bucket.(t) end)
+    |> MapSet.new(&elem(&1, 0))
   end
 
   @doc "A kept version of `id` (a number, or `:latest`)."
