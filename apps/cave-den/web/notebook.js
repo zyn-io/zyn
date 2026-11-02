@@ -47,6 +47,7 @@ export class Notebook {
     this.outbox = new Set(); // ids changed here and not yet on the den
     this.gen = new Map(); // id → how many changes this session, so a send never clears a newer one
     this.former = []; // { id, write } of indexes this device left: deleted only by deleteAll
+    this.pending = false; // a notebook key linked in while another tab held the notebook (nb:pending-key)
   }
 
   get kv() { return this.client.kv; }
@@ -80,6 +81,7 @@ export class Notebook {
           this.emit('lock');
           this.emit('changed');
           if (this.outbox.size) this.schedule();
+          await this.takePending().catch(() => {});
           return forever();
         }).catch(() => {});
         return undefined;
@@ -96,6 +98,7 @@ export class Notebook {
 
   async load() {
     this.clear();
+    this.pending = !!(await this.kv.get('nb:pending-key'));
     const k = await this.kv.get('nb:key');
     if (!k) return false;
     this.nbKey = unb64(k);
@@ -180,9 +183,16 @@ export class Notebook {
 
   /// This device's notebook joins the one nbKey opens: its pages keep their
   /// own keys, so only the index changes. It waits for any flush on its way.
+  /// In a tab that does not hold the notebook, the key waits in kv
+  /// (nb:pending-key) until this tab, or the one that holds it, takes it.
   adopt(nbKey) {
     return this.serial(async () => {
-      this.mine();
+      if (this.readOnly) {
+        await this.kv.put('nb:pending-key', b64(nbKey));
+        this.pending = true;
+        this.emit('waiting');
+        return;
+      }
       if (this.nbKey && same(this.nbKey, nbKey)) return;
       let got = null;
       try { got = await this.fetchIndex(await indexOf(nbKey)); } catch { /* offline: merged on the next flush */ }
@@ -190,6 +200,18 @@ export class Notebook {
       await this.take(nbKey, got ? got.index : emptyIndex(), got ? got.version : 0, !got || mine);
       await this.syncNow();
     });
+  }
+
+  /// A notebook key that came by link while another tab held the notebook,
+  /// taken now that this one does. It stays in kv until it is taken.
+  async takePending() {
+    if (this.readOnly) return;
+    const k = await this.kv.get('nb:pending-key');
+    if (!k) return;
+    await this.adopt(unb64(k));
+    await this.kv.del('nb:pending-key');
+    this.pending = false;
+    this.emit('changed');
   }
 
   /// Opens the notebook a recovery code names. It never makes one: a key with
@@ -596,7 +618,7 @@ export class Notebook {
   /// The index and every page, to go up again as new items (the den lost
   /// them, or Delete account took them off and then failed).
   async resend() {
-    if (!this.nbKey) return;
+    if (!this.nbKey || this.readOnly) return;
     for (const id of [this.ix.id, ...Object.keys(this.index.pages)]) {
       this.ver[id] = 0;
       this.mark(id);
@@ -712,20 +734,28 @@ export class Notebook {
 
   /// Every page and the index, deleted on the den (Delete account). What other
   /// devices added is fetched first, so it goes too. This device's copy stays
-  /// until the device itself is wiped (resend puts it back up).
+  /// until the device itself is wiped (resend puts it back up). A failure
+  /// part way puts all of it back up: the den may have lost some already.
   deleteAll() {
     return this.serial(async () => {
       if (!this.nbKey) return;
       this.mine();
       clearTimeout(this.timer);
-      await this.pull();
-      for (const f of this.former) await this.remove(f.id, f.write);
+      try {
+        await this.pull();
+        for (const [id, e] of Object.entries(this.index.pages)) {
+          if (!await this.remove(id, e.write)) throw new Error('The den would not delete a page of this notebook.');
+        }
+        await this.remove(this.ix.id, this.ix.write);
+        // The indexes this device left, last: their pages are in this one, so
+        // a failure before here leaves them, and nb:former, as they were.
+        for (const f of this.former) await this.remove(f.id, f.write);
+      } catch (e) {
+        await this.resend();
+        throw e;
+      }
       this.former = [];
       await this.kv.put('nb:former', []);
-      for (const [id, e] of Object.entries(this.index.pages)) {
-        if (!await this.remove(id, e.write)) throw new Error('The den would not delete a page of this notebook.');
-      }
-      await this.remove(this.ix.id, this.ix.write);
       this.outbox.clear();
       this.ver = {};
       await this.saveState();

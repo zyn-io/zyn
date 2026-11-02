@@ -18,7 +18,7 @@ function memKv() {
 
 // The den's /notes routes, in memory. mode: 'ok', 'full' (507), 'quota' (429), 'offline' (fetch throws).
 function fakeDen() {
-  const den = { items: new Map(), mode: 'ok', posts: [], indexConflicts: false, delay: 0 };
+  const den = { items: new Map(), mode: 'ok', posts: [], deletes: [], indexConflicts: false, delay: 0 };
   const json = (status, body) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
   den.fetch = async (url, init = {}) => {
     if (den.mode === 'offline') throw new TypeError('fetch failed');
@@ -37,6 +37,12 @@ function fakeDen() {
       return json(200, { versions });
     }
     if (method === 'POST' && (m = u.pathname.match(/^\/notes\/([0-9a-f]{64})\/delete$/))) {
+      // failDelete: the nth delete fails with failWith (a status, or 'offline').
+      den.deletes.push(m[1]);
+      if (den.failDelete && den.deletes.length === den.failDelete) {
+        if (den.failWith === 'offline') throw new TypeError('fetch failed');
+        return json(den.failWith || 503, { error: 'try again later' });
+      }
       const it = den.items.get(m[1]);
       if (it && it.hash !== sha(JSON.parse(init.body).write)) return json(403, { error: 'no' });
       den.items.delete(m[1]);
@@ -911,4 +917,109 @@ test('a second tab is read-only until the first one closes', async () => {
   await agent.nb.hold('epeaky-notebook:x', null);
   await agent.nb.hold(null);
   assert.equal(agent.nb.readOnly, false);
+});
+
+test('Delete account failing midway puts the whole notebook back up', async () => {
+  for (const fail of [503, 429, 'offline']) {
+    const den = fakeDen();
+    const a = device(den);
+    const ids = [];
+    for (const t of ['One', 'Two', 'Three']) ids.push(await a.nb.newPage({ title: t, text: t.toLowerCase() }));
+    await a.nb.flush();
+    assert.equal(den.items.size, 4);
+    den.failDelete = 3;
+    den.failWith = fail;
+    await assert.rejects(a.nb.deleteAll());
+    assert.equal(den.items.size, 2, `${fail}: two pages went before the failure`);
+    den.failDelete = 0;
+    // Every page and the index wait to go up, kept so on the device too.
+    assert.equal(a.nb.unsent(), 4, `${fail}: all of it is unsent`);
+    assert.equal((await a.kv.get('nb:outbox')).length, 4);
+    await a.nb.sync();
+    assert.equal(a.nb.unsent(), 0, `${fail}: and it goes up on the next sync`);
+    assert.equal(den.items.size, 4);
+    const b = device(den);
+    await b.nb.adopt(await keyOf(a));
+    for (const [i, id] of ids.entries()) assert.equal((await b.nb.read(id)).text, ['one', 'two', 'three'][i], `${fail}: another device reads it all`);
+  }
+});
+
+test('deleteAll deletes the indexes this device left last, and lists them until they are gone', async () => {
+  const den = fakeDen();
+  const a = device(den);
+  await a.nb.newPage({ title: 'From A', text: 'a' });
+  await a.nb.flush();
+  const b = device(den);
+  await b.nb.newPage({ title: 'From B', text: 'b' });
+  await b.nb.flush();
+  const former = (await indexOf(await keyOf(b))).id;
+  await b.nb.adopt(await keyOf(a));
+  // The second delete fails: one page is gone by then.
+  den.failDelete = 2;
+  await assert.rejects(b.nb.deleteAll());
+  assert.ok(den.items.has(former), 'a failure on the pages leaves the former index on the den');
+  assert.deepEqual((await b.kv.get('nb:former')).map((f) => f.id), [former], 'and listed');
+  den.failDelete = 0;
+  den.deletes.length = 0;
+  await b.nb.deleteAll();
+  assert.equal(den.deletes.at(-1), former, 'the former index goes last');
+  assert.equal(den.deletes.at(-2), (await indexOf(await keyOf(a))).id, 'after the index in use');
+  assert.equal(den.items.size, 0);
+  assert.deepEqual(await b.kv.get('nb:former'), []);
+});
+
+test('a notebook key linked in a read-only tab waits in kv, and is taken once the tab holds the notebook', async () => {
+  const den = fakeDen();
+  const locks = fakeLocks();
+  const L = 'epeaky-notebook:den:den';
+  const other = device(den);
+  const theirs = await other.nb.newPage({ title: 'Theirs', text: 'from the other device' });
+  await other.nb.flush();
+  const nbKey = await keyOf(other);
+  const one = device(den);
+  await one.nb.hold(L, locks);
+  const mine = await one.nb.newPage({ title: 'Mine', text: 'm' });
+  await one.nb.flush();
+  const events = [];
+  const two = new Notebook({ ...one.client, on: (e, d) => events.push([e, d]) }, { fetch: den.fetch, flushMs: 0 });
+  await two.hold(L, locks);
+  await two.load();
+  assert.equal(two.readOnly, true);
+  await two.adopt(nbKey);
+  assert.equal(await one.kv.get('nb:pending-key'), await other.kv.get('nb:key'), 'the key is kept in kv');
+  assert.notEqual(await one.kv.get('nb:key'), await other.kv.get('nb:key'), 'and not taken by the read-only tab');
+  assert.equal(two.pending, true);
+  assert.ok(events.some(([e, d]) => e === 'notebook' && d.what === 'waiting'));
+  locks.drop(L);
+  await until(async () => !two.readOnly && (await one.kv.get('nb:key')) === (await other.kv.get('nb:key')));
+  await until(async () => (await one.kv.get('nb:pending-key')) === undefined);
+  assert.equal(two.pending, false);
+  await two.sync();
+  assert.equal((await two.read(theirs)).text, 'from the other device');
+  assert.equal((await two.read(mine)).text, 'm', "this device's pages joined it");
+  await other.nb.sync();
+  assert.equal((await other.nb.read(mine)).text, 'm');
+});
+
+test('a waiting notebook key is taken by the tab that holds the notebook on its next load', async () => {
+  const den = fakeDen();
+  const locks = fakeLocks();
+  const L = 'epeaky-notebook:den:den';
+  const other = device(den);
+  const theirs = await other.nb.newPage({ title: 'Theirs', text: 't' });
+  await other.nb.flush();
+  const one = device(den);
+  await one.nb.hold(L, locks);
+  await one.nb.newPage({ title: 'Mine', text: 'm' });
+  const two = new Notebook(one.client, { fetch: den.fetch, flushMs: 0 });
+  await two.hold(L, locks);
+  await two.adopt(await keyOf(other));
+  // The holding tab reloads (as den.js starts it: hold, load, takePending).
+  const again = new Notebook(one.client, { fetch: den.fetch, flushMs: 0 });
+  await again.load();
+  await again.takePending();
+  assert.equal(await one.kv.get('nb:key'), await other.kv.get('nb:key'));
+  assert.equal(await one.kv.get('nb:pending-key'), undefined);
+  await again.sync();
+  assert.equal((await again.read(theirs)).text, 't');
 });

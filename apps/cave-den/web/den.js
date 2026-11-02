@@ -276,6 +276,8 @@ export class DenClient {
     this.notebook = new Notebook(this);
     await this.notebook.hold(this.notebookLock);
     await this.notebook.load();
+    // A notebook key a linked device sent while another tab held the notebook: taken now.
+    this.notebook.takePending().catch(() => {});
     // Leaving the page: what was read since the last write, written.
     if (typeof addEventListener === 'function') addEventListener('pagehide', () => { if (this.saveTimer) this.save().catch(() => {}); });
     // And the notebook's changes not yet on the den, sent (they are kept here either way).
