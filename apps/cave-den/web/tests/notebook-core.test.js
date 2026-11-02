@@ -56,7 +56,7 @@ test('merge: newest entry wins, gone wins over older entries, nothing else is lo
   b.pages.p2 = pg('two', 1);
   b.gone.p3 = 5;
   const snapA = JSON.stringify(a); const snapB = JSON.stringify(b);
-  const m = mergeIndex(a, b);
+  const m = mergeIndex(a, b, 10);
   assert.equal(m.pages.p1.title, 'new');
   assert.ok(m.pages.p2);
   assert.ok(m.shelves.s1);
@@ -64,12 +64,26 @@ test('merge: newest entry wins, gone wins over older entries, nothing else is lo
   assert.equal(m.gone.p3, 5);
   assert.equal(JSON.stringify(a), snapA);
   assert.equal(JSON.stringify(b), snapB);
-  assert.deepEqual(mergeIndex(b, a), m);
+  assert.deepEqual(mergeIndex(b, a, 10), m);
   // an entry newer than its gone mark survives; gone keeps the max
   const c = emptyIndex(); c.pages.p3 = pg('back', 9); c.gone.p3 = 2;
-  const m2 = mergeIndex(m, c);
+  const m2 = mergeIndex(m, c, 10);
   assert.equal(m2.pages.p3.title, 'back');
   assert.equal(m2.gone.p3, 5);
+});
+
+test('merge: a deletion is remembered for a year, then dropped from gone', () => {
+  const DAY = 86_400_000;
+  const now = 1000 * DAY;
+  const a = emptyIndex(); a.gone.old = now - 366 * DAY; a.gone.year = now - 365 * DAY;
+  const b = emptyIndex(); b.gone.new = now - 2 * DAY;
+  b.pages.p = { key: 'k', write: 'w', title: 'kept', shelf: null, tags: [], order: 0, at: now - 400 * DAY, binned: null };
+  b.gone.p = now - 300 * DAY;
+  const m = mergeIndex(a, b, now);
+  assert.deepEqual(Object.keys(m.gone).sort(), ['new', 'p', 'year']);
+  assert.equal(m.pages.p, undefined, 'a deletion still remembered still wins over an older entry');
+  // Merged by default at the device's own time: gone entries from 1970 are dropped.
+  assert.deepEqual(mergeIndex(emptyIndex(), { ...emptyIndex(), gone: { x: 5 } }).gone, {});
 });
 
 test('merge: equal times pick the same entry on both devices', () => {

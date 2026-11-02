@@ -107,10 +107,16 @@ function mergeEntries(a, b, gone) {
   return out;
 }
 
-export function mergeIndex(a, b) {
+// A deletion is remembered a year: an index does not grow without end, and a
+// device away longer than that may bring back what was deleted meanwhile.
+const GONE_MS = 365 * 86_400_000;
+
+export function mergeIndex(a, b, now = Date.now()) {
   const gone = {};
   for (const g of [a.gone, b.gone]) for (const [id, t] of Object.entries(g || {})) gone[id] = Math.max(gone[id] ?? t, t);
-  return { v: 1, shelves: mergeEntries(a.shelves, b.shelves, gone), pages: mergeEntries(a.pages, b.pages, gone), gone };
+  const out = { v: 1, shelves: mergeEntries(a.shelves, b.shelves, gone), pages: mergeEntries(a.pages, b.pages, gone), gone: {} };
+  for (const [id, t] of Object.entries(gone)) if (t >= now - GONE_MS) out.gone[id] = t;
+  return out;
 }
 
 // Device linking: the new device offers a P-256 key; the old one seals the notebook key to it.

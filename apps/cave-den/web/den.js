@@ -222,6 +222,8 @@ export class DenClient {
   /// get, put, del and wipe, and wasm, the MLS module's bytes.
   constructor({ base, keysUrl, db = 'den', prefix = 'den', on = () => {}, kv = null, wasm = null }) {
     Object.assign(this, { base, keysUrl, on, wasm, kv: kv || store(db, prefix) });
+    // The notebook's Web Lock, one per browser store (none for an agent's own kv).
+    this.notebookLock = kv ? null : `epeaky-notebook:${db}:${prefix}`;
     this.queue = Promise.resolve();
     this.channels = new Map();
     this.joined = new Map(); // id → a promise of the channel's join
@@ -272,6 +274,7 @@ export class DenClient {
     this.me = { name: this.den.name(), key: this.den.key(), nick: (await this.kv.get('nick')) || '' };
     // The notebook as this device keeps it; nothing is asked of the den yet.
     this.notebook = new Notebook(this);
+    await this.notebook.hold(this.notebookLock);
     await this.notebook.load();
     // Leaving the page: what was read since the last write, written.
     if (typeof addEventListener === 'function') addEventListener('pagehide', () => { if (this.saveTimer) this.save().catch(() => {}); });
@@ -1174,6 +1177,13 @@ export class DenClient {
     this.waysSeen ??= this.ways().catch(() => ({}));
     const m = (await this.waysSeen).file_max;
     return Number.isSafeInteger(m) && m > 0 ? m : 25 * 1024 * 1024;
+  }
+
+  /// The most one notebook item may be on this den, sealed (older dens: 1 MB).
+  async noteMax() {
+    this.waysSeen ??= this.ways().catch(() => ({}));
+    const m = (await this.waysSeen).note_max;
+    return Number.isSafeInteger(m) && m > 0 ? m : 1_000_000;
   }
 
   /// A file: sealed here, piece by piece, with a one-time key; its

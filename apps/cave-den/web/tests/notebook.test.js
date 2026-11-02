@@ -48,6 +48,7 @@ function fakeDen() {
       if (den.mode === 'full') return json(507, { error: 'the den is full for now; try again later' });
       if (den.mode === 'quota') return json(429, { error: 'this device has written enough to the notebook today' });
       const bytes = new Uint8Array(await new Response(init.body).arrayBuffer());
+      if (den.max && bytes.length > den.max) return json(413, { error: 'too large' });
       const base = Number(h.get('x-note-base'));
       const it = den.items.get(id);
       if (!it) {
@@ -70,7 +71,9 @@ function fakeDen() {
       const n = u.searchParams.has('v') ? Number(u.searchParams.get('v')) : it?.versions.length;
       const v = it?.versions[n - 1];
       if (!v) return json(404, { error: 'no such page' });
-      return new Response(v.bytes, { status: 200, headers: { 'content-type': 'application/octet-stream', 'x-note-version': String(n), 'x-note-at': v.at } });
+      const headers = { 'content-type': 'application/octet-stream', 'x-note-at': v.at };
+      if (den.versionHeader !== null) headers['x-note-version'] = den.versionHeader ?? String(n);
+      return new Response(v.bytes, { status: 200, headers });
     }
     return json(404, { error: 'no route' });
   };
@@ -721,4 +724,191 @@ test('a box not bound to the link by nb_ok is ignored, and the link still goes a
     assert.deepEqual(b.adopted, [], 'no key adopted');
     assert.equal(await b.kv.get('nb:key'), keyB, "B keeps its own notebook");
   }
+});
+
+// ---- The final review's fixes ------------------------------------------------
+
+test('a new notebook key drops the saved-recovery-key mark, so the next write asks again', async () => {
+  const den = fakeDen();
+  const a = device(den);
+  await a.nb.newPage({ title: 'A', text: 'a' });
+  await a.nb.flush();
+  const b = device(den);
+  await b.nb.newPage({ title: 'B', text: 'b' });
+  await b.kv.put('nb:keyed', 'code');
+  await b.nb.adopt(await keyOf(a));
+  assert.equal(await b.kv.get('nb:keyed'), undefined, 'adopt');
+  const c = device(den);
+  await c.nb.newPage({ title: 'C', text: 'c' });
+  await c.kv.put('nb:keyed', 'passkey');
+  await c.nb.recover(await recoveryCode(await keyOf(a)));
+  assert.equal(await c.kv.get('nb:keyed'), undefined, 'recover (the screen marks it again)');
+  // The same key again changes nothing.
+  await a.kv.put('nb:keyed', 'code');
+  await a.nb.adopt(await keyOf(a));
+  assert.equal(await a.kv.get('nb:keyed'), 'code');
+});
+
+test('a page with no version number from the den is an error, never version 0', async () => {
+  const den = fakeDen();
+  const a = device(den);
+  const p = await a.nb.newPage({ title: 'Plans', text: 'one' });
+  await a.nb.flush();
+  const b = device(den);
+  await b.nb.adopt(await keyOf(a));
+  await a.nb.edit(p, { text: 'two' });
+  await a.nb.flush();
+  for (const h of [null, '', 'abc', '0', '1.5', '-2']) {
+    den.versionHeader = h;
+    b.events.length = 0;
+    const before = b.nb.ver[p];
+    await b.nb.sync();
+    assert.ok(b.saw('unsent'), `header ${JSON.stringify(h)}: said unsent`);
+    assert.equal(b.nb.ver[p], before, `header ${JSON.stringify(h)}: no version taken`);
+    await assert.rejects(b.nb.readVersion(p, 2));
+  }
+  den.versionHeader = undefined;
+  await b.nb.sync();
+  assert.equal((await b.nb.read(p)).text, 'two');
+});
+
+test('a page larger than the den takes is not sent, and says so', async () => {
+  const den = fakeDen();
+  const a = device(den);
+  a.client.noteMax = async () => 2000;
+  const big = await a.nb.newPage({ title: 'Big', text: 'x'.repeat(5000) });
+  const small = await a.nb.newPage({ title: 'Small', text: 'y' });
+  await a.nb.flush();
+  assert.ok(!den.posts.includes(big), 'never sent');
+  assert.ok(a.events.some(([e, d]) => e === 'notebook' && d.what === 'large' && d.id === big));
+  assert.ok(den.items.has(small), 'the others go up');
+  assert.ok(a.nb.outbox.has(big), 'kept to send once it is shorter');
+  await a.nb.edit(big, { text: 'short now' });
+  await a.nb.flush();
+  assert.equal(a.nb.unsent(), 0);
+  // A den that refuses it (413) says the same.
+  delete a.client.noteMax;
+  den.max = 1500;
+  const big2 = await a.nb.newPage({ title: 'Big 2', text: 'z'.repeat(3000) });
+  a.events.length = 0;
+  await a.nb.flush();
+  assert.ok(a.events.some(([e, d]) => e === 'notebook' && d.what === 'large' && d.id === big2));
+  assert.ok(!a.saw('unsent'));
+  // The index too large: its own id.
+  den.max = 10;
+  await a.nb.newShelf('S');
+  a.events.length = 0;
+  await a.nb.flush();
+  const ixId = (await indexOf(await keyOf(a))).id;
+  assert.ok(a.events.some(([e, d]) => e === 'notebook' && d.what === 'large' && d.id === ixId));
+});
+
+test('a notebook the den lost goes up again from this device, and says so', async () => {
+  const den = fakeDen();
+  const a = device(den);
+  const p = await a.nb.newPage({ title: 'Plans', text: 'kept here' });
+  await a.nb.newShelf('Work');
+  await a.nb.flush();
+  den.items.clear();
+  a.events.length = 0;
+  await a.nb.sync();
+  assert.ok(a.saw('unsent'), 'not silently skipped');
+  assert.equal(a.nb.unsent(), 0, 'and sent again');
+  assert.equal((await denPage(den, a.nb, p)).text, 'kept here');
+  assert.ok((await denIndex(den, await keyOf(a))).pages[p]);
+  // A device that never had it on the den does not count it lost.
+  const b = device(den);
+  await b.nb.newPage({ title: 'New', text: 'n' });
+  b.events.length = 0;
+  await b.nb.sync();
+  assert.ok(!b.saw('unsent'));
+});
+
+test('deleteAll fetches first, so pages another device added go too; resend puts it all back', async () => {
+  const den = fakeDen();
+  const a = device(den);
+  const pa = await a.nb.newPage({ title: 'A', text: 'a' });
+  await a.nb.flush();
+  const b = device(den);
+  await b.nb.adopt(await keyOf(a));
+  const pb = await b.nb.newPage({ title: 'B', text: 'b' });
+  await b.nb.flush();
+  assert.ok(den.items.has(pb));
+  await a.nb.deleteAll();
+  assert.equal(den.items.size, 0, "B's page went too");
+  // Delete account failed after this: the device's notebook goes back up.
+  await a.nb.resend();
+  await a.nb.flush();
+  assert.equal(a.nb.unsent(), 0);
+  assert.equal((await denPage(den, a.nb, pa)).text, 'a');
+  assert.equal((await denPage(den, a.nb, pb)).text, 'b');
+  await b.nb.sync();
+  assert.equal((await b.nb.read(pb)).text, 'b');
+});
+
+// Web Locks as a browser gives them, in memory; drop(name) is the holding tab closing.
+function fakeLocks() {
+  const held = new Map(); // name → true
+  const waiting = new Map(); // name → [cb]
+  const grant = (name, cb) => { held.set(name, true); Promise.resolve(cb({ name })).catch(() => {}); };
+  return {
+    request(name, opts, cb) {
+      if (typeof opts === 'function') { cb = opts; opts = {}; }
+      if (!held.has(name)) { grant(name, cb); return Promise.resolve(); }
+      if (opts.ifAvailable) { Promise.resolve(cb(null)); return Promise.resolve(); }
+      waiting.set(name, [...(waiting.get(name) || []), cb]);
+      return Promise.resolve();
+    },
+    drop(name) {
+      held.delete(name);
+      const [next, ...rest] = waiting.get(name) || [];
+      waiting.set(name, rest);
+      if (next) grant(name, next);
+    },
+  };
+}
+
+test('a second tab is read-only until the first one closes', async () => {
+  const den = fakeDen();
+  const locks = fakeLocks();
+  const one = device(den);
+  await one.nb.hold('epeaky-notebook:den:den', locks);
+  assert.equal(one.nb.readOnly, false);
+  const p = await one.nb.newPage({ title: 'Plans', text: 'one' });
+  // The second tab: the same browser store.
+  const events = [];
+  const client2 = { ...one.client, on: (e, d) => events.push([e, d]) };
+  const two = new Notebook(client2, { fetch: den.fetch, flushMs: 0 });
+  await two.hold('epeaky-notebook:den:den', locks);
+  await two.load();
+  assert.equal(two.readOnly, true);
+  await assert.rejects(two.newPage({ title: 'x' }), { message: 'The notebook is open in another tab.' });
+  await assert.rejects(two.edit(p, { text: 'from two' }), { message: 'The notebook is open in another tab.' });
+  await assert.rejects(two.newShelf('S'));
+  await assert.rejects(two.bin(p));
+  den.posts.length = 0;
+  await two.flush();
+  await two.sync();
+  await two.purge();
+  assert.equal(den.posts.length, 0, 'no flush from the read-only tab');
+  assert.equal((await two.read(p)).text, 'one', 'it reads');
+  // Another den (another prefix) is another lock.
+  const other = device(den);
+  await other.nb.hold('epeaky-notebook:den:other', locks);
+  assert.equal(other.nb.readOnly, false);
+  // The first tab writes on, then closes: the second takes over, from kv.
+  await one.nb.edit(p, { text: 'two' });
+  locks.drop('epeaky-notebook:den:den');
+  for (let i = 0; i < 50 && two.readOnly; i++) await new Promise((r) => setTimeout(r, 2));
+  assert.equal(two.readOnly, false);
+  assert.ok(events.some(([e, d]) => e === 'notebook' && d.what === 'lock'));
+  assert.equal((await two.read(p)).text, 'two', 'read again from kv');
+  await two.edit(p, { text: 'three' });
+  await two.flush();
+  assert.equal((await denPage(den, two, p)).text, 'three');
+  // Without Web Locks (an agent): as before.
+  const agent = device(den);
+  await agent.nb.hold('epeaky-notebook:x', null);
+  await agent.nb.hold(null);
+  assert.equal(agent.nb.readOnly, false);
 });
