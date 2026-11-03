@@ -943,7 +943,7 @@ export class DenClient {
     if (!mine && typeof m.key === 'string') this.on('doc', { room, key: m.key, t: m.t });
     if (!mine && typeof m.key === 'string' && m.t === 'profile') await this.learnAgent(m.key, m.agent, m.agents, m.at);
     if (m.t === 'link-ask' || m.t === 'link') { if (!mine) await this.onLink(room, m); return; }
-    if (m.t === 'own-ask' || m.t === 'own') { if (!mine) await this.onOwn(room, m); return; }
+    if (m.t === 'own-ask' || m.t === 'own' || m.t === 'own-nb') { if (!mine) await this.onOwn(room, m); return; }
     if (m.t === 'profile') return;
     if (m.t === 'pin' || m.t === 'pins' || m.t === 'unpin') { await this.applyPin(room, m, mine); return; }
     if (m.t === 'agent-rules') { if (!mine) await this.learnRules(room, m); return; }
@@ -1737,7 +1737,9 @@ export class DenClient {
   }
 
   /// On the agent: its owner's code. The rooms hear a hash of it with this
-  /// device's key, which only the owner's device can check.
+  /// device's key, which only the owner's device can check. An agent with an
+  /// owner takes a code from that owner only (onOwn), to hand its notebook
+  /// key over again.
   async useOwn(typed) {
     if (!this.agent) throw new Error('Only an agent takes an owner.');
     const code = String(typed || '').toLowerCase().replace(/[^a-z0-9]/g, '');
@@ -1756,8 +1758,9 @@ export class DenClient {
     this.ownAsk = null;
   }
 
-  /// An agent's hash of this page's code (here), or the owner's answer (on
-  /// the agent). Checked inside the room's lock; what follows is sent after.
+  /// An agent's hash of this page's code (here), the owner's answer (on the
+  /// agent), or the agent's notebook key (here). Checked inside the room's
+  /// lock; what follows is sent after.
   async onOwn(room, m) {
     const later = (f) => setTimeout(() => f().catch(() => {}), 0);
     if (m.t === 'own-ask' && this.ownCodes?.length && typeof m.tag === 'string') {
@@ -1767,7 +1770,7 @@ export class DenClient {
       this.ownCodes = this.ownCodes.filter((c) => c.code !== code);
       const tag = await sha(`den-own-ok|${code}|${this.me.key}|${m.key}`);
       later(async () => {
-        await this.send(room, { t: 'own', to: m.key, tag });
+        await this.send(room, { t: 'own', to: m.key, tag, ...await this.askNotebook(code, m.key) });
         await this.setAgents([...this.myAgents.filter((k) => k !== m.key), m.key].slice(-50));
         this.on('owned', { key: m.key });
       });
@@ -1775,12 +1778,62 @@ export class DenClient {
     if (m.t === 'own' && this.agent && m.to === this.me.key && this.ownAsk && Date.now() < this.ownAsk.until && typeof m.tag === 'string') {
       const { code } = this.ownAsk;
       if (m.tag !== await sha(`den-own-ok|${code}|${m.key}|${this.me.key}`)) return;
+      // An agent with an owner hears only that owner (or a device linked to
+      // them), who gives a new code to have its notebook key again.
+      const owner = this.agentOwner(this.me.key);
+      if (owner && !this.fromOwner(m.key)) return;
       this.ownAsk = null;
       later(async () => {
-        await this.setOwner(m.key);
+        await this.giveNotebook(room, code, m).catch(() => {});
+        // The same owner again: its rules stay.
+        if (!owner) await this.setOwner(m.key);
         this.on('owned', { key: m.key });
       });
     }
+    if (m.t === 'own-nb' && m.to === this.me.key) {
+      const w = (this.ownWaits || []).find((x) => x.agent === m.key && Date.now() < x.until);
+      const nb = m.nb;
+      if (!w || !nb || typeof nb !== 'object' || ![nb.eph, nb.iv, nb.sealed, m.nb_ok].every((x) => typeof x === 'string')) return;
+      if (m.nb_ok !== await sha(`den-own-nb-ok|${w.code}|${m.key}|${this.me.key}|${nb.eph}|${nb.iv}|${nb.sealed}`)) return;
+      this.ownWaits = this.ownWaits.filter((x) => x !== w);
+      later(() => this.keepAgentNotebook(m.key, w.priv, nb));
+    }
+  }
+
+  /// On the owner's page, answering an agent's code: a public key for the
+  /// agent to seal its notebook key to, bound to the code and both device
+  /// keys. Its private half stays in memory, beside the code, for ten minutes
+  /// or until used. None from an agent, or a tab that does not hold the notebook.
+  async askNotebook(code, agent) {
+    if (!this.notebook || this.notebook.readOnly || this.agent) return {};
+    const pair = await linkPair().catch(() => null);
+    if (!pair) return {};
+    const w = { code, agent, priv: pair.priv, until: Date.now() + 10 * 60_000 };
+    this.ownWaits = [...(this.ownWaits || []).filter((x) => Date.now() < x.until && x.agent !== agent), w].slice(-5);
+    const t = setTimeout(() => { this.ownWaits = (this.ownWaits || []).filter((x) => x !== w); }, 10 * 60_000);
+    t.unref?.();
+    return { nb_pub: pair.pub, nb_tag: await sha(`den-own-nb|${code}|${this.me.key}|${agent}|${pair.pub}`) };
+  }
+
+  /// On the agent: its notebook key (a notebook made first if it has none),
+  /// sealed to the owner's public key when that key is bound to the code and
+  /// both device keys; bound in turn by nb_ok. Nothing for an older owner's
+  /// page, which sends no key. The agent takes nothing of the owner's.
+  async giveNotebook(room, code, m) {
+    if (!this.notebook || typeof m.nb_pub !== 'string' || typeof m.nb_tag !== 'string') return;
+    if (m.nb_tag !== await sha(`den-own-nb|${code}|${m.key}|${this.me.key}|${m.nb_pub}`)) return;
+    await this.notebook.create();
+    const nb = await linkSeal(m.nb_pub, this.notebook.nbKey);
+    const nb_ok = await sha(`den-own-nb-ok|${code}|${this.me.key}|${m.key}|${nb.eph}|${nb.iv}|${nb.sealed}`);
+    await this.send(room, { t: 'own-nb', to: m.key, nb, nb_ok });
+  }
+
+  /// On the owner's page: the agent's notebook key, opened and kept in this
+  /// member's own notebook index, so every device of theirs has it.
+  async keepAgentNotebook(agent, priv, nb) {
+    let nbKey;
+    try { nbKey = await linkOpen(priv, nb); } catch { return; }
+    try { await this.notebook.addAgent(agent, nbKey); } catch { this.on('notebook', { what: 'unsent' }); }
   }
 
   /// The agents this member says are theirs, said in every room.
@@ -1842,9 +1895,12 @@ export class DenClient {
     return !!this.myRules[room]?.here && this.fromOwner(this.myRules[room].by);
   }
 
-  /// No longer this member's agent: it carries no authority from here.
-  disown(key) {
-    return this.setAgents(this.myAgents.filter((k) => k !== key));
+  /// No longer this member's agent: it carries no authority from here, and
+  /// its notebook leaves this member's (the agent keeps its own).
+  async disown(key) {
+    this.ownWaits = (this.ownWaits || []).filter((w) => w.agent !== key);
+    await this.setAgents(this.myAgents.filter((k) => k !== key));
+    await this.notebook?.removeAgent(key);
   }
 
   /// On an agent: this device is one (said in every room from now on).

@@ -20,6 +20,9 @@ const b64 = (u8) => { let s = ''; for (const x of u8) s += String.fromCharCode(x
 const unb64 = (s) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
 const clone = (x) => JSON.parse(JSON.stringify(x));
 const same = (a, b) => a.length === b.length && a.every((x, i) => x === b[i]);
+const DEVICE = /^[0-9a-f]{64}$/;
+/// A page's writer as read out: a device key, or none.
+const writer = (by) => (typeof by === 'string' && DEVICE.test(by) ? by : null);
 const byOrder = (a, b) => (a.order - b.order) || (a.at - b.at) || (a.id < b.id ? -1 : 1);
 /// A time for an entry that is later than its last one, so the newest change wins a merge.
 const stamp = (e) => Math.max(Date.now(), (e?.at ?? 0) + 1);
@@ -29,6 +32,8 @@ const TOO_LARGE = { ok: false, status: 413 };
 /// Checklists, loaded when first used: an agent's runtime without them still
 /// keeps and sends its notebook.
 const md = () => import('./notebook-md.js');
+/// A notebook key as base64: 32 bytes, or not one.
+const keyBytes = (s) => { try { return unb64(s).length === 32; } catch { return false; } };
 
 export class Notebook {
   /// client: the DenClient (kv, base, sessionToken, on, me). flushMs: how
@@ -83,12 +88,14 @@ export class Notebook {
   }
 
   /// In a browser, one tab at a time keeps and sends this device's notebook:
-  /// it holds the Web Lock `name` for its life. A tab that cannot have it is
+  /// it holds the Web Lock `name` for its life (an agent's notebook opened
+  /// here: `name:<its prefix>`, one lock each). A tab that cannot have it is
   /// read-only (no writes, no flush) until the other tab closes; then it takes
   /// the lock, reads the notebook again from kv and carries on. Without Web
   /// Locks (an agent) nothing changes.
   hold(name, locks = globalThis.navigator?.locks) {
     if (!name || !locks?.request) return Promise.resolve();
+    if (this.prefix !== 'nb:') name = `${name}:${this.prefix}`;
     const forever = () => new Promise(() => {});
     return new Promise((resolve) => {
       const ask = (opts, f) => { try { return locks.request(name, opts, f); } catch { return Promise.reject(); } };
@@ -492,7 +499,9 @@ export class Notebook {
       if (!got) throw Object.assign(new Error('That page is not on the den yet.'), { missing: true });
       if (!this.texts.has(id)) await this.keepPage(id, got);
     }
-    return clone(this.texts.get(id));
+    const page = clone(this.texts.get(id));
+    if ('by' in page) page.by = writer(page.by);
+    return page;
   }
 
   async keepPage(id, { page, version }) {
@@ -541,6 +550,50 @@ export class Notebook {
 
   unsent() { return this.outbox.size; }
 
+  // ---- Agents' notebooks (in the owner's own) -----------------------------
+
+  /// The agents whose notebooks this one holds the keys of: { key (the
+  /// agent's device key), nbKey (its notebook key, base64, as Notebook's
+  /// `key` option takes it), at }, oldest first.
+  agents() {
+    return Object.entries(this.index.agents || {})
+      .filter(([k, e]) => DEVICE.test(k) && typeof e?.key === 'string' && keyBytes(e.key))
+      .map(([key, e]) => ({ key, nbKey: e.key, at: e.at }))
+      .sort((a, b) => (a.at - b.at) || (a.key < b.key ? -1 : 1));
+  }
+
+  /// An agent's notebook key, kept in this notebook's index (sealed, so every
+  /// device of this notebook has it). A notebook is made first if there is none.
+  async addAgent(agent, nbKey) {
+    this.mine();
+    if (!DEVICE.test(agent)) throw new Error('That is not a device key.');
+    if (!(nbKey instanceof Uint8Array) || nbKey.length !== 32) throw new Error('That is not a notebook key.');
+    if (!this.nbKey) await this.create();
+    const had = this.index.agents[agent];
+    const key = b64(nbKey);
+    if (had?.key === key) return;
+    // Newer than its removal, if it was removed: listed again.
+    this.index.agents[agent] = { key, at: Math.max(stamp(had), (this.index.gone[agent] ?? 0) + 1) };
+    await this.changeIndex();
+    // Another key than this device opened it with before: the next opening takes the new one.
+    if (had) await this.kv.del(`nba:${agent}:key`);
+  }
+
+  /// An agent's notebook no longer listed, on every device of this notebook
+  /// once they sync (its own notebook is the agent's, untouched). The key
+  /// this device kept for opening it goes too; its pages kept here stay, so
+  /// nothing written here and not yet sent is lost.
+  async removeAgent(agent) {
+    const had = this.index.agents[agent];
+    if (had) {
+      this.mine();
+      delete this.index.agents[agent];
+      this.index.gone[agent] = stamp(had);
+      await this.changeIndex();
+    }
+    await this.kv.del(`nba:${agent}:key`);
+  }
+
   // ---- The backlog ----------------------------------------------------------
 
   /// Every checklist item on the pages (not the bin), open and done, in page
@@ -557,7 +610,7 @@ export class Notebook {
         if (e.missing || !this.index.pages[p.id]) continue;
         throw e;
       }
-      for (const c of checks(page.text || '')) out.push({ page: p.id, title: p.title, n: c.n, text: c.text, done: c.done, by: page.by ?? null });
+      for (const c of checks(page.text || '')) out.push({ page: p.id, title: p.title, n: c.n, text: c.text, done: c.done, by: writer(page.by) });
     }
     return out;
   }

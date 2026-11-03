@@ -482,6 +482,29 @@ test('a link still sends the tag older devices check, and binds the notebook key
   assert.ok(take.indexOf('den-link-nb-ok|') > 0 && take.indexOf('den-link-nb-ok|') < take.indexOf('linkOpen('), 'nb_ok is checked before linkOpen');
 });
 
+test('the owner flow still sends the tags older pages check, and binds the agent\'s notebook key to the owner code', async () => {
+  const den = await read('../den.js');
+  // Unchanged, so an older owner's page still takes a newer agent, and the other way round.
+  assert.match(den, /const tag = await sha\(`den-own-ask\|\$\{code\}\|\$\{this\.me\.key\}`\);/);
+  assert.match(den, /sha\(`den-own-ok\|\$\{code\}\|\$\{this\.me\.key\}\|\$\{m\.key\}`\)/);
+  assert.match(den, /\{ t: 'own', to: m\.key, tag, \.\.\.await this\.askNotebook\(code, m\.key\) \}/);
+  // The owner's public key is bound to the code and both keys, and checked so on the agent.
+  assert.match(den, /nb_tag: await sha\(`den-own-nb\|\$\{code\}\|\$\{this\.me\.key\}\|\$\{agent\}\|\$\{pair\.pub\}`\)/);
+  assert.match(den, /m\.nb_tag !== await sha\(`den-own-nb\|\$\{code\}\|\$\{m\.key\}\|\$\{this\.me\.key\}\|\$\{m\.nb_pub\}`\)/);
+  assert.match(den, /\{ t: 'own-nb', to: m\.key, nb, nb_ok \}/);
+  // The box is bound to the code, the agent and the owner, and checked before it is opened.
+  const on = den.slice(den.indexOf("if (m.t === 'own-nb' && m.to === this.me.key)"));
+  assert.ok(on.indexOf('den-own-nb-ok|${w.code}|${m.key}|${this.me.key}|') > 0, 'nb_ok is checked on the owner\'s page');
+  assert.ok(on.indexOf('den-own-nb-ok|') < on.indexOf('keepAgentNotebook('), 'before the box is opened');
+  assert.ok(den.slice(den.indexOf('async keepAgentNotebook(')).indexOf('linkOpen(') > 0);
+  // own-nb reaches onOwn, from others only.
+  assert.match(den, /m\.t === 'own-ask' \|\| m\.t === 'own' \|\| m\.t === 'own-nb'\) \{ if \(!mine\) await this\.onOwn\(room, m\)/);
+  // An agent with an owner hears only that owner.
+  assert.match(den, /if \(owner && !this\.fromOwner\(m\.key\)\) return;/);
+  // Remove as your agent takes its notebook out of the owner's.
+  assert.match(den.slice(den.indexOf('async disown(')), /^async disown\(key\) \{[^}]*this\.notebook\?\.removeAgent\(key\)/);
+});
+
 test('the Notebook: a tab between Chats and Settings, a button above the rooms, its own section', async () => {
   const html = await read('../index.html');
   const tabs = html.slice(html.indexOf('id="tabs"'), html.indexOf('</nav>', html.indexOf('id="tabs"')));

@@ -1324,3 +1324,272 @@ test('an index holding only an agent goes up when the device adopts another key'
   await b.nb.adopt(await keyOf(a));
   assert.ok((await denIndex(den, await keyOf(a))).agents['1'.repeat(64)], 'the agent is in the notebook it joined');
 });
+
+// ---- The owner gets the agent's notebook key -----------------------------------
+
+// The owner flow, as den.js runs it: startOwn/useOwn/onOwn on DenClient-shaped
+// stubs, each over a real Notebook. A test hands each send to the other side
+// with its sender's key, as MLS would.
+async function owning(den, key, { agent = false, kv } = {}) {
+  const { DenClient } = await import('../dist/den.js');
+  const d = device(den, { me: key, ...(kv ? { kv } : {}) });
+  const c = Object.create(DenClient.prototype);
+  Object.assign(c, {
+    me: { key, nick: '' }, notebook: d.nb, kv: d.kv, sent: [],
+    send: async (room, doc) => { c.sent.push(doc); },
+    on: d.client.on,
+    den: { rooms: () => ['r'] }, rooms: new Map(),
+    myAgents: [], myLinks: [], claims: {}, ownerClaims: {}, agentClaims: {}, myRules: {},
+    agent: agent ? { owner: null, since: null } : null,
+  });
+  return { ...d, c, key, owned: () => d.events.some(([e]) => e === 'owned') };
+}
+
+const O = 'c'.repeat(64);
+const G = 'd'.repeat(64);
+const M = 'e'.repeat(64);
+
+// The agent g types the code o shows; o answers; g answers that. Each as sent.
+async function giveOwner(o, g) {
+  const code = o.c.startOwn().replace(/-/g, '');
+  const n = o.c.sent.length;
+  await g.c.useOwn(code);
+  const ask = g.c.sent.at(-1);
+  await o.c.onOwn('r', { ...ask, key: g.key });
+  await until(() => o.c.sent.slice(n).some((x) => x.t === 'own'));
+  const answer = o.c.sent.slice(n).find((x) => x.t === 'own');
+  const k = g.c.sent.length;
+  await g.c.onOwn('r', { ...answer, key: o.key });
+  await until(() => g.owned());
+  await settle();
+  return { code, ask, answer, box: g.c.sent.slice(k).find((x) => x.t === 'own-nb') };
+}
+
+test('the owner gets the agent\'s notebook key, bound to the owner code, and keeps it in its own index', async () => {
+  const den = fakeDen();
+  const o = await owning(den, O);
+  const g = await owning(den, G, { agent: true });
+  const { code, ask, answer, box } = await giveOwner(o, g);
+  assert.equal(ask.tag, sha(`den-own-ask|${code}|${G}`), 'the tag older owners check is unchanged');
+  assert.equal(answer.tag, sha(`den-own-ok|${code}|${O}|${G}`));
+  assert.equal(typeof answer.nb_pub, 'string');
+  assert.equal(answer.nb_tag, sha(`den-own-nb|${code}|${O}|${G}|${answer.nb_pub}`));
+  assert.equal(JSON.stringify(answer).includes('priv'), false, 'the private half is never sent');
+  assert.equal(o.c.ownWaits.length, 1, 'it waits in memory beside the code');
+  assert.equal(g.c.agent.owner, O);
+  assert.ok(g.nb.nbKey, 'an agent with no notebook makes one to hand over');
+  assert.ok(box, 'the agent answers with its key');
+  assert.deepEqual(Object.keys(box).sort(), ['nb', 'nb_ok', 't', 'to']);
+  assert.equal(box.to, O);
+  assert.equal(box.nb_ok, sha(`den-own-nb-ok|${code}|${G}|${O}|${box.nb.eph}|${box.nb.iv}|${box.nb.sealed}`));
+  await o.c.onOwn('r', { ...box, key: G });
+  await until(() => o.nb.agents().length === 1);
+  assert.deepEqual(o.c.ownWaits, [], 'the private half is dropped once used');
+  const [a] = o.nb.agents();
+  assert.equal(a.key, G);
+  assert.equal(a.nbKey, b64(g.nb.nbKey), 'the agent\'s own key');
+  assert.equal((await o.kv.get('nb:index')).agents[G].key, b64(g.nb.nbKey), 'kept in the owner\'s index');
+  // Sealed in the owner's index on the den, never anywhere else.
+  await o.nb.flush();
+  assert.equal((await denIndex(den, await keyOf(o))).agents[G].key, b64(g.nb.nbKey));
+  for (const [, it] of den.items) for (const v of it.versions) assert.equal(text(v.bytes).includes(b64(g.nb.nbKey)), false);
+  // The agent's own notebook holds nothing of the owner's.
+  assert.deepEqual(g.nb.index.agents, {});
+  assert.notEqual(b64(g.nb.nbKey), b64(o.nb.nbKey));
+  // The same box again changes nothing.
+  await o.c.onOwn('r', { ...box, key: G });
+  await settle();
+  assert.equal(o.nb.agents().length, 1);
+});
+
+test('a second device of the owner sees the agent\'s notebook after sync, and opens it', async () => {
+  const den = fakeDen();
+  const o = await owning(den, O);
+  await o.nb.newPage({ title: 'Mine', text: 'owner words' });
+  const g = await owning(den, G, { agent: true });
+  const gp = await g.nb.newPage({ title: 'Agent notes', text: '- [ ] fetch the report' });
+  await g.nb.flush();
+  const { box } = await giveOwner(o, g);
+  await o.c.onOwn('r', { ...box, key: G });
+  await until(() => o.nb.agents().length === 1);
+  await o.nb.flush();
+  const o2 = device(den);
+  await o2.nb.adopt(await keyOf(o));
+  await o2.nb.sync();
+  assert.deepEqual(o2.nb.agents().map((x) => x.key), [G]);
+  const theirs = new Notebook(o2.client, { fetch: den.fetch, flushMs: 0, prefix: `nba:${G}:`, key: o2.nb.agents()[0].nbKey });
+  await theirs.load();
+  await theirs.sync();
+  assert.equal((await theirs.read(gp)).text, '- [ ] fetch the report');
+});
+
+test('an own-nb not bound to the owner code, or not from the agent, is ignored', async () => {
+  const den = fakeDen();
+  const other = newKey();
+  for (const bend of [
+    // nb_ok made without the code: another member's key sealed to the owner's public key.
+    async (box, answer) => { const nb = await linkSeal(answer.nb_pub, other); return { ...box, nb, nb_ok: sha(`den-own-nb-ok|zzzzzzzzzzzzzzzzzzzzzzzzzz|${M}|${O}|${nb.eph}|${nb.iv}|${nb.sealed}`), key: M }; },
+    // The same, as if from the agent: the code is still missing.
+    async (box, answer) => { const nb = await linkSeal(answer.nb_pub, other); return { ...box, nb, nb_ok: sha(`den-own-nb-ok|zzzzzzzzzzzzzzzzzzzzzzzzzz|${G}|${O}|${nb.eph}|${nb.iv}|${nb.sealed}`), key: G }; },
+    // The agent's real box, sent on by another member.
+    async (box) => ({ ...box, key: M }),
+    // Another key under the real box's nb_ok.
+    async (box, answer) => ({ ...box, nb: await linkSeal(answer.nb_pub, other), key: G }),
+    // No nb_ok.
+    async (box) => { const { nb_ok, ...rest } = box; return { ...rest, key: G }; },
+    // A byte of the sealed key changed (its nb_ok made for it, with the code: still refused by the box).
+    async (box, answer, code) => {
+      const sealed = btoa(String.fromCharCode(...unb64(box.nb.sealed).map((x, i) => (i ? x : x ^ 1))));
+      return { ...box, nb: { ...box.nb, sealed }, nb_ok: sha(`den-own-nb-ok|${code}|${G}|${O}|${box.nb.eph}|${box.nb.iv}|${sealed}`), key: G };
+    },
+  ]) {
+    const o = await owning(den, O);
+    const g = await owning(den, G, { agent: true });
+    const { code, answer, box } = await giveOwner(o, g);
+    await o.c.onOwn('r', await bend(box, answer, code));
+    await settle();
+    assert.deepEqual(o.nb.agents(), [], 'no key taken');
+    assert.equal(o.nb.nbKey, null, 'and no notebook made for it');
+  }
+  // After a forgery, the agent's own box still goes through.
+  const o = await owning(den, O);
+  const g = await owning(den, G, { agent: true });
+  const { answer, box } = await giveOwner(o, g);
+  const nb = await linkSeal(answer.nb_pub, other);
+  await o.c.onOwn('r', { ...box, nb, key: M });
+  await o.c.onOwn('r', { ...box, key: G });
+  await until(() => o.nb.agents().length === 1);
+  assert.equal(o.nb.agents()[0].nbKey, b64(g.nb.nbKey));
+});
+
+test('an agent that already has an owner takes that owner\'s new code and hands its key over; another member\'s code is refused', async () => {
+  const den = fakeDen();
+  const o = await owning(den, O);
+  const g = await owning(den, G, { agent: true });
+  // Owned before this version: both sides say so, and no key was handed over.
+  g.c.agent.owner = O;
+  g.c.ownerClaims[O] = [G];
+  o.c.myAgents = [G];
+  g.c.myRules = { r: { mode: 'listed', here: true, takes_from: [], files: true, at: 1, seq: 1, by: O } };
+  assert.equal(g.c.agentOwner(G), O);
+  // Another member's code: its answer is ignored, the owner and rules stay.
+  const p = await owning(den, M);
+  const code = p.c.startOwn();
+  await g.c.useOwn(code);
+  await p.c.onOwn('r', { ...g.c.sent.at(-1), key: G });
+  await until(() => p.c.sent.some((x) => x.t === 'own'));
+  const n = g.c.sent.length;
+  await g.c.onOwn('r', { ...p.c.sent.find((x) => x.t === 'own'), key: M });
+  await settle();
+  assert.equal(g.c.agent.owner, O);
+  assert.equal(g.owned(), false);
+  assert.equal(g.c.sent.length, n, 'nothing sent to them');
+  assert.equal(g.nb.nbKey, null);
+  // The owner's own new code: the key goes over, and the owner's rules stay.
+  g.c.cancelOwn();
+  const { box } = await giveOwner(o, g);
+  assert.ok(box);
+  assert.equal(g.c.agent.owner, O);
+  assert.ok(g.c.myRules.r, 'the owner\'s rules are kept');
+  await o.c.onOwn('r', { ...box, key: G });
+  await until(() => o.nb.agents().length === 1);
+  assert.equal(o.nb.agents()[0].nbKey, b64(g.nb.nbKey));
+});
+
+test('an owner answer without nb_pub, or with one not bound to the code, gets no own-nb', async () => {
+  const den = fakeDen();
+  const pair = await linkPair();
+  for (const bend of [
+    ({ nb_pub, nb_tag, ...rest }) => rest, // an older owner's page
+    (a) => { const { nb_tag, ...rest } = a; return rest; },
+    (a) => ({ ...a, nb_pub: pair.pub }), // another public key under the real nb_tag
+    (a) => ({ ...a, nb_tag: sha(`den-own-nb|zzzzzzzzzzzzzzzzzzzzzzzzzz|${O}|${G}|${a.nb_pub}`) }),
+    (a) => ({ ...a, nb_tag: sha(`den-own-nb|${a.code}|${M}|${G}|${a.nb_pub}`) }),
+  ]) {
+    const o = await owning(den, O);
+    const g = await owning(den, G, { agent: true });
+    const code = o.c.startOwn();
+    await g.c.useOwn(code);
+    await o.c.onOwn('r', { ...g.c.sent.at(-1), key: G });
+    await until(() => o.c.sent.some((x) => x.t === 'own'));
+    const answer = o.c.sent.find((x) => x.t === 'own');
+    const n = g.c.sent.length;
+    await g.c.onOwn('r', { ...bend({ ...answer, code: code.replace(/-/g, '') }), key: O });
+    await until(() => g.owned());
+    await settle();
+    assert.equal(g.c.agent.owner, O, 'owned all the same');
+    assert.equal(g.c.sent.slice(n).some((x) => x.t === 'own-nb'), false);
+    assert.equal(g.nb.nbKey, null, 'no notebook made for it');
+  }
+});
+
+test('the owner\'s private half is kept ten minutes at most', async (t) => {
+  const den = fakeDen();
+  const o = await owning(den, O);
+  const g = await owning(den, G, { agent: true });
+  const { box } = await giveOwner(o, g);
+  const move = clock(t);
+  move(11 / (24 * 60));
+  await o.c.onOwn('r', { ...box, key: G });
+  await settle();
+  assert.deepEqual(o.nb.agents(), []);
+});
+
+test('removeAgent drops the agent from every owner device after sync, and a later add comes back', async () => {
+  const den = fakeDen();
+  const o = await owning(den, O);
+  const g = await owning(den, G, { agent: true });
+  const { box } = await giveOwner(o, g);
+  await o.c.onOwn('r', { ...box, key: G });
+  await until(() => o.nb.agents().length === 1);
+  await o.nb.flush();
+  const o2 = device(den);
+  await o2.nb.adopt(await keyOf(o));
+  await o2.nb.sync();
+  assert.equal(o2.nb.agents().length, 1);
+  // Opened once on this device: its key is kept under its prefix.
+  await o.kv.put(`nba:${G}:key`, o.nb.agents()[0].nbKey);
+  await o.c.disown(G);
+  assert.deepEqual(o.c.myAgents, []);
+  assert.deepEqual(o.nb.agents(), []);
+  assert.equal(await o.kv.get(`nba:${G}:key`), undefined, 'its key kept here goes too');
+  await o.nb.flush();
+  await o2.nb.sync();
+  assert.deepEqual(o2.nb.agents(), [], 'gone on the other device');
+  assert.ok(g.nb.nbKey, 'the agent keeps its notebook');
+  // Removing one that is not there changes nothing.
+  den.posts.length = 0;
+  await o.nb.removeAgent(M);
+  await o.nb.flush();
+  assert.equal(den.posts.length, 0);
+  // Given again later, it is listed again everywhere.
+  await o2.nb.addAgent(G, g.nb.nbKey);
+  await o2.nb.flush();
+  await o.nb.sync();
+  assert.deepEqual(o.nb.agents().map((x) => x.key), [G]);
+  await assert.rejects(o.nb.addAgent('nope', g.nb.nbKey));
+  await assert.rejects(o.nb.addAgent(M, new Uint8Array(5)));
+});
+
+test('an agent notebook opened on the owner\'s device holds its own Web Lock', async () => {
+  const den = fakeDen();
+  const locks = fakeLocks();
+  const own = device(den);
+  await own.nb.hold('epeaky-notebook:den:den', locks);
+  const theirs = device(den, { kv: own.kv, prefix: `nba:${G}:` });
+  await theirs.nb.hold('epeaky-notebook:den:den', locks);
+  assert.equal(own.nb.readOnly, false);
+  assert.equal(theirs.nb.readOnly, false, 'another lock than the owner\'s own notebook');
+  const again = device(den, { kv: own.kv, prefix: `nba:${G}:` });
+  await again.nb.hold('epeaky-notebook:den:den', locks);
+  assert.equal(again.nb.readOnly, true, 'the same agent\'s notebook in a second tab');
+});
+
+test('a by that is not a device key reads as none', async () => {
+  const den = fakeDen();
+  const a = device(den);
+  const p = await a.nb.newPage({ title: 'P', text: '- [ ] x' });
+  a.nb.texts.set(p, { ...a.nb.texts.get(p), by: '<b>not a key</b>' });
+  assert.equal((await a.nb.read(p)).by, null);
+  assert.equal((await a.nb.backlog())[0].by, null);
+});
