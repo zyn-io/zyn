@@ -124,13 +124,22 @@ defmodule DenWeb.NoteController do
     end
   end
 
+  # "version" (optional): delete only while the page is at that version;
+  # otherwise 409 with the one it is at.
   def delete(conn, %{"id" => id} = params) do
     with {:ok, _} <- device(conn),
-         :ok <- Den.Notes.delete(id, params["write"]) do
+         {:ok, version} <- delete_version(params["version"]),
+         :ok <- Den.Notes.delete(id, params["write"], version) do
       send_resp(conn, 204, "")
     else
       :error -> denied(conn)
+      {:error, :conflict, v} -> conn |> put_status(409) |> json(%{version: v})
+      {:error, :version} -> conn |> put_status(400) |> json(%{error: "version is a whole number"})
       _ -> conn |> put_status(403) |> json(%{error: "that page belongs to another writer"})
     end
   end
+
+  defp delete_version(nil), do: {:ok, nil}
+  defp delete_version(v) when is_integer(v) and v >= 0, do: {:ok, v}
+  defp delete_version(_), do: {:error, :version}
 end

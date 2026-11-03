@@ -112,28 +112,37 @@ defmodule Den.Notes do
     Repo.all(from n in "notes", where: n.id in ^ids, select: {n.id, n.version}) |> Map.new()
   end
 
-  @doc "Removes `id` and every version, given its write secret. An id that is not there is fine."
-  def delete(id, write) when is_binary(id) and is_binary(write) do
+  @doc """
+  Removes `id` and every version, given its write secret. An id that is not
+  there is fine. With `version` (not nil), only while the item is at that
+  version: otherwise `{:error, :conflict, current}`, so a device deletes
+  nothing written since it last read the item.
+  """
+  def delete(id, write, version \\ nil)
+
+  def delete(id, write, version) when is_binary(id) and is_binary(write) and (is_nil(version) or is_integer(version)) do
     if id =~ @hex and write =~ @hex do
       h = hash(write)
 
       Repo.transaction(fn ->
-        case Repo.one(from n in "notes", where: n.id == ^id, select: n.write_hash) do
+        case Repo.one(from n in "notes", where: n.id == ^id, select: {n.version, n.write_hash}) do
           nil ->
             :ok
 
-          kept ->
-            if Plug.Crypto.secure_compare(kept, h) do
-              Repo.delete_all(from v in "note_versions", where: v.id == ^id)
-              Repo.delete_all(from n in "notes", where: n.id == ^id)
-              :ok
-            else
-              Repo.rollback(:forbidden)
+          {current, kept} ->
+            cond do
+              not Plug.Crypto.secure_compare(kept, h) -> Repo.rollback(:forbidden)
+              version != nil and version != current -> Repo.rollback({:conflict, current})
+              true ->
+                Repo.delete_all(from v in "note_versions", where: v.id == ^id)
+                Repo.delete_all(from n in "notes", where: n.id == ^id)
+                :ok
             end
         end
       end)
       |> case do
         {:ok, :ok} -> :ok
+        {:error, {:conflict, current}} -> {:error, :conflict, current}
         {:error, e} -> {:error, e}
       end
     else
@@ -141,7 +150,7 @@ defmodule Den.Notes do
     end
   end
 
-  def delete(_, _), do: {:error, :forbidden}
+  def delete(_, _, _), do: {:error, :forbidden}
 
   @doc "Bytes of all kept versions."
   def total, do: Repo.one(from v in "note_versions", select: coalesce(sum(v.size), 0)) |> trunc_int()

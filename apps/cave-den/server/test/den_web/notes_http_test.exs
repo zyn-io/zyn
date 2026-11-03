@@ -79,6 +79,17 @@ defmodule DenWeb.NotesHttpTest do
     assert authed(s) |> get("/notes/" <> @id) |> json_response(404)
   end
 
+  test "delete with a version is 409 with the current one when the page changed since", %{s: s} do
+    up(authed(s), @id, "a", 0)
+    up(authed(s), @id, "b", 1)
+    json = authed(s) |> put_req_header("content-type", "application/json")
+    assert json |> post("/notes/#{@id}/delete", Jason.encode!(%{write: @w, version: 1})) |> json_response(409) == %{"version" => 2}
+    assert authed(s) |> get("/notes/" <> @id) |> response(200) == "b"
+    assert json |> post("/notes/#{@id}/delete", Jason.encode!(%{write: @w, version: "2"})) |> json_response(400)
+    assert json |> post("/notes/#{@id}/delete", Jason.encode!(%{write: @w, version: 2})) |> response(204)
+    assert authed(s) |> get("/notes/" <> @id) |> json_response(404)
+  end
+
   test "ways tells the page note_max" do
     assert build_conn() |> get("/door/ways") |> json_response(200) |> Map.get("note_max") == 1_000_000
   end

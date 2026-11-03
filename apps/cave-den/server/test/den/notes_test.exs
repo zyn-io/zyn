@@ -72,6 +72,20 @@ defmodule Den.NotesTest do
     assert Den.Notes.total() == 0
   end
 
+  test "delete with a version removes the item only while it is at that version" do
+    {:ok, 1} = Den.Notes.put(@id, @w, 0, "a")
+    {:ok, 2} = Den.Notes.put(@id, @w, 1, "b")
+    assert {:error, :conflict, 2} = Den.Notes.delete(@id, @w, 1)
+    assert {:ok, %{version: 2}} = Den.Notes.get(@id, :latest)
+    assert {:error, :forbidden} = Den.Notes.delete(@id, String.duplicate("02", 32), 2)
+    assert :ok = Den.Notes.delete(@id, @w, 2)
+    assert :error = Den.Notes.get(@id, :latest)
+    # One not there is fine, whatever version is named; nil checks none.
+    assert :ok = Den.Notes.delete(@id, @w, 5)
+    {:ok, 1} = Den.Notes.put(@id, @w, 0, "a")
+    assert :ok = Den.Notes.delete(@id, @w, nil)
+  end
+
   test "latest names only items that exist" do
     {:ok, 1} = Den.Notes.put(@id, @w, 0, "a")
     assert Den.Notes.latest([@id, String.duplicate("cd", 32)]) == %{@id => 1}
