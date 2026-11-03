@@ -12,6 +12,7 @@ import { checks, toggleCheck } from './notebook-md.js';
 const DAY = 86_400_000;
 const BIN_DAYS = 30;
 const INDEX_TRIES = 5;
+const OLD_TRIES = 5; // deletes of an old index refused because it changed, before the next flush tries again
 const NO_NOTEBOOK = 'No notebook on this den opens with that key.';
 const NO_DEN = 'The den cannot be reached now; try again once you are in.';
 const COPY = '(copy from this device)';
@@ -79,6 +80,8 @@ export class Notebook {
     this.vanished = false; // an agent's notebook the den no longer has: nothing goes up from here
     this.wrote = new Set(); // ids of the pages whose words this device wrote (mine)
     this.wroteChanged = false;
+    this.wroteAdded = new Set(); // ids added to mine and not yet saved
+    this.wroteLeft = false; // an id left mine and that is not yet saved
   }
 
   get kv() { return this.client.kv; }
@@ -95,15 +98,36 @@ export class Notebook {
 
   /// Whether this device wrote the words page id holds here (mine). Kept
   /// here, never sent: `by` is a claim anyone with the key can make.
+  /// An id leaving is saved before the page's new words (dropWrote), one
+  /// joining after them (saveWrote): a stop between never leaves words this
+  /// device did not write marked as its.
   own(id, yes) {
     if (this.wrote.has(id) === !!yes) return;
-    if (yes) this.wrote.add(id); else this.wrote.delete(id);
+    if (yes) {
+      this.wrote.add(id);
+      this.wroteAdded.add(id);
+    } else {
+      this.wrote.delete(id);
+      this.wroteAdded.delete(id);
+      this.wroteLeft = true;
+    }
     this.wroteChanged = true;
   }
 
+  /// Before the pages are written: mine without the ids that left it (and
+  /// without those joining it, not kept yet).
+  async dropWrote() {
+    if (!this.wroteLeft || this.readOnly) return;
+    this.wroteLeft = false;
+    await this.kv.put(this.slot('mine'), [...this.wrote].filter((id) => !this.wroteAdded.has(id)));
+  }
+
+  /// After the pages are written: mine as it is.
   async saveWrote() {
     if (!this.wroteChanged || this.readOnly) return;
     this.wroteChanged = false;
+    this.wroteLeft = false;
+    this.wroteAdded.clear();
     await this.kv.put(this.slot('mine'), [...this.wrote]);
   }
 
@@ -264,8 +288,11 @@ export class Notebook {
   /// The outbox first, then what it names: a crash between them sends an older copy, never nothing.
   async persist(pages = [], index = false) {
     await this.kv.put(this.slot('outbox'), [...this.outbox]);
+    // Ids leaving mine before the pages, ids joining it after: a stop between
+    // leaves a page this device wrote not marked so (it reads as no one's),
+    // never words it did not write marked as its.
+    await this.dropWrote();
     for (const id of pages) await this.kv.put(this.slot(`page:${id}`), clone(this.texts.get(id)));
-    // After the pages: a stop between leaves a page this device wrote not marked so (it reads as no one's), never the other way.
     await this.saveWrote();
     if (index) await this.kv.put(this.slot('index'), clone(this.index));
     this.emit('changed');
@@ -620,6 +647,8 @@ export class Notebook {
     this.ver[id] = version;
     // Read-only, it is only shown: the tab that holds the notebook keeps it.
     if (this.readOnly) return;
+    // Out of mine before the den's words are kept (persist says why).
+    await this.dropWrote();
     await this.kv.put(this.slot(`page:${id}`), clone(page));
     await this.saveWrote();
     await this.kv.put(this.slot('ver'), { ...this.ver });
@@ -934,33 +963,21 @@ export class Notebook {
       if (old.key === live) { from = from.slice(1); await save(); continue; }
       const oix = await indexOf(unb64(old.key));
       if (!old.read) {
-        const got = await this.fetchIndex(oix);
-        for (const [id, e] of Object.entries(got?.index.pages || {})) if (!old.pages[id]) old.pages[id] = { key: e.key, write: e.write, v: 0 };
-        const vs = await this.versionsOf(Object.keys(old.pages));
-        const kept = [];
-        for (const [id, r] of Object.entries(old.pages)) {
-          if ((vs[id] ?? 0) <= r.v) continue;
-          const theirs = await this.fetchPage(id, r);
-          if (!theirs) continue;
-          const p = theirs.page;
-          const to = r.to ?? null;
-          const mine = to && this.texts.get(to);
-          if (mine && mine.text === p.text && mine.title === p.title && JSON.stringify(mine.tags) === JSON.stringify(p.tags)) continue;
-          const title = [p.title, OTHER_COPY].filter(Boolean).join(' ');
-          const tags = Array.isArray(p.tags) ? p.tags.filter((t) => typeof t === 'string') : [];
-          // Whoever wrote it there had the key before: who that was is not known.
-          const copy = this.addPage({ title, text: typeof p.text === 'string' ? p.text : '', shelf: (to && this.index.pages[to]?.shelf) ?? null, tags, by: null });
-          kept.push(copy);
-        }
-        // Kept here before anything goes, and read only this once.
-        if (kept.length) await this.persist(kept, true);
+        await this.readOld(old, oix);
         old.read = true;
         await save();
       }
-      // The index first: a device that still has the key and writes to a page
-      // already gone then finds the notebook gone too (conflict), and puts
-      // nothing back. The pages left stay listed here until each is deleted.
-      await this.remove(oix.id, oix.write);
+      // The index first, at the version read: a device that still has the
+      // key and writes to a page already gone then finds the notebook gone
+      // too (conflict), and puts nothing back. One that changed the index
+      // since (a new page) makes the den refuse: read again, then try again.
+      // The pages left stay listed here until each is deleted.
+      let tries = 0;
+      while (await this.remove(oix.id, oix.write, old.ixv ?? undefined) === 'changed') {
+        if (++tries >= OLD_TRIES) return;
+        await this.readOld(old, oix);
+        await save();
+      }
       for (const [id, r] of Object.entries(old.pages)) {
         await this.remove(id, r.write);
         delete old.pages[id];
@@ -969,6 +986,35 @@ export class Notebook {
       from = from.slice(1);
       await save();
     }
+  }
+
+  /// The old index and what reached the old items since they were copied (or
+  /// last read), kept here as pages of their own whose writer is unknown;
+  /// old.pages then lists every old item, at the version read, and old.ixv
+  /// the index's version.
+  async readOld(old, oix) {
+    const got = await this.fetchIndex(oix);
+    for (const [id, e] of Object.entries(got?.index.pages || {})) if (!old.pages[id]) old.pages[id] = { key: e.key, write: e.write, v: 0 };
+    const vs = await this.versionsOf(Object.keys(old.pages));
+    const kept = [];
+    for (const [id, r] of Object.entries(old.pages)) {
+      if ((vs[id] ?? 0) <= r.v) continue;
+      const theirs = await this.fetchPage(id, r);
+      if (!theirs) continue;
+      r.v = theirs.version;
+      const p = theirs.page;
+      const to = r.to ?? null;
+      const mine = to && this.texts.get(to);
+      if (mine && mine.text === p.text && mine.title === p.title && JSON.stringify(mine.tags) === JSON.stringify(p.tags)) continue;
+      const title = [p.title, OTHER_COPY].filter(Boolean).join(' ');
+      const tags = Array.isArray(p.tags) ? p.tags.filter((t) => typeof t === 'string') : [];
+      // Whoever wrote it there had the key before: who that was is not known.
+      const copy = this.addPage({ title, text: typeof p.text === 'string' ? p.text : '', shelf: (to && this.index.pages[to]?.shelf) ?? null, tags, by: null });
+      kept.push(copy);
+    }
+    // Kept here before anything goes.
+    if (kept.length) await this.persist(kept, true);
+    old.ixv = got ? got.version : null;
   }
 
   // ---- The backlog ----------------------------------------------------------
@@ -1070,10 +1116,12 @@ export class Notebook {
   }
 
   /// Deletes an item on the den; false when the den refuses (another write secret).
-  async remove(id, write) {
-    const r = await this.req('POST', `/notes/${id}/delete`, { json: { write } });
+  /// version: deleted only while the item is at it; 'changed' when it is not.
+  async remove(id, write, version) {
+    const r = await this.req('POST', `/notes/${id}/delete`, { json: version === undefined ? { write } : { write, version } });
     if (r.ok) return true;
     if (r.status === 403) return false;
+    if (r.status === 409 && version !== undefined) return 'changed';
     throw await this.failure(r);
   }
 
@@ -1261,7 +1309,7 @@ export class Notebook {
     // Its words are whoever's last changed them here (this device's, when it did; a tick does not count).
     const own = this.wrote.has(id) && writer(mine.by) === this.client.me?.key;
     const copy = this.addPage({ title: [mine.title, COPY].filter(Boolean).join(' '), text: mine.text, shelf: e.shelf, tags: mine.tags, order: e.order, by: this.claimed(id, mine), own });
-    this.outbox.delete(id);
+    const gen = this.gen.get(id);
     if (theirs) {
       this.keepsWords(id, mine, theirs.page);
       this.texts.set(id, theirs.page);
@@ -1273,9 +1321,14 @@ export class Notebook {
       this.index.gone[id] = stamp(e);
       this.texts.delete(id);
       delete this.ver[id];
-      await this.kv.del(this.slot(`page:${id}`));
     }
+    // The page stays in the outbox until the copy is kept: a stop before
+    // then sends this device's words again (and meets the conflict again),
+    // never loses them.
     await this.persist(theirs ? [copy, id] : [copy], true);
+    if (this.gen.get(id) === gen) this.outbox.delete(id);
+    if (!theirs) await this.kv.del(this.slot(`page:${id}`));
+    await this.saveState();
     // The copy, and the page whose editor now shows the den's text.
     this.emit('conflict', copy, { page: id });
   }

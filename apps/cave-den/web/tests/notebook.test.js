@@ -46,7 +46,10 @@ function fakeDen() {
         return json(den.failWith || 503, { error: 'try again later' });
       }
       const it = den.items.get(m[1]);
-      if (it && it.hash !== sha(JSON.parse(init.body).write)) return json(403, { error: 'no' });
+      const body = JSON.parse(init.body);
+      if (it && it.hash !== sha(body.write)) return json(403, { error: 'no' });
+      // With a version: only while the item is at it.
+      if (it && body.version !== undefined && body.version !== it.versions.length) return json(409, { version: it.versions.length });
       den.items.delete(m[1]);
       return new Response(null, { status: 204 });
     }
@@ -2676,4 +2679,127 @@ test("a key switch on an owner device carries the device's own pages as its, and
   const again = new Notebook(o1.client, { fetch: den.fetch, flushMs: 0, prefix: `nba:${G}:`, key: await g.kv.get('nb:key') });
   await again.load();
   assert.equal((await again.read(again.pages().find((p) => p.title === 'Own (copy from this device)').id)).by, O);
+});
+
+test("a former owner who adds a page between the agent's read and its delete of the old index: the den refuses the delete, the page is read and kept, and nothing is left", async () => {
+  const den = fakeDen();
+  const { g, theirs } = await agentNotebook(den);
+  const oldIx = g.nb.ix.id;
+  const oldIds = [oldIx, ...Object.keys(g.nb.index.pages)];
+  await theirs.sync();
+  let fresh = null;
+  const asked = [];
+  g.nb.http = async (url, init = {}) => {
+    if (String(url).endsWith(`/notes/${oldIx}/delete`)) {
+      asked.push(JSON.parse(init.body).version);
+      if (!fresh) {
+        fresh = await theirs.newPage({ title: 'Late', text: '- [ ] written between' });
+        await theirs.flush();
+        assert.ok(den.items.has(fresh), 'the new page and the index it is in reach the den');
+      }
+    }
+    return den.fetch(url, init);
+  };
+  await g.nb.rotate();
+  await g.nb.flush();
+  assert.equal(asked.length, 2, 'refused once, then deleted');
+  assert.ok(asked[1] > asked[0], 'at the version read again');
+  assert.deepEqual(oldIds.filter((id) => den.items.has(id)), [], 'no old item left on the den');
+  assert.equal(den.items.has(fresh), false, 'nor the new page');
+  const late = g.nb.pages().find((p) => p.title === 'Late (copy from another device)');
+  assert.ok(late, 'the new page is kept on the agent');
+  assert.equal((await g.nb.read(late.id)).text, '- [ ] written between');
+  assert.equal((await g.nb.read(late.id)).by, null);
+  assert.equal(await g.kv.get('nb:rotated-from'), undefined);
+  assert.equal(await denPage(den, g.nb, late.id).then((p) => p.text), '- [ ] written between', 'and under the new key on the den');
+});
+
+test('an old index that keeps changing is left for the next flush after a few tries', async () => {
+  const den = fakeDen();
+  const { g, theirs } = await agentNotebook(den);
+  const oldIx = g.nb.ix.id;
+  await theirs.sync();
+  let n = 0;
+  g.nb.http = async (url, init = {}) => {
+    if (String(url).endsWith(`/notes/${oldIx}/delete`) && n < 5) {
+      n++;
+      await theirs.newPage({ title: `Late ${n}`, text: 'x' });
+      await theirs.flush();
+    }
+    return den.fetch(url, init);
+  };
+  await g.nb.rotate();
+  assert.equal(n, 5);
+  assert.ok(den.items.has(oldIx), 'left after five refusals');
+  assert.ok((await g.kv.get('nb:rotated-from'))?.length, 'still listed to delete');
+  await g.nb.flush();
+  await g.nb.flush();
+  assert.equal(den.items.has(oldIx), false);
+  assert.equal(await g.kv.get('nb:rotated-from'), undefined);
+  assert.equal(g.nb.pages().filter((p) => /^Late \d \(copy from another device\)$/.test(p.title)).length, 5, 'every page written meanwhile kept');
+});
+
+test("a stop while a forged rewrite replaces the agent's page never leaves it reading as the agent's", async () => {
+  for (const how of ['pull', 'conflict']) {
+    const den = fakeDen();
+    const { g, ids } = await agentNotebook(den);
+    const forger = device(den, { me: G });
+    const f = new Notebook(forger.client, { fetch: den.fetch, flushMs: 0, prefix: `nba:${G}:`, key: await g.kv.get('nb:key') });
+    await f.load();
+    await f.sync();
+    if (how === 'conflict') await g.nb.edit(ids.own, { text: '- [ ] agent item, unsent' });
+    await f.edit(ids.own, { text: '- [ ] forged' });
+    await f.flush();
+    // The device stops at its next write of mine: nothing it writes after reaches kv.
+    const { put, del } = g.kv;
+    let stopped = false;
+    g.kv.put = async (k, v) => { if (k === 'nb:mine') stopped = true; if (stopped) throw new Error('stop'); return put(k, v); };
+    g.kv.del = async (k) => { if (stopped) throw new Error('stop'); return del(k); };
+    await (how === 'pull' ? g.nb.sync() : g.nb.flush()).catch(() => {});
+    Object.assign(g.kv, { put, del });
+    assert.ok(stopped, how);
+    const r = new Notebook(g.client, { fetch: den.fetch, flushMs: 0 });
+    await r.load();
+    const p = await r.read(ids.own);
+    assert.ok(!(p.text === '- [ ] forged' && p.by === G), `${how}: the forged words do not read as the agent's (${p.text} ${p.by})`);
+    await r.sync();
+    const after = await r.read(ids.own);
+    assert.equal(after.text, '- [ ] forged', how);
+    assert.equal(after.by, null, how);
+    if (how === 'conflict') {
+      const copy = r.pages().find((x) => x.title === 'Mine (copy from this device)');
+      assert.ok(copy, 'the unsent words are kept as a copy');
+      assert.deepEqual(await r.read(copy.id).then((x) => [x.text, x.by]), ['- [ ] agent item, unsent', G]);
+    }
+  }
+});
+
+test('a stop in a conflict before the copy is kept loses none of the words this device had not sent', async () => {
+  const den = fakeDen();
+  const a = device(den);
+  const b = device(den, { kv: a.kv, me: a.me });
+  const id = await a.nb.newPage({ title: 'Plan', text: 'one' });
+  await a.nb.flush();
+  // Another device of the same notebook writes first.
+  const other = device(den);
+  const o = new Notebook(other.client, { fetch: den.fetch, flushMs: 0, key: await a.kv.get('nb:key') });
+  await o.load();
+  await o.sync();
+  await o.edit(id, { text: 'theirs' });
+  await o.flush();
+  await a.nb.edit(id, { text: 'mine, unsent' });
+  // Stops at the first page written in the conflict.
+  const { put, del } = a.kv;
+  let stopped = false;
+  a.kv.put = async (k, v) => { if (k.startsWith('nb:page:')) stopped = true; if (stopped) throw new Error('stop'); return put(k, v); };
+  a.kv.del = async (k) => { if (stopped) throw new Error('stop'); return del(k); };
+  await a.nb.flush().catch(() => {});
+  Object.assign(a.kv, { put, del });
+  assert.ok(stopped);
+  await b.nb.load();
+  await b.nb.sync();
+  const texts = [];
+  for (const p of b.nb.pages()) texts.push((await b.nb.read(p.id)).text);
+  assert.ok(texts.includes('mine, unsent'), `kept (${JSON.stringify(texts)})`);
+  assert.ok(texts.includes('theirs'));
 });
