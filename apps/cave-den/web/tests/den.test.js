@@ -516,7 +516,8 @@ test('the Notebook: a tab between Chats and Settings, a button above the rooms, 
   const build = await read('../build.sh');
   for (const f of ['notebook.js', 'notebook-core.js', 'notebook-md.js', 'notebook-folder.js', 'notebook-ui.js']) assert.match(build, new RegExp(`[,{]${f.replace('.', '\\.')}[,}]`), `build.sh copies ${f}`);
   const agent = await read('../../agent/build.sh');
-  assert.match(agent, /\{notebook\.js,notebook-core\.js\}/, 'the agent takes the notebook and its core, no screen');
+  assert.match(agent, /\{notebook\.js,notebook-core\.js,notebook-md\.js\}/, 'the agent takes the notebook, its core and its checklists, no screen');
+  assert.doesNotMatch(agent, /notebook-(ui|folder)\.js/, 'no screen');
 });
 
 test('the Notebook says plainly what it does, and what is at stake, before anyone acts', async () => {

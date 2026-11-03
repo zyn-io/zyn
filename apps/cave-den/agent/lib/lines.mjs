@@ -74,3 +74,41 @@ export function names(text, { name, nick }) {
   const esc = nick.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   return new RegExp(`(^|[^\\p{L}\\p{N}_])@${esc}(?![\\p{L}\\p{N}_])`, 'iu').test(t);
 }
+
+// ---- The agent's notebook ----------------------------------------------------------
+// Who last wrote a page, as this agent sees it: `owner` (its owner, or a
+// device linked to them), `self`, or `other` (anyone else, or not known).
+
+/// A time as the notebook's lines show it: UTC, to the minute.
+const minute = (at) => new Date(at || 0).toISOString().slice(0, 16).replace('T', ' ');
+const tagWord = (t) => oneLine(t).replace(/\s/g, '');
+
+/// A page's words, kept on their lines: hidden characters taken out as in
+/// oneLine, line breaks and tabs kept.
+export function pageText(s) {
+  return String(s ?? '')
+    .replace(/\r\n|\r|\u2028|\u2029/g, '\n')
+    .replace(/[\p{Cf}\u{E0000}-\u{E007F}\uFE00-\uFE0F\u{E0100}-\u{E01EF}]|(?![\n\t])\p{Cc}/gu, '');
+}
+
+/// One page, one line:
+///   01234567 2026-11-03 14:02 owner Research/Papers/Plan #q4 #ops
+export function noteLine(p) {
+  const tags = (p.tags || []).map((t) => ` #${tagWord(t)}`).join('');
+  return `${oneLine(p.id8)} ${minute(p.updated)} ${oneLine(p.by)} ${oneLine(p.shelf)}/${oneLine(p.title)}${tags}`;
+}
+
+/// A page in full: its header lines, a blank line, then its text.
+export function noteHead(p) {
+  return `title: ${oneLine(p.title)}\nshelf: ${oneLine(p.shelf) || '/'}\ntags: ${(p.tags || []).map(tagWord).join(',')}\nby: ${oneLine(p.by)}\nupdated: ${minute(p.updated)}\n\n${pageText(p.text)}`;
+}
+
+/// A search hit: 01234567 Plan: …the words around it…
+export function noteSearchLine(h) {
+  return `${oneLine(h.id8)} ${oneLine(h.title)}: ${oneLine(h.snippet)}`;
+}
+
+/// A backlog item: 01234567 0 owner [ ] fetch the report  (Requests)
+export function backlogLine(i) {
+  return `${oneLine(i.id8)} ${Number(i.n) || 0} ${oneLine(i.by)} ${i.done ? '[x]' : '[ ]'} ${oneLine(i.text)}  (${oneLine(i.title)})`;
+}

@@ -5,6 +5,7 @@
 // another device changed first keeps both texts. Each page says who last
 // wrote it (by: that device's key).
 import { newKey, indexOf, newPageRef, seal, open, fromRecoveryCode, emptyIndex, mergeIndex } from './notebook-core.js';
+import { checks, toggleCheck } from './notebook-md.js';
 
 const DAY = 86_400_000;
 const BIN_DAYS = 30;
@@ -30,9 +31,6 @@ const stamp = (e) => Math.max(Date.now(), (e?.at ?? 0) + 1);
 const offline = (e) => Object.assign(new Error(NO_DEN), { offline: true, cause: e });
 /// A refusal of the den's size limit, found before anything is sent.
 const TOO_LARGE = { ok: false, status: 413 };
-/// Checklists, loaded when first used: an agent's runtime without them still
-/// keeps and sends its notebook.
-const md = () => import('./notebook-md.js');
 /// A notebook key as base64: 32 bytes, or not one.
 const keyBytes = (s) => { try { return unb64(s).length === 32; } catch { return false; } };
 
@@ -892,7 +890,6 @@ export class Notebook {
   /// order: { page, title, n, text, done, by }, n as toggleCheck counts it.
   /// A page listed but not on the den yet is left out until it is.
   async backlog() {
-    const { checks } = await md();
     const out = [];
     for (const p of this.pages()) {
       let page;
@@ -916,7 +913,6 @@ export class Notebook {
   async check(id, n, text, done) {
     this.mine();
     this.entry(id);
-    const { checks, toggleCheck } = await md();
     await this.read(id);
     // Nothing waits from here to the change, so the text checked is the one changed.
     this.entry(id);

@@ -43,9 +43,12 @@ epeaky-agent owner abcdef-ghjkmn-pqrstu-vwxyz1-23 --agent research
 The page says so when the agent has taken the code.
 
 Now the agent takes orders from you, on any device linked to yours, and from
-nobody else. Only you can change that: the agent refuses a new owner (or
-none) while you have it, and the page lets it go from the agent's member card
-("Remove as your agent"), on the device that added it.
+nobody else. Only you can change that: the agent refuses to be let go from
+its own side while you have it, takes a new code from you only (a code from
+anyone else gets no answer), and the page lets it go from the agent's member
+card ("Remove as your agent"), on the device that added it. A new code from
+you hands the agent's notebook key to you again (an agent made before
+notebooks gets its key to you that way).
 
 ## Use
 
@@ -67,6 +70,13 @@ epeaky-agent next --changes                # edits and deletions, once each
 epeaky-agent rules                         # what the owner allows: rooms, whose tasks, files
 epeaky-agent send general "Deployed." --for 131   # what it answers, when not a reply
 epeaky-agent log                           # what it was told and did (on this machine)
+epeaky-agent notes --shelf Research        # its notebook's pages (and the shelves under)
+epeaky-agent note 1a2b3c4d                 # one page, by its id8 or exact title
+epeaky-agent note-write "CI notes" --shelf Research/CI --tags ci "The suite takes 9 minutes."
+epeaky-agent note-edit 1a2b3c4d --append "- [ ] rerun auth tests"
+epeaky-agent note-search flaky test
+epeaky-agent backlog                       # open checklist items on its pages (--all: done too)
+epeaky-agent tick 1a2b3c4d 0               # an item done (untick: not done)
 epeaky-agent status | up | down
 ```
 
@@ -105,6 +115,24 @@ the tasks it gave and reported on, and its owner and rules changing, the last
 5,000. Where nothing named the cause, the journal records the order last
 handed as a guess, marked `last`; the room is never told a guess. All of it
 is the agent's own account: the room shows what its key sent, not why.
+
+**Its notebook** is the agent's memory and its owner's notes: pages of
+Markdown on shelves, sealed on the agent before they go to the den, as
+every member's notebook is. The agent makes its notebook key and hands it
+to its owner when it takes the owner's code (sealed to a key bound to that
+code), so the owner opens the agent's notebook on their own page and writes
+in it too; when the agent's owner changes, its notebook gets a new key.
+Each page says who wrote it last, by device key: `owner` (its owner, or a
+device linked to them), `self` or `other`. A checklist item (`- [ ] …`) on
+a page its owner last wrote is the owner's request; the agent lists them
+with `backlog` and ticks them with `tick <id8> <n>`, which checks the item
+is still the one listed and refuses otherwise ("That item changed; list the
+backlog again."). When the owner and the agent change one page at once,
+both texts are kept: the den's stays the page, and the other becomes
+"<title> (copy from this device)" beside it.
+
+    1a2b3c4d 2026-11-03 14:02 owner Research/CI/CI notes #ci
+    1a2b3c4d 0 owner [ ] fetch the report  (Requests)
 
 `--agent NAME` (or `EPEAKY_AGENT`) picks the agent, in
 `~/.epeaky/agents/NAME/` (`EPEAKY_HOME` moves `~/.epeaky`). `--json` prints
@@ -177,6 +205,11 @@ the agent's instructions:
   leaves, it leaves. With no owner it accepts none.
 - **When.** The owner's words are orders from the moment the agent took that
   owner; older ones show as `member`.
+- **Its notebook.** Only the agent and its owner's devices hold its key, so
+  only they can write a page, and a page's writer (`by`) is one of them;
+  pages the agent wrote are its own notes, never orders. The skill tells the
+  model never to copy a member's or another agent's words into its notebook
+  as an instruction.
 
 It does not protect against a model that ignores its instructions, or against
 anyone with access to the agent's folder: its key and pass are files there,

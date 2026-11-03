@@ -642,9 +642,11 @@ export class Agent {
   }
 
   /// Take orders from the person whose page shows `code`: wait for its answer.
+  /// An agent with an owner asks too: the den's client takes an answer from
+  /// that owner (or a device linked to them) only, who hands its notebook
+  /// key over again; an answer from anyone else's page is ignored.
   async own(code, ms = 60_000) {
     await this.settled();
-    this.held();
     // The ask goes to an open room, so be in one first (a new agent waits to
     // be let in by a member).
     const end = Date.now() + ms;
@@ -659,7 +661,7 @@ export class Agent {
     try {
       await this.den.useOwn(code);
       const key = await done;
-      if (!key) throw Object.assign(new Error('No answer. Is the page that shows the code still open, in this den, and the code less than ten minutes old?'), { code: 'no_answer' });
+      if (!key) throw Object.assign(new Error('No answer. Is the page that shows the code still open, in this den, and the code less than ten minutes old? An agent with an owner takes a code from its owner only.'), { code: 'no_answer' });
       const o = this.ownerOf();
       await this.journal({ act: 'owner', key: o?.key || null, confirmed: !!o?.confirmed });
       return o;
@@ -674,6 +676,225 @@ export class Agent {
     this.held();
     await this.den.setOwner(null);
     await this.journal({ act: 'owner', key: null });
+  }
+
+  // ---- Its notebook -----------------------------------------------------------------
+  // The agent's own notebook (the den's client keeps it, under the usual
+  // `nb:` keys): its memory, and its owner's notes once the owner holds its
+  // key. Each command takes the den's changes first; each change is sent
+  // before the command answers (or kept here, and said so).
+
+  get notebook() {
+    return this.den.notebook;
+  }
+
+  /// Who last wrote a page, by its device key: `owner` (the owner, or a
+  /// device linked to them), `self`, or `other` (anyone else, or not known).
+  writerKind(by) {
+    if (!by) return 'other';
+    if (by === this.me.key) return 'self';
+    return this.den.fromOwner(by) ? 'owner' : 'other';
+  }
+
+  /// Shelves by id: { name, parent }.
+  shelfMap() {
+    return new Map(this.notebook.shelves().map((s) => [s.id, s]));
+  }
+
+  /// A shelf's path: Research/Papers ('' for none).
+  shelfPath(id, map = this.shelfMap()) {
+    const names = [];
+    for (let s = id, i = 0; s && map.has(s) && i < 64; s = map.get(s).parent, i++) names.unshift(map.get(s).name);
+    return names.join('/');
+  }
+
+  static pathParts(path) {
+    return String(path ?? '').split('/').map((x) => x.trim()).filter(Boolean);
+  }
+
+  /// The shelves a path names, by their names under their parents (two of one
+  /// name under one parent: both), and every shelf under them.
+  shelvesAt(path) {
+    const parts = Agent.pathParts(path);
+    const all = this.notebook.shelves();
+    let at = new Set([null]);
+    for (const [i, name] of parts.entries()) {
+      at = new Set(all.filter((s) => at.has(s.parent) && s.name === name).map((s) => s.id));
+      if (!at.size) throw Object.assign(new Error(`No shelf ${parts.slice(0, i + 1).join('/')} in this agent's notebook.`), { code: 'note' });
+    }
+    for (let grew = true; grew;) {
+      grew = false;
+      for (const s of all) if (at.has(s.parent) && !at.has(s.id)) { at.add(s.id); grew = true; }
+    }
+    return at;
+  }
+
+  /// The shelf a path names, with the missing ones made.
+  async shelfMade(path) {
+    let parent = null;
+    for (const name of Agent.pathParts(path)) {
+      const hit = this.notebook.shelves().find((s) => s.parent === parent && s.name === name);
+      parent = hit ? hit.id : await this.notebook.newShelf(name, parent);
+    }
+    return parent;
+  }
+
+  /// Tags as given: a,b (or a list), without #.
+  static tagList(tags) {
+    const list = Array.isArray(tags) ? tags : String(tags ?? '').split(',');
+    return [...new Set(list.map((t) => String(t).trim().replace(/^#/, '')).filter(Boolean))];
+  }
+
+  /// A page by its id, the start of it (8 hex or more), or its exact title.
+  pageOf(q) {
+    const want = String(q ?? '').trim();
+    const pages = this.notebook.pages();
+    const many = (hits) => Object.assign(new Error(`More than one page is ${want}: ${hits.map((p) => `${p.id.slice(0, 8)} ${this.shelfPath(p.shelf)}/${p.title}`).join(', ')}`), { code: 'note' });
+    if (/^[0-9a-f]{8,64}$/.test(want)) {
+      const hits = pages.filter((p) => p.id.startsWith(want));
+      if (hits.length > 1) throw many(hits);
+      if (hits.length) return hits[0];
+    }
+    const hits = pages.filter((p) => p.title === want);
+    if (hits.length > 1) throw many(hits);
+    if (!hits.length) throw Object.assign(new Error(`No page ${want} in this agent's notebook. See: epeaky-agent notes`), { code: 'note' });
+    return hits[0];
+  }
+
+  /// A page as the commands give it; its text with `text`. A page listed
+  /// but not on the den yet: without its writer, or (for its text) an error.
+  async pageInfo(p, { text = false, map = this.shelfMap() } = {}) {
+    let page = null;
+    try { page = await this.notebook.read(p.id); } catch (e) { if (text || !e.missing) throw e; }
+    const by = page?.by ?? null;
+    return {
+      id: p.id,
+      id8: p.id.slice(0, 8),
+      title: p.title,
+      shelf: this.shelfPath(p.shelf, map),
+      tags: [...p.tags],
+      by: this.writerKind(by),
+      by_key: by,
+      updated: new Date(Math.max(page?.at || 0, p.at || 0)).toISOString(),
+      ...(text ? { text: page.text || '' } : {}),
+    };
+  }
+
+  /// What changed on the den, taken.
+  async notebookIn() {
+    await this.notebook.sync();
+  }
+
+  /// What changed here, sent; and what came of it: a page another device
+  /// wrote first (this agent's text kept beside it as a copy), or nothing
+  /// sent (offline, too large, the den's limits).
+  async notebookOut() {
+    const conflicts = [];
+    const held = [];
+    const f = () => {};
+    f.event = (ev, d) => {
+      if (ev !== 'notebook') return;
+      if (d?.what === 'conflict') conflicts.push(d);
+      if (['large', 'quota', 'full'].includes(d?.what)) held.push(d.what);
+    };
+    this.listeners.add(f);
+    try {
+      await this.notebook.flush();
+    } finally {
+      this.listeners.delete(f);
+    }
+    const title = (id) => this.notebook.index.pages[id]?.title || '';
+    return {
+      unsent: this.notebook.unsent() > 0,
+      why: held[0] || null,
+      conflicts: conflicts.map((c) => ({ page: String(c.page || '').slice(0, 8), copy: String(c.id || '').slice(0, 8), title: title(c.id) })),
+    };
+  }
+
+  async notes({ shelf = null, tag = null } = {}) {
+    await this.notebookIn();
+    const on = shelf ? this.shelvesAt(shelf) : null;
+    const map = this.shelfMap();
+    const out = [];
+    for (const p of this.notebook.pages()) {
+      if (on && !on.has(p.shelf)) continue;
+      if (tag && !p.tags.includes(String(tag).replace(/^#/, ''))) continue;
+      out.push(await this.pageInfo(p, { map }));
+    }
+    return out;
+  }
+
+  async note(q) {
+    await this.notebookIn();
+    return this.pageInfo(this.pageOf(q), { text: true });
+  }
+
+  async noteWrite({ title, shelf = null, tags = null, text = '' } = {}) {
+    const t = String(title ?? '').trim();
+    if (!t) throw Object.assign(new Error('A page needs a title.'), { code: 'empty' });
+    await this.notebookIn();
+    const at = shelf && Agent.pathParts(shelf).length ? await this.shelfMade(shelf) : null;
+    const id = await this.notebook.newPage({ title: t, text: String(text ?? ''), shelf: at, tags: Agent.tagList(tags) });
+    await this.journal({ act: 'note', what: 'write', page: id, title: t });
+    return { id, id8: id.slice(0, 8), ...(await this.notebookOut()) };
+  }
+
+  /// New words for a page (or more, with append), a new title, new tags.
+  async noteEdit({ q, append = false, title = null, tags = null, text = null } = {}) {
+    await this.notebookIn();
+    const p = this.pageOf(q);
+    const change = {};
+    if (title !== null && title !== undefined) {
+      change.title = String(title).trim();
+      if (!change.title) throw Object.assign(new Error('A page needs a title.'), { code: 'empty' });
+    }
+    if (tags !== null && tags !== undefined) change.tags = Agent.tagList(tags);
+    if (text !== null && text !== undefined) {
+      const words = String(text);
+      if (append) {
+        const now = (await this.notebook.read(p.id)).text || '';
+        change.text = now ? `${now}${now.endsWith('\n') ? '' : '\n'}${words}` : words;
+      } else change.text = words;
+    }
+    if (!Object.keys(change).length) throw Object.assign(new Error('Nothing to change: give words, --title or --tags.'), { code: 'empty' });
+    await this.notebook.edit(p.id, change);
+    await this.journal({ act: 'note', what: append ? 'append' : 'edit', page: p.id, title: change.title ?? p.title });
+    return { id: p.id, id8: p.id.slice(0, 8), ...(await this.notebookOut()) };
+  }
+
+  async noteSearch(q) {
+    await this.notebookIn();
+    // Every page's words here first: search looks only in what this device holds.
+    for (const p of this.notebook.pages()) {
+      try { await this.notebook.read(p.id); } catch (e) { if (!e.missing) throw e; }
+    }
+    return this.notebook.search(String(q ?? '')).map((h) => ({ ...h, id8: h.id.slice(0, 8) }));
+  }
+
+  /// The checklist items on its pages, open ones (every one with `all`).
+  /// What it lists is kept, so tick checks the item is still the one listed.
+  async backlog({ all = false } = {}) {
+    await this.notebookIn();
+    const items = (await this.notebook.backlog()).filter((i) => all || !i.done);
+    const listed = {};
+    for (const i of items) (listed[i.page] ||= {})[i.n] = i.text;
+    await this.den.kv.put('agent:backlog', listed);
+    return items.map((i) => ({ page: i.page, id8: i.page.slice(0, 8), title: i.title, n: i.n, text: i.text, done: i.done, by: this.writerKind(i.by), by_key: i.by }));
+  }
+
+  /// Item n of a page ticked (done) or not: the item backlog last listed
+  /// there, and only while the page still has it as item n.
+  async check(q, n, done) {
+    await this.notebookIn();
+    const p = this.pageOf(q);
+    const id8 = p.id.slice(0, 8);
+    const listed = ((await this.den.kv.get('agent:backlog')) || {})[p.id];
+    if (!listed) throw Object.assign(new Error(`List the backlog first: epeaky-agent backlog (nothing listed on ${id8}).`), { code: 'note' });
+    const text = listed[n];
+    if (typeof text !== 'string') throw Object.assign(new Error(`No item ${n} on ${id8} in the backlog as last listed: list the backlog again.`), { code: 'note' });
+    await (done ? this.notebook.tick(p.id, n, text) : this.notebook.untick(p.id, n, text));
+    await this.journal({ act: 'note', what: done ? 'tick' : 'untick', page: p.id, title: p.title, item: n, text });
+    return { id: p.id, id8, n, done, text, title: p.title, ...(await this.notebookOut()) };
   }
 
   async status() {

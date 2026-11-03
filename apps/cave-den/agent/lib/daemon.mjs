@@ -157,6 +157,13 @@ async function answer(agent, cmd, a) {
     case 'tasks': return agent.tasks(a);
     case 'task': return a.new ? agent.newTask(a.room, a.to, a.text, a.reply, a.for ?? null) : agent.taskState(a.id, a.state, a.text || '', a.artifacts || []);
     case 'log': return agent.journalOf(a);
+    case 'notes': return agent.notes(a);
+    case 'note': return agent.note(a.q);
+    case 'note-write': return agent.noteWrite(a);
+    case 'note-edit': return agent.noteEdit(a);
+    case 'note-search': return agent.noteSearch(a.q);
+    case 'backlog': return agent.backlog(a);
+    case 'tick': return agent.check(a.q, a.n, !!a.done);
     case 'owner':
       if (a.clear) { await agent.clearOwner(); return null; }
       if (a.code) return agent.own(a.code);

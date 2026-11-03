@@ -2,7 +2,7 @@
 // A flag that takes a value never takes the next flag, nor nothing; after
 // `--` everything is words.
 
-const TAKES = new Set(['agent', 'nick', 'since', 'limit', 'reply', 'dir', 'wait', 'owner', 'to', 'artifact', 'for']);
+const TAKES = new Set(['agent', 'nick', 'since', 'limit', 'reply', 'dir', 'wait', 'owner', 'to', 'artifact', 'for', 'shelf', 'tag', 'tags', 'title']);
 
 export function parse(argv) {
   const flags = {};

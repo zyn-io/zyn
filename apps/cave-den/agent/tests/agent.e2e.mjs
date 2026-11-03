@@ -102,11 +102,73 @@ try {
   ok(!!mCode && /needs an invite/.test(await M.textContent('#ask .ask-text')), 'a member who may not make invites gets the code for an agent already in');
   await M.click('#ask [data-yes]');
   const swap = cli('owner', mCode, '--agent', 'research');
-  ok(swap.code === 3 && /only they can let it go/.test(swap.err), 'a confirmed owner cannot be replaced from the agent, whoever asks');
+  ok(typeof swap === 'object' && swap.code === 1 && /takes a code from its owner only/.test(swap.err), `a confirmed owner cannot be replaced from the agent, whoever asks (${swap.err || swap})`);
+  ok(JSON.parse(cli('status', '--json', '--agent', 'research')).owner?.key === oKey, 'its owner stays');
   ok(cli('owner', '--clear', '--agent', 'research').code === 3, 'nor cleared');
   ok(await until(M, ([k, o]) => window.__den.agentOwner(k) === o, [research.key, oKey], 20000), 'and so does everyone else');
+  // The same owner's new code is taken: it hands the agent's notebook key over again.
+  await O.click('#add-agent');
+  await O.waitForFunction((was) => document.querySelector('#ask').open && /--owner (\S+)$/.exec(document.querySelector('#ask input').value)?.[1] !== was, code, { timeout: 15000 }).catch(() => {});
+  const code2 = /--owner (\S+)$/.exec(await O.inputValue('#ask input'))?.[1];
+  await O.click('#ask [data-yes]');
+  const again2 = cli('owner', code2, '--agent', 'research');
+  ok(typeof again2 === 'string' && again2.includes(`owner m-${oKey.slice(0, 20)} "Olu"`) && !again2.includes('not confirmed'), `its owner's new code is taken (${typeof again2 === 'string' ? again2 : again2.err})`);
+  ok(await until(O, ([k]) => window.__den.notebook.agents().some((x) => x.key === k), [research.key], 20000), "the owner's notebook holds the agent's notebook key");
+
+  // The agent's notebook: its memory, and its owner's notes.
+  const wrote = cli('note-write', 'Plan', '--shelf', 'Research/Papers', '--tags', 'q4,ops', '- [ ] read the paper', '--agent', 'research');
+  ok(typeof wrote === 'string' && /^[0-9a-f]{8}$/.test(wrote), `note-write prints the new page's id8 (${wrote.err || wrote})`);
+  const listedNotes = cli('notes', '--agent', 'research');
+  ok(new RegExp(`^${wrote} \\d{4}-\\d\\d-\\d\\d \\d\\d:\\d\\d self Research/Papers/Plan #q4 #ops$`).test(listedNotes), `notes lists it, written by self (${listedNotes.err || listedNotes})`);
+  const shown = cli('note', 'Plan', '--agent', 'research');
+  ok(/^title: Plan\nshelf: Research\/Papers\ntags: q4,ops\nby: self\nupdated: [\d :-]+\n\n- \[ \] read the paper$/.test(shown), `note shows its header and text (${shown.err || shown})`);
+  // The owner's page opens it (the switcher is the page's; here, its Notebook).
+  const openAgentNb = async () => O.evaluate(async (k) => {
+    const den = window.__den;
+    const a = den.notebook.agents().find((x) => x.key === k);
+    if (!a) return null;
+    if (!window.__anb) {
+      const { Notebook } = await import('/notebook.js');
+      window.__anb = new Notebook(den, { prefix: `nba:${k}:`, key: a.nbKey, flushMs: 0 });
+      await window.__anb.serial(() => window.__anb.load());
+    }
+    await window.__anb.sync();
+    return window.__anb.pages().map((p) => ({ id: p.id, title: p.title }));
+  }, research.key);
+  const seen = await eventually(async () => { const l = await openAgentNb(); return l?.some((p) => p.title === 'Plan') && l; });
+  ok(!!seen, "the owner's page opens the agent's notebook and sees its page");
+  const planId = seen?.find((p) => p.title === 'Plan')?.id;
+  ok(planId?.startsWith(wrote), 'the same page');
+  // The owner asks for something on a page of their own in it.
+  const reqId = await O.evaluate(async () => { const id = await window.__anb.newPage({ title: 'Requests', text: '- [ ] fetch the report' }); await window.__anb.flush(); return id; });
+  const blog = await eventually(() => { const r = cli('backlog', '--agent', 'research'); return typeof r === 'string' && r.includes('fetch the report') && r; });
+  ok(new RegExp(`^${reqId.slice(0, 8)} 0 owner \\[ \\] fetch the report  \\(Requests\\)$`, 'm').test(blog || ''), `backlog lists the owner's item as owner (${blog})`);
+  ok(new RegExp(`^${wrote} 0 self \\[ \\] read the paper  \\(Plan\\)$`, 'm').test(blog || ''), 'and its own, as self');
+  const ticked = cli('tick', reqId.slice(0, 8), '0', '--agent', 'research');
+  ok(typeof ticked === 'string' && /^ticked [0-9a-f]{8} 0: fetch the report  \(Requests\)$/.test(ticked), `tick ticks it (${ticked.err || ticked})`);
+  ok(!!(await eventually(() => O.evaluate(async (id) => { await window.__anb.sync(); return (await window.__anb.read(id)).text === '- [x] fetch the report'; }, reqId))), "the owner's page shows it ticked");
+  // A number that drifts (Review Focus 4): the owner adds an item above it.
+  ok(/\[x\] fetch the report/.test(String(cli('backlog', '--all', '--agent', 'research'))), 'backlog --all lists done items too');
+  await O.evaluate(async (id) => { await window.__anb.edit(id, { text: '- [ ] call Sam\n- [x] fetch the report' }); await window.__anb.flush(); }, reqId);
+  const stale = await eventually(() => { const r = cli('untick', reqId.slice(0, 8), '0', '--agent', 'research'); return typeof r === 'object' && r; });
+  ok(stale?.code === 1 && /That item changed; list the backlog again\./.test(stale.err), `a stale tick is refused (${stale?.err})`);
+  ok(await O.evaluate(async (id) => { await window.__anb.sync(); return (await window.__anb.read(id)).text === '- [ ] call Sam\n- [x] fetch the report'; }, reqId), 'and changes nothing');
+  ok(/ 1 owner \[x\] fetch the report/.test(String(cli('backlog', '--all', '--agent', 'research'))), 'listed again, it has its new number');
+  ok(/^unticked [0-9a-f]{8} 1: fetch the report/.test(String(cli('untick', reqId.slice(0, 8), '1', '--agent', 'research'))), 'and untick takes it');
+  // The owner and the agent edit one page at once (Review Focus 3): both texts kept.
+  await O.evaluate(async (id) => { await window.__anb.sync(); await window.__anb.edit(id, { text: "the owner's words" }); }, planId);
+  const agentEdit = cli('note-edit', wrote, "the agent's words", '--agent', 'research');
+  ok(agentEdit === wrote, `note-edit (${agentEdit.err || agentEdit})`);
+  await O.evaluate(() => window.__anb.flush());
+  const both = await O.evaluate(async () => { await window.__anb.sync(); const out = []; for (const p of window.__anb.pages()) out.push({ title: p.title, text: (await window.__anb.read(p.id)).text }); return out; });
+  ok(both.some((p) => p.title === 'Plan' && p.text === "the agent's words") && both.some((p) => p.title === 'Plan (copy from this device)' && p.text === "the owner's words"), `both texts are kept on the owner's page (${JSON.stringify(both.map((p) => p.title))})`);
+  const copySeen = await eventually(() => { const r = cli('note', 'Plan (copy from this device)', '--agent', 'research'); return typeof r === 'string' && r; });
+  ok(/\nby: owner\n/.test(copySeen || '') && /\n\nthe owner's words$/.test(copySeen || ''), `and the agent has both: the owner's as the owner's (${copySeen})`);
+  ok(/^[0-9a-f]{8} Plan: the agent's words$/m.test(String(cli('note-search', 'agent', 'words', '--agent', 'research'))), 'note-search finds its words');
   await M.click('#room-meta');
-  ok(await until(M, () => [...document.querySelectorAll('.tag-agent')].some((t) => /Agent of Olu/.test(t.title) && t.textContent === 'Olu’s agent'), null, 15000), 'others see the agent tagged with its owner\'s name');
+  const tagged = await until(M, () => [...document.querySelectorAll('.tag-agent')].some((t) => /Agent of Olu/.test(t.title) && t.textContent === 'Olu’s agent'), null, 15000);
+  const labels = await M.evaluate(() => [...new Set([...document.querySelectorAll('.tag-agent')].map((t) => `${t.textContent} / ${t.title}`))].join(' | '));
+  ok(tagged, `others see the agent tagged with its owner's name (${labels})`);
   await O.click('#room-meta');
   ok(await until(O, () => [...document.querySelectorAll('.tag-agent')].some((t) => t.textContent === 'your agent'), null, 15000), 'its owner sees "your agent"');
   await O.click('#room-meta');
