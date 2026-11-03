@@ -529,6 +529,7 @@ kbd { font: 11px ui-monospace, Menlo, monospace; border: 1px solid var(--line); 
 .nb-say.bad { color: #e88; }
 .nb-books { display: flex; flex-wrap: wrap; gap: 5px; padding: 10px 12px 2px; }
 .nb-book { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.nb-book-tag { font-size: 10px; letter-spacing: 0.04em; text-transform: uppercase; opacity: 0.7; }
 .nb-search { padding: 10px 12px 4px; }
 .nb-search input { width: 100%; font: 14px var(--sans); color: var(--ink); background: rgba(0, 0, 0, 0.5); border: 1px solid var(--line); padding: 7px 10px; }
 .nb-acts { display: flex; flex-wrap: wrap; gap: 6px; padding: 8px 12px; }

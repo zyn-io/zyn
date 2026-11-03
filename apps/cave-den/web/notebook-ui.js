@@ -262,14 +262,19 @@ export function mountNotebook(den, root, { phone, ask, denName = () => location.
   }
 
   const agentName = (key) => den.nickFor(key) || `m-${key.slice(0, 20)}`;
-  /// "My notebook" and each agent's, by its name; shown once there is an agent.
+  /// "My notebook" and each agent's, by its name, marked as an agent's (a
+  /// nickname of "My notebook" cannot pass for the person's own); shown once
+  /// there is an agent.
   function drawBooks() {
     const agents = own.agents();
     const front = nbook === own ? '' : nbook.agent;
     const box = $('.nb-books');
     box.hidden = !agents.length && nbook === own;
-    box.innerHTML = [['', 'My notebook'], ...agents.map((a) => [a.key, agentName(a.key)])]
-      .map(([k, name]) => `<button type="button" class="nb-chip nb-book" data-book="${esc(k)}" aria-pressed="${k === front}">${esc(name)}</button>`).join('');
+    const chip = (k, inner, label = '') => `<button type="button" class="nb-chip nb-book" data-book="${esc(k)}" aria-pressed="${k === front}"${label}>${inner}</button>`;
+    box.innerHTML = [chip('', 'My notebook'), ...agents.map((a) => {
+      const name = agentName(a.key);
+      return chip(a.key, `<span class="nb-book-name">${esc(name)}</span> <span class="nb-book-tag">agent</span>`, ` aria-label="${esc(name)}, agent's notebook"`);
+    })].join('');
     // The agent in front is no longer listed (removed here or on a linked device): own's, in front.
     const a = agents.find((x) => x.key === front);
     if (front && !a) showBook('').catch(fail);
@@ -622,7 +627,11 @@ export function mountNotebook(den, root, { phone, ask, denName = () => location.
       if (!checks((await nbook.read(openId)).text || '')[n]) say('That item is no longer on the page.', true);
       else await nbook[done ? 'tick' : 'untick'](openId, n, text);
       await askForKey();
-    } catch (e) { fail(e); }
+    } catch (e) {
+      // The page is drawn again below, with the item as it is now.
+      if (e.changed) say('That item changed; try again.', true);
+      else fail(e);
+    }
     if (!editing) await drawPage().catch(() => {});
   }
 

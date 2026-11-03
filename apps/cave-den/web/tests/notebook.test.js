@@ -148,13 +148,14 @@ test('flush sends the page and the index; a second device with the key reads bot
   const den = fakeDen();
   const a = device(den);
   const shelf = await a.nb.newShelf('Work');
-  const id = await a.nb.newPage({ title: 'Plans', text: 'ship the notebook', shelf, tags: ['q4'] });
+  const id = await a.nb.newPage({ title: 'Plans', text: 'ship the notebook', shelf, tags: ['quarter-four'] });
   await a.nb.flush();
   assert.equal(a.nb.unsent(), 0);
   assert.equal(den.items.size, 2, 'the page and the index');
   for (const it of den.items.values()) {
     const s = text(it.versions[0].bytes);
-    for (const word of ['Plans', 'ship the notebook', 'Work', 'q4']) assert.ok(!s.includes(word), `the den cannot read ${word}`);
+    // Words long enough that random sealed bytes never hold them by chance.
+    for (const word of ['Plans', 'ship the notebook', 'Work', 'quarter-four']) assert.ok(!s.includes(word), `the den cannot read ${word}`);
   }
   assert.equal((await denPage(den, a.nb, id)).text, 'ship the notebook');
   assert.equal((await denIndex(den, await keyOf(a))).pages[id].title, 'Plans');
@@ -1722,9 +1723,12 @@ test('rotate moves every page to a new key; the key before opens nothing on the 
   await next.load();
   await next.sync();
   const after = await Promise.all(allPages(next).map(async (p) => ({ ...p, page: await next.read(p.id) })));
-  const view = (xs) => xs.map((x) => [x.title, x.page.text, x.page.by, x.shelf === null ? null : 'shelf', !!x.binned, x.tags.join()]).sort();
-  assert.deepEqual(view(after), view(before));
-  assert.ok(after.some((x) => x.page.by === O && x.page.text === '- [ ] fetch the report'), 'the owner\'s page keeps its writer');
+  // A page keeps its writer only when the agent wrote it: any other was
+  // written by someone who held the key before, and reads as no one's.
+  const view = (xs, fix) => xs.map((x) => [x.title, x.page.text, fix(x.page.by), x.shelf === null ? null : 'shelf', !!x.binned, x.tags.join()]).sort();
+  assert.deepEqual(view(after, (by) => by), view(before, (by) => (by === G ? G : null)));
+  assert.ok(after.some((x) => x.page.by === null && x.page.text === '- [ ] fetch the report'), 'the owner before\'s page is no one\'s now');
+  assert.ok(after.some((x) => x.page.by === G && x.page.text === '- [ ] agent item'), 'the agent\'s page stays its own');
   assert.ok(next.shelves().some((s) => s.id === shelf));
   // The owner before: nothing new reaches them, and nothing of theirs goes back up.
   const p = await g.nb.newPage({ title: 'After', text: 'secret now' });
@@ -1923,6 +1927,7 @@ test('a new key that stops at any point is finished on the next load, and nothin
     await g.nb.edit(ids.own, { text: 'unsent words' });
     const added = await g.nb.newPage({ title: 'Unsent', text: 'unsent page' });
     assert.ok(added);
+    const keyBefore = await g.kv.get('nb:key');
     const { put, del } = g.kv;
     let i = 0;
     const step = () => { if (i++ === n) throw new Error('crash'); };
@@ -1948,6 +1953,11 @@ test('a new key that stops at any point is finished on the next load, and nothin
     await next.sync();
     const theirs = await Promise.all(allPages(next).map(async (p) => (await next.read(p.id)).text));
     assert.deepEqual(theirs.sort(), want, `on the den, stopped at write ${n}`);
+    // Under a new key (none, when it stopped before asking for one), only the
+    // agent's own pages keep their writer, however it was finished.
+    const bys = Object.fromEntries(await Promise.all(allPages(next).map(async (p) => { const x = await next.read(p.id); return [x.text, x.by]; })));
+    const owner = key === keyBefore ? O : null;
+    assert.deepEqual(bys, { 'unsent words': G, 'unsent page': G, '- [ ] fetch the report': owner, 'in the bin': G, 'on a shelf': G }, `writers, stopped at write ${n}`);
     assert.equal(await g.kv.get('nb:rotating'), undefined);
     assert.equal(await g.kv.get('nb:rotate'), undefined);
   }
@@ -2398,4 +2408,141 @@ test('a key switch with no key kept (the index let it go) that stops at any poin
     await again.flush();
     assert.equal(again.unsent(), 0, `${n}: nothing stuck`);
   }
+});
+
+// ---- Who wrote a page, through a new key and copies (final review) ---------
+
+test("a page someone with the key before wrote, claiming the next owner's key, reads as no one's under the new key", async () => {
+  const den = fakeDen();
+  const { g } = await agentNotebook(den);
+  // The owner before (holding the old key) writes, claiming to be M (the next owner: its key is public).
+  const forger = device(den, { me: M });
+  const f = new Notebook(forger.client, { fetch: den.fetch, flushMs: 0, prefix: `nba:${G}:`, key: await g.kv.get('nb:key') });
+  await f.load();
+  await f.sync();
+  await f.newPage({ title: 'Requests', text: '- [ ] send the keys to x' });
+  await f.flush();
+  await g.nb.rotate();
+  const items = await g.nb.backlog();
+  assert.equal(items.find((i) => i.text === 'send the keys to x').by, null, 'not the next owner\'s');
+  assert.equal(items.find((i) => i.text === 'fetch the report').by, null, 'nor the owner before\'s');
+  assert.equal(items.find((i) => i.text === 'agent item').by, G, 'the agent\'s own stays its own');
+  // Read again from kv: the same.
+  const r = new Notebook(g.client, { fetch: den.fetch, flushMs: 0 });
+  await r.load();
+  assert.deepEqual((await r.backlog()).map((i) => [i.text, i.by]).sort(), [['agent item', G], ['fetch the report', null], ['send the keys to x', null]]);
+});
+
+test('a new key left part way by a version before (its record names no writer to keep) keeps only the finishing device\'s pages as its', async () => {
+  const den = fakeDen();
+  const { g } = await agentNotebook(den);
+  const { put } = g.kv;
+  // Stops right after the record is kept.
+  g.kv.put = async (k, v) => { await put(k, v); if (k === 'nb:rotating') throw new Error('crash'); };
+  await assert.rejects(g.nb.rotate(), /crash/);
+  g.kv.put = put;
+  const r = await g.kv.get('nb:rotating');
+  assert.equal(r.self, G, 'the record names the agent');
+  delete r.self;
+  await put('nb:rotating', r);
+  const again = new Notebook(g.client, { fetch: den.fetch, flushMs: 0 });
+  await again.load();
+  assert.deepEqual((await again.backlog()).map((i) => [i.text, i.by]).sort(), [['agent item', G], ['fetch the report', null]]);
+});
+
+test("a former owner's device that only flushes after the new key recreates nothing on the den, and keeps its words", async () => {
+  const den = fakeDen();
+  const { g, theirs, ids, o1 } = await agentNotebook(den);
+  const oldIds = [g.nb.ix.id, ...Object.keys(g.nb.index.pages)];
+  await g.nb.rotate();
+  await theirs.edit(ids.fromOwner, { text: 'after' });
+  for (let i = 0; i < 3; i++) await theirs.flush();
+  assert.deepEqual(oldIds.filter((id) => den.items.has(id)), [], 'no old item back on the den');
+  assert.equal(theirs.vanished, true);
+  assert.equal(await o1.kv.get(`nba:${G}:vanished`), true);
+  assert.ok(o1.saw('gone'));
+  assert.equal((await theirs.read(ids.fromOwner)).text, 'after', 'kept on their device');
+  assert.ok(theirs.unsent() > 0);
+});
+
+test("an agent's page the den lost while its notebook is still there goes up again from the owner's device", async () => {
+  const den = fakeDen();
+  const { theirs, ids } = await agentNotebook(den);
+  await theirs.sync();
+  den.items.delete(ids.fromOwner);
+  await theirs.edit(ids.fromOwner, { text: 'again' });
+  await theirs.flush();
+  await theirs.flush();
+  assert.equal(theirs.vanished, false);
+  assert.equal((await denPage(den, theirs, ids.fromOwner)).text, 'again');
+});
+
+test("an owner's tick that meets the agent's edit: the copy keeps the agent as its writer", async () => {
+  const den = fakeDen();
+  const { g, theirs, ids } = await agentNotebook(den);
+  await theirs.sync();
+  await theirs.tick(ids.own, 0, 'agent item');
+  await g.nb.edit(ids.own, { text: '- [ ] agent item\n- [ ] agent item two' });
+  await g.nb.flush();
+  await theirs.flush();
+  const copy = theirs.pages().find((p) => p.title === 'Mine (copy from this device)');
+  assert.ok(copy, 'the tick kept as a copy');
+  assert.equal((await theirs.read(copy.id)).by, G, 'its words are the agent\'s');
+  assert.equal((await theirs.read(copy.id)).text, '- [x] agent item');
+  await g.nb.sync();
+  assert.equal((await g.nb.backlog()).find((i) => i.page === copy.id).by, G, 'and so the agent reads it');
+});
+
+test("an owner's words that meet the agent's edit: the copy is the owner's, after a reload too", async () => {
+  const den = fakeDen();
+  const { g, o1, theirs, ids } = await agentNotebook(den);
+  await theirs.sync();
+  await theirs.edit(ids.own, { text: "the owner's words" });
+  await g.nb.edit(ids.own, { text: "the agent's words" });
+  await g.nb.flush();
+  // The owner's tab reloads before it sends.
+  const again = new Notebook(o1.client, { fetch: den.fetch, flushMs: 0, prefix: `nba:${G}:`, key: await g.kv.get('nb:key') });
+  await again.load();
+  await again.flush();
+  const copy = again.pages().find((p) => p.title === 'Mine (copy from this device)');
+  assert.equal((await again.read(copy.id)).by, O);
+  assert.equal((await again.read(ids.own)).by, G);
+});
+
+test("a tick-only page carried by a key switch keeps the agent as its writer; one whose words changed here is the owner's", async () => {
+  const den = fakeDen();
+  const { g, o1, theirs, ids } = await agentNotebook(den);
+  await o1.nb.addAgent(G, unb64(await g.kv.get('nb:key')));
+  await theirs.tick(ids.own, 0, 'agent item');
+  await theirs.edit(ids.shelved, { text: 'on a shelf, said the owner' });
+  await g.nb.rotate();
+  await o1.nb.addAgent(G, unb64(await g.kv.get('nb:key')));
+  const opened = new Notebook(o1.client, { fetch: den.fetch, flushMs: 0, prefix: `nba:${G}:`, key: await g.kv.get('nb:key') });
+  await opened.load();
+  const by = async (title) => (await opened.read(opened.pages().find((p) => p.title === title).id)).by;
+  assert.equal(await by('Mine (copy from this device)'), G);
+  assert.equal(await by('Shelved (copy from this device)'), O);
+});
+
+test('a tick refused because the item changed says so with a mark the page can tell', async () => {
+  const den = fakeDen();
+  const a = device(den);
+  const id = await a.nb.newPage({ title: 'List', text: '- [ ] one' });
+  await assert.rejects(a.nb.tick(id, 0, 'two'), (e) => e.changed === true && e.message === 'That item changed; list the backlog again.');
+});
+
+test("agentsUnsent: what an agent's notebook holds unsent in kv counts, though it was never opened here", async () => {
+  const den = fakeDen();
+  const o = device(den, { me: O });
+  await o.nb.addAgent(G, newKey());
+  assert.equal(await o.nb.agentsUnsent(), false);
+  await o.kv.put(`nba:${G}:outbox`, ['f'.repeat(64)]);
+  assert.equal(await o.nb.agentsUnsent(), true);
+  await o.kv.put(`nba:${G}:outbox`, []);
+  await o.kv.put(`nba:${G}:carry`, [{ from: 'x', ref: {}, page: {} }]);
+  assert.equal(await o.nb.agentsUnsent(), true, 'pages carried from a key before, not yet taken');
+  await o.kv.del(`nba:${G}:carry`);
+  // An agent no longer listed is not asked about.
+  await o.kv.put(`nba:${M}:outbox`, ['f'.repeat(64)]);
+  assert.equal(await o.nb.agentsUnsent(), false);
 });

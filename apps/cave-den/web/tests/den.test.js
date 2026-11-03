@@ -564,7 +564,7 @@ test('the Notebook says plainly what it does, and what is at stake, before anyon
   // No notebook before the settle is said as null, so one taken during it is refused too.
   assert.match(del, /const asked = den\.notebook\?\.ix\?\.id \?\? null;/);
   // With a linked device, changes not on the den yet are said to go: the linked devices never get them.
-  assert.match(del, /const lines = has \? \[shared \? NOTEBOOK_STAYS : NOTEBOOK_GOES, \.\.\.\(shared && den\.notebook\.unsent\(\) > 0 \? \[UNSENT_GOES\] : \[\]\), \.\.\.\(agentsUnsent\(\) \? \[AGENTS_UNSENT_GOES\] : \[\]\)\] : \[\];/);
+  assert.match(del, /const lines = has \? \[shared \? NOTEBOOK_STAYS : NOTEBOOK_GOES, \.\.\.\(shared && den\.notebook\.unsent\(\) > 0 \? \[UNSENT_GOES\] : \[\]\), \.\.\.\(await agentsUnsent\(\) \? \[AGENTS_UNSENT_GOES\] : \[\]\)\] : \[\];/);
   assert.match(del, /more = has \? \{ text: lines\.join\(' '\), button: 'Export'/);
   assert.match(den, /const goes = has && !shared;/);
   // The flag before the wait: a deleteAll failing part way is put back up too.
@@ -618,6 +618,9 @@ test('the editor never saves over a page changed elsewhere, and never drops what
 test("the Notebook switches to an agent's notebook and shows a backlog; what is the person's own stays their own", async () => {
   const ui = await read('../notebook-ui.js');
   for (const label of ['My notebook', 'Backlog', 'No open items.', 'Not on the den any more']) assert.ok(ui.includes(label), `label: ${label}`);
+  // An agent's chip is marked as an agent's, so a nickname cannot pass for "My notebook".
+  assert.match(ui, /<span class="nb-book-tag">agent<\/span>/);
+  assert.match(ui, /aria-label="\$\{esc\(name\)\}, agent's notebook"/);
   // An agent's notebook: its own prefix and Web Lock, opened once.
   assert.match(ui, /new Notebook\(den, \{ prefix: `nba:\$\{key\}:`, key: a\.nbKey \}\)/);
   assert.match(ui, /nb\.held = nb\.hold\(den\.notebookLock\);/);
@@ -643,6 +646,8 @@ test("the Notebook switches to an agent's notebook and shows a backlog; what is 
   assert.match(ui, /c\.dataset\.text = items\[Number\(c\.dataset\.n\)\]\?\.text \?\? '';/);
   assert.match(ui, /if \(n\) tick\(Number\(n\.dataset\.n\), n\.dataset\.text \?\? '', n\.checked\);/);
   assert.match(ui, /say\('That item is no longer on the page\.', true\)/);
+  // An item changed since the page was drawn: said on the page as a page says it (the backlog keeps notebook.js's words).
+  assert.match(ui, /if \(e\.changed\) say\('That item changed; try again\.', true\);/);
   // An agent's notebook whose load failed is read again on the next try.
   assert.match(ui, /if \(!nb\.ready \|\| nb\.failed \|\| nb\.given !== a\.nbKey\) \{/);
   // Forget and Delete account: the agents' notebooks opened, their changes sent (5 s at most), what is unsent said, and in the Export.
@@ -651,7 +656,9 @@ test("the Notebook switches to an agent's notebook and shows a backlog; what is 
   assert.match(settle, /await notebook\.openAgents\(\);\s*await Promise\.all\(notebook\.agentBooks\(\)\.map\(\(b\) => \(b\.readOnly \? b\.reload\(\) : b\.flush\(\)\)\.catch/);
   assert.ok(settle.indexOf('notebook.openAgents()') < settle.indexOf('setTimeout(r, 5000)'), 'inside the 5 s race');
   assert.match(den, /const AGENTS_UNSENT_GOES = "Changes to your agents' notebooks that are not on the den yet are deleted with this device\.";/);
-  assert.match(den, /if \(agentsUnsent\(\)\) lost\.push\(AGENTS_UNSENT_GOES\);/);
+  assert.match(den, /if \(await agentsUnsent\(\)\) lost\.push\(AGENTS_UNSENT_GOES\);/);
+  // What kv holds for every listed agent counts too: one still opening when the 5 s ran out is not missed.
+  assert.match(den, /if \(notebook\.agentBooks\(\)\.some\(\(b\) => b\.unsent\(\) > 0\)\) return true;\s*return den\.notebook\.agentsUnsent\(\)/);
   assert.match(ui, /const agents = all \? \[\.\.\.agentBooks\.values\(\)\]\.filter\(\(b\) => b\.nbKey\) : \[\];/);
   // The agent names its folder: made a safe one (notebook-folder clean), once each, its device's name when none is left.
   assert.match(ui, /const name = unique\(taken, clean\(agentName\(b\.agent\), `m-\$\{b\.agent\.slice\(0, 20\)\}`\), ''\);/);

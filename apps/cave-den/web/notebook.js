@@ -3,7 +3,9 @@
 // and sent to the den, which sees ids, sizes, versions and times, never words.
 // Nothing written is dropped: a refused write stays in the outbox, and a page
 // another device changed first keeps both texts. Each page says who last
-// changed its words (by: that device's key); a box ticked does not count.
+// changed its words (by: that device's key); a box ticked does not count, and
+// a copy keeps the writer of the words it holds. `by` is what a holder of the
+// key says, not signed: under a new key only the agent's own pages keep it.
 import { newKey, indexOf, newPageRef, seal, open, fromRecoveryCode, emptyIndex, mergeIndex } from './notebook-core.js';
 import { checks, toggleCheck } from './notebook-md.js';
 
@@ -78,11 +80,11 @@ export class Notebook {
   /// This notebook's kv key for name.
   slot(name) { return this.prefix + name; }
 
-  /// A page as this device writes it: by is this device's key.
-  written(page) {
+  /// A page as this device writes it: by is this device's key. A copy of
+  /// words already written keeps their writer instead (by: a key or null).
+  written(page, by = this.client.me?.key || undefined) {
     const { by: _, ...rest } = page;
-    const by = this.client.me?.key;
-    return by ? { ...rest, by } : rest;
+    return by === undefined ? rest : { ...rest, by };
   }
 
   /// An agent's notebook says which it is (nb: its prefix), so the screen
@@ -181,7 +183,8 @@ export class Notebook {
     for (const c of carry) {
       if (this.index.pages[c.ref.id]) continue;
       const p = c.page;
-      ids.push(this.addPage({ title: [p.title, COPY].filter(Boolean).join(' '), text: typeof p.text === 'string' ? p.text : '', shelf: null, tags: Array.isArray(p.tags) ? p.tags.filter((t) => typeof t === 'string') : [], ref: c.ref }));
+      // Its words are whoever's last changed them (this device's, when it did): a tick here does not make them this device's.
+      ids.push(this.addPage({ title: [p.title, COPY].filter(Boolean).join(' '), text: typeof p.text === 'string' ? p.text : '', shelf: null, tags: Array.isArray(p.tags) ? p.tags.filter((t) => typeof t === 'string') : [], ref: c.ref, by: writer(p.by) }));
     }
     await this.persist(ids, true);
     await this.kv.del(this.slot('carry'));
@@ -472,9 +475,11 @@ export class Notebook {
     return id;
   }
 
-  addPage({ title, text, shelf, tags, order, ref = newPageRef() }) {
+  /// by: the writer of words copied from another page (a key, or null for
+  /// none); left out, this device wrote them.
+  addPage({ title, text, shelf, tags, order, ref = newPageRef(), by }) {
     const at = Date.now();
-    this.texts.set(ref.id, this.written({ v: 1, title, text, tags: [...tags], at }));
+    this.texts.set(ref.id, this.written({ v: 1, title, text, tags: [...tags], at }, by));
     this.index.pages[ref.id] = {
       key: ref.key, write: ref.write, title, shelf, tags: [...tags],
       order: order ?? this.nextOrder(this.index.pages, 'shelf', shelf), at, binned: null,
@@ -631,6 +636,19 @@ export class Notebook {
       .sort((a, b) => (a.at - b.at) || (a.key < b.key ? -1 : 1));
   }
 
+  /// Whether a listed agent's notebook holds changes on this device that are
+  /// not on the den: as kv says, so one not opened here yet (or still being
+  /// opened) counts too.
+  async agentsUnsent() {
+    for (const a of this.agents()) {
+      for (const name of ['outbox', 'carry']) {
+        const list = await this.kv.get(`nba:${a.key}:${name}`);
+        if (Array.isArray(list) && list.length) return true;
+      }
+    }
+    return false;
+  }
+
   /// An agent's notebook key, kept in this notebook's index (sealed, so every
   /// device of this notebook has it). A notebook is made first if there is none.
   async addAgent(agent, nbKey) {
@@ -767,7 +785,8 @@ export class Notebook {
         try { await this.read(id); } catch (e) { if (!e.missing) throw e; }
       }
       const nbKey = newKey();
-      const r = { key: b64(nbKey), old: b64(this.nbKey), index: { ...emptyIndex(), shelves: clone(this.index.shelves), agents: clone(this.index.agents), gone: clone(this.index.gone) }, map: {}, pages: {} };
+      // self: the one writer a page keeps under the new key (finishRotation).
+      const r = { key: b64(nbKey), old: b64(this.nbKey), self: this.client.me?.key ?? null, index: { ...emptyIndex(), shelves: clone(this.index.shelves), agents: clone(this.index.agents), gone: clone(this.index.gone) }, map: {}, pages: {} };
       for (const [id, e] of Object.entries(this.index.pages)) {
         // Listed and on no den yet: its writer's index on the den has it, and the old items are read once more before they go.
         if (!(await this.kv.get(this.slot(`page:${id}`)))) continue;
@@ -811,12 +830,17 @@ export class Notebook {
   /// their new ids, the old items to delete, the new ids to send (the old ones
   /// stay named until the key changes), the new index, the key last, then
   /// what of the old key is left here. Each step may run again.
+  /// A page keeps its writer only when it is this device (the agent): `by`
+  /// is a claim anyone with the key before could make (a former owner, a
+  /// device of theirs since unlinked or lost), so any other reads as none.
   async finishRotation(r) {
     const kv = this.kv;
     const ix = await indexOf(unb64(r.key));
+    // A record from before self was kept: the device finishing it, which is the one that made it.
+    const self = writer('self' in r ? r.self : this.client.me?.key);
     for (const [o, n] of Object.entries(r.map)) {
       const p = await kv.get(this.slot(`page:${o}`));
-      if (p) await kv.put(this.slot(`page:${n}`), p);
+      if (p) await kv.put(this.slot(`page:${n}`), self && writer(p.by) === self ? p : { ...p, by: null });
     }
     const from = (await kv.get(this.slot('rotated-from'))) || [];
     if (!from.some((b) => b.key === r.old)) await kv.put(this.slot('rotated-from'), [...from, { key: r.old, pages: r.pages }]);
@@ -871,9 +895,8 @@ export class Notebook {
           if (mine && mine.text === p.text && mine.title === p.title && JSON.stringify(mine.tags) === JSON.stringify(p.tags)) continue;
           const title = [p.title, OTHER_COPY].filter(Boolean).join(' ');
           const tags = Array.isArray(p.tags) ? p.tags.filter((t) => typeof t === 'string') : [];
-          const copy = this.addPage({ title, text: typeof p.text === 'string' ? p.text : '', shelf: (to && this.index.pages[to]?.shelf) ?? null, tags });
           // Whoever wrote it there had the key before: who that was is not known.
-          this.texts.set(copy, { ...this.texts.get(copy), by: null });
+          const copy = this.addPage({ title, text: typeof p.text === 'string' ? p.text : '', shelf: (to && this.index.pages[to]?.shelf) ?? null, tags, by: null });
           kept.push(copy);
         }
         // Kept here before anything goes, and read only this once.
@@ -926,7 +949,7 @@ export class Notebook {
     this.entry(id);
     const page = this.texts.get(id);
     const item = checks(page.text || '')[n];
-    if (!item || item.text !== text) throw new Error(CHANGED);
+    if (!item || item.text !== text) throw Object.assign(new Error(CHANGED), { changed: true });
     if (item.done === done) return;
     // A box ticked is no change of words: the page keeps its writer (by).
     this.texts.set(id, { ...page, v: 1, text: toggleCheck(page.text, n), at: stamp(page) });
@@ -1032,12 +1055,7 @@ export class Notebook {
     let changed = false;
     const iv = (await this.versionsOf([this.ix.id]))[this.ix.id] ?? 0;
     if (!iv && (this.ver[this.ix.id] ?? 0) > 0 && this.prefix.startsWith('nba:')) {
-      // An agent's notebook gone from the den (it has a new key, or it was
-      // deleted): its own copy is the agent's to send, never this device's.
-      // What was written here stays here.
-      this.vanished = true;
-      await this.kv.put(this.slot('vanished'), true);
-      this.emit('gone');
+      await this.vanish();
       return;
     }
     if (!iv && (this.ver[this.ix.id] ?? 0) > 0) {
@@ -1068,6 +1086,16 @@ export class Notebook {
     }
     await this.saveState();
     if (changed) this.emit('changed');
+  }
+
+  /// An agent's notebook gone from the den (it has a new key, or it was
+  /// deleted): its own copy is the agent's to send, never this device's.
+  /// What was written here stays here. 'stop': push sends nothing more.
+  async vanish() {
+    this.vanished = true;
+    await this.kv.put(this.slot('vanished'), true);
+    this.emit('gone');
+    return 'stop';
   }
 
   /// The index and every page, to go up again as new items (the den lost
@@ -1151,6 +1179,10 @@ export class Notebook {
     const theirs = status === 409 ? await this.fetchPage(id, e) : null;
     const mine = this.texts.get(id);
     if (status === 409 && !theirs) {
+      // An agent's notebook gone from the den with it (a new key, or deleted):
+      // nothing goes up again from here (pull says the same), so a device
+      // that held the key before brings back none of the old items.
+      if (this.prefix.startsWith('nba:') && !(await this.versionsOf([this.ix.id]))[this.ix.id]) return this.vanish();
       // The den no longer has it: it goes up again as a new item.
       this.ver[id] = 0;
       return;
@@ -1162,7 +1194,8 @@ export class Notebook {
       this.outbox.delete(id);
       return;
     }
-    const copy = this.addPage({ title: [mine.title, COPY].filter(Boolean).join(' '), text: mine.text, shelf: e.shelf, tags: mine.tags, order: e.order });
+    // Its words are whoever's last changed them here (this device's, when it did; a tick does not count).
+    const copy = this.addPage({ title: [mine.title, COPY].filter(Boolean).join(' '), text: mine.text, shelf: e.shelf, tags: mine.tags, order: e.order, by: writer(mine.by) });
     this.outbox.delete(id);
     if (theirs) {
       this.texts.set(id, theirs.page);
@@ -1198,6 +1231,8 @@ export class Notebook {
       // Another device changed the index: both, merged, then try again.
       const got = await this.fetchIndex(ix);
       if (this.ix !== ix) return;
+      // An agent's notebook gone from the den: never put back from here.
+      if (!got && this.prefix.startsWith('nba:')) { await this.vanish(); return; }
       if (got) await this.absorb(got.index);
       this.ver[ix.id] = got ? got.version : 0;
       await this.kv.put(this.slot('index'), clone(this.index));

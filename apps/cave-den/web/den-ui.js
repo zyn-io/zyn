@@ -1476,8 +1476,14 @@ export function mountDen(den, el, me, apps = {}) {
     } catch { /* what kv holds is said below */ } finally { button.disabled = false; status(''); }
     return !!(await n.kv.get('nb:pending-key'));
   }
-  /// Changes in an agent's notebook that only this device holds.
-  const agentsUnsent = () => !!notebook?.agentBooks().some((b) => b.unsent() > 0);
+  /// Changes in an agent's notebook that only this device holds: those open
+  /// here, and what kv holds for every listed agent (one still opening when
+  /// the settle stopped waiting counts too).
+  const agentsUnsent = async () => {
+    if (!notebook || !den.notebook) return false;
+    if (notebook.agentBooks().some((b) => b.unsent() > 0)) return true;
+    return den.notebook.agentsUnsent().catch(() => false);
+  };
   const forgetButton = el('forget');
   if (forgetButton) {
     forgetButton.onclick = async () => {
@@ -1487,7 +1493,7 @@ export function mountDen(den, el, me, apps = {}) {
       const waiting = await settleNotebook(true, forgetButton);
       if (notebook && den.notebook?.nbKey) {
         if (den.notebook.unsent() > 0) lost.push(UNSENT_GOES);
-        if (agentsUnsent()) lost.push(AGENTS_UNSENT_GOES);
+        if (await agentsUnsent()) lost.push(AGENTS_UNSENT_GOES);
         // A linked device holds this device's pages only once a key it sent is taken.
         if (!(await den.kv.get('nb:keyed')) && (waiting || !den.linkedTo(den.me.key).length)) lost.push(NO_KEY_GOES);
       }
@@ -1525,7 +1531,7 @@ export function mountDen(den, el, me, apps = {}) {
       const shared = linked && !waiting;
       const has = !!(notebook && den.notebook?.nbKey);
       // What did not go up stays nowhere: said, beside the line that the notebook stays.
-      const lines = has ? [shared ? NOTEBOOK_STAYS : NOTEBOOK_GOES, ...(shared && den.notebook.unsent() > 0 ? [UNSENT_GOES] : []), ...(agentsUnsent() ? [AGENTS_UNSENT_GOES] : [])] : [];
+      const lines = has ? [shared ? NOTEBOOK_STAYS : NOTEBOOK_GOES, ...(shared && den.notebook.unsent() > 0 ? [UNSENT_GOES] : []), ...(await agentsUnsent() ? [AGENTS_UNSENT_GOES] : [])] : [];
       const more = has ? { text: lines.join(' '), button: 'Export', run: () => notebook.exportZip().catch((e) => status(e.message)) } : null;
       if (!(await ask({ heading: 'Delete your account?', text: 'This device leaves every room, your pass is removed from this den so it cannot be used again, and everything this device keeps is deleted. Messages others already received stay with them. This cannot be undone.', yes: 'Delete account', danger: true, more }))) return;
       deleteButton.disabled = true;

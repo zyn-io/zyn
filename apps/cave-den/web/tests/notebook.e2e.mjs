@@ -242,7 +242,7 @@ try {
   const wroteNote = agentCli('note-write', 'Scout log', '- [ ] check the feed');
   ok(typeof wroteNote === 'string' && /^[0-9a-f]{8}$/.test(wroteNote), `5c. the agent writes a page in its notebook (${wroteNote.err || wroteNote})`);
   const book = (p, k) => p.locator(`#notebook .nb-books [data-book="${k}"]`);
-  ok(await until(A.p, ([k]) => { const b = document.querySelector(`#notebook .nb-books [data-book="${k}"]`); return b && b.textContent === 'scout' && document.querySelector('#notebook .nb-books [data-book=""]')?.textContent === 'My notebook'; }, [scout?.key], 20000), '5c. A\'s switcher lists "My notebook" and the agent by its name');
+  ok(await until(A.p, ([k]) => { const b = document.querySelector(`#notebook .nb-books [data-book="${k}"]`); return b && b.querySelector('.nb-book-name')?.textContent === 'scout' && b.querySelector('.nb-book-tag')?.textContent === 'agent' && document.querySelector('#notebook .nb-books [data-book=""]')?.textContent === 'My notebook'; }, [scout?.key], 20000), '5c. A\'s switcher lists "My notebook" and the agent by its name, marked "agent"');
   await book(A.p, scout.key).click();
   ok(await until(A.p, () => [...document.querySelectorAll('#notebook .nb-tree [data-page]')].map((x) => x.textContent).join('|') === 'Scout log', null, 20000), "5c. A opens the agent's notebook: its page, none of A's own");
   ok(await A.p.isHidden('#notebook [data-nb="key"]') && await A.p.isHidden('#notebook [data-nb="folder"]'), "5c. A's recovery key and folder are not offered there");
@@ -266,6 +266,11 @@ try {
   await shot(A.p, 'backlog');
   await item(A.p, 'check the feed').locator('.nb-item').click();
   ok(await until(A.p, () => document.querySelector('#notebook .nb-title')?.textContent === 'Scout log', null, 10000), '5c. an item opens its page');
+  // A box on the page drawn for an item that has changed since: refused, and said as the page says it.
+  await A.p.evaluate(() => { document.querySelector('#notebook .nb-body input[type="checkbox"][data-n]').dataset.text = 'an item no longer there'; });
+  await A.p.locator('#notebook .nb-body input[type="checkbox"][data-n]').first().click();
+  ok(await until(A.p, () => /^That item changed; try again\.$/.test(document.querySelector('#notebook .nb-say')?.textContent || ''), null, 5000), '5c. a tick on the page for an item changed since says "That item changed; try again."');
+  ok(await until(A.p, () => document.querySelector('#notebook .nb-body input[type="checkbox"][data-n]')?.checked === false, null, 5000), '5c. and the box is drawn again as it is: not ticked');
   // A2, linked to A: the agent's notebook is listed there too.
   ok(await until(A2.p, async ([k]) => { await window.__den.notebook.sync(); return !!document.querySelector(`#notebook .nb-books [data-book="${k}"]`); }, [scout.key], 30000), "5c. A2's switcher lists the agent's notebook");
   await book(A2.p, scout.key).click();
