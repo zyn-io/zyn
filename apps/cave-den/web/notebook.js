@@ -27,6 +27,10 @@ const same = (a, b) => a.length === b.length && a.every((x, i) => x === b[i]);
 const DEVICE = /^[0-9a-f]{64}$/;
 /// A page's writer as read out: a device key, or none.
 const writer = (by) => (typeof by === 'string' && DEVICE.test(by) ? by : null);
+// A page's text with every box unticked: a tick changes no words.
+const unticked = (text) => checks(String(text ?? '')).reduce((t, c) => (c.done ? toggleCheck(t, c.n) : t), String(text ?? ''));
+// The same words, ticks aside: title, text and tags.
+const sameWords = (a, b) => a.title === b.title && JSON.stringify(a.tags) === JSON.stringify(b.tags) && unticked(a.text) === unticked(b.text);
 const byOrder = (a, b) => (a.order - b.order) || (a.at - b.at) || (a.id < b.id ? -1 : 1);
 /// A time for an entry that is later than its last one, so the newest change wins a merge.
 const stamp = (e) => Math.max(Date.now(), (e?.at ?? 0) + 1);
@@ -73,6 +77,8 @@ export class Notebook {
     this.rotateDue = false; // a new key asked for and not yet made (rotate)
     this.rotated = false; // items of the key before still on the den (rotated-from)
     this.vanished = false; // an agent's notebook the den no longer has: nothing goes up from here
+    this.wrote = new Set(); // ids of the pages whose words this device wrote (mine)
+    this.wroteChanged = false;
   }
 
   get kv() { return this.client.kv; }
@@ -85,6 +91,27 @@ export class Notebook {
   written(page, by = this.client.me?.key || undefined) {
     const { by: _, ...rest } = page;
     return by === undefined ? rest : { ...rest, by };
+  }
+
+  /// Whether this device wrote the words page id holds here (mine). Kept
+  /// here, never sent: `by` is a claim anyone with the key can make.
+  own(id, yes) {
+    if (this.wrote.has(id) === !!yes) return;
+    if (yes) this.wrote.add(id); else this.wrote.delete(id);
+    this.wroteChanged = true;
+  }
+
+  async saveWrote() {
+    if (!this.wroteChanged || this.readOnly) return;
+    this.wroteChanged = false;
+    await this.kv.put(this.slot('mine'), [...this.wrote]);
+  }
+
+  /// A page's writer as this device knows it: one naming this device whose
+  /// words this device did not write (someone with the key claims it) is none.
+  claimed(id, page) {
+    const by = writer(page?.by);
+    return by && by === this.client.me?.key && !this.wrote.has(id) ? null : by;
   }
 
   /// An agent's notebook says which it is (nb: its prefix), so the screen
@@ -151,6 +178,7 @@ export class Notebook {
     this.rotateDue = !!(await this.kv.get(this.slot('rotate')));
     this.rotated = !!(await this.kv.get(this.slot('rotated-from')))?.length;
     this.vanished = !!(await this.kv.get(this.slot('vanished')));
+    this.wrote = new Set((await this.kv.get(this.slot('mine'))) || []);
     let k = await this.kv.get(this.slot('key'));
     if (!k && this.given) {
       k = this.given;
@@ -184,7 +212,9 @@ export class Notebook {
       if (this.index.pages[c.ref.id]) continue;
       const p = c.page;
       // Its words are whoever's last changed them (this device's, when it did): a tick here does not make them this device's.
-      ids.push(this.addPage({ title: [p.title, COPY].filter(Boolean).join(' '), text: typeof p.text === 'string' ? p.text : '', shelf: null, tags: Array.isArray(p.tags) ? p.tags.filter((t) => typeof t === 'string') : [], ref: c.ref, by: writer(p.by) }));
+      const own = c.mine === true && writer(p.by) === this.client.me?.key;
+      const by = writer(p.by) === this.client.me?.key && !own ? null : writer(p.by);
+      ids.push(this.addPage({ title: [p.title, COPY].filter(Boolean).join(' '), text: typeof p.text === 'string' ? p.text : '', shelf: null, tags: Array.isArray(p.tags) ? p.tags.filter((t) => typeof t === 'string') : [], ref: c.ref, by, own }));
     }
     await this.persist(ids, true);
     await this.kv.del(this.slot('carry'));
@@ -204,13 +234,14 @@ export class Notebook {
     const index = (await kv.get(this.slot('index'))) || emptyIndex();
     const outbox = (await kv.get(this.slot('outbox'))) || [];
     const carry = (await kv.get(this.slot('carry'))) || [];
+    const wrote = new Set((await kv.get(this.slot('mine'))) || []);
     for (const id of outbox) {
       const page = index.pages?.[id] && !carry.some((c) => c.from === id) && await kv.get(this.slot(`page:${id}`));
-      if (page) carry.push({ from: id, ref: newPageRef(), page });
+      if (page) carry.push({ from: id, ref: newPageRef(), page, mine: wrote.has(id) });
     }
     if (carry.length) await kv.put(this.slot('carry'), carry);
     for (const id of Object.keys(index.pages || {})) await kv.del(this.slot(`page:${id}`));
-    for (const name of ['ver', 'outbox', 'former', 'keyed', 'pending-key', 'remove-agents', 'rotate', 'rotated-from', 'vanished', 'index']) await kv.del(this.slot(name));
+    for (const name of ['ver', 'outbox', 'former', 'keyed', 'pending-key', 'remove-agents', 'rotate', 'rotated-from', 'vanished', 'mine', 'index']) await kv.del(this.slot(name));
     await kv.put(this.slot('key'), given);
   }
 
@@ -234,6 +265,8 @@ export class Notebook {
   async persist(pages = [], index = false) {
     await this.kv.put(this.slot('outbox'), [...this.outbox]);
     for (const id of pages) await this.kv.put(this.slot(`page:${id}`), clone(this.texts.get(id)));
+    // After the pages: a stop between leaves a page this device wrote not marked so (it reads as no one's), never the other way.
+    await this.saveWrote();
     if (index) await this.kv.put(this.slot('index'), clone(this.index));
     this.emit('changed');
     this.schedule();
@@ -476,10 +509,12 @@ export class Notebook {
   }
 
   /// by: the writer of words copied from another page (a key, or null for
-  /// none); left out, this device wrote them.
-  addPage({ title, text, shelf, tags, order, ref = newPageRef(), by }) {
+  /// none); left out, this device wrote them. own: this device wrote them
+  /// (mine), when they were copied from a page it wrote.
+  addPage({ title, text, shelf, tags, order, ref = newPageRef(), by, own = by === undefined }) {
     const at = Date.now();
     this.texts.set(ref.id, this.written({ v: 1, title, text, tags: [...tags], at }, by));
+    this.own(ref.id, own);
     this.index.pages[ref.id] = {
       key: ref.key, write: ref.write, title, shelf, tags: [...tags],
       order: order ?? this.nextOrder(this.index.pages, 'shelf', shelf), at, binned: null,
@@ -501,6 +536,7 @@ export class Notebook {
     if (text !== undefined) next.text = text;
     if (tags !== undefined) next.tags = [...tags];
     this.texts.set(id, next);
+    this.own(id, true);
     this.mark(id);
     const listed = e.title !== next.title || JSON.stringify(e.tags) !== JSON.stringify(next.tags);
     if (listed) {
@@ -574,17 +610,26 @@ export class Notebook {
       if (!this.texts.has(id)) await this.keepPage(id, got);
     }
     const page = clone(this.texts.get(id));
-    if ('by' in page) page.by = writer(page.by);
+    if ('by' in page) page.by = this.claimed(id, page);
     return page;
   }
 
   async keepPage(id, { page, version }) {
+    this.keepsWords(id, this.texts.get(id), page);
     this.texts.set(id, page);
     this.ver[id] = version;
     // Read-only, it is only shown: the tab that holds the notebook keeps it.
     if (this.readOnly) return;
     await this.kv.put(this.slot(`page:${id}`), clone(page));
+    await this.saveWrote();
     await this.kv.put(this.slot('ver'), { ...this.ver });
+  }
+
+  /// A page of this device's words replaced by the den's version stays this
+  /// device's only while its words do (ticks aside) and it still names this device.
+  keepsWords(id, had, page) {
+    if (!this.wrote.has(id)) return;
+    this.own(id, !!had && writer(page?.by) === this.client.me?.key && sameWords(had, page));
   }
 
   async versions(id) {
@@ -838,10 +883,16 @@ export class Notebook {
     const ix = await indexOf(unb64(r.key));
     // A record from before self was kept: the device finishing it, which is the one that made it.
     const self = writer('self' in r ? r.self : this.client.me?.key);
+    // Only a page whose words it wrote (mine): one merely naming it is someone's claim.
+    const wrote = new Set((await kv.get(this.slot('mine'))) || []);
     for (const [o, n] of Object.entries(r.map)) {
       const p = await kv.get(this.slot(`page:${o}`));
-      if (p) await kv.put(this.slot(`page:${n}`), self && writer(p.by) === self ? p : { ...p, by: null });
+      if (!p) continue;
+      const keep = self && writer(p.by) === self && wrote.has(o);
+      await kv.put(this.slot(`page:${n}`), keep ? p : { ...p, by: null });
+      if (keep) wrote.add(n);
     }
+    await kv.put(this.slot('mine'), [...wrote]);
     const from = (await kv.get(this.slot('rotated-from'))) || [];
     if (!from.some((b) => b.key === r.old)) await kv.put(this.slot('rotated-from'), [...from, { key: r.old, pages: r.pages }]);
     const ver = (await kv.get(this.slot('ver'))) || {};
@@ -857,6 +908,8 @@ export class Notebook {
     await kv.put(this.slot('ver'), ver);
     await kv.put(this.slot('outbox'), [...outbox]);
     for (const o of Object.keys(r.map)) await kv.del(this.slot(`page:${o}`));
+    for (const o of Object.keys(r.map)) wrote.delete(o);
+    await kv.put(this.slot('mine'), [...wrote]);
     await kv.del(this.slot('keyed'));
     await kv.del(this.slot('rotate'));
     await kv.del(this.slot('rotating'));
@@ -865,8 +918,8 @@ export class Notebook {
   /// The items of the keys before, deleted on the den, once everything of
   /// this key is there. What reached them since they were copied (from a
   /// device that still had the key) is read once, and kept here as a page of
-  /// its own whose writer is unknown; then they go, whatever is written to
-  /// them after.
+  /// its own whose writer is unknown; then they go, the index first,
+  /// whatever is written to them after.
   async dropRotated() {
     let from = (await this.kv.get(this.slot('rotated-from'))) || [];
     const save = async () => {
@@ -904,12 +957,15 @@ export class Notebook {
         old.read = true;
         await save();
       }
+      // The index first: a device that still has the key and writes to a page
+      // already gone then finds the notebook gone too (conflict), and puts
+      // nothing back. The pages left stay listed here until each is deleted.
+      await this.remove(oix.id, oix.write);
       for (const [id, r] of Object.entries(old.pages)) {
         await this.remove(id, r.write);
         delete old.pages[id];
         await save();
       }
-      await this.remove(oix.id, oix.write);
       from = from.slice(1);
       await save();
     }
@@ -930,7 +986,7 @@ export class Notebook {
         if (e.missing || !this.index.pages[p.id]) continue;
         throw e;
       }
-      for (const c of checks(page.text || '')) out.push({ page: p.id, title: p.title, n: c.n, text: c.text, done: c.done, by: writer(page.by) });
+      for (const c of checks(page.text || '')) out.push({ page: p.id, title: p.title, n: c.n, text: c.text, done: c.done, by: page.by ?? null });
     }
     return out;
   }
@@ -1132,6 +1188,14 @@ export class Notebook {
     const before = this.outbox.size;
     const { ix } = this;
     try {
+      // A new page of an agent's notebook whose index the den had and has no
+      // more (a new key): it would stay on the den listed nowhere.
+      if (this.prefix.startsWith('nba:') && (this.ver[ix.id] ?? 0) > 0
+          && [...this.outbox].some((id) => id !== ix.id && !(this.ver[id] ?? 0))
+          && !(await this.versionsOf([ix.id]))[ix.id]) {
+        await this.vanish();
+        return;
+      }
       const tried = new Set();
       for (let id; (id = [...this.outbox].find((x) => x !== ix.id && !tried.has(x)));) {
         tried.add(id);
@@ -1195,9 +1259,11 @@ export class Notebook {
       return;
     }
     // Its words are whoever's last changed them here (this device's, when it did; a tick does not count).
-    const copy = this.addPage({ title: [mine.title, COPY].filter(Boolean).join(' '), text: mine.text, shelf: e.shelf, tags: mine.tags, order: e.order, by: writer(mine.by) });
+    const own = this.wrote.has(id) && writer(mine.by) === this.client.me?.key;
+    const copy = this.addPage({ title: [mine.title, COPY].filter(Boolean).join(' '), text: mine.text, shelf: e.shelf, tags: mine.tags, order: e.order, by: this.claimed(id, mine), own });
     this.outbox.delete(id);
     if (theirs) {
+      this.keepsWords(id, mine, theirs.page);
       this.texts.set(id, theirs.page);
       this.ver[id] = theirs.version;
       Object.assign(e, { title: theirs.page.title, tags: [...theirs.page.tags], at: stamp(e) });
