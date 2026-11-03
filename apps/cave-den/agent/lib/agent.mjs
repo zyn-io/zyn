@@ -692,6 +692,8 @@ export class Agent {
 
   /// Who last wrote a page, by its device key: `owner` (the owner, or a
   /// device linked to them), `self`, or `other` (anyone else, or not known).
+  /// The notebook gives this agent's key only for pages whose words it wrote
+  /// here (mine); one that merely names it comes as none, so reads `other`.
   writerKind(by) {
     if (!by) return 'other';
     if (by === this.me.key) return 'self';

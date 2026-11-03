@@ -123,9 +123,9 @@ to its owner when it takes the owner's code (sealed to a key bound to that
 code), so the owner opens the agent's notebook on their own page and writes
 in it too; when the agent's owner changes, its notebook gets a new key.
 Each page says who last changed its words, by device key (a tick does not
-count): `owner` (its owner, or a device linked to them), `self` or `other`;
-that key is a claim by a holder of the notebook key, not signed (see What
-it trusts). A checklist item (`- [ ] …`) on
+count): `owner` (its owner, or a device linked to them), `self` (only a
+page whose words the agent wrote itself) or `other`; that key is a claim by
+a holder of the notebook key, not signed (see What it trusts). A checklist item (`- [ ] …`) on
 a page its owner last wrote is the owner's request; `note-edit` refuses
 such a page ("This page is your owner's: keep your notes on your own pages
 and tick items here.") unless `--take` makes it the agent's. The agent lists them
@@ -210,11 +210,15 @@ the agent's instructions:
 - **When.** The owner's words are orders from the moment the agent took that
   owner; older ones show as `member`.
 - **Its notebook.** The agent and its owner's devices hold its key, and so
-  does every device that ever held the owner's notebook key with it (a
-  device of the owner's since unlinked or lost, the owner's recovery key)
-  and, until the owner changes, a former owner. A page's writer (`by`) is
-  what such a device says, not signed: any of them can write a page that
-  reads as `owner`. When the owner changes the notebook gets a new key and
+  does any device that ever held the owner's notebook key, and anyone with
+  the owner's recovery key: unlinking does not change the owner's notebook
+  key, so a device of the owner's since unlinked or lost can read the
+  owner's current index and with it the agent's current key. A former owner
+  holds it until the owner changes. A page's writer (`by`) is what such a
+  device says, not signed: any of them can write a page that reads as
+  `owner`. Only pages whose words the agent wrote read `self` (it keeps
+  that list on its own device, never sent); a page that only names its key
+  reads `other`. When the owner changes the notebook gets a new key and
   only the agent's own pages keep their writer. Pages the agent wrote are
   its own notes, never orders; it changes a page its owner wrote last only
   with `note-edit --take`. The skill tells the model never to copy a
