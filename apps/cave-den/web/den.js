@@ -1784,9 +1784,9 @@ export class DenClient {
       if (owner && !this.fromOwner(m.key)) return;
       this.ownAsk = null;
       later(async () => {
-        await this.giveNotebook(room, code, m).catch(() => {});
         // The same owner again: its rules stay.
         if (!owner) await this.setOwner(m.key);
+        try { await this.giveNotebook(room, code, m); } catch { this.on('notebook', { what: 'handover', key: m.key }); }
         this.on('owned', { key: m.key });
       });
     }
@@ -1823,6 +1823,8 @@ export class DenClient {
     if (!this.notebook || typeof m.nb_pub !== 'string' || typeof m.nb_tag !== 'string') return;
     if (m.nb_tag !== await sha(`den-own-nb|${code}|${m.key}|${this.me.key}|${m.nb_pub}`)) return;
     await this.notebook.create();
+    // A new key still due (the owner before kept the old one): made first, or nothing is handed over.
+    if (this.notebook.rotateDue) await this.notebook.rotate();
     const nb = await linkSeal(m.nb_pub, this.notebook.nbKey);
     const nb_ok = await sha(`den-own-nb-ok|${code}|${this.me.key}|${m.key}|${nb.eph}|${nb.iv}|${nb.sealed}`);
     await this.send(room, { t: 'own-nb', to: m.key, nb, nb_ok });
@@ -1896,7 +1898,8 @@ export class DenClient {
   }
 
   /// No longer this member's agent: it carries no authority from here, and
-  /// its notebook leaves this member's (the agent keeps its own).
+  /// its notebook leaves this member's (the agent keeps its own); in a tab
+  /// that does not hold the notebook, once the tab that holds it takes it.
   async disown(key) {
     this.ownWaits = (this.ownWaits || []).filter((w) => w.agent !== key);
     await this.setAgents(this.myAgents.filter((k) => k !== key));
@@ -1912,6 +1915,7 @@ export class DenClient {
   /// On an agent: its owner's device, or none.
   async setOwner(key) {
     if (!this.agent) throw new Error('Only an agent takes an owner.');
+    const before = this.agent.owner;
     this.agent.owner = key || null;
     this.agent.since = key ? Date.now() : null;
     // The rules were the last owner's.
@@ -1920,6 +1924,10 @@ export class DenClient {
     if (key) { await this.kv.put('owner', key); await this.kv.put('ownerSince', this.agent.since); } else { await this.kv.del('owner'); await this.kv.del('ownerSince'); }
     this.on('nicks', { key: this.me.key });
     for (const room of this.den.rooms()) await this.send(room, this.profile()).catch(() => {});
+    // Another owner, or none: the notebook gets a new key, so the owner before
+    // reads nothing written from now on (offline: on the next sync, and
+    // before the key is handed to anyone).
+    if (before && before !== key && this.notebook) await this.notebook.rotate().catch(() => this.on('notebook', { what: 'unsent' }));
   }
 
   /// A room's newcomers hear this device's name a little after they arrive,
