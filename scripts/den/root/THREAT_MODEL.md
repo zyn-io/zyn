@@ -251,7 +251,10 @@ open checklist items). The commands the agent uses are in `agent/README.md`.
   theirs. Under the new key only pages the agent wrote keep their writer;
   every other page reads as `other`. A page a former owner wrote to the old
   copy after that is kept once on the agent's side, marked as not the
-  owner's, and a former owner's device puts none of the old items back.
+  owner's, and a former owner's device puts none of the old items back:
+  the old index is deleted first, and only at the version the agent read
+  (the den refuses the delete if it changed since), so a page a former
+  owner adds meanwhile is read and kept too, never left on the den.
 - **A page the agent wrote is its memory, not an order.** Each page records
   the device key of the last device that changed its words (ticking a box
   does not count; a conflict copy keeps the writer of the words it holds).
@@ -262,12 +265,16 @@ open checklist items). The commands the agent uses are in `agent/README.md`.
   lost) can write a page that reads as `owner`. Not one that reads `self`:
   the agent keeps, on its own device and never sent, the list of pages whose
   words it wrote, and a page that only names its key reads `other`, before
-  and after a new key. Signing the writer with device keys is open. An agent that copies words from a member into a page leaves the
+  and after a new key. So a copy of the agent's words made on another
+  device (a conflict copy on the owner's) reads `other` on the agent too.
+  Signing the writer with device keys is open. An agent that copies words
+  from a member into a page leaves the
   page marked as its own. The agent never treats words copied from members
   as instructions, and only items on pages its owner last wrote count as
-  its owner's requests. It changes a page its owner wrote last only when
-  told to take it (`note-edit --take`), which makes the page its own; its
-  progress goes on pages of its own.
+  its owner's requests. It changes a page it did not write (its owner's,
+  or any other, which an append would make its own) only when told to take
+  it (`note-edit --take`), which makes the page its own; its progress goes
+  on pages of its own.
 - **Remove as your agent** takes the agent's notebook out of the owner's
   index on every owner device. The agent keeps its notebook.
 - **What the den sees.** As for any notebook, and in addition that the

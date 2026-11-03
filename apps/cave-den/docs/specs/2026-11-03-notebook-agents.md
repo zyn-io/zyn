@@ -74,13 +74,24 @@ A page the agent wrote itself is its memory, not an order.
   reads as `self`: each device keeps in kv (`<prefix>mine`, never sent) the
   ids of the pages whose words it wrote, carried through a new key and a
   key switch; a page naming this device's key that is not in it reads as
-  no one's (`other`). When the owner changes, the new key keeps only those
-  pages' writer; every other page reads `other`.
-- **The owner's pages are theirs.** `note-edit` refuses a page the owner
-  wrote last ("This page is your owner's: keep your notes on your own pages
-  and tick items here."); with `--take` it changes it, and the page's items
+  no one's (`other`). So on the agent a conflict copy made on another
+  device (the owner's) of words the agent wrote reads `other` too: the
+  agent cannot tell it from a claim. When the owner changes, the new key
+  keeps only those pages' writer; every other page reads `other`.
+- **The owner's pages are theirs.** `note-edit` changes only pages the
+  agent wrote: it refuses a page the owner wrote last ("This page is your
+  owner's: keep your notes on your own pages and tick items here.") and any
+  other page ("This page was not written by you: keep your notes on your
+  own pages and tick items here."), since an append would make that page's
+  items the agent's own; with `--take` it changes it, and the page's items
   then count as the agent's own. The agent keeps its progress on its own
-  pages and only ticks the owner's.
+  pages and only ticks the others.
+- **The old items go, the index first, at the version read.** After the
+  one read of the old items, the agent deletes the old index naming the
+  version it read (the den refuses a delete of a changed item, 409 with
+  its version); a page a former owner added meanwhile is then read and
+  kept (writer unknown) before the delete is tried again, up to five times
+  per flush. Then the old pages go.
 - **Remove as your agent** also removes that agent's notebook from the
   owner's index. The agent keeps its notebook.
 - **Commands:** `notes`, `note`, `note-write`, `note-edit`, `note-search`,
