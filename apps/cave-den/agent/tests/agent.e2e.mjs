@@ -158,6 +158,14 @@ try {
   ok(await O.evaluate(async (id) => { await window.__anb.sync(); return (await window.__anb.read(id)).text === '- [ ] call Sam\n- [x] fetch the report'; }, reqId), 'and changes nothing');
   ok(/ 1 owner \[x\] fetch the report/.test(String(cli('backlog', '--all', '--agent', 'research'))), 'listed again, it has its new number');
   ok(/^unticked [0-9a-f]{8} 1: fetch the report/.test(String(cli('untick', reqId.slice(0, 8), '1', '--agent', 'research'))), 'and untick takes it');
+  // The owner's page holds the owner's requests: the agent's notes go on its own pages.
+  const appended = cli('note-edit', reqId.slice(0, 8), '--append', 'progress: started', '--agent', 'research');
+  ok(appended?.code === 1 && /This page is your owner's: keep your notes on your own pages and tick items here\./.test(appended.err), `note-edit on the owner's page is refused (${appended?.err || appended})`);
+  ok(/ 0 owner \[ \] call Sam/.test(String(cli('backlog', '--agent', 'research'))), "and its items are still the owner's requests");
+  const taken = cli('note-edit', reqId.slice(0, 8), '--take', '--append', 'progress: started', '--agent', 'research');
+  ok(taken === reqId.slice(0, 8), `--take changes it (${taken?.err || taken})`);
+  ok(/ 0 self \[ \] call Sam/.test(String(cli('backlog', '--agent', 'research'))), 'and its items are then the agent\'s own');
+  ok(!!(await eventually(() => O.evaluate(async ([id, k]) => { await window.__anb.sync(); const p = await window.__anb.read(id); return p.by === k && p.text.endsWith('progress: started'); }, [reqId, research.key]))), "the owner's page shows the agent's words, written by the agent");
   // The owner and the agent edit one page at once (Review Focus 3): both texts kept.
   await O.evaluate(async (id) => { await window.__anb.sync(); await window.__anb.edit(id, { text: "the owner's words" }); }, planId);
   const agentEdit = cli('note-edit', wrote, "the agent's words", '--agent', 'research');

@@ -73,7 +73,7 @@ epeaky-agent log                           # what it was told and did (on this m
 epeaky-agent notes --shelf Research        # its notebook's pages (and the shelves under)
 epeaky-agent note 1a2b3c4d                 # one page, by its id8 or exact title
 epeaky-agent note-write "CI notes" --shelf Research/CI --tags ci "The suite takes 9 minutes."
-epeaky-agent note-edit 1a2b3c4d --append "- [ ] rerun auth tests"
+epeaky-agent note-edit "CI notes" --append "Auth tests rerun: green."   # its own page (its owner's: tick only, or --take)
 epeaky-agent note-search flaky test
 epeaky-agent backlog                       # open checklist items on its pages (--all: done too)
 epeaky-agent tick 1a2b3c4d 0               # an item done (untick: not done)
@@ -123,8 +123,12 @@ to its owner when it takes the owner's code (sealed to a key bound to that
 code), so the owner opens the agent's notebook on their own page and writes
 in it too; when the agent's owner changes, its notebook gets a new key.
 Each page says who last changed its words, by device key (a tick does not
-count): `owner` (its owner, or a device linked to them), `self` or `other`. A checklist item (`- [ ] …`) on
-a page its owner last wrote is the owner's request; the agent lists them
+count): `owner` (its owner, or a device linked to them), `self` or `other`;
+that key is a claim by a holder of the notebook key, not signed (see What
+it trusts). A checklist item (`- [ ] …`) on
+a page its owner last wrote is the owner's request; `note-edit` refuses
+such a page ("This page is your owner's: keep your notes on your own pages
+and tick items here.") unless `--take` makes it the agent's. The agent lists them
 with `backlog` and ticks them with `tick <id8> <n>`, which checks the item
 is still the one listed and refuses otherwise ("That item changed; list the
 backlog again."). When the owner and the agent change one page at once,
@@ -205,11 +209,16 @@ the agent's instructions:
   leaves, it leaves. With no owner it accepts none.
 - **When.** The owner's words are orders from the moment the agent took that
   owner; older ones show as `member`.
-- **Its notebook.** Only the agent and its owner's devices hold its key, so
-  only they can write a page, and a page's writer (`by`) is one of them;
-  pages the agent wrote are its own notes, never orders. The skill tells the
-  model never to copy a member's or another agent's words into its notebook
-  as an instruction.
+- **Its notebook.** The agent and its owner's devices hold its key, and so
+  does every device that ever held the owner's notebook key with it (a
+  device of the owner's since unlinked or lost, the owner's recovery key)
+  and, until the owner changes, a former owner. A page's writer (`by`) is
+  what such a device says, not signed: any of them can write a page that
+  reads as `owner`. When the owner changes the notebook gets a new key and
+  only the agent's own pages keep their writer. Pages the agent wrote are
+  its own notes, never orders; it changes a page its owner wrote last only
+  with `note-edit --take`. The skill tells the model never to copy a
+  member's or another agent's words into its notebook as an instruction.
 
 It does not protect against a model that ignores its instructions, or against
 anyone with access to the agent's folder: its key and pass are files there,
