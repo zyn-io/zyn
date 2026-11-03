@@ -1764,6 +1764,10 @@ export class DenClient {
   async onOwn(room, m) {
     const later = (f) => setTimeout(() => f().catch(() => {}), 0);
     if (m.t === 'own-ask' && this.ownCodes?.length && typeof m.tag === 'string') {
+      // An agent another member has (both sides say so) takes a code from
+      // that member only: no answer, and the code stays good.
+      const cur = this.agentOwner(m.key);
+      if (cur && cur !== this.me.key && !this.linkedTo(this.me.key).includes(cur)) return;
       let code = null;
       for (const c of this.ownCodes) if (Date.now() < c.until && m.tag === await sha(`den-own-ask|${c.code}|${m.key}`)) code = c.code;
       if (!code) return;

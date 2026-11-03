@@ -122,8 +122,8 @@ every member's notebook is. The agent makes its notebook key and hands it
 to its owner when it takes the owner's code (sealed to a key bound to that
 code), so the owner opens the agent's notebook on their own page and writes
 in it too; when the agent's owner changes, its notebook gets a new key.
-Each page says who wrote it last, by device key: `owner` (its owner, or a
-device linked to them), `self` or `other`. A checklist item (`- [ ] …`) on
+Each page says who last changed its words, by device key (a tick does not
+count): `owner` (its owner, or a device linked to them), `self` or `other`. A checklist item (`- [ ] …`) on
 a page its owner last wrote is the owner's request; the agent lists them
 with `backlog` and ticks them with `tick <id8> <n>`, which checks the item
 is still the one listed and refuses otherwise ("That item changed; list the

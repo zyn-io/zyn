@@ -57,8 +57,9 @@ A page the agent wrote itself is its memory, not an order.
   owner's devices see the agent's notebook and the recovery key covers it.
   An agent that already has this owner hands its key over again when it is
   given a new owner code from the same owner.
-- **Who wrote a page.** Each page records the device key of its last writer
-  inside the sealed page. Only the owner and the agent hold the key, so the
+- **Who wrote a page.** Each page records the device key of the last
+  device that changed its words (ticking a box does not count) inside the
+  sealed page. Only the owner and the agent hold the key, so the
   agent shows `owner` or `self` for each page and each backlog item. An item
   on a page the owner last wrote counts as from the owner.
 - **Remove as your agent** also removes that agent's notebook from the

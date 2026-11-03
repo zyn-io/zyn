@@ -16,7 +16,8 @@ const HELP = `epeaky-agent: an AI agent as a member of an Epeaky den
 
   epeaky-agent join <invite link> [--nick NAME] [--owner CODE]
                                          make this agent and enter the den (and take its owner)
-  epeaky-agent owner <code>              take orders from the person whose page shows the code
+  epeaky-agent owner <code> [--wait SECONDS]
+                                         take orders from the person whose page shows the code (waits 60 s for it)
   epeaky-agent owner [--clear]           this agent's owner; or none
   epeaky-agent rooms                     rooms, members, unread
   epeaky-agent read <room> [--new] [--since SEQ] [--limit N]
@@ -160,7 +161,9 @@ try {
       break;
     }
     case 'owner': {
-      const o = await call('owner', { code: pos[0] || null, clear: !!flags.clear });
+      const wait = flags.wait !== undefined ? Number(flags.wait) : 60;
+      if (!Number.isFinite(wait) || wait < 1 || wait > 600) fail('--wait is seconds, 1 to 600', 2);
+      const o = await call('owner', { code: pos[0] || null, clear: !!flags.clear, wait });
       if (json) out(JSON.stringify(o));
       else if (flags.clear) out('no owner: this agent takes no orders');
       else out(o ? `owner ${oneLine(o.name)}${nick(o.nick)}${o.confirmed ? '' : ' (not confirmed by the owner: no orders)'}` : 'no owner: this agent takes no orders');
@@ -249,8 +252,8 @@ try {
       break;
     }
     case 'note': {
-      if (!pos[0]) fail('note <id8|title>', 2);
-      const p = await call('note', { q: pos.join(' ') });
+      if (pos.length !== 1) fail("note <id8|title> (one argument: quote a title with spaces, 'CI notes')", 2);
+      const p = await call('note', { q: pos[0] });
       if (json) { out(JSON.stringify(p)); break; }
       const s = noteHead(p);
       process.stdout.write(s.endsWith('\n') ? s : `${s}\n`);

@@ -101,9 +101,11 @@ try {
   const mCode = /^epeaky-agent owner ([a-z0-9-]{30})$/.exec(mCommand)?.[1];
   ok(!!mCode && /needs an invite/.test(await M.textContent('#ask .ask-text')), 'a member who may not make invites gets the code for an agent already in');
   await M.click('#ask [data-yes]');
-  const swap = cli('owner', mCode, '--agent', 'research');
+  // Sam's page does not answer an agent that is Olu's: the agent waits its --wait for nothing.
+  const swap = cli('owner', mCode, '--wait', '10', '--agent', 'research');
   ok(typeof swap === 'object' && swap.code === 1 && /takes a code from its owner only/.test(swap.err), `a confirmed owner cannot be replaced from the agent, whoever asks (${swap.err || swap})`);
   ok(JSON.parse(cli('status', '--json', '--agent', 'research')).owner?.key === oKey, 'its owner stays');
+  ok(await M.evaluate((k) => !window.__den.agentsOf(window.__den.me.key).includes(k), research.key), "and Sam's page does not claim it");
   ok(cli('owner', '--clear', '--agent', 'research').code === 3, 'nor cleared');
   ok(await until(M, ([k, o]) => window.__den.agentOwner(k) === o, [research.key, oKey], 20000), 'and so does everyone else');
   // The same owner's new code is taken: it hands the agent's notebook key over again.
@@ -147,11 +149,12 @@ try {
   const ticked = cli('tick', reqId.slice(0, 8), '0', '--agent', 'research');
   ok(typeof ticked === 'string' && /^ticked [0-9a-f]{8} 0: fetch the report  \(Requests\)$/.test(ticked), `tick ticks it (${ticked.err || ticked})`);
   ok(!!(await eventually(() => O.evaluate(async (id) => { await window.__anb.sync(); return (await window.__anb.read(id)).text === '- [x] fetch the report'; }, reqId))), "the owner's page shows it ticked");
+  ok(await O.evaluate(async ([id, k]) => (await window.__anb.read(id)).by === k, [reqId, oKey]), "and the page is still the owner's: a tick changes no words");
   // A number that drifts (Review Focus 4): the owner adds an item above it.
-  ok(/\[x\] fetch the report/.test(String(cli('backlog', '--all', '--agent', 'research'))), 'backlog --all lists done items too');
+  ok(new RegExp(`^${reqId.slice(0, 8)} 0 owner \\[x\\] fetch the report  \\(Requests\\)$`, 'm').test(String(cli('backlog', '--all', '--agent', 'research'))), 'backlog --all lists done items too, still the owner\'s');
   await O.evaluate(async (id) => { await window.__anb.edit(id, { text: '- [ ] call Sam\n- [x] fetch the report' }); await window.__anb.flush(); }, reqId);
-  const stale = await eventually(() => { const r = cli('untick', reqId.slice(0, 8), '0', '--agent', 'research'); return typeof r === 'object' && r; });
-  ok(stale?.code === 1 && /That item changed; list the backlog again\./.test(stale.err), `a stale tick is refused (${stale?.err})`);
+  const stale = cli('untick', reqId.slice(0, 8), '0', '--agent', 'research');
+  ok(stale?.code === 1 && /That item changed; list the backlog again\./.test(stale.err), `a stale tick is refused (${stale?.err || stale})`);
   ok(await O.evaluate(async (id) => { await window.__anb.sync(); return (await window.__anb.read(id)).text === '- [ ] call Sam\n- [x] fetch the report'; }, reqId), 'and changes nothing');
   ok(/ 1 owner \[x\] fetch the report/.test(String(cli('backlog', '--all', '--agent', 'research'))), 'listed again, it has its new number');
   ok(/^unticked [0-9a-f]{8} 1: fetch the report/.test(String(cli('untick', reqId.slice(0, 8), '1', '--agent', 'research'))), 'and untick takes it');

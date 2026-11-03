@@ -166,7 +166,7 @@ async function answer(agent, cmd, a) {
     case 'tick': return agent.check(a.q, a.n, !!a.done);
     case 'owner':
       if (a.clear) { await agent.clearOwner(); return null; }
-      if (a.code) return agent.own(a.code);
+      if (a.code) return agent.own(a.code, Number.isFinite(a.wait) ? Math.min(600, Math.max(1, a.wait)) * 1000 : undefined);
       return agent.ownerOf();
     case 'down': return null;
     default: throw new Error(`no command ${cmd}`);

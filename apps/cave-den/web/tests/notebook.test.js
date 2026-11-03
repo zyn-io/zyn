@@ -1241,7 +1241,7 @@ test('every page written carries by, the key of the device that last wrote it', 
   await a.nb.sync();
   assert.equal((await a.nb.read(p)).by, b.me);
   await a.nb.tick(p, 1, 'two');
-  assert.equal((await a.nb.read(p)).by, a.me, 'a tick');
+  assert.equal((await a.nb.read(p)).by, b.me, 'a tick keeps the writer of the words');
   await a.nb.flush();
   await b.nb.sync();
   await b.nb.restoreVersion(p, 1);
@@ -1494,6 +1494,40 @@ test('an agent that already has an owner takes that owner\'s new code and hands 
   await o.c.onOwn('r', { ...box, key: G });
   await until(() => o.nb.agents().length === 1);
   assert.equal(o.nb.agents()[0].nbKey, b64(g.nb.nbKey));
+});
+
+test("another member's page does not answer an agent someone else has, nor claim it; its owner's devices do", async () => {
+  const den = fakeDen();
+  const g = await owning(den, G, { agent: true });
+  const p = await owning(den, M);
+  // On p's page, G is O's: both sides say so.
+  p.c.agentClaims[G] = O;
+  p.c.ownerClaims[O] = [G];
+  assert.equal(p.c.agentOwner(G), O);
+  const code = p.c.startOwn();
+  await g.c.useOwn(code);
+  const ask = g.c.sent.at(-1);
+  await p.c.onOwn('r', { ...ask, key: G });
+  await settle();
+  assert.deepEqual(p.c.sent, [], 'no answer, no profile');
+  assert.deepEqual(p.c.myAgents, [], 'it does not say the agent is its own');
+  assert.equal(p.owned(), false);
+  assert.equal(p.c.ownCodes.length, 1, 'the code is not used up');
+  // Once O lets it go, M's code is answered.
+  p.c.ownerClaims[O] = [];
+  assert.equal(p.c.agentOwner(G), null);
+  await p.c.onOwn('r', { ...ask, key: G });
+  await until(() => p.c.sent.some((x) => x.t === 'own'));
+  // A device linked to the owner answers it.
+  const o2 = await owning(den, 'f'.repeat(64));
+  o2.c.agentClaims[G] = O;
+  o2.c.ownerClaims[O] = [G];
+  o2.c.myLinks = [O];
+  o2.c.claims[O] = ['f'.repeat(64)];
+  const code2 = o2.c.startOwn();
+  await g.c.useOwn(code2);
+  await o2.c.onOwn('r', { ...g.c.sent.at(-1), key: G });
+  await until(() => o2.c.sent.some((x) => x.t === 'own'));
 });
 
 test('an owner answer without nb_pub, or with one not bound to the code, gets no own-nb', async () => {

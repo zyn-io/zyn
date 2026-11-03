@@ -159,7 +159,8 @@ export function mountDen(den, el, me, apps = {}) {
   const agentTag = (key) => {
     if (!den.isAgent(key)) return '';
     const owner = den.agentOwner(key);
-    const label = !owner ? 'agent' : owner === me.key || den.agentsOf(me.key).includes(key) ? 'your agent' : `${display(owner)}’s agent`;
+    // "your agent" only when its confirmed owner is this device or one linked to it.
+    const label = !owner ? 'agent' : owner === me.key || den.linkedTo(me.key).includes(owner) ? 'your agent' : `${display(owner)}’s agent`;
     return `<span class="tag-agent" title="${esc(owner ? `Agent of ${display(owner)} (${nameOf(owner)})` : 'Says it is an agent. No member has confirmed it as theirs.')}">${esc(label)}</span>`;
   };
   // Role colours: the page's rules allow no style attributes in markup, so

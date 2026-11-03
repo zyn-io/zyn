@@ -3,7 +3,7 @@
 // and sent to the den, which sees ids, sizes, versions and times, never words.
 // Nothing written is dropped: a refused write stays in the outbox, and a page
 // another device changed first keeps both texts. Each page says who last
-// wrote it (by: that device's key).
+// changed its words (by: that device's key); a box ticked does not count.
 import { newKey, indexOf, newPageRef, seal, open, fromRecoveryCode, emptyIndex, mergeIndex } from './notebook-core.js';
 import { checks, toggleCheck } from './notebook-md.js';
 
@@ -909,7 +909,7 @@ export class Notebook {
   untick(id, n, text) { return this.check(id, n, text, false); }
 
   /// Item n of the page ticked (done) or not, only while it is still the item
-  /// listed: one whose text differs now is refused.
+  /// listed: one whose text differs now is refused. The page keeps its writer.
   async check(id, n, text, done) {
     this.mine();
     this.entry(id);
@@ -920,7 +920,8 @@ export class Notebook {
     const item = checks(page.text || '')[n];
     if (!item || item.text !== text) throw new Error(CHANGED);
     if (item.done === done) return;
-    this.texts.set(id, this.written({ ...page, v: 1, text: toggleCheck(page.text, n), at: stamp(page) }));
+    // A box ticked is no change of words: the page keeps its writer (by).
+    this.texts.set(id, { ...page, v: 1, text: toggleCheck(page.text, n), at: stamp(page) });
     this.mark(id);
     await this.persist([id], false);
   }

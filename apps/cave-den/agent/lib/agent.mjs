@@ -858,7 +858,7 @@ export class Agent {
     }
     if (!Object.keys(change).length) throw Object.assign(new Error('Nothing to change: give words, --title or --tags.'), { code: 'empty' });
     await this.notebook.edit(p.id, change);
-    await this.journal({ act: 'note', what: append ? 'append' : 'edit', page: p.id, title: change.title ?? p.title });
+    await this.journal({ act: 'note', what: append && change.text !== undefined ? 'append' : 'edit', page: p.id, title: change.title ?? p.title });
     return { id: p.id, id8: p.id.slice(0, 8), ...(await this.notebookOut()) };
   }
 

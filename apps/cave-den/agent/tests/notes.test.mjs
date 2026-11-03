@@ -169,7 +169,7 @@ test('tick and untick: only the item listed, and refused once the page changed u
   const t = await a.check(req.slice(0, 8), 0, true);
   assert.equal(t.text, 'fetch the report');
   assert.equal((await nb.read(req)).text, '- [x] fetch the report');
-  assert.equal((await nb.read(req)).by, ME, 'the tick is the agent\'s write');
+  assert.equal((await nb.read(req)).by, OWNER, 'a tick is no change of words: the page stays the owner\'s');
   // The owner adds an item above it: number 0 is now another item.
   await a.as(OWNER, (n) => n.edit(req, { text: '- [ ] call Sam\n- [x] fetch the report' }));
   await assert.rejects(a.check(req.slice(0, 8), 0, false), /That item changed; list the backlog again\./);
@@ -178,6 +178,29 @@ test('tick and untick: only the item listed, and refused once the page changed u
   await a.check(req.slice(0, 8), 1, false);
   assert.equal((await nb.read(req)).text, '- [ ] call Sam\n- [ ] fetch the report');
   await assert.rejects(a.check(req.slice(0, 8), 7, true), /No item 7/);
+});
+
+test("a tick keeps the page's writer: the owner's requests stay the owner's, the agent's notes its own", async () => {
+  const a = await agentWith();
+  const req = await a.as(OWNER, (n) => n.newPage({ title: 'Requests', text: '- [ ] one\n- [ ] two\n- [ ] three' }));
+  await a.backlog({});
+  await a.check(req.slice(0, 8), 0, true);
+  const open = await a.backlog({});
+  assert.deepEqual(open.map((i) => `${i.n} ${i.by} ${i.text}`), ['1 owner two', '2 owner three']);
+  const mine = await a.noteWrite({ title: 'Plan', text: '- [ ] read' });
+  await a.as(OWNER, (n) => n.tick(mine.id, 0, 'read'));
+  assert.equal((await a.note(mine.id8)).by, 'self', "the owner's tick leaves the agent's page the agent's");
+  // Changing words does count.
+  await a.noteEdit({ q: req, append: true, text: '- [ ] four' });
+  assert.equal((await a.note(req)).by, 'self');
+});
+
+test('the journal says append only when words were appended', async () => {
+  const a = await agentWith();
+  const w = await a.noteWrite({ title: 'Plan', text: 'x' });
+  await a.noteEdit({ q: w.id8, append: true, title: 'Plan 2' });
+  await a.noteEdit({ q: w.id8, append: true, text: 'y' });
+  assert.deepEqual((await a.journalOf()).filter((e) => e.act === 'note').map((e) => e.what), ['write', 'edit', 'append']);
 });
 
 // ---- Owner codes ------------------------------------------------------------------
@@ -232,6 +255,7 @@ test('the commands reach the agent and print its lines', async () => {
     noteEdit: async (a) => { calls.push(['note-edit', a]); return { id: page.id, id8: page.id8, unsent: true, conflicts: [] }; },
     noteSearch: async (q) => { calls.push(['note-search', q]); return [{ id8: '01234567', title: 'Plan', snippet: 'the report' }]; },
     backlog: async (a) => { calls.push(['backlog', a]); return [{ id8: '01234567', n: 0, by: 'owner', done: false, text: 'fetch the report', title: 'Requests' }]; },
+    own: async (code, ms) => { calls.push(['owner', code, ms]); return { key: OWNER, name: 'm-bbbb', nick: 'Olu', confirmed: true }; },
     check: async (q, n, done) => { calls.push(['tick', q, n, done]); return { id8: '01234567', n, done, text: 'fetch the report', title: 'Requests', unsent: false, conflicts: [] }; },
   };
   const server = createServer((s) => talk(agent, s, () => {}, secret));
@@ -261,6 +285,14 @@ test('the commands reach the agent and print its lines', async () => {
     assert.equal((await run(dir, 'tick', '01234567', 'x')).code, 2);
     assert.equal((await run(dir, 'note-write', 'Plan')).code, 2);
     assert.equal((await run(dir, 'note')).code, 2);
+    assert.equal((await run(dir, 'note', 'CI', 'notes')).code, 2, 'the page is one argument, as in note-edit and tick');
+    await run(dir, 'note', 'CI notes');
+    assert.deepEqual(calls.at(-1), ['note', 'CI notes']);
+    await run(dir, 'owner', 'abcdef', '--wait', '5');
+    assert.deepEqual(calls.at(-1), ['owner', 'abcdef', 5000]);
+    await run(dir, 'owner', 'abcdef');
+    assert.deepEqual(calls.at(-1), ['owner', 'abcdef', 60000]);
+    assert.equal((await run(dir, 'owner', 'abcdef', '--wait', '0')).code, 2);
   } finally {
     await new Promise((r) => server.close(r));
     await rm(dir, { recursive: true, force: true });
