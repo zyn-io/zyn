@@ -338,6 +338,14 @@ try {
   const [agentDl] = await Promise.all([A.p.waitForEvent('download'), A.p.click('#ask [data-more]')]);
   const agentZip = readFileSync(await agentDl.path());
   ok(agentZip.includes(Buffer.from('Agents/scout/Offline ask.md')) && agentZip.includes(Buffer.from('written offline')) && agentZip.includes(Buffer.from('Work/Plans.md')), "5c. its Export holds A's notebook and the agent's, under Agents/scout");
+  // The folder is named by the agent (its own choice): a name that is no safe folder name is not used as one.
+  for (const [nick, folder] of [['..', `m-${scout.key.slice(0, 20)}`], ['CON', '_CON']]) {
+    await A.p.evaluate(([k, n]) => { const d = window.__den; d.__nickFor ||= d.nickFor.bind(d); d.nickFor = (x) => (x === k ? n : d.__nickFor(x)); }, [scout.key, nick]);
+    const [dl] = await Promise.all([A.p.waitForEvent('download'), A.p.click('#ask [data-more]')]);
+    const z = readFileSync(await dl.path());
+    ok(z.includes(Buffer.from(`Agents/${folder}/Offline ask.md`)) && !z.includes(Buffer.from(`Agents/${nick}/`)), `5c. an agent named "${nick}" is exported under Agents/${folder}`);
+  }
+  await A.p.evaluate(() => { const d = window.__den; d.nickFor = d.__nickFor; delete d.__nickFor; });
   await A.p.click('#ask [data-close]');
   await A.ctx.unroute(`${DEN}/notes**`);
   await book(A.p, '').click();

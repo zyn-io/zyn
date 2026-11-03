@@ -5,7 +5,7 @@
 // in the switcher at the top; this file only draws it and asks it to change.
 import { Notebook } from './notebook.js';
 import { parse, render, checks } from './notebook-md.js';
-import { layout, zip, LiveFolder } from './notebook-folder.js';
+import { layout, zip, LiveFolder, clean, unique } from './notebook-folder.js';
 import { recoveryCode } from './notebook-core.js';
 import { passkeys, saveNotebookKey, notebookKeyFromPasskey } from './passkey.js';
 
@@ -975,7 +975,6 @@ export function mountNotebook(den, root, { phone, ask, denName = () => location.
     return `notebook-${name}-${day()}.zip`;
   }
 
-  /// The notebook in front, or (from den-ui's dialogs) the person's own.
   /// A top-level folder name no folder in files takes yet: name, or "name (2)"…
   function freeTop(files, name) {
     const tops = new Set([...files.keys()].filter((f) => f.includes('/')).map((f) => f.split('/')[0].toLowerCase()));
@@ -999,21 +998,20 @@ export function mountNotebook(den, root, { phone, ask, denName = () => location.
     return files;
   }
 
-  /// The notebook in front; or, all: the person's own with each of their
-  /// agents' notebooks opened here in an "Agents" folder, one folder each by
-  /// the agent's name (den-ui's Forget and Delete account).
+  /// The notebook in front, or (from den-ui's dialogs) the person's own, with
+  /// each of their agents' notebooks opened here in an "Agents" folder, one
+  /// folder each by the agent's name.
   async function exportZip(nb = nbook, all = false) {
     if (!nb.nbKey) return say('This device has no notebook yet.');
     await settle();
     const files = await filesOf(nb);
     const agents = all ? [...agentBooks.values()].filter((b) => b.nbKey) : [];
     const top = agents.length ? freeTop(files, 'Agents') : '';
-    const names = new Map();
+    // Each by its name as a safe folder name (the agent chose it), once; none left: its device's.
+    const taken = new Set();
     for (const b of agents) {
-      const name = agentName(b.agent).replace(/[\\/:*?"<>|]+/g, '-');
-      names.set(name.toLowerCase(), (names.get(name.toLowerCase()) || 0) + 1);
-      const n = names.get(name.toLowerCase());
-      for (const [path, text] of await filesOf(b)) files.set(`${top}/${n > 1 ? `${name} (${n})` : name}/${path}`, text);
+      const name = unique(taken, clean(agentName(b.agent), `m-${b.agent.slice(0, 20)}`), '');
+      for (const [path, text] of await filesOf(b)) files.set(`${top}/${name}/${path}`, text);
     }
     const bytes = zip(files);
     const url = URL.createObjectURL(new Blob([bytes], { type: 'application/zip' }));

@@ -10,7 +10,7 @@ const RESERVED = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i;
 
 // One safe file or folder name: no separators or characters Windows refuses,
 // no dots or spaces at the ends, at most MAX_NAME characters.
-function clean(s, fallback) {
+export function clean(s, fallback) {
   let t = String(s ?? '').replace(/[\u0000-\u001f\u007f\\/:*?"<>|]/g, '_').trim();
   t = t.replace(/^[.\s]+|[.\s]+$/g, '');
   if (!t) t = fallback;
@@ -22,7 +22,7 @@ const clip = (s, n) => Array.from(s).slice(0, n).join('');
 
 // Siblings share a Set of names already taken (compared in lower case, since
 // most disks do not tell "A" from "a"). A repeat gets " (2)", " (3)", ...
-function unique(taken, base, ext) {
+export function unique(taken, base, ext) {
   for (let n = 1; ; n++) {
     const suffix = n === 1 ? '' : ` (${n})`;
     const name = clip(base, MAX_NAME - suffix.length).replace(/[.\s]+$/, '') + suffix;

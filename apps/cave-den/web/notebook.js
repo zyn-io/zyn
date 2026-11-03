@@ -152,7 +152,9 @@ export class Notebook {
     let k = await this.kv.get(this.slot('key'));
     if (!k && this.given) {
       k = this.given;
-      await this.kv.put(this.slot('key'), k);
+      // Kept only by the tab that holds the notebook: one kept by another tab
+      // would make the holding tab's switchKey take old pages for the new key's.
+      if (holding) await this.kv.put(this.slot('key'), k);
     }
     if (!k) return false;
     this.nbKey = unb64(k);
@@ -187,7 +189,8 @@ export class Notebook {
 
   /// Another key kept under this prefix than the one given: this prefix's
   /// state goes. The pages not yet sent are kept first, in one record (carry)
-  /// that load takes once the given key is kept (takeCarried).
+  /// that load takes once the given key is kept (takeCarried). The index goes
+  /// last before the key: a stop before it comes back here and finishes.
   async switchKey(given) {
     const kv = this.kv;
     const kept = await kv.get(this.slot('key'));
@@ -204,7 +207,7 @@ export class Notebook {
     }
     if (carry.length) await kv.put(this.slot('carry'), carry);
     for (const id of Object.keys(index.pages || {})) await kv.del(this.slot(`page:${id}`));
-    for (const name of ['index', 'ver', 'outbox', 'former', 'keyed', 'pending-key', 'remove-agents', 'rotate', 'rotated-from', 'vanished']) await kv.del(this.slot(name));
+    for (const name of ['ver', 'outbox', 'former', 'keyed', 'pending-key', 'remove-agents', 'rotate', 'rotated-from', 'vanished', 'index']) await kv.del(this.slot(name));
     await kv.put(this.slot('key'), given);
   }
 

@@ -653,6 +653,8 @@ test("the Notebook switches to an agent's notebook and shows a backlog; what is 
   assert.match(den, /const AGENTS_UNSENT_GOES = "Changes to your agents' notebooks that are not on the den yet are deleted with this device\.";/);
   assert.match(den, /if \(agentsUnsent\(\)\) lost\.push\(AGENTS_UNSENT_GOES\);/);
   assert.match(ui, /const agents = all \? \[\.\.\.agentBooks\.values\(\)\]\.filter\(\(b\) => b\.nbKey\) : \[\];/);
+  // The agent names its folder: made a safe one (notebook-folder clean), once each, its device's name when none is left.
+  assert.match(ui, /const name = unique\(taken, clean\(agentName\(b\.agent\), `m-\$\{b\.agent\.slice\(0, 20\)\}`\), ''\);/);
   assert.match(ui, /await nb\[box\.checked \? 'tick' : 'untick'\]\(i\.page, i\.n, i\.text\);/);
   assert.doesNotMatch(ui, /toggleCheck/);
   // The backlog's boxes cannot be pressed in a tab that does not hold the notebook.

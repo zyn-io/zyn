@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { layout, zip, LiveFolder } from '../notebook-folder.js';
+import { layout, zip, LiveFolder, clean, unique } from '../notebook-folder.js';
 
 const H = (c) => c.repeat(64);
 const idx = (pages = {}, shelves = {}) => ({ v: 1, shelves, pages, gone: {} });
@@ -166,4 +166,13 @@ test('LiveFolder on a disk that ignores case keeps a renamed file', async () => 
   await lf.write(new Map([['plan.md', 'v2']]));
   assert.equal(root.kids.size, 1);
   assert.equal(text(root, 'plan.md'), 'v2');
+});
+
+test('a name a member chose becomes a safe folder name: dots, separators, control characters and reserved names', () => {
+  assert.equal(clean('..', 'm-x'), 'm-x');
+  assert.equal(clean(' . ', 'm-x'), 'm-x');
+  assert.equal(clean('CON', 'm-x'), '_CON');
+  assert.equal(clean('a/b\u0007c.', 'm-x'), 'a_b_c');
+  const taken = new Set();
+  assert.deepEqual([unique(taken, 'scout', ''), unique(taken, 'Scout', '')], ['scout', 'Scout (2)']);
 });

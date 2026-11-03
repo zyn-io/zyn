@@ -2330,3 +2330,72 @@ test("the agent's new key reaching the owner's index (addAgent) while the owner'
   assert.equal((await opened.read(copy.id)).text, 'typed on the owner device');
   assert.equal(opened.unsent(), 0, 'nothing stuck in the outbox');
 });
+
+// ---- Task 4, fix round 2 ----------------------------------------------------------
+
+test("a tab that does not hold an agent's notebook keeps a new key in memory only: the holding tab still switches, nothing doubled", async () => {
+  const den = fakeDen();
+  const locks = fakeLocks();
+  const { g, o1, theirs, ids } = await agentNotebook(den);
+  const name = 'epeaky-notebook:den:den';
+  await theirs.hold(name, locks);
+  await o1.nb.addAgent(G, unb64(await g.kv.get('nb:key')));
+  await theirs.edit(ids.fromOwner, { text: 'typed on the owner device' });
+  await g.nb.rotate();
+  const now = await g.kv.get('nb:key');
+  await o1.nb.addAgent(G, unb64(now));
+  assert.equal(await o1.kv.get(`nba:${G}:key`), undefined, 'the new key let the old one go');
+  // A second tab opens it (a switcher click, Forget's openAgents): read-only.
+  const other = new Notebook({ ...o1.client }, { fetch: den.fetch, flushMs: 0, prefix: `nba:${G}:`, key: now });
+  await other.hold(name, locks);
+  await other.serial(() => other.load());
+  assert.equal(other.readOnly, true);
+  assert.equal(await o1.kv.get(`nba:${G}:key`), undefined, 'a read-only tab keeps no key');
+  // The holding tab takes the new key.
+  theirs.given = now;
+  await theirs.serial(() => theirs.load());
+  await theirs.sync();
+  const titles = allPages(theirs).map((p) => p.title);
+  assert.equal(titles.filter((t) => t === 'From the owner (copy from this device)').length, 1, titles.join('|'));
+  assert.equal(titles.filter((t) => t === 'From the owner').length, 1, titles.join('|'));
+  assert.equal(await o1.kv.get(`nba:${G}:key`), now);
+  assert.equal(theirs.unsent(), 0);
+});
+
+test('a key switch with no key kept (the index let it go) that stops at any point finishes on the next load: unsent pages carried once, no old state left', async () => {
+  let crashed = true;
+  for (let n = 0; crashed; n++) {
+    const den = fakeDen();
+    const { g, o1, theirs } = await agentNotebook(den);
+    await o1.nb.addAgent(G, unb64(await g.kv.get('nb:key')));
+    await theirs.newPage({ title: 'Not sent', text: 'owner words' });
+    await g.nb.rotate();
+    // The owner's device saw the old notebook go from the den: nothing goes up under it.
+    await theirs.sync();
+    assert.equal(await o1.kv.get(`nba:${G}:vanished`), true);
+    const now = await g.kv.get('nb:key');
+    await o1.nb.addAgent(G, unb64(now));
+    const { put, del } = o1.kv;
+    let i = 0;
+    const step = (k) => { if (k.startsWith(`nba:${G}:`) && i++ === n) throw new Error('crash'); };
+    o1.kv.put = async (k, v) => { step(k); return put(k, v); };
+    o1.kv.del = async (k) => { step(k); return del(k); };
+    crashed = false;
+    const opened = new Notebook(o1.client, { fetch: den.fetch, flushMs: 0, prefix: `nba:${G}:`, key: now });
+    try { await opened.load(); } catch (e) { assert.equal(e.message, 'crash'); crashed = true; }
+    Object.assign(o1.kv, { put, del });
+    const again = new Notebook(o1.client, { fetch: den.fetch, flushMs: 0, prefix: `nba:${G}:`, key: now });
+    await again.load();
+    for (const slot of ['rotate', 'rotated-from', 'vanished', 'former']) assert.equal(await o1.kv.get(`nba:${G}:${slot}`), undefined, `${n}: ${slot} left`);
+    assert.ok([...again.outbox].every((id) => id === again.ix.id || again.index.pages[id]), `${n}: an old id left in the outbox`);
+    assert.ok(Object.keys(again.ver).every((id) => id === again.ix.id || again.index.pages[id]), `${n}: an old version left`);
+    await again.sync();
+    const titles = allPages(again).map((p) => p.title);
+    assert.equal(titles.filter((t) => t === 'Not sent (copy from this device)').length, 1, `stopped at write ${n}: ${titles}`);
+    assert.equal(titles.filter((t) => t === 'Not sent').length, 0, `${n}: the old ref is not listed: ${titles}`);
+    assert.equal(titles.filter((t) => t === 'From the owner').length, 1, `${n}: nothing doubled: ${titles}`);
+    assert.equal(await o1.kv.get(`nba:${G}:carry`), undefined);
+    await again.flush();
+    assert.equal(again.unsent(), 0, `${n}: nothing stuck`);
+  }
+});
