@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { parse, toggleCheck } from '../notebook-md.js';
+import { parse, toggleCheck, checks } from '../notebook-md.js';
 
 test('headings, lists, checklists, quotes, code, tables, rules', () => {
   const b = parse('# A\n\n- [ ] one\n- [x] two\n\n> q\n\n```js\nx<1\n```\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\n---');
@@ -54,4 +54,29 @@ test('checkbox order from parse matches toggleCheck order', () => {
   const boxes = parse(t).filter((x) => x.t === 'list').flatMap((l) => l.items).filter((i) => i.check !== null);
   assert.equal(boxes.length, 3);
   assert.equal(toggleCheck(t, 2), '- [ ] a\n\ntext\n\n- [x] b\n- [x] c');
+});
+
+test('checks lists each box as toggleCheck numbers it, skipping fenced code', () => {
+  const t = '- [ ] a\n```\n- [ ] no\n```\n- [x] b';
+  assert.deepEqual(checks(t), [{ n: 0, done: false, text: 'a' }, { n: 1, done: true, text: 'b' }]);
+  assert.equal(toggleCheck(t, 0), '- [x] a\n```\n- [ ] no\n```\n- [x] b');
+  assert.equal(toggleCheck(t, 1), '- [ ] a\n```\n- [ ] no\n```\n- [ ] b');
+});
+
+test('checks and toggleCheck agree on every box: quotes, markers, CRLF, ordered lists, fences', () => {
+  const t = [
+    '# Plan', '- [ ] one', '* [X] two  ', '> - [ ] quoted', '>> * [x] deeper',
+    '1. [ ] ordered, not a box', '- [] not a box', '-[ ] not a box', '- [ ]', '  - [ ] indented\r',
+    '```js', '- [ ] code', '```', '- [x] after **bold**', '> ```', '> - [ ] quoted code', '> ```', '- [ ] last',
+  ].join('\n');
+  const cs = checks(t);
+  assert.deepEqual(cs.map((c) => c.text), ['one', 'two', 'quoted', 'deeper', '', 'indented', 'after **bold**', 'last']);
+  assert.deepEqual(cs.map((c) => c.done), [false, true, false, true, false, false, true, false]);
+  assert.deepEqual(cs.map((c) => c.n), [0, 1, 2, 3, 4, 5, 6, 7]);
+  for (const c of cs) {
+    const after = checks(toggleCheck(t, c.n));
+    assert.deepEqual(after, cs.map((x) => (x.n === c.n ? { ...x, done: !x.done } : x)), `box ${c.n}`);
+  }
+  assert.equal(toggleCheck(t, cs.length), t, 'a number past the last box changes nothing');
+  assert.deepEqual(checks(''), []);
 });

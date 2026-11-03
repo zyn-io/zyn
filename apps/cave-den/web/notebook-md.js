@@ -130,13 +130,15 @@ function startsBlock(lines, i) {
   return FENCE.test(l) || HEADING.test(l) || RULE.test(l) || QUOTE.test(l) || ITEM.test(l) || isTableStart(lines, i);
 }
 
-// Flip the n-th checklist box in the page text, skipping fenced code.
-export function toggleCheck(text, n) {
-  const lines = String(text).split('\n');
-  let seen = 0;
+// Every checklist box in the page text, in order, skipping fenced code (also
+// inside quotes): { line, at (the index of its mark in that line), done, text }.
+// toggleCheck and checks both number boxes from this one list.
+function boxes(lines) {
+  const out = [];
   let fenced = false;
   for (let i = 0; i < lines.length; i++) {
-    let body = lines[i].replace(/\r$/, '');
+    const line = lines[i].replace(/\r$/, '');
+    let body = line;
     while (QUOTE.test(body)) body = body.replace(QUOTE, '');
     if (/^\s{0,3}```/.test(body)) {
       fenced = !fenced;
@@ -145,13 +147,26 @@ export function toggleCheck(text, n) {
     if (fenced) continue;
     const m = /^(\s*[-*]\s+\[)([ xX])(\](?:\s|$))/.exec(body);
     if (!m) continue;
-    if (seen++ === n) {
-      const at = lines[i].indexOf(m[0]) + m[1].length;
-      lines[i] = lines[i].slice(0, at) + (m[2] === ' ' ? 'x' : ' ') + lines[i].slice(at + 1);
-      break;
-    }
+    const at = line.length - body.length + m[1].length;
+    out.push({ line: i, at, done: m[2] !== ' ', text: body.slice(m[0].length).trim() });
+  }
+  return out;
+}
+
+// Flip the n-th checklist box in the page text, skipping fenced code.
+export function toggleCheck(text, n) {
+  const lines = String(text).split('\n');
+  const box = boxes(lines)[n];
+  if (box) {
+    const l = lines[box.line];
+    lines[box.line] = l.slice(0, box.at) + (box.done ? ' ' : 'x') + l.slice(box.at + 1);
   }
   return lines.join('\n');
+}
+
+// The page's checklist items, numbered as toggleCheck counts them.
+export function checks(text) {
+  return boxes(String(text).split('\n')).map((b, n) => ({ n, done: b.done, text: b.text }));
 }
 
 // Draw blocks into a fragment. openPage(title) is called when a [[Page]] is clicked.

@@ -83,8 +83,10 @@ export async function fromRecoveryCode(text) {
   return key;
 }
 
-// The index: shelves and pages by id, plus a list of ids that are gone for good.
-export const emptyIndex = () => ({ v: 1, shelves: {}, pages: {}, gone: {} });
+// The index: shelves and pages by id, the notebooks of this person's agents
+// by the agent's device key ({ key: base64, at }), plus a list of ids that
+// are gone for good.
+export const emptyIndex = () => ({ v: 1, shelves: {}, pages: {}, agents: {}, gone: {} });
 
 const stable = (v) => JSON.stringify(v, (_k, x) => (x && typeof x === 'object' && !Array.isArray(x)
   ? Object.fromEntries(Object.keys(x).sort().map((k) => [k, x[k]])) : x));
@@ -114,7 +116,14 @@ const GONE_MS = 365 * 86_400_000;
 export function mergeIndex(a, b, now = Date.now()) {
   const gone = {};
   for (const g of [a.gone, b.gone]) for (const [id, t] of Object.entries(g || {})) gone[id] = Math.max(gone[id] ?? t, t);
-  const out = { v: 1, shelves: mergeEntries(a.shelves, b.shelves, gone), pages: mergeEntries(a.pages, b.pages, gone), gone: {} };
+  // An index from a device older than agents' notebooks has no agents: merged as none.
+  const out = {
+    v: 1,
+    shelves: mergeEntries(a.shelves, b.shelves, gone),
+    pages: mergeEntries(a.pages, b.pages, gone),
+    agents: mergeEntries(a.agents, b.agents, gone),
+    gone: {},
+  };
   for (const [id, t] of Object.entries(gone)) if (t >= now - GONE_MS) out.gone[id] = t;
   return out;
 }

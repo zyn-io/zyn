@@ -1,8 +1,9 @@
-// The notebook on this device. Every change is kept here first (kv: nb:key,
-// nb:index, nb:page:<id>, nb:ver, nb:outbox) and only then sealed and sent to
-// the den, which sees ids, sizes, versions and times, never words. Nothing
-// written is dropped: a refused write stays in the outbox, and a page another
-// device changed first keeps both texts.
+// The notebook on this device. Every change is kept here first (kv, under the
+// notebook's prefix: key, index, page:<id>, ver, outbox) and only then sealed
+// and sent to the den, which sees ids, sizes, versions and times, never words.
+// Nothing written is dropped: a refused write stays in the outbox, and a page
+// another device changed first keeps both texts. Each page says who last
+// wrote it (by: that device's key).
 import { newKey, indexOf, newPageRef, seal, open, fromRecoveryCode, emptyIndex, mergeIndex } from './notebook-core.js';
 
 const DAY = 86_400_000;
@@ -13,6 +14,7 @@ const NO_DEN = 'The den cannot be reached now; try again once you are in.';
 const COPY = '(copy from this device)';
 const ELSEWHERE = 'The notebook is open in another tab.';
 const NO_VERSION = 'The den sent a page without its version number.';
+const CHANGED = 'That item changed; list the backlog again.';
 
 const b64 = (u8) => { let s = ''; for (const x of u8) s += String.fromCharCode(x); return btoa(s); };
 const unb64 = (s) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
@@ -24,12 +26,21 @@ const stamp = (e) => Math.max(Date.now(), (e?.at ?? 0) + 1);
 const offline = (e) => Object.assign(new Error(NO_DEN), { offline: true, cause: e });
 /// A refusal of the den's size limit, found before anything is sent.
 const TOO_LARGE = { ok: false, status: 413 };
+/// Checklists, loaded when first used: an agent's runtime without them still
+/// keeps and sends its notebook.
+const md = () => import('./notebook-md.js');
 
 export class Notebook {
-  /// client: the DenClient (kv, base, sessionToken, on). flushMs: how long
-  /// after the last change the den copy goes up; 0 leaves it to flush().
-  constructor(client, { fetch = globalThis.fetch, flushMs = 2000 } = {}) {
+  /// client: the DenClient (kv, base, sessionToken, on, me). flushMs: how
+  /// long after the last change the den copy goes up; 0 leaves it to flush().
+  /// prefix: where in kv this notebook is kept; the person's own is 'nb:',
+  /// an agent's opened on its owner's device 'nba:<agent device key>:'.
+  /// key: that notebook's key (base64), kept under the prefix by load() when
+  /// none is kept there yet; one already kept is the one used.
+  constructor(client, { fetch = globalThis.fetch, flushMs = 2000, prefix = 'nb:', key = null } = {}) {
     this.client = client;
+    this.prefix = prefix;
+    this.given = key;
     this.http = (url, init) => fetch(url, init);
     this.flushMs = flushMs;
     this.queue = Promise.resolve();
@@ -47,10 +58,20 @@ export class Notebook {
     this.outbox = new Set(); // ids changed here and not yet on the den
     this.gen = new Map(); // id → how many changes this session, so a send never clears a newer one
     this.former = []; // { id, write } of indexes this device left: deleted only by deleteAll
-    this.pending = false; // a notebook key linked in while another tab held the notebook (nb:pending-key)
+    this.pending = false; // a notebook key linked in while another tab held the notebook (pending-key)
   }
 
   get kv() { return this.client.kv; }
+
+  /// This notebook's kv key for name.
+  slot(name) { return this.prefix + name; }
+
+  /// A page as this device writes it: by is this device's key.
+  written(page) {
+    const { by: _, ...rest } = page;
+    const by = this.client.me?.key;
+    return by ? { ...rest, by } : rest;
+  }
 
   emit(what, id, more) { this.client.on('notebook', { what, ...(id ? { id } : {}), ...more }); }
 
@@ -98,17 +119,21 @@ export class Notebook {
 
   async load() {
     this.clear();
-    this.pending = !!(await this.kv.get('nb:pending-key'));
-    const k = await this.kv.get('nb:key');
+    this.pending = !!(await this.kv.get(this.slot('pending-key')));
+    let k = await this.kv.get(this.slot('key'));
+    if (!k && this.given) {
+      k = this.given;
+      await this.kv.put(this.slot('key'), k);
+    }
     if (!k) return false;
     this.nbKey = unb64(k);
     this.ix = await indexOf(this.nbKey);
-    this.index = mergeIndex(emptyIndex(), (await this.kv.get('nb:index')) || emptyIndex());
-    this.ver = (await this.kv.get('nb:ver')) || {};
-    this.outbox = new Set((await this.kv.get('nb:outbox')) || []);
-    this.former = (await this.kv.get('nb:former')) || [];
+    this.index = mergeIndex(emptyIndex(), (await this.kv.get(this.slot('index'))) || emptyIndex());
+    this.ver = (await this.kv.get(this.slot('ver'))) || {};
+    this.outbox = new Set((await this.kv.get(this.slot('outbox'))) || []);
+    this.former = (await this.kv.get(this.slot('former'))) || [];
     for (const id of Object.keys(this.index.pages)) {
-      const p = await this.kv.get(`nb:page:${id}`);
+      const p = await this.kv.get(this.slot(`page:${id}`));
       if (p) this.texts.set(id, p);
     }
     return true;
@@ -132,16 +157,16 @@ export class Notebook {
 
   /// The outbox first, then what it names: a crash between them sends an older copy, never nothing.
   async persist(pages = [], index = false) {
-    await this.kv.put('nb:outbox', [...this.outbox]);
-    for (const id of pages) await this.kv.put(`nb:page:${id}`, clone(this.texts.get(id)));
-    if (index) await this.kv.put('nb:index', clone(this.index));
+    await this.kv.put(this.slot('outbox'), [...this.outbox]);
+    for (const id of pages) await this.kv.put(this.slot(`page:${id}`), clone(this.texts.get(id)));
+    if (index) await this.kv.put(this.slot('index'), clone(this.index));
     this.emit('changed');
     this.schedule();
   }
 
   async saveState() {
-    await this.kv.put('nb:ver', { ...this.ver });
-    await this.kv.put('nb:outbox', [...this.outbox]);
+    await this.kv.put(this.slot('ver'), { ...this.ver });
+    await this.kv.put(this.slot('outbox'), [...this.outbox]);
   }
 
   schedule() {
@@ -157,12 +182,12 @@ export class Notebook {
     const ix = await indexOf(nbKey);
     if (this.ix && this.ix.id !== ix.id) {
       if (!this.former.some((f) => f.id === this.ix.id)) this.former.push({ id: this.ix.id, write: this.ix.write });
-      await this.kv.put('nb:former', this.former);
+      await this.kv.put(this.slot('former'), this.former);
       this.outbox.delete(this.ix.id);
       delete this.ver[this.ix.id];
       // A recovery key saved for the notebook left behind opens only that one:
       // the next write asks for one again (the screen keeps it once saved).
-      await this.kv.del('nb:keyed');
+      await this.kv.del(this.slot('keyed'));
     }
     this.nbKey = nbKey;
     this.ix = ix;
@@ -170,9 +195,9 @@ export class Notebook {
     this.ver[ix.id] = base;
     if (dirty) this.mark(ix.id);
     await this.saveState();
-    await this.kv.put('nb:index', clone(this.index));
+    await this.kv.put(this.slot('index'), clone(this.index));
     // The key last: once it is kept, everything it opens is kept too.
-    await this.kv.put('nb:key', b64(nbKey));
+    await this.kv.put(this.slot('key'), b64(nbKey));
     this.emit('changed');
     this.schedule();
   }
@@ -180,7 +205,7 @@ export class Notebook {
   /// A key a linked device sent and still waiting, dropped: this tab took
   /// one itself (adopt, recover), and the waiting one is not taken later.
   async dropWaiting() {
-    await this.kv.del('nb:pending-key');
+    await this.kv.del(this.slot('pending-key'));
     this.pending = false;
   }
 
@@ -192,7 +217,7 @@ export class Notebook {
     this.creating ??= (async () => {
       // In the queue: never inside an adopt or take on its way (create is never called from it).
       if (await this.serial(() => this.load())) return;
-      const waiting = await this.kv.get('nb:pending-key');
+      const waiting = await this.kv.get(this.slot('pending-key'));
       if (!waiting) { await this.take(newKey(), emptyIndex(), 0, true); return; }
       try {
         await this.adopt(unb64(waiting));
@@ -208,11 +233,11 @@ export class Notebook {
   /// This device's notebook joins the one nbKey opens: its pages keep their
   /// own keys, so only the index changes. It waits for any flush on its way.
   /// In a tab that does not hold the notebook, the key waits in kv
-  /// (nb:pending-key) until this tab, or the one that holds it, takes it.
+  /// (pending-key) until this tab, or the one that holds it, takes it.
   adopt(nbKey) {
     return this.serial(async () => {
       if (this.readOnly) {
-        await this.kv.put('nb:pending-key', b64(nbKey));
+        await this.kv.put(this.slot('pending-key'), b64(nbKey));
         this.pending = true;
         this.emit('waiting');
         return;
@@ -220,7 +245,7 @@ export class Notebook {
       if (this.nbKey && same(this.nbKey, nbKey)) return;
       let got = null;
       try { got = await this.fetchIndex(await indexOf(nbKey)); } catch { /* offline: merged on the next flush */ }
-      const mine = Object.keys(this.index.pages).length + Object.keys(this.index.shelves).length > 0;
+      const mine = Object.keys(this.index.pages).length + Object.keys(this.index.shelves).length + Object.keys(this.index.agents).length > 0;
       await this.take(nbKey, got ? got.index : emptyIndex(), got ? got.version : 0, !got || mine);
       await this.dropWaiting();
       await this.syncNow();
@@ -231,7 +256,7 @@ export class Notebook {
   /// taken now that this one does. It stays in kv until it is taken.
   async takePending() {
     if (this.readOnly) return;
-    const k = await this.kv.get('nb:pending-key');
+    const k = await this.kv.get(this.slot('pending-key'));
     if (!k) return;
     await this.adopt(unb64(k));
     await this.dropWaiting();
@@ -276,7 +301,7 @@ export class Notebook {
       if (merged.pages[id]) continue;
       this.texts.delete(id);
       delete this.ver[id];
-      await this.kv.del(`nb:page:${id}`);
+      await this.kv.del(this.slot(`page:${id}`));
     }
   }
 
@@ -374,7 +399,7 @@ export class Notebook {
   addPage({ title, text, shelf, tags, order }) {
     const ref = newPageRef();
     const at = Date.now();
-    this.texts.set(ref.id, { v: 1, title, text, tags: [...tags], at });
+    this.texts.set(ref.id, this.written({ v: 1, title, text, tags: [...tags], at }));
     this.index.pages[ref.id] = {
       key: ref.key, write: ref.write, title, shelf, tags: [...tags],
       order: order ?? this.nextOrder(this.index.pages, 'shelf', shelf), at, binned: null,
@@ -391,7 +416,7 @@ export class Notebook {
     // Looked up after the read: a sync on its way may have replaced the entry.
     const e = this.entry(id);
     const page = this.texts.get(id);
-    const next = { ...page, v: 1, at: stamp(page) };
+    const next = this.written({ ...page, v: 1, at: stamp(page) });
     if (title !== undefined) next.title = title;
     if (text !== undefined) next.text = text;
     if (tags !== undefined) next.tags = [...tags];
@@ -443,7 +468,7 @@ export class Notebook {
           this.texts.delete(p.id);
           this.outbox.delete(p.id);
           delete this.ver[p.id];
-          await this.kv.del(`nb:page:${p.id}`);
+          await this.kv.del(this.slot(`page:${p.id}`));
           done = true;
         }
       } catch (e) {
@@ -459,12 +484,12 @@ export class Notebook {
 
   async read(id) {
     if (!this.texts.has(id)) {
-      const kept = await this.kv.get(`nb:page:${id}`);
+      const kept = await this.kv.get(this.slot(`page:${id}`));
       if (kept && !this.texts.has(id)) this.texts.set(id, kept);
     }
     if (!this.texts.has(id)) {
       const got = await this.fetchPage(id, this.entry(id));
-      if (!got) throw new Error('That page is not on the den yet.');
+      if (!got) throw Object.assign(new Error('That page is not on the den yet.'), { missing: true });
       if (!this.texts.has(id)) await this.keepPage(id, got);
     }
     return clone(this.texts.get(id));
@@ -475,8 +500,8 @@ export class Notebook {
     this.ver[id] = version;
     // Read-only, it is only shown: the tab that holds the notebook keeps it.
     if (this.readOnly) return;
-    await this.kv.put(`nb:page:${id}`, clone(page));
-    await this.kv.put('nb:ver', { ...this.ver });
+    await this.kv.put(this.slot(`page:${id}`), clone(page));
+    await this.kv.put(this.slot('ver'), { ...this.ver });
   }
 
   async versions(id) {
@@ -515,6 +540,49 @@ export class Notebook {
   }
 
   unsent() { return this.outbox.size; }
+
+  // ---- The backlog ----------------------------------------------------------
+
+  /// Every checklist item on the pages (not the bin), open and done, in page
+  /// order: { page, title, n, text, done, by }, n as toggleCheck counts it.
+  /// A page listed but not on the den yet is left out until it is.
+  async backlog() {
+    const { checks } = await md();
+    const out = [];
+    for (const p of this.pages()) {
+      let page;
+      try {
+        page = await this.read(p.id);
+      } catch (e) {
+        if (e.missing || !this.index.pages[p.id]) continue;
+        throw e;
+      }
+      for (const c of checks(page.text || '')) out.push({ page: p.id, title: p.title, n: c.n, text: c.text, done: c.done, by: page.by ?? null });
+    }
+    return out;
+  }
+
+  tick(id, n, text) { return this.check(id, n, text, true); }
+
+  untick(id, n, text) { return this.check(id, n, text, false); }
+
+  /// Item n of the page ticked (done) or not, only while it is still the item
+  /// listed: one whose text differs now is refused.
+  async check(id, n, text, done) {
+    this.mine();
+    this.entry(id);
+    const { checks, toggleCheck } = await md();
+    await this.read(id);
+    // Nothing waits from here to the change, so the text checked is the one changed.
+    this.entry(id);
+    const page = this.texts.get(id);
+    const item = checks(page.text || '')[n];
+    if (!item || item.text !== text) throw new Error(CHANGED);
+    if (item.done === done) return;
+    this.texts.set(id, this.written({ ...page, v: 1, text: toggleCheck(page.text, n), at: stamp(page) }));
+    this.mark(id);
+    await this.persist([id], false);
+  }
 
   // ---- The den ------------------------------------------------------------
 
@@ -622,7 +690,7 @@ export class Notebook {
       if (got) {
         await this.absorb(got.index);
         this.ver[this.ix.id] = got.version;
-        await this.kv.put('nb:index', clone(this.index));
+        await this.kv.put(this.slot('index'), clone(this.index));
         changed = true;
       }
     }
@@ -726,7 +794,7 @@ export class Notebook {
       this.index.gone[id] = stamp(e);
       this.texts.delete(id);
       delete this.ver[id];
-      await this.kv.del(`nb:page:${id}`);
+      await this.kv.del(this.slot(`page:${id}`));
     }
     await this.persist(theirs ? [copy, id] : [copy], true);
     // The copy, and the page whose editor now shows the den's text.
@@ -752,7 +820,7 @@ export class Notebook {
       if (this.ix !== ix) return;
       if (got) await this.absorb(got.index);
       this.ver[ix.id] = got ? got.version : 0;
-      await this.kv.put('nb:index', clone(this.index));
+      await this.kv.put(this.slot('index'), clone(this.index));
     }
     this.emit('unsent', ix.id);
   }
@@ -776,14 +844,14 @@ export class Notebook {
         }
         await this.remove(this.ix.id, this.ix.write);
         // The indexes this device left, last: their pages are in this one, so
-        // a failure before here leaves them, and nb:former, as they were.
+        // a failure before here leaves them, and former in kv, as they were.
         for (const f of this.former) await this.remove(f.id, f.write);
       } catch (e) {
         await this.resend();
         throw e;
       }
       this.former = [];
-      await this.kv.put('nb:former', []);
+      await this.kv.put(this.slot('former'), []);
       this.outbox.clear();
       this.ver = {};
       await this.saveState();

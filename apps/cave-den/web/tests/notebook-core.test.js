@@ -106,3 +106,26 @@ test('a link box that opens to anything but a 32 byte key is refused', async () 
   for (const n of [0, 16, 31, 33, 64]) await assert.rejects(linkOpen(b.priv, await linkSeal(b.pub, new Uint8Array(n))), `${n} bytes`);
   assert.equal((await linkOpen(b.priv, await linkSeal(b.pub, newKey()))).length, 32);
 });
+
+test('merge: agents merge like shelves, and an index without agents still merges', () => {
+  assert.deepEqual(emptyIndex().agents, {});
+  const k1 = '1'.repeat(64); const k2 = '2'.repeat(64); const k3 = '3'.repeat(64);
+  const a = emptyIndex(); const b = emptyIndex();
+  a.agents[k1] = { key: 'old', at: 1 };
+  b.agents[k1] = { key: 'new', at: 2 };
+  a.agents[k2] = { key: 'two', at: 3 };
+  b.gone[k2] = 4;
+  b.agents[k3] = { key: 'three', at: 1 };
+  const m = mergeIndex(a, b, 10);
+  assert.deepEqual(m.agents, { [k1]: { key: 'new', at: 2 }, [k3]: { key: 'three', at: 1 } });
+  assert.deepEqual(mergeIndex(b, a, 10), m);
+  // An older device's index has no agents: what this one has is kept.
+  const older = { v: 1, shelves: {}, pages: {}, gone: {} };
+  assert.deepEqual(mergeIndex(older, a, 10).agents, a.agents);
+  assert.deepEqual(mergeIndex(a, older, 10).agents, a.agents);
+  assert.deepEqual(mergeIndex(older, older, 10).agents, {});
+  // Equal times land on the same entry on both devices.
+  const x = emptyIndex(); const y = emptyIndex();
+  x.agents[k1] = { key: 'x', at: 5 }; y.agents[k1] = { key: 'y', at: 5 };
+  assert.deepEqual(mergeIndex(x, y), mergeIndex(y, x));
+});

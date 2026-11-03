@@ -6,6 +6,7 @@ import { newKey, indexOf, open, recoveryCode, linkPair, linkSeal } from '../note
 
 const DAY = 86_400_000;
 const unb64 = (s) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
+const b64 = (u8) => Buffer.from(u8).toString('base64');
 const sha = (s) => createHash('sha256').update(s).digest('hex');
 const text = (u8) => new TextDecoder().decode(u8);
 
@@ -88,12 +89,12 @@ function fakeDen() {
   return den;
 }
 
-function device(den) {
-  const kv = memKv();
+// me: this device's key (64 hex), as DenClient keeps it in client.me.
+function device(den, { kv = memKv(), me = sha(String(Math.random())), ...opts } = {}) {
   const events = [];
-  const client = { kv, base: 'https://den.test', sessionToken: { session: 'S' }, on: (e, d) => events.push([e, d]) };
-  const nb = new Notebook(client, { fetch: den.fetch, flushMs: 0 });
-  return { kv, events, client, nb, saw: (what) => events.some(([e, d]) => e === 'notebook' && d.what === what) };
+  const client = { kv, me: { key: me }, base: 'https://den.test', sessionToken: { session: 'S' }, on: (e, d) => events.push([e, d]) };
+  const nb = new Notebook(client, { fetch: den.fetch, flushMs: 0, ...opts });
+  return { kv, events, client, nb, me, saw: (what) => events.some(([e, d]) => e === 'notebook' && d.what === what) };
 }
 
 const keyOf = async (d) => unb64(await d.kv.get('nb:key'));
@@ -1164,4 +1165,162 @@ test('a first write that takes a waiting key keeps its page when the den then fa
   assert.equal(one.nb.unsent(), 0);
   await k1.nb.sync();
   assert.equal(k1.nb.index.pages[id].title, 'Typed in the dialog');
+});
+
+// ---- More than one notebook; who wrote; the backlog ------------------------
+
+test('two notebooks on one kv keep their own keys, indexes and pages', async () => {
+  const den = fakeDen();
+  const own = device(den);
+  const agent = device(den, { kv: own.kv, prefix: 'nba:x:' });
+  const a = await own.nb.newPage({ title: 'Mine', text: 'm' });
+  const b = await agent.nb.newPage({ title: 'Theirs', text: 't' });
+  const keys = [...own.kv.m.keys()];
+  assert.ok(keys.every((k) => k.startsWith('nb:') || k.startsWith('nba:x:')), keys.join(' '));
+  assert.ok(keys.includes(`nb:page:${a}`) && keys.includes(`nba:x:page:${b}`));
+  assert.ok(!keys.includes(`nb:page:${b}`) && !keys.includes(`nba:x:page:${a}`));
+  assert.notEqual(await own.kv.get('nb:key'), await own.kv.get('nba:x:key'));
+  assert.deepEqual(Object.keys((await own.kv.get('nb:index')).pages), [a]);
+  assert.deepEqual(Object.keys((await own.kv.get('nba:x:index')).pages), [b]);
+  assert.ok((await own.kv.get('nb:outbox')).includes(a) && !(await own.kv.get('nb:outbox')).includes(b));
+  assert.ok((await own.kv.get('nba:x:outbox')).includes(b));
+  await own.nb.flush();
+  assert.equal(own.nb.unsent(), 0);
+  assert.ok(agent.nb.unsent() > 0, 'a flush of one sends nothing of the other');
+  await agent.nb.flush();
+  assert.notEqual(own.nb.ix.id, agent.nb.ix.id);
+  assert.ok((await denIndex(den, await keyOf(own))).pages[a]);
+  assert.ok((await denIndex(den, unb64(await own.kv.get('nba:x:key')))).pages[b]);
+  // Each reads back only its own.
+  const again = new Notebook(own.client, { fetch: den.fetch, flushMs: 0, prefix: 'nba:x:' });
+  assert.equal(await again.load(), true);
+  assert.deepEqual(again.pages().map((p) => p.title), ['Theirs']);
+  const mine = new Notebook(own.client, { fetch: den.fetch, flushMs: 0 });
+  await mine.load();
+  assert.deepEqual(mine.pages().map((p) => p.title), ['Mine']);
+});
+
+test('a notebook opened with its key given keeps it under its prefix and reads the den copy', async () => {
+  const den = fakeDen();
+  const agent = device(den);
+  const p = await agent.nb.newPage({ title: 'Notes', text: '- [ ] fetch the report' });
+  await agent.nb.flush();
+  const owner = device(den);
+  const key = await agent.kv.get('nb:key');
+  const theirs = new Notebook(owner.client, { fetch: den.fetch, flushMs: 0, prefix: `nba:${agent.me}:`, key });
+  assert.equal(await theirs.load(), true);
+  assert.equal(await owner.kv.get(`nba:${agent.me}:key`), key, 'kept as base64 under its prefix');
+  assert.equal(await owner.kv.get('nb:key'), undefined, 'the owner\'s own notebook is untouched');
+  await theirs.sync();
+  assert.deepEqual(theirs.pages().map((x) => x.id), [p]);
+  const q = await theirs.newPage({ title: 'From the owner', text: '- [ ] more' });
+  await theirs.flush();
+  await agent.nb.sync();
+  assert.equal((await agent.nb.read(q)).text, '- [ ] more');
+  // Loaded again, the key kept is the one used.
+  const again = new Notebook(owner.client, { fetch: den.fetch, flushMs: 0, prefix: `nba:${agent.me}:`, key });
+  assert.equal(await again.load(), true);
+  assert.equal(b64(again.nbKey), key);
+  assert.equal(again.pages().length, 2);
+});
+
+test('every page written carries by, the key of the device that last wrote it', async () => {
+  const den = fakeDen();
+  const a = device(den);
+  const p = await a.nb.newPage({ title: 'Plans', text: '- [ ] one' });
+  assert.equal((await a.kv.get(`nb:page:${p}`)).by, a.me, 'a new page');
+  await a.nb.flush();
+  assert.equal((await denPage(den, a.nb, p)).by, a.me, 'sealed with the page');
+  const b = device(den);
+  await b.nb.adopt(await keyOf(a));
+  assert.equal((await b.nb.read(p)).by, a.me, 'a page fetched keeps its writer');
+  assert.equal(b.nb.texts.get(p).by, a.me, 'adopting does not rewrite a page');
+  await b.nb.edit(p, { text: '- [ ] one\n- [ ] two' });
+  assert.equal((await b.nb.read(p)).by, b.me, 'an edit');
+  await b.nb.flush();
+  await a.nb.sync();
+  assert.equal((await a.nb.read(p)).by, b.me);
+  await a.nb.tick(p, 1, 'two');
+  assert.equal((await a.nb.read(p)).by, a.me, 'a tick');
+  await a.nb.flush();
+  await b.nb.sync();
+  await b.nb.restoreVersion(p, 1);
+  assert.equal((await b.nb.read(p)).by, b.me, 'a restored version');
+  // A conflict: the den's text keeps its writer, the copy is this device's.
+  await b.nb.flush();
+  await a.nb.sync();
+  await a.nb.edit(p, { text: 'from A' });
+  await b.nb.edit(p, { text: 'from B' });
+  await a.nb.flush();
+  await b.nb.flush();
+  assert.ok(b.saw('conflict'));
+  const copy = b.nb.pages().find((x) => x.title.endsWith('(copy from this device)'));
+  assert.equal((await b.nb.read(p)).by, a.me);
+  assert.equal((await b.nb.read(copy.id)).by, b.me);
+});
+
+test('backlog lists every box on every page, in page order, with its page and writer', async () => {
+  const den = fakeDen();
+  const a = device(den);
+  const p1 = await a.nb.newPage({ title: 'One', text: '- [ ] fetch the report\n```\n- [ ] code\n```\n- [x] done already' });
+  const p2 = await a.nb.newPage({ title: 'Two', text: 'no boxes' });
+  const p3 = await a.nb.newPage({ title: 'Three', text: '> - [ ] quoted' });
+  const gone = await a.nb.newPage({ title: 'Binned', text: '- [ ] old' });
+  await a.nb.bin(gone);
+  assert.deepEqual(await a.nb.backlog(), [
+    { page: p1, title: 'One', n: 0, text: 'fetch the report', done: false, by: a.me },
+    { page: p1, title: 'One', n: 1, text: 'done already', done: true, by: a.me },
+    { page: p3, title: 'Three', n: 0, text: 'quoted', done: false, by: a.me },
+  ]);
+  assert.ok(p2);
+  // Another device's page, fetched from the den when it is not here yet.
+  await a.nb.flush();
+  const b = device(den);
+  await b.nb.adopt(await keyOf(a));
+  b.nb.texts.clear();
+  for (const id of [p1, p2, p3]) await b.kv.del(`nb:page:${id}`);
+  assert.deepEqual((await b.nb.backlog()).map((x) => [x.page, x.n, x.by]), [[p1, 0, a.me], [p1, 1, a.me], [p3, 0, a.me]]);
+  // A page listed but not on the den yet is left out, not an error.
+  const c = await a.nb.newPage({ title: 'Unsent', text: '- [ ] later' });
+  await a.nb.pushIndex();
+  await b.nb.sync();
+  assert.ok(b.nb.index.pages[c]);
+  assert.equal((await b.nb.backlog()).length, 3);
+});
+
+test('tick and untick change only the item listed, and refuse one that changed', async () => {
+  const den = fakeDen();
+  const a = device(den);
+  const p = await a.nb.newPage({ title: 'List', text: '- [ ] a\n- [ ] b' });
+  await a.nb.tick(p, 1, 'b');
+  assert.equal((await a.nb.read(p)).text, '- [ ] a\n- [x] b');
+  assert.equal((await a.kv.get(`nb:page:${p}`)).text, '- [ ] a\n- [x] b', 'kept on the device');
+  assert.ok(a.nb.outbox.has(p));
+  await a.nb.tick(p, 1, 'b');
+  assert.equal((await a.nb.read(p)).text, '- [ ] a\n- [x] b', 'ticking a ticked item leaves it ticked');
+  await a.nb.untick(p, 1, 'b');
+  assert.equal((await a.nb.read(p)).text, '- [ ] a\n- [ ] b');
+  await a.nb.untick(p, 0, 'a');
+  assert.equal((await a.nb.read(p)).text, '- [ ] a\n- [ ] b');
+  // The page changed since the backlog was listed: item 0 is now another one.
+  await a.nb.edit(p, { text: '- [ ] new\n- [ ] a\n- [ ] b' });
+  await assert.rejects(a.nb.tick(p, 0, 'a'), { message: 'That item changed; list the backlog again.' });
+  await assert.rejects(a.nb.untick(p, 3, 'b'), { message: 'That item changed; list the backlog again.' });
+  assert.equal((await a.nb.read(p)).text, '- [ ] new\n- [ ] a\n- [ ] b', 'nothing changed');
+  await a.nb.tick(p, 2, 'b');
+  assert.equal((await a.nb.read(p)).text, '- [ ] new\n- [ ] a\n- [x] b');
+  await assert.rejects(a.nb.tick('f'.repeat(64), 0, 'a'), { message: 'That page is not in this notebook.' });
+});
+
+test('an index holding only an agent goes up when the device adopts another key', async () => {
+  const den = fakeDen();
+  const a = device(den);
+  await a.nb.create();
+  await a.nb.flush();
+  const b = device(den);
+  await b.nb.create();
+  b.nb.index.agents['1'.repeat(64)] = { key: b64(newKey()), at: Date.now() };
+  await b.nb.changeIndex();
+  await b.nb.adopt(await keyOf(a));
+  assert.ok((await denIndex(den, await keyOf(a))).agents['1'.repeat(64)], 'the agent is in the notebook it joined');
 });
