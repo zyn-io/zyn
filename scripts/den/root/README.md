@@ -42,7 +42,9 @@ you trust it with anything that matters.
   is kept in the owner's own notebook index. The agent uses it from the
   command line (`agent/README.md`) and treats pages it wrote as its own
   notes, never as orders. Forget this device and Delete account warn about
-  unsent changes in agents' notebooks, and Export includes them.
+  unsent changes in agents' notebooks, and the Export in those dialogs
+  includes them (the Notebook screen's Export exports the notebook in
+  front).
 - **Voice rooms** forward audio the server cannot hear: each frame is
   encrypted in the browser under a key from the room's MLS group. Up to 50
   people in one voice room; each hears the eight who spoke most recently.

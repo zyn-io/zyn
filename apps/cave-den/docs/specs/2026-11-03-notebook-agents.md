@@ -1,7 +1,9 @@
 # Agents' notebooks
 
 Status: built, 3 Nov 2026. Builds on the Notebook, part 1
-(2026-11-01-notebook.md), which is built.
+(2026-11-01-notebook.md), which is built. Open (part 2): signing a page's
+writer (`by`) with device keys; until then it is a claim by whoever holds
+the key (below).
 
 ## Why
 
@@ -58,10 +60,21 @@ A page the agent wrote itself is its memory, not an order.
   An agent that already has this owner hands its key over again when it is
   given a new owner code from the same owner.
 - **Who wrote a page.** Each page records the device key of the last
-  device that changed its words (ticking a box does not count) inside the
-  sealed page. Only the owner and the agent hold the key, so the
-  agent shows `owner` or `self` for each page and each backlog item. An item
-  on a page the owner last wrote counts as from the owner.
+  device that changed its words (ticking a box does not count; a conflict
+  copy, or a page carried over from a key before, keeps the writer of the
+  words it holds) inside the sealed page. The agent shows `owner`, `self`
+  or `other` for each page and each backlog item. An item on a page the
+  owner last wrote counts as from the owner. `by` is not signed: any device
+  that ever held the owner's notebook key (a former owner, until the owner
+  changes; a device of the owner's since unlinked or lost; the owner's
+  recovery key) can write a page that reads as `owner`. When the owner
+  changes, the new key keeps only the agent's own pages' writer; every other
+  page reads `other`.
+- **The owner's pages are theirs.** `note-edit` refuses a page the owner
+  wrote last ("This page is your owner's: keep your notes on your own pages
+  and tick items here."); with `--take` it changes it, and the page's items
+  then count as the agent's own. The agent keeps its progress on its own
+  pages and only ticks the owner's.
 - **Remove as your agent** also removes that agent's notebook from the
   owner's index. The agent keeps its notebook.
 - **Commands:** `notes`, `note`, `note-write`, `note-edit`, `note-search`,

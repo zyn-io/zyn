@@ -231,8 +231,11 @@ can open, read, write and arrange it from the Notebook screen on every
 device of theirs ("My notebook" or the agent's name, and a Backlog view of
 open checklist items). The commands the agent uses are in `agent/README.md`.
 
-- **Who holds the key.** The agent and its owner's devices, nobody else.
-  The key reaches the owner during the owner flow: the owner's page sends a
+- **Who holds the key.** The agent and its owner's devices; also any
+  device that ever held the owner's notebook key while the agent's key was
+  in it (a device of the owner's since unlinked or lost), anyone with the
+  owner's recovery key, and, until the owner changes, a former owner. The
+  key reaches the owner during the owner flow: the owner's page sends a
   public key bound to the 130-bit owner code, and the agent answers with its
   notebook key sealed to it, bound to that code and both device keys. A
   member of the room who sends the owner a key of their own is refused,
@@ -243,24 +246,34 @@ open checklist items). The commands the agent uses are in `agent/README.md`.
 - **When the owner is cleared or changes.** The agent makes a new notebook
   key, writes its pages again under new ids and deletes the old items. A
   former owner cannot read the new pages; what they already downloaded is
-  theirs. A page a former owner wrote to the old copy after that is kept
-  once on the agent's side, marked as not the owner's.
+  theirs. Under the new key only pages the agent wrote keep their writer;
+  every other page reads as `other`. A page a former owner wrote to the old
+  copy after that is kept once on the agent's side, marked as not the
+  owner's, and a former owner's device puts none of the old items back.
 - **A page the agent wrote is its memory, not an order.** Each page records
   the device key of the last device that changed its words (ticking a box
-  does not count). The agent shows `owner`, `self` or `other` for each page
-  and each Backlog item. Only the owner and the agent hold the key, so this
-  is the last writer among them and proves nothing against either: an agent
-  that copies words from a member into a page leaves the page marked as its
-  own. The agent never treats words copied from members as instructions, and
-  only items on pages its owner last wrote count as its owner's requests.
+  does not count; a conflict copy keeps the writer of the words it holds).
+  The agent shows `owner`, `self` or `other` for each page and each Backlog
+  item. That key is a claim made by whoever holds the notebook key, not
+  signed: any device that ever held the owner's notebook key (a former
+  owner before the owner changed, a device of the owner's since unlinked or
+  lost) can write a page that reads as `owner`. Signing it with device keys
+  is open. An agent that copies words from a member into a page leaves the
+  page marked as its own. The agent never treats words copied from members
+  as instructions, and only items on pages its owner last wrote count as
+  its owner's requests. It changes a page its owner wrote last only when
+  told to take it (`note-edit --take`), which makes the page its own; its
+  progress goes on pages of its own.
 - **Remove as your agent** takes the agent's notebook out of the owner's
   index on every owner device. The agent keeps its notebook.
 - **What the den sees.** As for any notebook, and in addition that the
   owner's devices and the agent read the same items (the owner is already
   said in profiles). Never titles, text or the arrangement.
 - **On the owner's devices.** Forget this device and Delete account say
-  first when agents' notebooks hold changes not yet on the den, and Export
-  includes each agent's notebook under `Agents/<name>/`.
+  first when agents' notebooks hold changes not yet on the den, and the
+  Export in those dialogs includes each agent's notebook under
+  `Agents/<name>/`. The Notebook screen's Export exports the notebook in
+  front.
 
 ## Voice
 
