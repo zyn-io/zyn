@@ -1752,10 +1752,18 @@ test('what the owner before wrote to the old items after the copy is kept as a p
   assert.ok(titles.includes('From the owner (copy from another device)'), titles.join());
   assert.ok(titles.includes('Late (copy from another device)'), titles.join());
   const late = g.nb.pages().find((p) => p.title.startsWith('Late'));
-  assert.equal((await g.nb.read(late.id)).by, O, 'its writer as it says');
+  assert.equal((await g.nb.read(late.id)).by, null, 'whoever wrote it with the key before is not known');
   assert.equal(den.items.has(added), false);
   assert.equal(den.items.has(ids.fromOwner), false);
   assert.equal(await g.kv.get('nb:rotated-from'), undefined);
+  // Read only once: whatever is written to the old items after, nothing more comes in.
+  const count = g.nb.pages().length;
+  await theirs.edit(ids.own, { text: 'and again' });
+  await theirs.flush();
+  await theirs.flush();
+  await g.nb.flush();
+  await g.nb.sync();
+  assert.equal(g.nb.pages().length, count);
 });
 
 test('the agent gets a new key when its owner is cleared, or before its key goes to another owner; not for the same owner', async () => {
@@ -1846,4 +1854,250 @@ test('no key goes to another owner while the new key cannot be made', async () =
   assert.equal(g.c.sent.slice(n).some((x) => x.t === 'own-nb'), false, 'the old key is not handed over');
   assert.ok(g.events.some(([e, d]) => e === 'notebook' && d.what === 'handover'));
   assert.equal(g.nb.rotateDue, true, 'the new key waits for the next sync');
+});
+
+// ---- Fix round 2: a new key that loses nothing, and sends nothing under the old one ----
+
+test('an edit and a new page made while a new key is being made both go into it', async () => {
+  const den = fakeDen();
+  const { g, ids } = await agentNotebook(den);
+  const put = g.kv.put;
+  let during = null;
+  g.kv.put = async (k, v) => {
+    if (k === 'nb:rotating' && !during) during = [g.nb.edit(ids.own, { text: 'edited during' }), g.nb.newPage({ title: 'During', text: 'new during' })];
+    return put(k, v);
+  };
+  await g.nb.rotate();
+  await Promise.all(during);
+  g.kv.put = put;
+  await g.nb.flush();
+  const reader = device(den);
+  const next = new Notebook(reader.client, { fetch: den.fetch, flushMs: 0, prefix: `nba:${G}:`, key: await g.kv.get('nb:key') });
+  await next.load();
+  await next.sync();
+  const texts = await Promise.all(allPages(next).map(async (p) => (await next.read(p.id)).text));
+  assert.ok(texts.includes('edited during'), texts.join('|'));
+  assert.ok(texts.includes('new during'), texts.join('|'));
+  assert.equal(texts.includes('- [ ] agent item'), false, 'the edit is on the page, not beside it');
+});
+
+test('a new key that stops at any point is finished on the next load, and nothing is lost or deleted', async () => {
+  let crashed = true;
+  for (let n = 0; crashed; n++) {
+    const den = fakeDen();
+    const { g, ids } = await agentNotebook(den);
+    await g.nb.edit(ids.own, { text: 'unsent words' });
+    const added = await g.nb.newPage({ title: 'Unsent', text: 'unsent page' });
+    assert.ok(added);
+    const { put, del } = g.kv;
+    let i = 0;
+    const step = () => { if (i++ === n) throw new Error('crash'); };
+    g.kv.put = async (k, v) => { step(); return put(k, v); };
+    g.kv.del = async (k) => { step(); return del(k); };
+    crashed = false;
+    try { await g.nb.rotate(); } catch (e) { assert.equal(e.message, 'crash'); crashed = true; }
+    Object.assign(g.kv, { put, del });
+    // The page, or the agent, starts again.
+    const again = new Notebook(g.client, { fetch: den.fetch, flushMs: 0 });
+    await again.load();
+    await again.sync();
+    await again.flush();
+    const want = ['unsent words', 'unsent page', '- [ ] fetch the report', 'in the bin', 'on a shelf'].sort();
+    const mine = await Promise.all(allPages(again).map(async (p) => (await again.read(p.id)).text));
+    assert.deepEqual(mine.sort(), want, `stopped at write ${n}`);
+    // On the den under the key kept now, all of it.
+    const key = await g.kv.get('nb:key');
+    assert.ok(den.items.has((await indexOf(unb64(key))).id), `the live notebook is on the den (${n})`);
+    const reader = device(den);
+    const next = new Notebook(reader.client, { fetch: den.fetch, flushMs: 0, prefix: `nba:${G}:`, key });
+    await next.load();
+    await next.sync();
+    const theirs = await Promise.all(allPages(next).map(async (p) => (await next.read(p.id)).text));
+    assert.deepEqual(theirs.sort(), want, `on the den, stopped at write ${n}`);
+    assert.equal(await g.kv.get('nb:rotating'), undefined);
+    assert.equal(await g.kv.get('nb:rotate'), undefined);
+  }
+});
+
+test('nothing goes up under the old key while a new one is due', async () => {
+  const den = fakeDen();
+  const { g, ids } = await agentNotebook(den);
+  const oldIds = [g.nb.ix.id, ...Object.keys(g.nb.index.pages)];
+  // Asked for in kv (as setOwner does first), not yet heard by the notebook.
+  await g.kv.put('nb:rotate', true);
+  await g.nb.edit(ids.own, { text: 'for the new owner only' });
+  den.versionsStatus = 503;
+  den.posts.length = 0;
+  await g.nb.flush().catch(() => {});
+  assert.deepEqual(den.posts, [], 'nothing sent while the new key cannot be made');
+  den.versionsStatus = 0;
+  await g.nb.flush();
+  assert.equal(den.posts.some((id) => oldIds.includes(id)), false, 'nothing under the old key');
+  assert.notEqual((await indexOf(unb64(await g.kv.get('nb:key')))).id, oldIds[0]);
+  for (const id of oldIds) assert.equal(den.items.has(id), false);
+});
+
+test('a due new key is kept before anything, and no key goes over while it is due', async () => {
+  const den = fakeDen();
+  const g = await owning(den, G, { agent: true });
+  await g.nb.newPage({ title: 'Mine', text: 'm' });
+  await g.nb.flush();
+  const first = b64(g.nb.nbKey);
+  g.c.agent.owner = O; // an owner before, who let it go
+  g.nb.rotate = async () => {}; // made nothing, and said nothing
+  const p = await owning(den, M);
+  const code = p.c.startOwn();
+  await g.c.useOwn(code);
+  await p.c.onOwn('r', { ...g.c.sent.at(-1), key: G });
+  await until(() => p.c.sent.some((x) => x.t === 'own'));
+  const n = g.c.sent.length;
+  await g.c.onOwn('r', { ...p.c.sent.find((x) => x.t === 'own'), key: M });
+  await until(() => g.owned());
+  assert.equal(await g.kv.get('nb:rotate'), true, 'due, in kv');
+  assert.equal(g.c.sent.slice(n).some((x) => x.t === 'own-nb'), false);
+  assert.ok(g.events.some(([e, d]) => e === 'notebook' && d.what === 'handover'));
+  // The next send makes it first.
+  delete g.nb.rotate;
+  await g.nb.flush();
+  assert.notEqual(b64(g.nb.nbKey), first);
+  assert.equal(await g.kv.get('nb:rotate'), undefined);
+});
+
+test('an agent\'s notebook gone from the den stays gone after a reload of the owner before', async () => {
+  const den = fakeDen();
+  const { g, o1, theirs } = await agentNotebook(den);
+  const oldKey = b64(await keyOf(g));
+  const oldIds = [g.nb.ix.id, ...Object.keys(g.nb.index.pages)];
+  await g.nb.rotate();
+  await theirs.sync();
+  assert.equal(await o1.kv.get(`nba:${G}:vanished`), true);
+  const reloaded = new Notebook(o1.client, { fetch: den.fetch, flushMs: 0, prefix: `nba:${G}:`, key: oldKey });
+  await reloaded.load();
+  await reloaded.edit(reloaded.pages()[0].id, { text: 'after the reload' });
+  await reloaded.flush();
+  for (const id of oldIds) assert.equal(den.items.has(id), false);
+  assert.ok(reloaded.unsent() > 0, 'kept there');
+});
+
+test('a removal in a read-only tab is recorded even when its index does not list the agent yet', async () => {
+  const den = fakeDen();
+  const locks = fakeLocks();
+  const o = device(den);
+  await o.nb.hold('epeaky-notebook:den:den', locks);
+  await o.nb.create();
+  const client2 = { ...o.client };
+  const two = new Notebook(client2, { fetch: den.fetch, flushMs: 0 });
+  await two.hold('epeaky-notebook:den:den', locks);
+  await two.load();
+  await new Promise((r) => setTimeout(r, 2));
+  await o.nb.addAgent(G, newKey());
+  assert.equal(two.index.agents[G], undefined, 'not in the read-only tab\'s copy');
+  await new Promise((r) => setTimeout(r, 2));
+  await two.removeAgent(G);
+  assert.deepEqual((await o.kv.get('nb:remove-agents')).map((r) => r.key), [G]);
+  await o.nb.takePending();
+  assert.deepEqual(o.nb.agents(), []);
+});
+
+test('on another owner device, the key in the owner\'s index wins over one kept from before', async () => {
+  const den = fakeDen();
+  const { g, o1, theirs } = await agentNotebook(den);
+  const unsent = await theirs.newPage({ title: 'Not sent', text: 'owner words' });
+  assert.ok(unsent);
+  await g.nb.rotate();
+  const now = await g.kv.get('nb:key');
+  const opened = new Notebook(o1.client, { fetch: den.fetch, flushMs: 0, prefix: `nba:${G}:`, key: now });
+  await opened.load();
+  assert.equal(await o1.kv.get(`nba:${G}:key`), now);
+  await opened.sync();
+  const titles = opened.pages().map((p) => p.title);
+  assert.ok(titles.includes('From the owner'), titles.join());
+  assert.ok(titles.includes('Not sent (copy from this device)'), titles.join());
+  await opened.flush();
+  await g.nb.sync();
+  assert.ok(g.nb.pages().some((p) => p.title === 'Not sent (copy from this device)'), 'it reaches the agent under the new key');
+});
+
+test('Delete account clears a new key that was due', async () => {
+  const den = fakeDen();
+  const a = device(den);
+  await a.nb.newPage({ title: 'x', text: 'y' });
+  await a.nb.flush();
+  await a.kv.put('nb:rotate', true);
+  assert.equal(await a.nb.rotationDue(), true);
+  await a.nb.deleteAll();
+  assert.equal(den.items.size, 0);
+  assert.equal(await a.kv.get('nb:rotate'), undefined);
+  assert.equal(a.nb.rotateDue, false);
+});
+
+test('a new key waits for an edit already on its way', async () => {
+  const den = fakeDen();
+  const { g, ids } = await agentNotebook(den);
+  g.nb.texts.delete(ids.own);
+  await g.kv.del(`nb:page:${ids.own}`);
+  // The edit's fetch of the page is slow; the new key's is not.
+  let slow = true;
+  g.nb.http = async (url, init = {}) => {
+    if (slow && (init.method || 'GET') === 'GET' && url.endsWith(`/notes/${ids.own}`)) { slow = false; await new Promise((r) => setTimeout(r, 50)); }
+    return den.fetch(url, init);
+  };
+  const edit = g.nb.edit(ids.own, { text: 'in flight' });
+  await new Promise((r) => setTimeout(r, 1));
+  const rotation = g.nb.rotate();
+  await Promise.all([edit, rotation]);
+  await g.nb.flush();
+  const reader = device(den);
+  const next = new Notebook(reader.client, { fetch: den.fetch, flushMs: 0, prefix: `nba:${G}:`, key: await g.kv.get('nb:key') });
+  await next.load();
+  await next.sync();
+  const texts = await Promise.all(allPages(next).map(async (p) => (await next.read(p.id)).text));
+  assert.ok(texts.includes('in flight'), texts.join('|'));
+});
+
+test('the old items are read once even when deleting them takes more than one try; the live key is never deleted', async () => {
+  const den = fakeDen();
+  const { g, theirs, ids } = await agentNotebook(den);
+  den.mode = 'full';
+  await g.nb.rotate();
+  den.mode = 'ok';
+  await theirs.edit(ids.fromOwner, { text: 'late' });
+  await theirs.flush();
+  den.failDelete = 2;
+  den.failWith = 'offline';
+  await g.nb.flush();
+  assert.ok(await g.kv.get('nb:rotated-from'), 'not all deleted yet');
+  den.failDelete = 0;
+  await g.nb.flush();
+  await g.nb.flush();
+  assert.equal(await g.kv.get('nb:rotated-from'), undefined);
+  assert.equal(g.nb.pages().filter((p) => p.title.endsWith('(copy from another device)')).length, 1, 'copied once');
+  // A batch naming the live key (it cannot be made so, but if it were) deletes nothing.
+  const live = b64(g.nb.nbKey);
+  await g.kv.put('nb:rotated-from', [{ key: live, pages: Object.fromEntries(Object.entries(g.nb.index.pages).map(([id, e]) => [id, { key: e.key, write: e.write, v: 0 }])) }]);
+  g.nb.rotated = true;
+  const before = den.items.size;
+  await g.nb.flush();
+  assert.equal(den.items.size, before);
+  assert.ok(den.items.has(g.nb.ix.id));
+});
+
+test('a tab that takes the notebook over finishes a new key left unfinished, and takes the given key', async () => {
+  const den = fakeDen();
+  const locks = fakeLocks();
+  const { g, o1, theirs } = await agentNotebook(den);
+  await g.nb.rotate();
+  const now = await g.kv.get('nb:key');
+  const name = 'epeaky-notebook:den:den';
+  await theirs.hold(name, locks);
+  const second = new Notebook({ ...o1.client }, { fetch: den.fetch, flushMs: 0, prefix: `nba:${G}:`, key: now });
+  await second.hold(name, locks);
+  await second.load();
+  assert.equal(second.readOnly, true);
+  assert.notEqual(await o1.kv.get(`nba:${G}:key`), now, 'a read-only tab changes nothing');
+  locks.drop(`${name}:nba:${G}:`);
+  await until(() => !second.readOnly);
+  assert.equal(await o1.kv.get(`nba:${G}:key`), now, 'taken over: the given key');
+  await second.sync();
+  assert.ok(second.pages().some((p) => p.title === 'From the owner'));
 });

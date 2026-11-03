@@ -51,6 +51,9 @@ export class Notebook {
     this.flushMs = flushMs;
     this.queue = Promise.resolve();
     this.readOnly = false; // another tab of this browser holds the notebook
+    this.moved = new Map(); // a page's id before a new key → its id now
+    this.writes = 0; // changes on their way (a new key waits for them)
+    this.rotating = null; // a new key being made (changes wait for it)
     this.clear();
   }
 
@@ -110,7 +113,7 @@ export class Notebook {
         resolve();
         ask({}, async () => {
           // In the queue, so a dialog's reload (below) never runs inside it.
-          await this.serial(async () => { await this.load(); this.readOnly = false; });
+          await this.serial(async () => { await this.load({ holding: true }); this.readOnly = false; });
           this.emit('lock');
           this.emit('changed');
           if (this.outbox.size) this.schedule();
@@ -129,12 +132,22 @@ export class Notebook {
 
   // ---- Kept on this device ------------------------------------------------
 
-  async load() {
+  /// holding: this tab holds the notebook (or is taking it), so it may finish
+  /// what kv says is unfinished.
+  async load({ holding = !this.readOnly } = {}) {
     this.clear();
+    // A new key that was being made when the page or agent stopped: finished.
+    const rotating = holding && await this.kv.get(this.slot('rotating'));
+    if (rotating) await this.finishRotation(rotating);
+    // An agent's notebook whose key in the owner's index is not the one kept
+    // here (the agent has a new key): the one given wins, and what was not
+    // sent under the old one comes along as pages.
+    const carried = this.given && holding && this.prefix.startsWith('nba:') ? await this.switchKey(this.given) : [];
     this.pending = !!(await this.kv.get(this.slot('pending-key')));
     this.removing = (await this.kv.get(this.slot('remove-agents'))) || [];
     this.rotateDue = !!(await this.kv.get(this.slot('rotate')));
     this.rotated = !!(await this.kv.get(this.slot('rotated-from')))?.length;
+    this.vanished = !!(await this.kv.get(this.slot('vanished')));
     let k = await this.kv.get(this.slot('key'));
     if (!k && this.given) {
       k = this.given;
@@ -151,7 +164,30 @@ export class Notebook {
       const p = await this.kv.get(this.slot(`page:${id}`));
       if (p) this.texts.set(id, p);
     }
+    if (carried.length) {
+      const ids = carried.map((p) => this.addPage({ title: [p.title, COPY].filter(Boolean).join(' '), text: p.text || '', shelf: null, tags: p.tags || [] }));
+      await this.persist(ids, true);
+    }
     return true;
+  }
+
+  /// Another key kept under this prefix than the one given: this prefix's
+  /// state goes, but the pages not yet sent are given back to be kept.
+  async switchKey(given) {
+    const kv = this.kv;
+    const kept = await kv.get(this.slot('key'));
+    if (!kept || kept === given) return [];
+    const index = (await kv.get(this.slot('index'))) || emptyIndex();
+    const outbox = (await kv.get(this.slot('outbox'))) || [];
+    const carried = [];
+    for (const id of outbox) {
+      const p = index.pages?.[id] && await kv.get(this.slot(`page:${id}`));
+      if (p) carried.push(p);
+    }
+    for (const id of Object.keys(index.pages || {})) await kv.del(this.slot(`page:${id}`));
+    for (const name of ['index', 'ver', 'outbox', 'former', 'keyed', 'pending-key', 'remove-agents', 'rotate', 'rotated-from', 'vanished']) await kv.del(this.slot(name));
+    await kv.put(this.slot('key'), given);
+    return carried;
   }
 
   /// Read again from kv, in a tab that does not hold the notebook; one at a
@@ -596,7 +632,8 @@ export class Notebook {
   /// (remove-agents) and the tab that holds it takes it (takeRemovals).
   async removeAgent(agent) {
     const had = this.index.agents[agent];
-    if (had && this.readOnly) {
+    if (this.readOnly) {
+      // Recorded whatever this tab's copy of the index says: the tab that holds it decides.
       const list = ((await this.kv.get(this.slot('remove-agents'))) || []).filter((r) => r.key !== agent);
       this.removing = [...list, { key: agent, at: stamp(had) }].slice(-50);
       await this.kv.put(this.slot('remove-agents'), this.removing);
@@ -632,96 +669,155 @@ export class Notebook {
   // ---- A new key (an agent's notebook, when its owner changes) --------------
 
   /// Every page moves to a new key and new items: whoever held the key
-  /// before reads nothing written from now on. Kept here first; the items of
-  /// the key before are deleted on the den only once the new ones are all
-  /// there (rotated-from), and what reached them meanwhile is kept as a page.
+  /// before reads nothing written from now on. Nothing goes up under the old
+  /// key while a new one is due (push makes it first). The items of the key
+  /// before are deleted on the den once the new ones are all there
+  /// (rotated-from).
   rotate() {
     return this.serial(async () => {
       this.mine();
       if (!this.nbKey) return;
-      if (!this.rotateDue) { this.rotateDue = true; await this.kv.put(this.slot('rotate'), true); }
+      await this.kv.put(this.slot('rotate'), true);
+      this.rotateDue = true;
       await this.rotateNow();
       await this.push();
     });
   }
 
+  /// Whether a new key is due, as kv says (another part of the page may have
+  /// asked for it before this notebook heard).
+  async rotationDue() {
+    this.rotateDue ||= !!(await this.kv.get(this.slot('rotate')));
+    return this.rotateDue;
+  }
+
+  /// Page and index changes wait while a new key is made, and it waits for
+  /// those on their way. A change naming a page by its id before the new key
+  /// names it by its new one.
+  async write(f, args) {
+    while (this.rotating) await this.rotating;
+    args = args.map((x) => (typeof x === 'string' && this.moved.has(x) ? this.moved.get(x) : x));
+    this.writes++;
+    try {
+      return await f.apply(this, args);
+    } finally {
+      if (--this.writes === 0) this.idle?.();
+    }
+  }
+
   /// The den's changes first (offline: an error, and the new key waits),
-  /// then the new key and items, here.
+  /// then, with every change here held, the new key: first one record in kv
+  /// (rotating), from which finishRotation makes the rest, so a crash at any
+  /// point is finished on the next load.
   async rotateNow() {
-    if (this.nbKey) {
+    if (!this.nbKey) {
+      await this.kv.del(this.slot('rotate'));
+      this.rotateDue = false;
+      return;
+    }
+    let done;
+    this.rotating = new Promise((r) => { done = r; });
+    try {
+      while (this.writes) await new Promise((r) => { this.idle = r; });
       await this.pull();
       for (const id of Object.keys(this.index.pages)) {
         try { await this.read(id); } catch (e) { if (!e.missing) throw e; }
       }
-      const old = { key: b64(this.nbKey), pages: {} };
       const nbKey = newKey();
-      const index = { ...emptyIndex(), shelves: clone(this.index.shelves), agents: clone(this.index.agents), gone: clone(this.index.gone) };
-      const texts = new Map();
+      const r = { key: b64(nbKey), old: b64(this.nbKey), index: { ...emptyIndex(), shelves: clone(this.index.shelves), agents: clone(this.index.agents), gone: clone(this.index.gone) }, map: {}, pages: {} };
       for (const [id, e] of Object.entries(this.index.pages)) {
-        const page = this.texts.get(id);
-        // Listed and on no den yet: its writer's index on the den has it, and the old items are read again before they go.
-        if (!page) continue;
+        // Listed and on no den yet: its writer's index on the den has it, and the old items are read once more before they go.
+        if (!(await this.kv.get(this.slot(`page:${id}`)))) continue;
         const ref = newPageRef();
-        old.pages[id] = { key: e.key, write: e.write, v: this.ver[id] ?? 0, to: ref.id };
-        index.pages[ref.id] = { ...clone(e), key: ref.key, write: ref.write };
-        // As it is, its writer too.
-        texts.set(ref.id, clone(page));
+        r.map[id] = ref.id;
+        r.pages[id] = { key: e.key, write: e.write, v: this.ver[id] ?? 0, to: ref.id };
+        r.index.pages[ref.id] = { ...clone(e), key: ref.key, write: ref.write };
       }
-      for (const [id, p] of texts) await this.kv.put(this.slot(`page:${id}`), p);
-      await this.kv.put(this.slot('rotated-from'), [...((await this.kv.get(this.slot('rotated-from'))) || []), old]);
-      this.rotated = true;
-      for (const id of [this.ix.id, ...Object.keys(this.index.pages)]) { delete this.ver[id]; this.outbox.delete(id); }
-      this.nbKey = nbKey;
-      this.ix = await indexOf(nbKey);
-      this.index = index;
-      this.texts = texts;
-      for (const id of [...texts.keys(), this.ix.id]) { this.ver[id] = 0; this.mark(id); }
-      await this.saveState();
-      await this.kv.put(this.slot('index'), clone(index));
-      // The key last: once it is kept, everything it opens is kept too.
-      await this.kv.put(this.slot('key'), b64(nbKey));
-      await this.kv.del(this.slot('keyed'));
-      for (const id of Object.keys(old.pages)) await this.kv.del(this.slot(`page:${id}`));
+      await this.kv.put(this.slot('rotating'), r);
+      await this.finishRotation(r);
+      for (const [o, n] of Object.entries(r.map)) this.moved.set(o, n);
+      await this.load();
       this.emit('changed');
+    } finally {
+      this.rotating = null;
+      done();
     }
-    await this.kv.del(this.slot('rotate'));
-    this.rotateDue = false;
+  }
+
+  /// A new key made from its record (rotating), here only: the pages under
+  /// their new ids, the old items to delete, the new ids to send (the old ones
+  /// stay named until the key changes), the new index, the key last, then
+  /// what of the old key is left here. Each step may run again.
+  async finishRotation(r) {
+    const kv = this.kv;
+    const ix = await indexOf(unb64(r.key));
+    for (const [o, n] of Object.entries(r.map)) {
+      const p = await kv.get(this.slot(`page:${o}`));
+      if (p) await kv.put(this.slot(`page:${n}`), p);
+    }
+    const from = (await kv.get(this.slot('rotated-from'))) || [];
+    if (!from.some((b) => b.key === r.old)) await kv.put(this.slot('rotated-from'), [...from, { key: r.old, pages: r.pages }]);
+    const ver = (await kv.get(this.slot('ver'))) || {};
+    const outbox = new Set((await kv.get(this.slot('outbox'))) || []);
+    for (const n of [...Object.values(r.map), ix.id]) { ver[n] ??= 0; outbox.add(n); }
+    await kv.put(this.slot('ver'), ver);
+    await kv.put(this.slot('outbox'), [...outbox]);
+    await kv.put(this.slot('index'), clone(r.index));
+    // The key last: once it is kept, everything it opens is kept too.
+    await kv.put(this.slot('key'), r.key);
+    const oix = await indexOf(unb64(r.old));
+    for (const o of [...Object.keys(r.map), oix.id]) { delete ver[o]; outbox.delete(o); }
+    await kv.put(this.slot('ver'), ver);
+    await kv.put(this.slot('outbox'), [...outbox]);
+    for (const o of Object.keys(r.map)) await kv.del(this.slot(`page:${o}`));
+    await kv.del(this.slot('keyed'));
+    await kv.del(this.slot('rotate'));
+    await kv.del(this.slot('rotating'));
   }
 
   /// The items of the keys before, deleted on the den, once everything of
-  /// this key is there. A page changed or added there since it was copied
-  /// (by a device that still had the key) is kept first, here, as a page of
-  /// its own, its writer as it says.
+  /// this key is there. What reached them since they were copied (from a
+  /// device that still had the key) is read once, and kept here as a page of
+  /// its own whose writer is unknown; then they go, whatever is written to
+  /// them after.
   async dropRotated() {
     let from = (await this.kv.get(this.slot('rotated-from'))) || [];
     const save = async () => {
       if (from.length) await this.kv.put(this.slot('rotated-from'), from); else await this.kv.del(this.slot('rotated-from'));
       this.rotated = from.length > 0;
     };
-    while (from.length && !this.outbox.size) {
+    if (await this.kv.get(this.slot('rotating'))) return;
+    const live = b64(this.nbKey);
+    while (from.length) {
       const old = from[0];
+      // Never this notebook's own key.
+      if (old.key === live) { from = from.slice(1); await save(); continue; }
       const oix = await indexOf(unb64(old.key));
-      const got = await this.fetchIndex(oix);
-      for (const [id, e] of Object.entries(got?.index.pages || {})) if (!old.pages[id]) old.pages[id] = { key: e.key, write: e.write, v: 0, to: null };
-      const vs = await this.versionsOf(Object.keys(old.pages));
-      const kept = [];
-      for (const [id, r] of Object.entries(old.pages)) {
-        if ((vs[id] ?? 0) <= r.v) continue;
-        const theirs = await this.fetchPage(id, r);
-        r.v = vs[id];
-        const mine = r.to && this.texts.get(r.to);
-        if (!theirs || (mine && mine.text === theirs.page.text && mine.title === theirs.page.title && JSON.stringify(mine.tags) === JSON.stringify(theirs.page.tags))) continue;
-        const p = theirs.page;
-        const shelf = (r.to && this.index.pages[r.to]?.shelf) ?? null;
-        const title = [p.title, OTHER_COPY].filter(Boolean).join(' ');
-        const copy = this.addPage({ title, text: p.text || '', shelf, tags: Array.isArray(p.tags) ? p.tags : [] });
-        this.texts.set(copy, { ...clone(p), title });
-        kept.push(copy);
+      if (!old.read) {
+        const got = await this.fetchIndex(oix);
+        for (const [id, e] of Object.entries(got?.index.pages || {})) if (!old.pages[id]) old.pages[id] = { key: e.key, write: e.write, v: 0 };
+        const vs = await this.versionsOf(Object.keys(old.pages));
+        const kept = [];
+        for (const [id, r] of Object.entries(old.pages)) {
+          if ((vs[id] ?? 0) <= r.v) continue;
+          const theirs = await this.fetchPage(id, r);
+          if (!theirs) continue;
+          const p = theirs.page;
+          const to = r.to ?? null;
+          const mine = to && this.texts.get(to);
+          if (mine && mine.text === p.text && mine.title === p.title && JSON.stringify(mine.tags) === JSON.stringify(p.tags)) continue;
+          const title = [p.title, OTHER_COPY].filter(Boolean).join(' ');
+          const tags = Array.isArray(p.tags) ? p.tags.filter((t) => typeof t === 'string') : [];
+          const copy = this.addPage({ title, text: typeof p.text === 'string' ? p.text : '', shelf: (to && this.index.pages[to]?.shelf) ?? null, tags });
+          // Whoever wrote it there had the key before: who that was is not known.
+          this.texts.set(copy, { ...this.texts.get(copy), by: null });
+          kept.push(copy);
+        }
+        // Kept here before anything goes, and read only this once.
+        if (kept.length) await this.persist(kept, true);
+        old.read = true;
+        await save();
       }
-      // Kept here before anything goes.
-      if (kept.length) await this.persist(kept, true);
-      await save();
-      if (kept.length) return;
       for (const [id, r] of Object.entries(old.pages)) {
         await this.remove(id, r.write);
         delete old.pages[id];
@@ -859,7 +955,7 @@ export class Notebook {
     if (!this.nbKey || !this.session() || this.readOnly) return;
     try {
       await this.takeRemovals();
-      if (this.rotateDue) await this.rotateNow(); else await this.pull();
+      if (await this.rotationDue()) await this.rotateNow(); else await this.pull();
     } catch (e) {
       if (!e.offline) throw e;
       this.emit('unsent');
@@ -876,6 +972,7 @@ export class Notebook {
       // deleted): its own copy is the agent's to send, never this device's.
       // What was written here stays here.
       this.vanished = true;
+      await this.kv.put(this.slot('vanished'), true);
       this.emit('gone');
       return;
     }
@@ -924,7 +1021,19 @@ export class Notebook {
 
   /// Pages first, then the index that lists them.
   async push() {
-    if (!this.nbKey || !this.session() || this.readOnly || this.vanished || (!this.outbox.size && !this.rotated)) return;
+    if (!this.nbKey || !this.session() || this.readOnly) return;
+    if (this.vanished || await this.kv.get(this.slot('vanished'))) { this.vanished = true; return; }
+    // Nothing goes up under a key whose new one is due: the new one first.
+    if (await this.rotationDue()) {
+      try {
+        await this.rotateNow();
+      } catch (e) {
+        if (!e.offline) throw e;
+        this.emit('unsent');
+        return;
+      }
+    }
+    if (!this.outbox.size && !this.rotated) return;
     clearTimeout(this.timer);
     const before = this.outbox.size;
     const { ix } = this;
@@ -1055,7 +1164,9 @@ export class Notebook {
           await this.remove(oix.id, oix.write);
         }
         await this.kv.del(this.slot('rotated-from'));
+        await this.kv.del(this.slot('rotate'));
         this.rotated = false;
+        this.rotateDue = false;
       } catch (e) {
         await this.resend();
         throw e;
@@ -1067,4 +1178,11 @@ export class Notebook {
       await this.saveState();
     });
   }
+}
+
+// Every change of a page or the index, through the write gate (a new key
+// waits for them, and they for it).
+for (const name of ['newShelf', 'renameShelf', 'moveShelf', 'removeShelf', 'newPage', 'edit', 'move', 'bin', 'restore', 'check', 'addAgent', 'removeAgent']) {
+  const f = Notebook.prototype[name];
+  Notebook.prototype[name] = function gated(...args) { return this.write(f, args); };
 }

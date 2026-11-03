@@ -1824,7 +1824,8 @@ export class DenClient {
     if (m.nb_tag !== await sha(`den-own-nb|${code}|${m.key}|${this.me.key}|${m.nb_pub}`)) return;
     await this.notebook.create();
     // A new key still due (the owner before kept the old one): made first, or nothing is handed over.
-    if (this.notebook.rotateDue) await this.notebook.rotate();
+    if (await this.notebook.rotationDue()) await this.notebook.rotate();
+    if (await this.notebook.rotationDue()) throw new Error('A new notebook key is still due.');
     const nb = await linkSeal(m.nb_pub, this.notebook.nbKey);
     const nb_ok = await sha(`den-own-nb-ok|${code}|${this.me.key}|${m.key}|${nb.eph}|${nb.iv}|${nb.sealed}`);
     await this.send(room, { t: 'own-nb', to: m.key, nb, nb_ok });
@@ -1916,6 +1917,10 @@ export class DenClient {
   async setOwner(key) {
     if (!this.agent) throw new Error('Only an agent takes an owner.');
     const before = this.agent.owner;
+    // Another owner, or none: a new notebook key is due from now, kept first,
+    // so nothing goes up or over under the old one meanwhile.
+    const rotate = !!before && before !== key && !!this.notebook;
+    if (rotate) await this.kv.put(this.notebook.slot('rotate'), true);
     this.agent.owner = key || null;
     this.agent.since = key ? Date.now() : null;
     // The rules were the last owner's.
@@ -1924,10 +1929,9 @@ export class DenClient {
     if (key) { await this.kv.put('owner', key); await this.kv.put('ownerSince', this.agent.since); } else { await this.kv.del('owner'); await this.kv.del('ownerSince'); }
     this.on('nicks', { key: this.me.key });
     for (const room of this.den.rooms()) await this.send(room, this.profile()).catch(() => {});
-    // Another owner, or none: the notebook gets a new key, so the owner before
-    // reads nothing written from now on (offline: on the next sync, and
-    // before the key is handed to anyone).
-    if (before && before !== key && this.notebook) await this.notebook.rotate().catch(() => this.on('notebook', { what: 'unsent' }));
+    // The new key, made now (offline: on the next sync, and before the key is
+    // handed to anyone), so the owner before reads nothing written from now on.
+    if (rotate) await this.notebook.rotate().catch(() => this.on('notebook', { what: 'unsent' }));
   }
 
   /// A room's newcomers hear this device's name a little after they arrive,
