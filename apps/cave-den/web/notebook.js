@@ -962,8 +962,10 @@ export class Notebook {
       // Never this notebook's own key.
       if (old.key === live) { from = from.slice(1); await save(); continue; }
       const oix = await indexOf(unb64(old.key));
+      // What a read before planned to keep and a stop left unkept.
+      await this.keepOld(old, save);
       if (!old.read) {
-        await this.readOld(old, oix);
+        await this.readOld(old, oix, save);
         old.read = true;
         await save();
       }
@@ -975,11 +977,16 @@ export class Notebook {
       let tries = 0;
       while (await this.remove(oix.id, oix.write, old.ixv ?? undefined) === 'changed') {
         if (++tries >= OLD_TRIES) return;
-        await this.readOld(old, oix);
-        await save();
+        await this.readOld(old, oix, save);
       }
+      // Each page at the version read, the same way: one written since is
+      // read and kept before it goes.
       for (const [id, r] of Object.entries(old.pages)) {
-        await this.remove(id, r.write);
+        tries = 0;
+        while (await this.remove(id, r.write, r.v || undefined) === 'changed') {
+          if (++tries >= OLD_TRIES) return;
+          await this.readOld(old, oix, save);
+        }
         delete old.pages[id];
         await save();
       }
@@ -991,30 +998,49 @@ export class Notebook {
   /// The old index and what reached the old items since they were copied (or
   /// last read), kept here as pages of their own whose writer is unknown;
   /// old.pages then lists every old item, at the version read, and old.ixv
-  /// the index's version.
-  async readOld(old, oix) {
+  /// the index's version. What is to be kept goes into the record first
+  /// (r.copy, under the id it will have), so a stop at any point keeps each
+  /// once (keepOld), and the versions read move only once it is kept.
+  async readOld(old, oix, save) {
     const got = await this.fetchIndex(oix);
     for (const [id, e] of Object.entries(got?.index.pages || {})) if (!old.pages[id]) old.pages[id] = { key: e.key, write: e.write, v: 0 };
     const vs = await this.versionsOf(Object.keys(old.pages));
-    const kept = [];
     for (const [id, r] of Object.entries(old.pages)) {
-      if ((vs[id] ?? 0) <= r.v) continue;
+      if (r.copy || (vs[id] ?? 0) <= r.v) continue;
       const theirs = await this.fetchPage(id, r);
       if (!theirs) continue;
-      r.v = theirs.version;
       const p = theirs.page;
       const to = r.to ?? null;
       const mine = to && this.texts.get(to);
-      if (mine && mine.text === p.text && mine.title === p.title && JSON.stringify(mine.tags) === JSON.stringify(p.tags)) continue;
-      const title = [p.title, OTHER_COPY].filter(Boolean).join(' ');
-      const tags = Array.isArray(p.tags) ? p.tags.filter((t) => typeof t === 'string') : [];
+      if (mine && mine.text === p.text && mine.title === p.title && JSON.stringify(mine.tags) === JSON.stringify(p.tags)) { r.v = theirs.version; continue; }
+      r.copy = {
+        ref: newPageRef(), v: theirs.version,
+        title: [p.title, OTHER_COPY].filter(Boolean).join(' '),
+        text: typeof p.text === 'string' ? p.text : '',
+        tags: Array.isArray(p.tags) ? p.tags.filter((t) => typeof t === 'string') : [],
+        shelf: (to && this.index.pages[to]?.shelf) ?? null,
+      };
+    }
+    old.ixv = got ? got.version : null;
+    await save();
+    await this.keepOld(old, save);
+  }
+
+  /// The pages a read of the old items planned (r.copy), kept here once each
+  /// (a second try finds its id listed), then the versions read moved on.
+  async keepOld(old, save) {
+    const planned = Object.values(old.pages).filter((r) => r.copy);
+    if (!planned.length) return;
+    const kept = [];
+    for (const { copy: c } of planned) {
+      if (this.index.pages[c.ref.id]) continue;
       // Whoever wrote it there had the key before: who that was is not known.
-      const copy = this.addPage({ title, text: typeof p.text === 'string' ? p.text : '', shelf: (to && this.index.pages[to]?.shelf) ?? null, tags, by: null });
-      kept.push(copy);
+      kept.push(this.addPage({ title: c.title, text: c.text, shelf: c.shelf && this.index.shelves[c.shelf] ? c.shelf : null, tags: c.tags, ref: c.ref, by: null }));
     }
     // Kept here before anything goes.
     if (kept.length) await this.persist(kept, true);
-    old.ixv = got ? got.version : null;
+    for (const r of planned) { r.v = r.copy.v; delete r.copy; }
+    await save();
   }
 
   // ---- The backlog ----------------------------------------------------------
@@ -1308,7 +1334,14 @@ export class Notebook {
     }
     // Its words are whoever's last changed them here (this device's, when it did; a tick does not count).
     const own = this.wrote.has(id) && writer(mine.by) === this.client.me?.key;
-    const copy = this.addPage({ title: [mine.title, COPY].filter(Boolean).join(' '), text: mine.text, shelf: e.shelf, tags: mine.tags, order: e.order, by: this.claimed(id, mine), own });
+    const title = [mine.title, COPY].filter(Boolean).join(' ');
+    // A copy of these words already kept (a stop came before the page took
+    // the den's text): the same conflict, met again, makes none twice.
+    const kept = Object.keys(this.index.pages).find((x) => {
+      const t = x !== id && this.texts.get(x);
+      return t && t.title === title && t.text === mine.text && JSON.stringify(t.tags) === JSON.stringify(mine.tags);
+    });
+    const copy = kept ?? this.addPage({ title, text: mine.text, shelf: e.shelf, tags: mine.tags, order: e.order, by: this.claimed(id, mine), own });
     const gen = this.gen.get(id);
     if (theirs) {
       this.keepsWords(id, mine, theirs.page);
@@ -1322,10 +1355,12 @@ export class Notebook {
       this.texts.delete(id);
       delete this.ver[id];
     }
-    // The page stays in the outbox until the copy is kept: a stop before
-    // then sends this device's words again (and meets the conflict again),
-    // never loses them.
-    await this.persist(theirs ? [copy, id] : [copy], true);
+    // The copy and the index that lists it are kept first, the den's text
+    // over the page only then; the page stays in the outbox until both are:
+    // a stop before then sends this device's words again (and meets the
+    // conflict again, which finds the copy kept), never loses them.
+    await this.persist([copy], true);
+    if (theirs) await this.persist([id]);
     if (this.gen.get(id) === gen) this.outbox.delete(id);
     if (!theirs) await this.kv.del(this.slot(`page:${id}`));
     await this.saveState();

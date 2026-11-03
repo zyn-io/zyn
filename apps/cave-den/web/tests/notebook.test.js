@@ -2803,3 +2803,132 @@ test('a stop in a conflict before the copy is kept loses none of the words this 
   assert.ok(texts.includes('mine, unsent'), `kept (${JSON.stringify(texts)})`);
   assert.ok(texts.includes('theirs'));
 });
+
+// kv that stops (as the device would) at its nth write: that write and every
+// one after throw. n = Infinity counts the writes instead.
+function stopAt(kv, n) {
+  const { put, del } = kv;
+  let count = 0;
+  const step = () => { count++; if (count >= n) throw new Error('stop'); };
+  kv.put = async (k, v) => { step(); return put(k, v); };
+  kv.del = async (k) => { step(); return del(k); };
+  return { count: () => count, restore: () => Object.assign(kv, { put, del }) };
+}
+
+async function conflictAhead(den) {
+  const a = device(den);
+  const id = await a.nb.newPage({ title: 'Plan', text: 'one' });
+  await a.nb.flush();
+  const other = device(den);
+  const o = new Notebook(other.client, { fetch: den.fetch, flushMs: 0, key: await a.kv.get('nb:key') });
+  await o.load();
+  await o.sync();
+  await o.edit(id, { text: 'theirs' });
+  await o.flush();
+  await a.nb.edit(id, { text: 'mine, unsent' });
+  return { a, id };
+}
+
+test('a stop after the page takes the den\'s text but before the index lists the copy loses nothing (RR)', async () => {
+  const den = fakeDen();
+  const { a } = await conflictAhead(den);
+  const { put, del } = a.kv;
+  let stopped = false;
+  a.kv.put = async (k, v) => { if (k === 'nb:index') stopped = true; if (stopped) throw new Error('stop'); return put(k, v); };
+  a.kv.del = async (k) => { if (stopped) throw new Error('stop'); return del(k); };
+  await a.nb.flush().catch(() => {});
+  Object.assign(a.kv, { put, del });
+  assert.ok(stopped);
+  const b = device(den, { kv: a.kv, me: a.me });
+  await b.nb.load();
+  await b.nb.sync();
+  const texts = [];
+  for (const p of b.nb.pages()) texts.push((await b.nb.read(p.id)).text);
+  assert.ok(texts.includes('mine, unsent'), `kept (${JSON.stringify(texts)})`);
+});
+
+test('a conflict that stops at any kv write loses neither text', async () => {
+  const dry = await conflictAhead(fakeDen());
+  const counting = stopAt(dry.a.kv, Infinity);
+  await dry.a.nb.flush();
+  counting.restore();
+  const writes = counting.count();
+  assert.ok(writes > 3, `${writes} writes`);
+  for (let n = 1; n <= writes; n++) {
+    const den = fakeDen();
+    const { a } = await conflictAhead(den);
+    const s = stopAt(a.kv, n);
+    await a.nb.flush().catch(() => {});
+    s.restore();
+    const b = device(den, { kv: a.kv, me: a.me });
+    await b.nb.load();
+    await b.nb.sync();
+    await b.nb.sync();
+    const texts = [];
+    for (const p of b.nb.pages()) texts.push((await b.nb.read(p.id)).text);
+    assert.ok(texts.includes('mine, unsent') && texts.includes('theirs'), `stop at write ${n}: ${JSON.stringify(texts)}`);
+    assert.equal(texts.filter((t) => t === 'mine, unsent').length, 1, `stop at write ${n}: one copy (${JSON.stringify(texts)})`);
+  }
+});
+
+test("a former owner's edit to an old page between the agent's read and that page's delete is read and kept", async () => {
+  const den = fakeDen();
+  const { g, theirs, ids } = await agentNotebook(den);
+  const oldIds = [g.nb.ix.id, ...Object.keys(g.nb.index.pages)];
+  await theirs.sync();
+  let asked = 0;
+  g.nb.http = async (url, init = {}) => {
+    if (String(url).endsWith(`/notes/${ids.fromOwner}/delete`) && !asked++) {
+      await theirs.edit(ids.fromOwner, { text: '- [ ] fetch the report\n- [ ] edited between' });
+      await theirs.flush();
+    }
+    return den.fetch(url, init);
+  };
+  await g.nb.rotate();
+  await g.nb.flush();
+  assert.equal(asked, 2, 'refused once, then deleted');
+  assert.deepEqual(oldIds.filter((id) => den.items.has(id)), [], 'nothing old left on the den');
+  const copy = g.nb.pages().find((p) => p.title === 'From the owner (copy from another device)');
+  assert.ok(copy, 'the edit is kept');
+  assert.deepEqual(await g.nb.read(copy.id).then((p) => [p.text, p.by]), ['- [ ] fetch the report\n- [ ] edited between', null]);
+  assert.equal(await g.kv.get('nb:rotated-from'), undefined);
+});
+
+test('the old items read once, stopping at any kv write: what reached them is kept once, and they go', async () => {
+  const setup = async (den) => {
+    const t = await agentNotebook(den);
+    den.mode = 'full';
+    await t.g.nb.rotate();
+    den.mode = 'ok';
+    await t.theirs.edit(t.ids.fromOwner, { text: '- [ ] fetch the report\n- [ ] and one more' });
+    await t.theirs.newPage({ title: 'Late', text: 'late words' });
+    await t.theirs.flush();
+    return t;
+  };
+  const dry = await setup(fakeDen());
+  const counting = stopAt(dry.g.kv, Infinity);
+  await dry.g.nb.flush();
+  counting.restore();
+  const writes = counting.count();
+  for (let n = 1; n <= writes; n++) {
+    const den = fakeDen();
+    const { g } = await setup(den);
+    const oldIds = [...den.items.keys()];
+    const s = stopAt(g.kv, n);
+    await g.nb.flush().catch(() => {});
+    s.restore();
+    const r = new Notebook(g.client, { fetch: den.fetch, flushMs: 0 });
+    await r.load();
+    await r.flush();
+    await r.flush();
+    const titles = r.pages().map((p) => p.title);
+    for (const t of ['From the owner (copy from another device)', 'Late (copy from another device)']) {
+      assert.equal(titles.filter((x) => x === t).length, 1, `stop at write ${n}: ${t} once (${titles.join()})`);
+    }
+    const late = r.pages().find((p) => p.title === 'Late (copy from another device)');
+    assert.equal((await r.read(late.id)).text, 'late words', `stop at write ${n}`);
+    const left = oldIds.filter((id) => den.items.has(id) && !r.index.pages[id] && id !== r.ix.id);
+    assert.deepEqual(left, [], `stop at write ${n}: nothing old left`);
+    assert.equal(await g.kv.get('nb:rotated-from'), undefined, `stop at write ${n}`);
+  }
+});
