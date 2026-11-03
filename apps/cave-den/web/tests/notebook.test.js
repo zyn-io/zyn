@@ -2177,6 +2177,78 @@ test('a new key that fails part way is finished from its record by the same note
   }
 });
 
+// A new key whose record is finished, then whose reading of kv fails, and
+// fails again on the retry right after: memory is left empty, kv whole.
+async function leftUnsettled(den) {
+  const t = await agentNotebook(den);
+  const { g, ids } = t;
+  await g.nb.edit(ids.own, { text: 'unsent words' });
+  const { put, get } = g.kv;
+  let flipped = false;
+  t.broken = true;
+  g.kv.put = async (k, v) => { if (k === 'nb:key') flipped = true; return put(k, v); };
+  g.kv.get = async (k) => { if (flipped && t.broken && k === 'nb:index') throw new Error('kv get failed'); return get(k); };
+  await assert.rejects(g.nb.rotate());
+  assert.equal(await get('nb:rotating'), undefined, 'the record was finished');
+  assert.ok(g.nb.unfinished);
+  t.key = await get('nb:key');
+  return t;
+}
+
+test('a new key asked for while memory is behind kv is made from kv, and no page is lost', async () => {
+  const den = fakeDen();
+  const t = await leftUnsettled(den);
+  const { g } = t;
+  assert.equal(Object.keys(g.nb.index.pages).length, 0, 'memory left empty');
+  t.broken = false;
+  await g.nb.rotate();
+  assert.notEqual(await g.kv.get('nb:key'), t.key, 'a new key once more');
+  // A page named by its id from before both new keys still lands.
+  await g.nb.edit(t.ids.shelved, { text: 'edited after' });
+  await g.nb.flush();
+  await g.nb.flush();
+  const want = ['unsent words', '- [ ] fetch the report', 'in the bin', 'edited after'].sort();
+  const mine = await Promise.all(allPages(g.nb).map(async (p) => (await g.nb.read(p.id)).text));
+  assert.deepEqual(mine.sort(), want, 'in memory');
+  const again = new Notebook(g.client, { fetch: den.fetch, flushMs: 0 });
+  await again.load();
+  await again.sync();
+  await again.flush();
+  const re = await Promise.all(allPages(again).map(async (p) => (await again.read(p.id)).text));
+  assert.deepEqual(re.sort(), want, 'reloaded');
+  const listed = new Set(Object.keys(again.index.pages));
+  const kept = [...g.kv.m.keys()].filter((k) => k.startsWith('nb:page:')).map((k) => k.slice(8));
+  assert.deepEqual(kept.filter((id) => !listed.has(id)), [], 'no page kept that no index lists');
+});
+
+test('adopt, recover, deleteAll, purge and rotate refuse while memory is behind kv and cannot be read again', async () => {
+  const den = fakeDen();
+  const t = await leftUnsettled(den);
+  const { g } = t;
+  const items = den.items.size;
+  const deletes = den.deletes.length;
+  await assert.rejects(g.nb.adopt(newKey()), /kv get failed/);
+  await assert.rejects(g.nb.recover(await recoveryCode(unb64(t.key))), /kv get failed/);
+  await assert.rejects(g.nb.deleteAll(), /kv get failed/);
+  await assert.rejects(g.nb.purge(Date.now() + 40 * DAY), /kv get failed/);
+  await assert.rejects(g.nb.rotate(), /kv get failed/);
+  // A removal waiting in kv is not dropped against an empty memory.
+  const removal = [{ key: 'a'.repeat(64), at: Date.now() }];
+  await g.kv.put('nb:remove-agents', removal);
+  await assert.rejects(g.nb.takePending(), /kv get failed/);
+  assert.deepEqual(await g.kv.get('nb:remove-agents'), removal);
+  assert.equal(await g.kv.get('nb:key'), t.key, 'the key kept is unchanged');
+  assert.equal(await g.kv.get('nb:rotating'), undefined, 'no record made');
+  assert.equal(den.items.size, items, 'nothing deleted on the den');
+  assert.equal(den.deletes.length, deletes);
+  t.broken = false;
+  await g.nb.flush();
+  const texts = await Promise.all(allPages(g.nb).map(async (p) => (await g.nb.read(p.id)).text));
+  assert.ok(texts.includes('unsent words'), texts.join('|'));
+  await g.nb.deleteAll();
+  assert.equal(den.items.size, 0, 'deleteAll works once memory is read again');
+});
+
 test('a push on its way stops once a new key is asked for', async () => {
   const den = fakeDen();
   const { g, ids } = await agentNotebook(den);

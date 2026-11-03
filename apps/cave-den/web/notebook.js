@@ -308,6 +308,8 @@ export class Notebook {
         this.emit('waiting');
         return;
       }
+      // Never on memory a failed new key left behind: read again first, or refused.
+      await this.settle();
       if (this.nbKey && same(this.nbKey, nbKey)) return;
       let got = null;
       try { got = await this.fetchIndex(await indexOf(nbKey)); } catch { /* offline: merged on the next flush */ }
@@ -335,6 +337,7 @@ export class Notebook {
   recover(code) {
     return this.serial(async () => {
       this.mine();
+      await this.settle();
       const nbKey = await fromRecoveryCode(code);
       const got = await this.fetchIndex(await indexOf(nbKey));
       if (!got) throw new Error(NO_NOTEBOOK);
@@ -524,6 +527,7 @@ export class Notebook {
   purge(now = Date.now()) {
     return this.serial(async () => {
       if (!this.nbKey || !this.session() || this.readOnly) return;
+      await this.settle();
       let done = false;
       try {
         for (const p of this.pages({ binned: true })) {
@@ -665,6 +669,7 @@ export class Notebook {
   /// out of the index now; one listed again since stays.
   async takeRemovals() {
     if (this.readOnly) return;
+    if (this.unfinished) await this.settle();
     const list = (await this.kv.get(this.slot('remove-agents'))) || [];
     if (!list.length) return;
     let changed = false;
@@ -690,10 +695,20 @@ export class Notebook {
   rotate() {
     return this.serial(async () => {
       this.mine();
-      if (!this.nbKey) return;
-      await this.kv.put(this.slot('rotate'), true);
-      this.rotateDue = true;
-      await this.rotateNow();
+      if (await this.kv.get(this.slot('rotating'))) {
+        // One already begun is the new key asked for: its key went to no one
+        // yet. Finished from its record, never begun again.
+        this.unfinished = true;
+        await this.settle();
+      } else {
+        // Memory a failed one left behind is read again from kv before
+        // another is made from it; if that fails, none is.
+        await this.settle();
+        if (!this.nbKey) return;
+        await this.kv.put(this.slot('rotate'), true);
+        this.rotateDue = true;
+        await this.rotateNow();
+      }
       await this.push();
     });
   }
@@ -711,7 +726,8 @@ export class Notebook {
   async write(f, args) {
     while (this.rotating) await this.rotating;
     if (this.unfinished) await this.settle();
-    args = args.map((x) => (typeof x === 'string' && this.moved.has(x) ? this.moved.get(x) : x));
+    // Through every new key since (an id may have moved more than once).
+    args = args.map((x) => { while (typeof x === 'string' && this.moved.has(x)) x = this.moved.get(x); return x; });
     this.writes++;
     try {
       return await f.apply(this, args);
@@ -736,6 +752,10 @@ export class Notebook {
       while (this.writes) await new Promise((r) => { this.idle = r; });
       // One already begun: finished from its record, never begun again.
       if (await this.kv.get(this.slot('rotating'))) { this.unfinished = true; await this.settle(); return; }
+      // Memory a failed one left behind is read again from kv first; a record
+      // is never made from it.
+      if (this.unfinished) await this.settle();
+      if (!this.nbKey) return;
       await this.pull();
       for (const id of Object.keys(this.index.pages)) {
         try { await this.read(id); } catch (e) { if (!e.missing) throw e; }
@@ -1188,8 +1208,10 @@ export class Notebook {
   /// another (a waiting key taken since) deletes nothing.
   deleteAll(only) {
     return this.serial(async () => {
-      if (!this.nbKey) return;
+      if (!this.nbKey && !this.unfinished) return;
       this.mine();
+      await this.settle();
+      if (!this.nbKey) return;
       if (only !== undefined && this.ix?.id !== only) throw new Error('The notebook changed meanwhile: try again.');
       clearTimeout(this.timer);
       try {
