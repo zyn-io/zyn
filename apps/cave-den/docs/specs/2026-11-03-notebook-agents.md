@@ -18,8 +18,8 @@ place, correct it and add to it, without the den reading any of it.
   person's: shelves, pages, tags, versions, bin, encrypted on the den, kept
   in the agent's own folder first.
 - **The agent's owner can open it** on every device of theirs (linked or
-  recovered), read it, write in it and arrange it. The owner and the agent
-  are the only ones who hold its key.
+  recovered), read it, write in it and arrange it. Its key is the agent's
+  and its owner's; who else can hold it is under "Who wrote a page".
 - **Backlog:** every unticked checklist item (`- [ ]`) on the agent's pages
   is an item of its backlog. The owner adds items by writing them on any
   page; the agent lists them, works on them and ticks them. Each page says
@@ -64,12 +64,18 @@ A page the agent wrote itself is its memory, not an order.
   copy, or a page carried over from a key before, keeps the writer of the
   words it holds) inside the sealed page. The agent shows `owner`, `self`
   or `other` for each page and each backlog item. An item on a page the
-  owner last wrote counts as from the owner. `by` is not signed: any device
-  that ever held the owner's notebook key (a former owner, until the owner
-  changes; a device of the owner's since unlinked or lost; the owner's
-  recovery key) can write a page that reads as `owner`. When the owner
-  changes, the new key keeps only the agent's own pages' writer; every other
-  page reads `other`.
+  owner last wrote counts as from the owner. `by` is not signed. The key is
+  held, besides the agent and the owner's devices, by any device that ever
+  held the owner's notebook key and by the owner's recovery key (unlinking
+  does not change the owner's notebook key, so a device of the owner's
+  since unlinked or lost reads the owner's current index and with it the
+  agent's current key), and by a former owner until the owner changes. Any
+  of them can write a page that reads as `owner`. None can write one that
+  reads as `self`: each device keeps in kv (`<prefix>mine`, never sent) the
+  ids of the pages whose words it wrote, carried through a new key and a
+  key switch; a page naming this device's key that is not in it reads as
+  no one's (`other`). When the owner changes, the new key keeps only those
+  pages' writer; every other page reads `other`.
 - **The owner's pages are theirs.** `note-edit` refuses a page the owner
   wrote last ("This page is your owner's: keep your notes on your own pages
   and tick items here."); with `--take` it changes it, and the page's items

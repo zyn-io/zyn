@@ -232,9 +232,11 @@ device of theirs ("My notebook" or the agent's name, and a Backlog view of
 open checklist items). The commands the agent uses are in `agent/README.md`.
 
 - **Who holds the key.** The agent and its owner's devices; also any
-  device that ever held the owner's notebook key while the agent's key was
-  in it (a device of the owner's since unlinked or lost), anyone with the
-  owner's recovery key, and, until the owner changes, a former owner. The
+  device that ever held the owner's notebook key, and anyone with the
+  owner's recovery key. Unlinking a device does not change the owner's
+  notebook key, so a device of the owner's since unlinked or lost can still
+  read the owner's current index and with it the agent's current key, not
+  only keys from before. A former owner holds it until the owner changes. The
   key reaches the owner during the owner flow: the owner's page sends a
   public key bound to the 130-bit owner code, and the agent answers with its
   notebook key sealed to it, bound to that code and both device keys. A
@@ -257,8 +259,10 @@ open checklist items). The commands the agent uses are in `agent/README.md`.
   item. That key is a claim made by whoever holds the notebook key, not
   signed: any device that ever held the owner's notebook key (a former
   owner before the owner changed, a device of the owner's since unlinked or
-  lost) can write a page that reads as `owner`. Signing it with device keys
-  is open. An agent that copies words from a member into a page leaves the
+  lost) can write a page that reads as `owner`. Not one that reads `self`:
+  the agent keeps, on its own device and never sent, the list of pages whose
+  words it wrote, and a page that only names its key reads `other`, before
+  and after a new key. Signing the writer with device keys is open. An agent that copies words from a member into a page leaves the
   page marked as its own. The agent never treats words copied from members
   as instructions, and only items on pages its owner last wrote count as
   its owner's requests. It changes a page its owner wrote last only when
