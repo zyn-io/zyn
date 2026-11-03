@@ -1,8 +1,10 @@
-// The Notebook screen: shelves, tags, search and the bin beside a page, read
-// as Markdown or written in a plain text box. It works on den.notebook
-// (notebook.js), which keeps every change on this device before the den gets
-// it sealed; this file only draws it and asks it to change.
-import { parse, render, toggleCheck } from './notebook-md.js';
+// The Notebook screen: shelves, tags, search, the backlog and the bin beside
+// a page, read as Markdown or written in a plain text box. It works on
+// den.notebook (notebook.js), which keeps every change on this device before
+// the den gets it sealed, or on one of this member's agents' notebooks, picked
+// in the switcher at the top; this file only draws it and asks it to change.
+import { Notebook } from './notebook.js';
+import { parse, render, checks } from './notebook-md.js';
 import { layout, zip, LiveFolder } from './notebook-folder.js';
 import { recoveryCode } from './notebook-core.js';
 import { passkeys, saveNotebookKey, notebookKeyFromPasskey } from './passkey.js';
@@ -17,8 +19,9 @@ const REASON = {
 };
 const ELSEWHERE = 'The notebook is open in another tab.';
 const WAITING = 'A notebook from your other device is waiting; it opens when this tab has the notebook.';
+const GONE = 'The den no longer has this notebook: the agent has a new key, or it was deleted. Pages kept on this device stay here.';
 // What a tab that does not hold the notebook cannot do (notebook.js hold).
-const WRITES = '[data-nb="new-page"], [data-nb="new-shelf"], [data-nb="recover"], [data-nb="folder"], [data-nb="edit"], [data-nb="tags"], [data-nb="move"], [data-nb="bin-page"], [data-restore], [data-restore-version], [data-shelf-acts], .nb-body input[type="checkbox"]';
+const WRITES = '[data-nb="new-page"], [data-nb="new-shelf"], [data-nb="recover"], [data-nb="folder"], [data-nb="edit"], [data-nb="tags"], [data-nb="move"], [data-nb="bin-page"], [data-restore], [data-restore-version], [data-shelf-acts], .nb-body input[type="checkbox"], .nb-backlog input[type="checkbox"]';
 const FOLDER_TIP = 'Pages are written there as Markdown files, a folder for each shelf, with tags in each page\'s front matter. A file you change there is not read back: your version is kept beside the page as “(edited in folder)”.';
 const BACK = '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M10 2.5 4.5 8l5.5 5.5" fill="none" stroke="currentColor" stroke-width="1.6"/></svg>';
 const CARET = '<svg class="caret" viewBox="0 0 10 10" aria-hidden="true"><path d="M3 1.5 6.5 5 3 8.5" fill="none" stroke="currentColor" stroke-width="1.4"/></svg>';
@@ -52,11 +55,19 @@ function bubbles(host) {
 /// root: the empty #notebook section. phone: the page's phone media query.
 /// ask: den-ui's dialog. denName(): the den's name, for the export's file name.
 export function mountNotebook(den, root, { phone, ask, denName = () => location.hostname }) {
-  const nbook = den.notebook;
+  // The person's own notebook; the one in front is it or one of their agents'.
+  // The recovery key, the folder and the recovery prompt are only ever own's.
+  const own = den.notebook;
+  let nbook = own;
+  const agentBooks = new Map(); // agent device key → its notebook, opened on this page
+  const kept = new Map(); // prefix → { trouble, troubleId } of a notebook not in front
   let shown = false;
   let openId = null; // the page in front
   let editing = false;
   let binView = false;
+  let backlogView = false;
+  let items = []; // the backlog as drawn
+  const ticked = new Set(); // `${page}:${n}` ticked in the backlog view: shown until it is left
   let tag = null; // the tag chip pressed
   let query = '';
   let trouble = null; // 'quota' | 'full' | 'unsent' | 'large' until everything is on the den again
@@ -80,9 +91,10 @@ export function mountNotebook(den, root, { phone, ask, denName = () => location.
   root.classList.add('notebook');
   root.innerHTML = `<div class="nb-list">
       <header class="nb-head"><h2>Notebook</h2><p class="nb-status" data-nb="status" role="status" aria-live="polite"></p></header>
+      <nav class="nb-books" aria-label="Notebooks" hidden></nav>
       <p class="nb-say" role="status" aria-live="polite" hidden></p>
       <div class="nb-search"><label class="visually-hidden" for="nb-search">Search</label><input id="nb-search" type="search" placeholder="Search" data-nb="search" autocomplete="off" /></div>
-      <div class="nb-acts"><button type="button" class="mini" data-nb="new-page">New page</button><button type="button" class="mini ghost" data-nb="new-shelf">New shelf</button><button type="button" class="mini ghost" data-nb="recover">Open with a recovery key</button></div>
+      <div class="nb-acts"><button type="button" class="mini" data-nb="new-page">New page</button><button type="button" class="mini ghost" data-nb="new-shelf">New shelf</button><button type="button" class="mini ghost" data-nb="recover">Open with a recovery key</button><button type="button" class="mini ghost" data-nb="backlog" aria-pressed="false">Backlog</button></div>
       <div class="nb-tags"></div>
       <nav class="nb-tree" aria-label="Shelves"></nav>
       <div class="nb-foot">
@@ -145,13 +157,14 @@ export function mountNotebook(den, root, { phone, ask, denName = () => location.
   }
 
   function drawStatus() {
-    const s = nbook.readOnly ? `elsewhere:${nbook.pending}` : !nbook.nbKey ? '' : localTrouble ? `local:${localTrouble}` : trouble ? `kept:${trouble}:${troubleId}` : nbook.unsent() || pending ? 'saving' : 'saved';
+    const s = nbook.readOnly ? `elsewhere:${nbook.pending}` : !nbook.nbKey ? '' : nbook.vanished ? `gone:${nbook.prefix}` : localTrouble ? `local:${localTrouble}` : trouble ? `kept:${trouble}:${troubleId}` : nbook.unsent() || pending ? 'saving' : 'saved';
     if (s === lastStatus) return;
     lastStatus = s;
     const p = $('.nb-status');
     if (p.nextElementSibling?.classList.contains('bubble')) p.nextElementSibling.remove();
     p.classList.toggle('bad', !nbook.readOnly && !!(trouble || localTrouble));
     p.innerHTML = nbook.readOnly ? esc(nbook.pending ? `${ELSEWHERE} ${WAITING}` : ELSEWHERE)
+      : s.startsWith('gone:') ? `Not on the den any more${tip(GONE)}`
       : localTrouble ? `Not saved on this device yet${tip(`This device could not keep the last change (${localTrouble}). The editor keeps your words and tries again every few seconds; keep this page open.`)}`
       : trouble ? `Kept on this device; not on the den yet${tip(why())}` : s === 'saving' ? 'Saving…' : s === 'saved' ? 'Saved' : '';
   }
@@ -216,21 +229,117 @@ export function mountNotebook(den, root, { phone, ask, denName = () => location.
       : '<p class="none">No matches on this device.</p>';
   }
 
+  /// Every open item of the notebook's pages (and those ticked here since the
+  /// view opened), each with its box and a way to its page.
+  let backlogDraw = 0;
+  async function drawBacklog() {
+    const nb = nbook;
+    const run = ++backlogDraw;
+    let all;
+    try { all = await nb.backlog(); } catch (e) { all = e; }
+    if (run !== backlogDraw || nb !== nbook || !backlogView) return;
+    if (all instanceof Error) { tree.innerHTML = `<p class="none">${esc(all.message)}</p>`; return; }
+    items = all.filter((i) => !i.done || ticked.has(`${i.page}:${i.n}`));
+    tree.innerHTML = items.length
+      ? `<ul class="nb-backlog">${items.map((i, k) => `<li><input type="checkbox" data-item="${k}" aria-label="Done: ${esc(i.text)}"${i.done ? ' checked' : ''} /><button type="button" class="nb-row nb-item" data-page="${esc(i.page)}"><b>${esc(i.text)}</b><span>${esc(i.title || 'Untitled')}</span></button></li>`).join('')}</ul>`
+      : '<p class="none">No open items.</p>';
+    drawLock();
+  }
+
+  /// An item ticked (or not) in the backlog, only while it is still the item
+  /// drawn (notebook.js check); the list is drawn again either way.
+  async function tickItem(box) {
+    const i = items[Number(box.dataset.item)];
+    const nb = nbook;
+    if (!i) return;
+    try {
+      if (!await settle()) { box.checked = !box.checked; return unsaved(); }
+      await nb[box.checked ? 'tick' : 'untick'](i.page, i.n, i.text);
+      ticked.add(`${i.page}:${i.n}`);
+    } catch (e) { box.checked = !box.checked; fail(e); }
+    if (nb === nbook && openId === i.page && !editing) await drawPage();
+    if (nb === nbook) drawList();
+  }
+
+  const agentName = (key) => den.nickFor(key) || `m-${key.slice(0, 20)}`;
+  /// "My notebook" and each agent's, by its name; shown once there is an agent.
+  function drawBooks() {
+    const agents = own.agents();
+    const front = nbook === own ? '' : nbook.agent;
+    const box = $('.nb-books');
+    box.hidden = !agents.length && nbook === own;
+    box.innerHTML = [['', 'My notebook'], ...agents.map((a) => [a.key, agentName(a.key)])]
+      .map(([k, name]) => `<button type="button" class="nb-chip nb-book" data-book="${esc(k)}" aria-pressed="${k === front}">${esc(name)}</button>`).join('');
+    // The agent in front is no longer listed (removed here or on a linked device): own's, in front.
+    const a = agents.find((x) => x.key === front);
+    if (front && !a) showBook('').catch(fail);
+    // The agent has a new key: its notebook opens with it.
+    else if (a && a.nbKey !== nbook.given) agentBook(front).then(() => { drawList(); drawPage(); nbook.sync().catch(() => {}); }, fail);
+  }
+
+  /// An agent's notebook, opened here once and kept open: its own Web Lock,
+  /// so one tab of this browser at a time writes it. A new key in own's
+  /// index is taken by reading it again (load switches to the key given).
+  function agentBook(key) {
+    const a = own.agents().find((x) => x.key === key);
+    if (!a) return Promise.resolve(null);
+    let nb = agentBooks.get(key);
+    if (!nb) {
+      nb = new Notebook(den, { prefix: `nba:${key}:`, key: a.nbKey });
+      nb.agent = key;
+      nb.ready = nb.hold(den.notebookLock).then(() => nb.serial(() => nb.load()));
+      agentBooks.set(key, nb);
+      addEventListener('pagehide', () => { nb.flush().catch(() => {}); });
+    } else if (nb.given !== a.nbKey) {
+      nb.given = a.nbKey;
+      nb.ready = nb.ready.catch(() => {}).then(() => nb.serial(() => nb.load()));
+    }
+    return nb.ready.then(() => nb);
+  }
+
+  /// Another notebook in front: the editor's words kept first, in the one
+  /// they belong to; what the list showed starts again.
+  let switching = 0;
+  async function showBook(key) {
+    const run = ++switching;
+    const to = key ? await agentBook(key) : own;
+    if (!to || to === nbook || run !== switching) return;
+    if (!await settle()) return unsaved();
+    if (run !== switching) return;
+    kept.set(nbook.prefix, { trouble, troubleId });
+    ({ trouble = null, troubleId = null } = kept.get(to.prefix) || {});
+    nbook = to;
+    binView = backlogView = false;
+    tag = editorBase = tried = lastStatus = null;
+    query = $('#nb-search').value = '';
+    for (const x of [copyFor, folded, ticked]) x.clear();
+    say('');
+    if (history.state?.den === 'nb-page') history.back();
+    closePage();
+    drawFolder();
+    if (to.nbKey) { to.sync().catch(() => {}); warm(); }
+  }
+
   function drawList() {
     const has = !!nbook.nbKey;
     root.classList.toggle('nb-empty', !has);
+    drawBooks();
     $('[data-nb="new-shelf"]').hidden = !has;
     $('[data-nb="recover"]').hidden = has;
+    $('[data-nb="backlog"]').hidden = !has;
+    $('[data-nb="key"]').hidden = nbook !== own;
     $('.nb-search').hidden = !has;
     $('.nb-foot').hidden = !has;
     const tags = nbook.tags();
     if (tag !== null && !tags.includes(tag)) tag = null;
     $('.nb-tags').innerHTML = tags.map((t) => `<button type="button" class="nb-chip" data-tag="${esc(t)}" aria-pressed="${t === tag}">${esc(t)}</button>`).join('');
-    $('.nb-tags').hidden = !tags.length || binView || !!query;
+    $('.nb-tags').hidden = !tags.length || binView || backlogView || !!query;
     $('[data-nb="bin"]').setAttribute('aria-pressed', String(binView));
+    $('[data-nb="backlog"]').setAttribute('aria-pressed', String(backlogView));
     if (!has) tree.innerHTML = '';
     else if (binView) drawBin();
     else if (query) drawFound();
+    else if (backlogView) drawBacklog();
     else drawTree();
     drawStatus();
     drawLock();
@@ -481,8 +590,8 @@ export function mountNotebook(den, root, { phone, ask, denName = () => location.
   /// written, Done): the recovery key, before anything can be lost. Once per
   /// notebook key, until a key is saved; not mid-sentence in the editor.
   async function askForKey() {
-    const id = nbook.ix?.id;
-    if (!id || promptedFor === id || nbook.readOnly || keyBox.open) return;
+    const id = own.ix?.id;
+    if (nbook !== own || !id || promptedFor === id || own.readOnly || keyBox.open) return;
     if (await den.kv.get('nb:keyed')) return;
     promptedFor = id;
     recoveryKey();
@@ -498,11 +607,12 @@ export function mountNotebook(den, root, { phone, ask, denName = () => location.
     await askForKey();
   }
 
+  /// A box ticked on the page: no change of words, so the page keeps its writer (by).
   async function tick(n) {
     try {
       await settle();
-      const p = await nbook.read(openId);
-      await nbook.edit(openId, { text: toggleCheck(p.text, n) });
+      const item = checks((await nbook.read(openId)).text || '')[n];
+      if (item) await nbook[item.done ? 'untick' : 'tick'](openId, n, item.text);
       if (!editing) await drawPage();
       await askForKey();
     } catch (e) { fail(e); }
@@ -701,6 +811,11 @@ export function mountNotebook(den, root, { phone, ask, denName = () => location.
     } catch (err) { fail(err); }
   });
 
+  tree.addEventListener('change', (e) => {
+    const box = e.target.closest?.('.nb-backlog input[data-item]');
+    if (box) tickItem(box);
+  });
+
   tree.addEventListener('click', async (e) => {
     try {
       const r = e.target.closest('[data-restore]');
@@ -726,21 +841,23 @@ export function mountNotebook(den, root, { phone, ask, denName = () => location.
   // ---- The list's own buttons ---------------------------------------------------
 
   list.addEventListener('click', async (e) => {
-    const b = e.target.closest('[data-nb], [data-tag]');
+    const b = e.target.closest('[data-nb], [data-tag], [data-book]');
     if (!b) return;
     try {
       if (b.dataset.tag !== undefined) { tag = tag === b.dataset.tag ? null : b.dataset.tag; return drawList(); }
+      if (b.dataset.book !== undefined) return void await showBook(b.dataset.book);
       const what = b.dataset.nb;
       if (what === 'new-page') await newPage();
       if (what === 'new-shelf') await newShelf();
       if (what === 'recover') await recover();
-      if (what === 'bin') { binView = !binView; drawList(); }
+      if (what === 'bin') { binView = !binView; backlogView = false; drawList(); }
+      if (what === 'backlog') { backlogView = !backlogView; binView = false; query = ''; $('#nb-search').value = ''; ticked.clear(); drawList(); }
       if (what === 'export') await exportZip();
       if (what === 'key') await recoveryKey();
       if (what === 'folder') await keepFolder();
     } catch (err) { fail(err); }
   });
-  $('#nb-search').addEventListener('input', () => { query = $('#nb-search').value.trim(); binView = false; drawList(); });
+  $('#nb-search').addEventListener('input', () => { query = $('#nb-search').value.trim(); binView = false; backlogView = false; drawList(); });
   $('#nb-search').addEventListener('keydown', (e) => { if (e.key === 'Escape') { $('#nb-search').value = ''; query = ''; drawList(); } });
 
   page.addEventListener('click', async (e) => {
@@ -770,14 +887,14 @@ export function mountNotebook(den, root, { phone, ask, denName = () => location.
   // ---- The recovery key ------------------------------------------------------
 
   async function recoveryKey() {
-    const has = !!nbook.nbKey;
+    const has = !!own.nbKey;
     keyBox.querySelector('.nb-key-none').hidden = has;
     keyBox.querySelector('.nb-key-acts').hidden = !has;
     keyBox.querySelector('[data-nb="save-passkey"]').hidden = !passkeys();
     keyBox.querySelector('.nb-code-field').hidden = true;
     keyBox.querySelector('.nb-code').value = '';
     keyBox.querySelector('.nb-key-out').textContent = '';
-    keyBox.querySelector('[data-nb="recover-other"]').disabled = nbook.readOnly;
+    keyBox.querySelector('[data-nb="recover-other"]').disabled = own.readOnly;
     if (!keyBox.open) keyBox.showModal();
   }
   keyBox.addEventListener('click', async (e) => {
@@ -788,14 +905,14 @@ export function mountNotebook(den, root, { phone, ask, denName = () => location.
     try {
       if (b.dataset.nb === 'show-code') {
         const input = keyBox.querySelector('.nb-code');
-        input.value = await recoveryCode(nbook.nbKey);
+        input.value = await recoveryCode(own.nbKey);
         keyBox.querySelector('.nb-code-field').hidden = false;
         input.focus();
         input.select();
         await den.kv.put('nb:keyed', 'code');
       }
       if (b.dataset.nb === 'save-passkey') {
-        await saveNotebookKey(nbook.nbKey, location.host);
+        await saveNotebookKey(own.nbKey, location.host);
         out.textContent = 'Saved to a passkey.';
         await den.kv.put('nb:keyed', 'passkey');
       }
@@ -812,7 +929,7 @@ export function mountNotebook(den, root, { phone, ask, denName = () => location.
     if (!code) return;
     say('Opening…');
     try {
-      await nbook.recover(code);
+      await own.recover(code);
       await den.kv.put('nb:keyed', 'code');
       say('Opened.');
       drawList();
@@ -824,7 +941,7 @@ export function mountNotebook(den, root, { phone, ask, denName = () => location.
     try {
       const key = await notebookKeyFromPasskey();
       say('Opening…');
-      await nbook.recover(await recoveryCode(key));
+      await own.recover(await recoveryCode(key));
       await den.kv.put('nb:keyed', 'passkey');
       say('Opened.');
       drawList();
@@ -835,29 +952,30 @@ export function mountNotebook(den, root, { phone, ask, denName = () => location.
   // ---- The folder, and the export ------------------------------------------------
 
   /// Every page this notebook lists, as kept here or fetched; one the den does not have yet keeps its title only.
-  async function allPages(binned = false) {
+  async function allPages(binned = false, nb = nbook) {
     const out = new Map();
-    for (const p of [...nbook.pages(), ...(binned ? nbook.pages({ binned: true }) : [])]) {
-      try { out.set(p.id, await nbook.read(p.id)); } catch { /* its title, from the index */ }
+    for (const p of [...nb.pages(), ...(binned ? nb.pages({ binned: true }) : [])]) {
+      try { out.set(p.id, await nb.read(p.id)); } catch { /* its title, from the index */ }
     }
     return out;
   }
   /// Fetched once the notebook opens, so search finds words in every page.
   const warm = () => allPages().then(() => { if (shown && query) drawList(); }, () => {});
 
-  function fileName() {
-    const name = String(denName() || 'den').normalize('NFKC').replace(/[^\p{L}\p{N}]+/gu, '-').replace(/^-+|-+$/g, '').toLowerCase().slice(0, 60) || 'den';
+  function fileName(nb) {
+    const name = [denName() || 'den', ...(nb === own ? [] : [agentName(nb.agent)])].join(' ').normalize('NFKC').replace(/[^\p{L}\p{N}]+/gu, '-').replace(/^-+|-+$/g, '').toLowerCase().slice(0, 60) || 'den';
     return `notebook-${name}-${day()}.zip`;
   }
 
-  async function exportZip() {
-    if (!nbook.nbKey) return say('This device has no notebook yet.');
+  /// The notebook in front, or (from den-ui's dialogs) the person's own.
+  async function exportZip(nb = nbook) {
+    if (!nb.nbKey) return say('This device has no notebook yet.');
     await settle();
-    const pages = await allPages(true);
-    const files = layout(nbook.index, pages);
+    const pages = await allPages(true, nb);
+    const files = layout(nb.index, pages);
     // The Bin too (layout leaves it out): its pages, as if on no shelf, in a
     // top-level "Bin" folder (one no shelf already takes).
-    const binned = nbook.pages({ binned: true });
+    const binned = nb.pages({ binned: true });
     if (binned.length) {
       const tops = new Set([...files.keys()].filter((f) => f.includes('/')).map((f) => f.split('/')[0].toLowerCase()));
       let bin = 'Bin';
@@ -867,7 +985,7 @@ export function mountNotebook(den, root, { phone, ask, denName = () => location.
     }
     const bytes = zip(files);
     const url = URL.createObjectURL(new Blob([bytes], { type: 'application/zip' }));
-    Object.assign(document.createElement('a'), { href: url, download: fileName() }).click();
+    Object.assign(document.createElement('a'), { href: url, download: fileName(nb) }).click();
     setTimeout(() => URL.revokeObjectURL(url), 60_000);
   }
 
@@ -878,18 +996,19 @@ export function mountNotebook(den, root, { phone, ask, denName = () => location.
   async function drawFolder() {
     if (!folder) return;
     folderState = await folder.state().catch(() => 'none');
+    // The folder is the person's own notebook's only.
     const b = $('[data-nb="folder"]');
-    b.hidden = false;
-    b.disabled = nbook.readOnly;
+    b.hidden = nbook !== own;
+    b.disabled = own.readOnly;
     b.textContent = folderState === 'reconnect' ? 'Reconnect folder' : 'Keep a folder';
-    $('.nb-folder').hidden = folderState !== 'ok';
+    $('.nb-folder').hidden = folderState !== 'ok' || nbook !== own;
   }
   /// One write at a time, of the notebook as it is when the write starts.
   function writeFolder() {
-    if (!folder || !nbook.nbKey) return;
+    if (!folder || !own.nbKey) return;
     folderRun = folderRun.then(async () => {
       if (await folder.state() !== 'ok') return;
-      await folder.write(layout(nbook.index, await allPages()));
+      await folder.write(layout(own.index, await allPages(false, own)));
     }).catch((e) => say(`The folder was not updated: ${e.message}`, true));
   }
   async function keepFolder() {
@@ -903,10 +1022,29 @@ export function mountNotebook(den, root, { phone, ask, denName = () => location.
     writeFolder();
   }
 
-  // ---- Events from den.notebook --------------------------------------------------------
+  // ---- Events from den.notebook, and from the agents' notebooks opened here ----------------
 
   let drawTimer;
+  let booksTimer;
   async function on(d) {
+    const from = d.nb || own.prefix;
+    // Own's changes: the folder follows them.
+    if (from === own.prefix && (d.what === 'changed' || d.what === 'conflict')) {
+      clearTimeout(folderTimer);
+      folderTimer = setTimeout(writeFolder, 400);
+    }
+    if (from !== nbook.prefix) {
+      // A notebook not in front: what waits there is said once it is; own's
+      // changes may list or drop an agent in the switcher.
+      const k = kept.get(from) || {};
+      const book = from === own.prefix ? own : [...agentBooks.values()].find((b) => b.prefix === from);
+      if (d.what === 'large') Object.assign(k, { trouble: 'large', troubleId: d.id });
+      if (d.what === 'quota' || d.what === 'full' || d.what === 'unsent') k.trouble = d.what;
+      if (d.what === 'changed' && !book?.unsent()) Object.assign(k, { trouble: null, troubleId: null });
+      kept.set(from, k);
+      if (from === own.prefix && shown) { clearTimeout(booksTimer); booksTimer = setTimeout(drawBooks, 50); }
+      return;
+    }
     if (d.what === 'large') {
       // Said once in the open too: it waits until the page is shorter.
       const fresh = trouble !== 'large' || troubleId !== d.id;
@@ -930,10 +1068,6 @@ export function mountNotebook(den, root, { phone, ask, denName = () => location.
     // In the editor, the page's new text shows, or the editor's unsaved words
     // go beside it: never over it (followEditor, saveOne).
     if (d.what === 'changed' || d.what === 'conflict') followEditor(d).catch(fail);
-    if (d.what === 'changed' || d.what === 'conflict') {
-      clearTimeout(folderTimer);
-      folderTimer = setTimeout(writeFolder, 400);
-    }
     if (!shown) return;
     clearTimeout(drawTimer);
     drawTimer = setTimeout(() => { drawList(); if (!editing) drawPage(true); }, 50);
@@ -943,20 +1077,23 @@ export function mountNotebook(den, root, { phone, ask, denName = () => location.
 
   return {
     on,
-    exportZip,
+    exportZip: () => exportZip(own),
     recoveryKey,
     async open() {
       shown = true;
       // Read-only (another tab holds it): the notebook as that tab last kept it.
-      if (nbook.readOnly) await nbook.reload().catch(() => {});
+      // Own's too, when an agent's is in front: it lists the agents.
+      const books = new Set([own, nbook]);
+      for (const nb of books) if (nb.readOnly) await nb.reload().catch(() => {});
       drawList();
       drawPage();
       drawFolder();
-      if (nbook.nbKey) {
-        nbook.sync().catch(() => {});
-        nbook.purge().catch(() => {});
-        warm();
+      for (const nb of books) {
+        if (!nb.nbKey) continue;
+        nb.sync().catch(() => {});
+        nb.purge().catch(() => {});
       }
+      if (nbook.nbKey) warm();
     },
     /// Out of sight: the editor's last words kept, the page read again next time.
     async close() {

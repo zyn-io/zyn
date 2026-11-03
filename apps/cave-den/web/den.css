@@ -527,6 +527,8 @@ kbd { font: 11px ui-monospace, Menlo, monospace; border: 1px solid var(--line); 
 .nb-head + .bubble, .nb-foot .bubble { margin: 6px 12px; }
 .nb-say { margin: 8px 12px 0; font: 13px/1.45 var(--sans); color: var(--read); }
 .nb-say.bad { color: #e88; }
+.nb-books { display: flex; flex-wrap: wrap; gap: 5px; padding: 10px 12px 2px; }
+.nb-book { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .nb-search { padding: 10px 12px 4px; }
 .nb-search input { width: 100%; font: 14px var(--sans); color: var(--ink); background: rgba(0, 0, 0, 0.5); border: 1px solid var(--line); padding: 7px 10px; }
 .nb-acts { display: flex; flex-wrap: wrap; gap: 6px; padding: 8px 12px; }
@@ -551,6 +553,12 @@ kbd { font: 11px ui-monospace, Menlo, monospace; border: 1px solid var(--line); 
 .nb-binned { list-style: none; margin: 0; padding: 0; }
 .nb-binned li { display: flex; align-items: center; gap: 8px; padding: 6px 8px; border-bottom: 1px solid var(--line); font: 14px var(--sans); color: var(--read); }
 .nb-binned li span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.nb-backlog { list-style: none; margin: 0; padding: 0; }
+.nb-backlog li { display: flex; align-items: flex-start; gap: 4px; padding: 0 0 0 8px; border-bottom: 1px solid var(--line); }
+.nb-backlog input[type="checkbox"] { flex: none; margin: 9px 0 0; accent-color: var(--acid); width: 15px; height: 15px; cursor: pointer; }
+.nb-item { display: grid; gap: 2px; white-space: normal; padding-left: 6px; }
+.nb-item b { font-weight: 400; color: var(--ink); overflow-wrap: anywhere; }
+.nb-item span { font-size: 12px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .nb-foot { display: flex; flex-wrap: wrap; gap: 6px; padding: 10px 12px 12px; border-top: 1px solid var(--line); }
 .nb-folder { flex-basis: 100%; margin: 2px 0 0; display: flex; align-items: center; font: 12px var(--sans); color: var(--muted); }
 .nb-page { display: flex; flex-direction: column; min-width: 0; min-height: 0; overflow-y: auto; }

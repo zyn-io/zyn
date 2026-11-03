@@ -614,3 +614,32 @@ test('the editor never saves over a page changed elsewhere, and never drops what
   // Version numbers from the den reach the page only as whole numbers.
   assert.match(ui, /filter\(\(v\) => Number\.isInteger\(v\.version\) && v\.version > 0\)/);
 });
+
+test("the Notebook switches to an agent's notebook and shows a backlog; what is the person's own stays their own", async () => {
+  const ui = await read('../notebook-ui.js');
+  for (const label of ['My notebook', 'Backlog', 'No open items.', 'Not on the den any more']) assert.ok(ui.includes(label), `label: ${label}`);
+  // An agent's notebook: its own prefix and Web Lock, opened once.
+  assert.match(ui, /new Notebook\(den, \{ prefix: `nba:\$\{key\}:`, key: a\.nbKey \}\)/);
+  assert.match(ui, /nb\.hold\(den\.notebookLock\)\.then\(\(\) => nb\.serial\(\(\) => nb\.load\(\)\)\)/);
+  // Switching keeps the editor's words in the notebook they belong to first.
+  const show = ui.slice(ui.indexOf('async function showBook('), ui.indexOf('function drawList('));
+  assert.ok(show.indexOf('if (!await settle()) return unsaved();') > 0 && show.indexOf('if (!await settle()) return unsaved();') < show.indexOf('nbook = to;'));
+  // An agent no longer listed (removed here or on a linked device) leaves the switcher, own's in front.
+  assert.match(ui, /if \(front && !a\) showBook\(''\)/);
+  // Events say which notebook they come from; the screen routes them.
+  assert.match(await read('../notebook.js'), /\.\.\.\(this\.prefix !== 'nb:' \? \{ nb: this\.prefix \} : \{\}\)/);
+  assert.match(ui, /const from = d\.nb \|\| own\.prefix;/);
+  // The recovery key, its prompt, recovery, the folder and den-ui's Export are only ever own's.
+  assert.match(ui, /recoveryCode\(own\.nbKey\)/);
+  assert.match(ui, /saveNotebookKey\(own\.nbKey,/);
+  assert.match(ui, /await own\.recover\(code\);/);
+  assert.match(ui, /if \(nbook !== own \|\| !id \|\| promptedFor === id/);
+  assert.match(ui, /folder\.write\(layout\(own\.index, await allPages\(false, own\)\)\)/);
+  assert.match(ui, /exportZip: \(\) => exportZip\(own\),/);
+  // A box ticked, on the page or in the backlog, changes no words: the page keeps its writer.
+  assert.match(ui, /await nbook\[item\.done \? 'untick' : 'tick'\]\(openId, n, item\.text\);/);
+  assert.match(ui, /await nb\[box\.checked \? 'tick' : 'untick'\]\(i\.page, i\.n, i\.text\);/);
+  assert.doesNotMatch(ui, /toggleCheck/);
+  // The backlog's boxes cannot be pressed in a tab that does not hold the notebook.
+  assert.match(ui, /\.nb-backlog input\[type="checkbox"\]';/);
+});

@@ -85,7 +85,9 @@ export class Notebook {
     return by ? { ...rest, by } : rest;
   }
 
-  emit(what, id, more) { this.client.on('notebook', { what, ...(id ? { id } : {}), ...more }); }
+  /// An agent's notebook says which it is (nb: its prefix), so the screen
+  /// tells its events from the person's own.
+  emit(what, id, more) { this.client.on('notebook', { what, ...(id ? { id } : {}), ...more, ...(this.prefix !== 'nb:' ? { nb: this.prefix } : {}) }); }
 
   /// One flush, sync, purge or deleteAll at a time.
   serial(f) {

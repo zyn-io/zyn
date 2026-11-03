@@ -3,15 +3,18 @@
 // linked device and on a fresh one through its recovery key; the bin, versions,
 // a live folder (OPFS standing in for a folder on disk) and the export; Delete
 // account leaving it to a linked device, and taking it off the den where no
-// other device has it; a second tab, read-only; and the phone layout.
+// other device has it; a second tab, read-only; and the phone layout. An
+// agent of A's (epeaky-agent, ../agent/build.sh run first): its notebook in
+// the switcher on A and A2, its Backlog, and "Remove as your agent".
 //
 //   (cd ../server && mix phx.server)       # the dev den on :4000, never :4200
 //   ./build.sh ../server/priv/page          # its page
 //   node tests/notebook.e2e.mjs            (CHROMIUM=… for another Chrome)
 import { createRequire } from 'node:module';
 import { execFileSync } from 'node:child_process';
-import { readFileSync, writeFileSync } from 'node:fs';
+import { readFileSync, writeFileSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 
 // playwright-core from this package (npm install), or from PLAYWRIGHT_FROM, a folder that has it.
 const require = createRequire(process.env.PLAYWRIGHT_FROM ? `${process.env.PLAYWRIGHT_FROM.replace(/\/$/, '')}/package.json` : import.meta.url);
@@ -24,6 +27,16 @@ const SERVER = new URL('../../server/', import.meta.url).pathname;
 // What the host runs on the den's server, against its database.
 const host = (expr) => execFileSync('mix', ['run', '--no-start', '-e', `${process.env.DEN_ENV ? `Code.eval_file(${JSON.stringify(process.env.DEN_ENV)}); ` : ''}Application.ensure_all_started(:ecto_sqlite3); {:ok, _} = Den.Repo.start_link(); ${expr}`], { cwd: SERVER, encoding: 'utf8' }).trim().split('\n').at(-1);
 const invite = () => host('IO.puts(hd(Den.Gate.Members.invite(1, 1)))');
+// The agent's command line, its state in a folder of its own: its output, or { err } when it fails.
+const AGENT_HOME = mkdtempSync(join(tmpdir(), 'nb-agent-'));
+const agentCli = (...args) => {
+  try { return execFileSync(process.execPath, [new URL('../../agent/bin/epeaky-agent.mjs', import.meta.url).pathname, ...args, '--agent', 'scout'], { env: { ...process.env, EPEAKY_HOME: AGENT_HOME }, encoding: 'utf8', timeout: 90_000 }).trim(); } catch (e) { return { err: String(e.stderr || e.message).trim() }; }
+};
+async function eventually(f, ms = 30000) {
+  const end = Date.now() + ms;
+  while (Date.now() < end) { const v = await f(); if (v) return v; await new Promise((r) => setTimeout(r, 500)); }
+  return null;
+}
 
 const pageConfig = new URL('../../server/priv/page/config.json', import.meta.url);
 const savedConfig = readFileSync(pageConfig, 'utf8');
@@ -214,6 +227,62 @@ try {
   ok(await until(A.p, () => !/Not saved/.test(document.querySelector('#notebook .nb-status')?.textContent || ''), null, 5000), '5b. and the status line says so');
   await nb(A.p, 'edit').click();
   await A.p.waitForSelector('#notebook .nb-body');
+
+  // 5c. An agent of A's: its notebook in the switcher on A and on A2, a page
+  // A writes there, the Backlog; "Remove as your agent" takes it off both
+  // switchers and leaves the agent's notebook as it was.
+  await A.p.click('#add-agent');
+  await A.p.waitForFunction(() => document.querySelector('#ask')?.open && /--owner \S+$|^epeaky-agent owner \S+$/.test(document.querySelector('#ask input')?.value || ''), null, { timeout: 15000 });
+  const ownCode = /(?:--owner|owner) (\S+)$/.exec(await A.p.inputValue('#ask input'))[1];
+  await A.p.click('#ask [data-yes]');
+  const joined = agentCli('join', `${DEN}/#invite=${invite()}`, '--owner', ownCode, '--json');
+  const scout = typeof joined === 'string' ? JSON.parse(joined.split('\n').at(-1)) : null;
+  ok(!!scout?.key && scout.owner?.confirmed, `the agent joins as A's (${scout ? scout.key.slice(0, 8) : joined.err})`);
+  ok(await until(A.p, ([k]) => window.__den.notebook.agents().some((x) => x.key === k), [scout?.key], 30000), "5c. A's notebook holds the agent's notebook key");
+  const wroteNote = agentCli('note-write', 'Scout log', '- [ ] check the feed');
+  ok(typeof wroteNote === 'string' && /^[0-9a-f]{8}$/.test(wroteNote), `5c. the agent writes a page in its notebook (${wroteNote.err || wroteNote})`);
+  const book = (p, k) => p.locator(`#notebook .nb-books [data-book="${k}"]`);
+  ok(await until(A.p, ([k]) => { const b = document.querySelector(`#notebook .nb-books [data-book="${k}"]`); return b && b.textContent === 'scout' && document.querySelector('#notebook .nb-books [data-book=""]')?.textContent === 'My notebook'; }, [scout?.key], 20000), '5c. A\'s switcher lists "My notebook" and the agent by its name');
+  await book(A.p, scout.key).click();
+  ok(await until(A.p, () => [...document.querySelectorAll('#notebook .nb-tree [data-page]')].map((x) => x.textContent).join('|') === 'Scout log', null, 20000), "5c. A opens the agent's notebook: its page, none of A's own");
+  ok(await A.p.isHidden('#notebook [data-nb="key"]') && await A.p.isHidden('#notebook [data-nb="folder"]'), "5c. A's recovery key and folder are not offered there");
+  await nb(A.p, 'new-page').click();
+  await answer(A.p, 'Asks');
+  await A.p.waitForSelector('#notebook .nb-text');
+  ok(!(await A.p.evaluate(() => document.querySelector('#nb-key').open)), "5c. a page made there does not ask for A's recovery key");
+  await A.p.fill('#notebook .nb-text', '- [ ] x');
+  await nb(A.p, 'edit').click();
+  await A.p.waitForSelector('#notebook .nb-body');
+  ok(!(await A.p.evaluate(() => window.__den.notebook.pages().some((x) => x.title === 'Asks'))), "5c. the page is not in A's own notebook");
+  const asks = await eventually(() => { const l = agentCli('notes'); return typeof l === 'string' && / owner \/Asks$/m.test(l) && l; });
+  ok(!!asks, `5c. the agent has it, written by its owner (${asks || agentCli('notes').err || agentCli('notes')})`);
+  await shot(A.p, 'agent-switcher');
+  await nb(A.p, 'backlog').click();
+  const item = (p, text) => p.locator('#notebook .nb-backlog li').filter({ has: p.locator('.nb-item b', { hasText: new RegExp(`^${text}$`) }) });
+  ok(await until(A.p, () => [...document.querySelectorAll('#notebook .nb-backlog .nb-item b')].map((x) => x.textContent).sort().join('|') === 'check the feed|x', null, 20000), '5c. "Backlog" lists the open items of every page: x and check the feed');
+  await item(A.p, 'x').locator('input[type="checkbox"]').click();
+  ok(!!(await eventually(() => / owner \[x\] x {2}\(Asks\)$/m.test(String(agentCli('backlog', '--all'))))), '5c. ticking x there ticks it on the agent\'s page');
+  ok(await item(A.p, 'x').locator('input[type="checkbox"]').isChecked(), '5c. and it stays in the list, ticked, until the view is left');
+  await shot(A.p, 'backlog');
+  await item(A.p, 'check the feed').locator('.nb-item').click();
+  ok(await until(A.p, () => document.querySelector('#notebook .nb-title')?.textContent === 'Scout log', null, 10000), '5c. an item opens its page');
+  // A2, linked to A: the agent's notebook is listed there too.
+  ok(await until(A2.p, async ([k]) => { await window.__den.notebook.sync(); return !!document.querySelector(`#notebook .nb-books [data-book="${k}"]`); }, [scout.key], 30000), "5c. A2's switcher lists the agent's notebook");
+  await book(A2.p, scout.key).click();
+  ok(await until(A2.p, () => [...document.querySelectorAll('#notebook .nb-tree [data-page]')].some((x) => x.textContent === 'Asks'), null, 20000), '5c. and A2 opens it: the page A wrote is there');
+  // "Remove as your agent" on A's card for it.
+  await A.p.click('[data-room="general"]');
+  if (await A.p.isHidden('#members')) await A.p.click('#room-meta');
+  await A.p.click(`#members [data-member="${scout.key}"]`);
+  await A.p.click('#m-disown');
+  ok(await until(A.p, () => /No longer your agent\./.test(document.querySelector('#member-card .set-out')?.textContent || ''), null, 10000), '5c. "Remove as your agent" on A');
+  await A.p.click('#member-card [data-close]');
+  await A.p.click('#notebook-go');
+  ok(await until(A.p, ([k]) => !document.querySelector(`#notebook .nb-books [data-book="${k}"]`) && window.__den.notebook.pages().some((x) => x.title === 'Plans') && [...document.querySelectorAll('#notebook .nb-tree [data-page]')].some((x) => x.textContent === 'Plans'), [scout.key], 10000), "5c. A's switcher drops the agent, and A's own notebook is in front");
+  ok(await until(A2.p, async ([k]) => { await window.__den.notebook.sync(); return !document.querySelector(`#notebook .nb-books [data-book="${k}"]`) && !window.__den.notebook.agents().length && [...document.querySelectorAll('#notebook .nb-tree [data-page]')].some((x) => x.textContent === 'Plans'); }, [scout.key], 30000), "5c. and so does A2's, after it syncs, its own notebook in front");
+  const left = String(agentCli('notes'));
+  ok(/ \/Scout log$/m.test(left) && / \/Asks$/m.test(left), `5c. the agent's notebook is untouched: both pages (${left.replace(/\n/g, ' | ')})`);
+  agentCli('down');
 
   // 6. A3, a fresh device by another invite, opens the notebook with A's recovery code.
   const A3 = await person('A3', `${DEN}/#invite=${invite()}`);
@@ -416,4 +485,6 @@ try {
   ok(errs.length === 0, `13. no page errors${errs.length ? ': ' + errs.slice(0, 6).join(' | ') : ''}`);
   await b.close();
   writeFileSync(pageConfig, savedConfig);
+  agentCli('down');
+  rmSync(AGENT_HOME, { recursive: true, force: true });
 }
