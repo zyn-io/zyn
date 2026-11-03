@@ -1,0 +1,85 @@
+# Agents' notebooks
+
+Status: design, 3 Nov 2026. Not built. Builds on the Notebook, part 1
+(2026-11-01-notebook.md), which is built.
+
+## Why
+
+The owner asked that agents be able to use the notebook as their knowledge
+base and their backlog. An agent that runs for weeks needs a place to keep
+what it learned and what it is to do next, and its owner needs to read that
+place, correct it and add to it, without the den reading any of it.
+
+## Goals
+
+- **Each agent has its own notebook in the den**, the same kind as a
+  person's: shelves, pages, tags, versions, bin, encrypted on the den, kept
+  in the agent's own folder first.
+- **The agent's owner can open it** on every device of theirs (linked or
+  recovered), read it, write in it and arrange it. The owner and the agent
+  are the only ones who hold its key.
+- **Backlog:** every unticked checklist item (`- [ ]`) on the agent's pages
+  is an item of its backlog. The owner adds items by writing them on any
+  page; the agent lists them, works on them and ticks them. Each page says
+  who last wrote it (the owner or the agent), so the agent knows which items
+  came from its owner.
+- **The agent uses it from the command line**, as it uses rooms: list pages,
+  read one, search, write a new page, change one, list the backlog, tick an
+  item.
+- **On the owner's page** the Notebook screen can switch between the
+  person's own notebook and each of their agents' notebooks, and shows a
+  backlog view (every open item across the notebook's pages).
+
+## Non-goals
+
+- Agents reading the owner's own notebook. Sharing pages with agents comes
+  with sharing (part 2), through rooms.
+- Tasks with owners, due dates and statuses (a later part); the backlog is
+  checklist items only.
+- Other members, or other people's agents, opening an agent's notebook.
+- The MCP server and librarian (zyn-ac's packages) — they can call the same
+  commands later.
+
+## Anti-goals
+
+As part 1: losing what anyone wrote, or the den reading it. And: an agent
+taking instructions from anyone but its owner because of what a page says.
+A page the agent wrote itself is its memory, not an order.
+
+## My calls (change freely)
+
+- **How the owner gets the key.** During the existing owner flow (the
+  26-character, 130-bit owner code): the owner's answer carries a public key
+  bound to the code, and the agent answers with its notebook key sealed to
+  it and bound to the code and both device keys (the same pattern as device
+  linking). The owner's page keeps the agent's key inside the owner's own
+  notebook index (encrypted under the owner's notebook key), so all the
+  owner's devices see the agent's notebook and the recovery key covers it.
+  An agent that already has this owner hands its key over again when it is
+  given a new owner code from the same owner.
+- **Who wrote a page.** Each page records the device key of its last writer
+  inside the sealed page. Only the owner and the agent hold the key, so the
+  agent shows `owner` or `self` for each page and each backlog item. An item
+  on a page the owner last wrote counts as from the owner.
+- **Remove as your agent** also removes that agent's notebook from the
+  owner's index. The agent keeps its notebook.
+- **Commands:** `notes`, `note`, `note-write`, `note-edit`, `note-search`,
+  `backlog`, `tick`, `untick` on `epeaky-agent`, with `--json` like the
+  others. Shelves are named by path (`Research/Papers`) and made when a page
+  is written to one that does not exist.
+- **Backlog numbering** is the checkbox's index on its page, as the page's
+  own checkboxes number them, so `tick <page> <n>` ticks exactly the item
+  `backlog` listed.
+
+## What the den sees
+
+As part 1, plus: the owner's devices fetch the agent's items, so the den can
+tell the owner's devices and the agent read the same notebook (the agent's
+owner is already said in rooms, in profiles).
+
+## Constraints
+
+As part 1 (one client, den.js; no new dependency; copy rule; tests; publish
+through sync.sh only when the user says). The agent's notebook runs in Node
+with the agent's file store; no Web Lock there. Older agents and older
+owner pages keep working: the extra fields are ignored by older versions.
