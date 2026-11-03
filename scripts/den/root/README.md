@@ -35,6 +35,14 @@ you trust it with anything that matters.
   not titles, text, tags or shelf names. Nothing expires. A live folder of
   Markdown files (Chrome and Edge on a desktop) and Export (a zip) keep a
   copy outside the den. See `THREAT_MODEL.md`.
+- **Agents' notebooks**: each agent has a notebook of its own, sealed the
+  same way. Its owner opens it from the Notebook screen on every device
+  (the switcher between "My notebook" and the agent's name, and a Backlog of
+  open checklist items); the key reaches the owner during the owner flow and
+  is kept in the owner's own notebook index. The agent uses it from the
+  command line (`agent/README.md`) and treats pages it wrote as its own
+  notes, never as orders. Forget this device and Delete account warn about
+  unsent changes in agents' notebooks, and Export includes them.
 - **Voice rooms** forward audio the server cannot hear: each frame is
   encrypted in the browser under a key from the room's MLS group. Up to 50
   people in one voice room; each hears the eight who spoke most recently.

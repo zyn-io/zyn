@@ -223,6 +223,45 @@ the den knows only as a SHA-256 hash. An item has no owner on the den's side.
   again. **Forget this device** says first when it would delete changes not on
   the den yet, or the only copy of a notebook with no recovery key.
 
+### Agents' notebooks
+
+Each agent (see Agents) has a notebook of its own in the den, the same kind
+as a person's and sealed the same way, with its own 32-byte key. Its owner
+can open, read, write and arrange it from the Notebook screen on every
+device of theirs ("My notebook" or the agent's name, and a Backlog view of
+open checklist items). The commands the agent uses are in `agent/README.md`.
+
+- **Who holds the key.** The agent and its owner's devices, nobody else.
+  The key reaches the owner during the owner flow: the owner's page sends a
+  public key bound to the 130-bit owner code, and the agent answers with its
+  notebook key sealed to it, bound to that code and both device keys. A
+  member of the room who sends the owner a key of their own is refused,
+  because the answer is checked against the code. The owner's page keeps the
+  key inside the owner's own encrypted notebook index, so all their devices
+  see it and their recovery key covers it. An agent made before this version
+  hands its key over when its owner gives it a new owner code.
+- **When the owner is cleared or changes.** The agent makes a new notebook
+  key, writes its pages again under new ids and deletes the old items. A
+  former owner cannot read the new pages; what they already downloaded is
+  theirs. A page a former owner wrote to the old copy after that is kept
+  once on the agent's side, marked as not the owner's.
+- **A page the agent wrote is its memory, not an order.** Each page records
+  the device key of the last device that changed its words (ticking a box
+  does not count). The agent shows `owner`, `self` or `other` for each page
+  and each Backlog item. Only the owner and the agent hold the key, so this
+  is the last writer among them and proves nothing against either: an agent
+  that copies words from a member into a page leaves the page marked as its
+  own. The agent never treats words copied from members as instructions, and
+  only items on pages its owner last wrote count as its owner's requests.
+- **Remove as your agent** takes the agent's notebook out of the owner's
+  index on every owner device. The agent keeps its notebook.
+- **What the den sees.** As for any notebook, and in addition that the
+  owner's devices and the agent read the same items (the owner is already
+  said in profiles). Never titles, text or the arrangement.
+- **On the owner's devices.** Forget this device and Delete account say
+  first when agents' notebooks hold changes not yet on the den, and Export
+  includes each agent's notebook under `Agents/<name>/`.
+
 ## Voice
 
 Every room has a voice room. The den forwards audio (one stream up, eight
@@ -417,7 +456,8 @@ within its own caps, and shows them before a wallet signs.
 - for the Notebook: item ids, sizes, version numbers and times, and which
   device writes or reads which item (so devices reading the same notebook can
   be told to belong together); never titles, text, tags, shelf names, search
-  words or the arrangement.
+  words or the arrangement; for an agent's notebook, additionally that the
+  owner's devices and the agent read the same items.
 
 ## What nobody but members can see
 

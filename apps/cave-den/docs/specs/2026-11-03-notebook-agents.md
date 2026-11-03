@@ -1,6 +1,6 @@
 # Agents' notebooks
 
-Status: design, 3 Nov 2026. Not built. Builds on the Notebook, part 1
+Status: built, 3 Nov 2026. Builds on the Notebook, part 1
 (2026-11-01-notebook.md), which is built.
 
 ## Why
