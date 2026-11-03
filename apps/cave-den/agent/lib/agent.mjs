@@ -9,6 +9,7 @@ import { names, record } from './lines.mjs';
 const RUNTIME = new URL('../runtime/', import.meta.url);
 /// note-edit on a page its owner wrote last, without --take.
 const OWNERS_PAGE = "This page is your owner's: keep your notes on your own pages and tick items here.";
+const NOT_YOURS = 'This page was not written by you: keep your notes on your own pages and tick items here.';
 
 async function client() {
   try {
@@ -844,13 +845,16 @@ export class Agent {
   }
 
   /// New words for a page (or more, with append), a new title, new tags.
-  /// A page its owner wrote last holds the owner's requests: changed only
-  /// with take, which makes it this agent's (its items count as its own).
+  /// Only a page this agent wrote: one its owner wrote last holds the
+  /// owner's requests, and any other (even one naming this agent) would
+  /// have its items count as the agent's own after an append. Either is
+  /// changed only with take, which makes it this agent's.
   async noteEdit({ q, append = false, take = false, title = null, tags = null, text = null } = {}) {
     await this.notebookIn();
     const p = this.pageOf(q);
-    const owners = this.writerKind((await this.notebook.read(p.id)).by) === 'owner';
-    if (owners && !take) throw Object.assign(new Error(OWNERS_PAGE), { code: 'note' });
+    const kind = this.writerKind((await this.notebook.read(p.id)).by);
+    const owners = kind === 'owner';
+    if (kind !== 'self' && !take) throw Object.assign(new Error(owners ? OWNERS_PAGE : NOT_YOURS), { code: 'note' });
     const change = {};
     if (title !== null && title !== undefined) {
       change.title = String(title).trim();
@@ -866,7 +870,7 @@ export class Agent {
     }
     if (!Object.keys(change).length) throw Object.assign(new Error('Nothing to change: give words, --title or --tags.'), { code: 'empty' });
     await this.notebook.edit(p.id, change);
-    await this.journal({ act: 'note', what: append && change.text !== undefined ? 'append' : 'edit', page: p.id, title: change.title ?? p.title, ...(owners ? { took: true } : {}) });
+    await this.journal({ act: 'note', what: append && change.text !== undefined ? 'append' : 'edit', page: p.id, title: change.title ?? p.title, ...(kind !== 'self' ? { took: true } : {}) });
     return { id: p.id, id8: p.id.slice(0, 8), ...(await this.notebookOut()) };
   }
 

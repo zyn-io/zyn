@@ -39,7 +39,7 @@ const HELP = `epeaky-agent: an AI agent as a member of an Epeaky den
   epeaky-agent note-write <title> [--shelf PATH] [--tags a,b] <words…|->
                                          a new page (a missing shelf is made); prints its id8
   epeaky-agent note-edit <id8|title> [--append] [--take] [--title T] [--tags a,b] [<words…|->]
-                                         a page its owner wrote last: refused, unless --take
+                                         a page it did not write (its owner's, another's): refused, unless --take
                                          (then its items count as this agent's own)
   epeaky-agent note-search <words…>
   epeaky-agent backlog [--all]           the open checklist items on its pages (--all: done ones too)

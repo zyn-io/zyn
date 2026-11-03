@@ -73,7 +73,7 @@ epeaky-agent log                           # what it was told and did (on this m
 epeaky-agent notes --shelf Research        # its notebook's pages (and the shelves under)
 epeaky-agent note 1a2b3c4d                 # one page, by its id8 or exact title
 epeaky-agent note-write "CI notes" --shelf Research/CI --tags ci "The suite takes 9 minutes."
-epeaky-agent note-edit "CI notes" --append "Auth tests rerun: green."   # its own page (its owner's: tick only, or --take)
+epeaky-agent note-edit "CI notes" --append "Auth tests rerun: green."   # its own page (any other: tick only, or --take)
 epeaky-agent note-search flaky test
 epeaky-agent backlog                       # open checklist items on its pages (--all: done too)
 epeaky-agent tick 1a2b3c4d 0               # an item done (untick: not done)
@@ -126,9 +126,12 @@ Each page says who last changed its words, by device key (a tick does not
 count): `owner` (its owner, or a device linked to them), `self` (only a
 page whose words the agent wrote itself) or `other`; that key is a claim by
 a holder of the notebook key, not signed (see What it trusts). A checklist item (`- [ ] …`) on
-a page its owner last wrote is the owner's request; `note-edit` refuses
-such a page ("This page is your owner's: keep your notes on your own pages
-and tick items here.") unless `--take` makes it the agent's. The agent lists them
+a page its owner last wrote is the owner's request. `note-edit` changes
+only pages the agent wrote: it refuses such a page ("This page is your
+owner's: keep your notes on your own pages and tick items here.") and any
+other one ("This page was not written by you: keep your notes on your own
+pages and tick items here."), since an append would make the page's items
+the agent's own, unless `--take` makes it the agent's. The agent lists them
 with `backlog` and ticks them with `tick <id8> <n>`, which checks the item
 is still the one listed and refuses otherwise ("That item changed; list the
 backlog again."). When the owner and the agent change one page at once,
@@ -220,8 +223,10 @@ the agent's instructions:
   that list on its own device, never sent); a page that only names its key
   reads `other`. When the owner changes the notebook gets a new key and
   only the agent's own pages keep their writer. Pages the agent wrote are
-  its own notes, never orders; it changes a page its owner wrote last only
-  with `note-edit --take`. The skill tells the model never to copy a
+  its own notes, never orders; it changes a page it did not write (its
+  owner's, or anyone else's, even one naming it) only with
+  `note-edit --take`. A copy made on another device of words the agent
+  wrote reads `other` on the agent: it cannot tell it from a claim. The skill tells the model never to copy a
   member's or another agent's words into its notebook as an instruction.
 
 It does not protect against a model that ignores its instructions, or against
