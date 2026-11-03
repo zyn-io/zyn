@@ -11,6 +11,7 @@ const GROUP_MS = 5 * 60_000;
 const NOTEBOOK_GOES = "Your notebook's pages are deleted from the den too. Export it first to keep a copy.";
 const NOTEBOOK_STAYS = 'Your linked devices keep the notebook.';
 const UNSENT_GOES = 'Changes to your notebook that are not on the den yet are deleted with this device.';
+const AGENTS_UNSENT_GOES = "Changes to your agents' notebooks that are not on the den yet are deleted with this device.";
 const NO_KEY_GOES = 'No recovery key is saved and no other device holds your notebook: it cannot be opened again.';
 // One line of text with nothing hidden in it: no bidirectional or zero-width
 // controls (which can make a name or a file name read backwards), and
@@ -1453,8 +1454,10 @@ export function mountDen(den, el, me, apps = {}) {
   /// The notebook as this device keeps it, before a dialog says what of it
   /// goes. In a tab that does not hold it: read again from kv. In the one that
   /// does: a key a linked device sent and still waiting taken first, then its
-  /// changes sent when `send`; 5 s at most, the button held meanwhile. True
-  /// while a key still waits: this device's pages are under its own key only.
+  /// changes sent when `send`; 5 s at most, the button held meanwhile. Each
+  /// of this member's agents' notebooks too (they stay on the den whatever
+  /// happens to this device): read again, or its changes sent. True while a
+  /// key still waits: this device's pages are under its own key only.
   async function settleNotebook(send, button) {
     const n = den.notebook;
     if (!notebook || !n) return false;
@@ -1462,15 +1465,19 @@ export function mountDen(den, el, me, apps = {}) {
     status('Checking the notebook…', true);
     try {
       if (n.readOnly) await n.reload();
-      else {
-        await Promise.race([(async () => {
+      await Promise.race([(async () => {
+        if (!n.readOnly) {
           await n.takePending().catch(() => {});
           if (send && n.nbKey) await n.flush().catch(() => {});
-        })(), new Promise((r) => setTimeout(r, 5000))]);
-      }
+        }
+        await notebook.openAgents();
+        await Promise.all(notebook.agentBooks().map((b) => (b.readOnly ? b.reload() : b.flush()).catch(() => {})));
+      })(), new Promise((r) => setTimeout(r, 5000))]);
     } catch { /* what kv holds is said below */ } finally { button.disabled = false; status(''); }
     return !!(await n.kv.get('nb:pending-key'));
   }
+  /// Changes in an agent's notebook that only this device holds.
+  const agentsUnsent = () => !!notebook?.agentBooks().some((b) => b.unsent() > 0);
   const forgetButton = el('forget');
   if (forgetButton) {
     forgetButton.onclick = async () => {
@@ -1480,6 +1487,7 @@ export function mountDen(den, el, me, apps = {}) {
       const waiting = await settleNotebook(true, forgetButton);
       if (notebook && den.notebook?.nbKey) {
         if (den.notebook.unsent() > 0) lost.push(UNSENT_GOES);
+        if (agentsUnsent()) lost.push(AGENTS_UNSENT_GOES);
         // A linked device holds this device's pages only once a key it sent is taken.
         if (!(await den.kv.get('nb:keyed')) && (waiting || !den.linkedTo(den.me.key).length)) lost.push(NO_KEY_GOES);
       }
@@ -1517,7 +1525,7 @@ export function mountDen(den, el, me, apps = {}) {
       const shared = linked && !waiting;
       const has = !!(notebook && den.notebook?.nbKey);
       // What did not go up stays nowhere: said, beside the line that the notebook stays.
-      const lines = has ? [shared ? NOTEBOOK_STAYS : NOTEBOOK_GOES, ...(shared && den.notebook.unsent() > 0 ? [UNSENT_GOES] : [])] : [];
+      const lines = has ? [shared ? NOTEBOOK_STAYS : NOTEBOOK_GOES, ...(shared && den.notebook.unsent() > 0 ? [UNSENT_GOES] : []), ...(agentsUnsent() ? [AGENTS_UNSENT_GOES] : [])] : [];
       const more = has ? { text: lines.join(' '), button: 'Export', run: () => notebook.exportZip().catch((e) => status(e.message)) } : null;
       if (!(await ask({ heading: 'Delete your account?', text: 'This device leaves every room, your pass is removed from this den so it cannot be used again, and everything this device keeps is deleted. Messages others already received stay with them. This cannot be undone.', yes: 'Delete account', danger: true, more }))) return;
       deleteButton.disabled = true;

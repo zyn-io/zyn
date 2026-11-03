@@ -564,7 +564,7 @@ test('the Notebook says plainly what it does, and what is at stake, before anyon
   // No notebook before the settle is said as null, so one taken during it is refused too.
   assert.match(del, /const asked = den\.notebook\?\.ix\?\.id \?\? null;/);
   // With a linked device, changes not on the den yet are said to go: the linked devices never get them.
-  assert.match(del, /const lines = has \? \[shared \? NOTEBOOK_STAYS : NOTEBOOK_GOES, \.\.\.\(shared && den\.notebook\.unsent\(\) > 0 \? \[UNSENT_GOES\] : \[\]\)\] : \[\];/);
+  assert.match(del, /const lines = has \? \[shared \? NOTEBOOK_STAYS : NOTEBOOK_GOES, \.\.\.\(shared && den\.notebook\.unsent\(\) > 0 \? \[UNSENT_GOES\] : \[\]\), \.\.\.\(agentsUnsent\(\) \? \[AGENTS_UNSENT_GOES\] : \[\]\)\] : \[\];/);
   assert.match(del, /more = has \? \{ text: lines\.join\(' '\), button: 'Export'/);
   assert.match(den, /const goes = has && !shared;/);
   // The flag before the wait: a deleteAll failing part way is put back up too.
@@ -620,7 +620,8 @@ test("the Notebook switches to an agent's notebook and shows a backlog; what is 
   for (const label of ['My notebook', 'Backlog', 'No open items.', 'Not on the den any more']) assert.ok(ui.includes(label), `label: ${label}`);
   // An agent's notebook: its own prefix and Web Lock, opened once.
   assert.match(ui, /new Notebook\(den, \{ prefix: `nba:\$\{key\}:`, key: a\.nbKey \}\)/);
-  assert.match(ui, /nb\.hold\(den\.notebookLock\)\.then\(\(\) => nb\.serial\(\(\) => nb\.load\(\)\)\)/);
+  assert.match(ui, /nb\.held = nb\.hold\(den\.notebookLock\);/);
+  assert.match(ui, /nb\.ready = Promise\.all\(\[nb\.held, nb\.ready\?\.catch\(\(\) => \{\}\)\]\)\.then\(\(\) => nb\.serial\(\(\) => nb\.load\(\)\)\)/);
   // Switching keeps the editor's words in the notebook they belong to first.
   const show = ui.slice(ui.indexOf('async function showBook('), ui.indexOf('function drawList('));
   assert.ok(show.indexOf('if (!await settle()) return unsaved();') > 0 && show.indexOf('if (!await settle()) return unsaved();') < show.indexOf('nbook = to;'));
@@ -635,9 +636,23 @@ test("the Notebook switches to an agent's notebook and shows a backlog; what is 
   assert.match(ui, /await own\.recover\(code\);/);
   assert.match(ui, /if \(nbook !== own \|\| !id \|\| promptedFor === id/);
   assert.match(ui, /folder\.write\(layout\(own\.index, await allPages\(false, own\)\)\)/);
-  assert.match(ui, /exportZip: \(\) => exportZip\(own\),/);
+  assert.match(ui, /exportZip: \(\) => exportZip\(own, true\),/);
   // A box ticked, on the page or in the backlog, changes no words: the page keeps its writer.
-  assert.match(ui, /await nbook\[item\.done \? 'untick' : 'tick'\]\(openId, n, item\.text\);/);
+  assert.match(ui, /await nbook\[done \? 'tick' : 'untick'\]\(openId, n, text\);/);
+  // A page's box carries the item it was drawn for: a stale drawing is refused, a missing item said.
+  assert.match(ui, /c\.dataset\.text = items\[Number\(c\.dataset\.n\)\]\?\.text \?\? '';/);
+  assert.match(ui, /if \(n\) tick\(Number\(n\.dataset\.n\), n\.dataset\.text \?\? '', n\.checked\);/);
+  assert.match(ui, /say\('That item is no longer on the page\.', true\)/);
+  // An agent's notebook whose load failed is read again on the next try.
+  assert.match(ui, /if \(!nb\.ready \|\| nb\.failed \|\| nb\.given !== a\.nbKey\) \{/);
+  // Forget and Delete account: the agents' notebooks opened, their changes sent (5 s at most), what is unsent said, and in the Export.
+  const den = await read('../den-ui.js');
+  const settle = den.slice(den.indexOf('async function settleNotebook('), den.indexOf('const forgetButton'));
+  assert.match(settle, /await notebook\.openAgents\(\);\s*await Promise\.all\(notebook\.agentBooks\(\)\.map\(\(b\) => \(b\.readOnly \? b\.reload\(\) : b\.flush\(\)\)\.catch/);
+  assert.ok(settle.indexOf('notebook.openAgents()') < settle.indexOf('setTimeout(r, 5000)'), 'inside the 5 s race');
+  assert.match(den, /const AGENTS_UNSENT_GOES = "Changes to your agents' notebooks that are not on the den yet are deleted with this device\.";/);
+  assert.match(den, /if \(agentsUnsent\(\)\) lost\.push\(AGENTS_UNSENT_GOES\);/);
+  assert.match(ui, /const agents = all \? \[\.\.\.agentBooks\.values\(\)\]\.filter\(\(b\) => b\.nbKey\) : \[\];/);
   assert.match(ui, /await nb\[box\.checked \? 'tick' : 'untick'\]\(i\.page, i\.n, i\.text\);/);
   assert.doesNotMatch(ui, /toggleCheck/);
   // The backlog's boxes cannot be pressed in a tab that does not hold the notebook.

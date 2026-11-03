@@ -287,12 +287,16 @@ export function mountNotebook(den, root, { phone, ask, denName = () => location.
     if (!nb) {
       nb = new Notebook(den, { prefix: `nba:${key}:`, key: a.nbKey });
       nb.agent = key;
-      nb.ready = nb.hold(den.notebookLock).then(() => nb.serial(() => nb.load()));
+      nb.held = nb.hold(den.notebookLock);
       agentBooks.set(key, nb);
       addEventListener('pagehide', () => { nb.flush().catch(() => {}); });
-    } else if (nb.given !== a.nbKey) {
+    }
+    // Read (again): the first time, with a new key, or after a load that failed.
+    if (!nb.ready || nb.failed || nb.given !== a.nbKey) {
       nb.given = a.nbKey;
-      nb.ready = nb.ready.catch(() => {}).then(() => nb.serial(() => nb.load()));
+      nb.failed = false;
+      nb.ready = Promise.all([nb.held, nb.ready?.catch(() => {})]).then(() => nb.serial(() => nb.load()))
+        .catch((e) => { nb.failed = true; throw e; });
     }
     return nb.ready.then(() => nb);
   }
@@ -492,6 +496,9 @@ export function mountNotebook(den, root, { phone, ask, denName = () => location.
     if (!String(text).trim()) { box.innerHTML = '<p class="none">Empty. Choose Edit to write.</p>'; return; }
     try {
       box.append(render(parse(text), document, openTitled));
+      // Each box carries the item it was drawn for: a tick on a page changed since is refused.
+      const items = checks(text);
+      for (const c of box.querySelectorAll('input[type="checkbox"][data-n]')) c.dataset.text = items[Number(c.dataset.n)]?.text ?? '';
     } catch {
       // Markdown too deep to draw (a long run of ">"): the words as they are.
       box.replaceChildren();
@@ -608,14 +615,15 @@ export function mountNotebook(den, root, { phone, ask, denName = () => location.
   }
 
   /// A box ticked on the page: no change of words, so the page keeps its writer (by).
-  async function tick(n) {
+  /// Only the item the box was drawn for (notebook.js check refuses another).
+  async function tick(n, text, done) {
     try {
       await settle();
-      const item = checks((await nbook.read(openId)).text || '')[n];
-      if (item) await nbook[item.done ? 'untick' : 'tick'](openId, n, item.text);
-      if (!editing) await drawPage();
+      if (!checks((await nbook.read(openId)).text || '')[n]) say('That item is no longer on the page.', true);
+      else await nbook[done ? 'tick' : 'untick'](openId, n, text);
       await askForKey();
     } catch (e) { fail(e); }
+    if (!editing) await drawPage().catch(() => {});
   }
 
   async function setTags() {
@@ -881,7 +889,7 @@ export function mountNotebook(den, root, { phone, ask, denName = () => location.
   });
   page.addEventListener('change', (e) => {
     const n = e.target.closest?.('.nb-body input[type="checkbox"][data-n]');
-    if (n) tick(Number(n.dataset.n));
+    if (n) tick(Number(n.dataset.n), n.dataset.text ?? '', n.checked);
   });
 
   // ---- The recovery key ------------------------------------------------------
@@ -968,20 +976,44 @@ export function mountNotebook(den, root, { phone, ask, denName = () => location.
   }
 
   /// The notebook in front, or (from den-ui's dialogs) the person's own.
-  async function exportZip(nb = nbook) {
-    if (!nb.nbKey) return say('This device has no notebook yet.');
-    await settle();
+  /// A top-level folder name no folder in files takes yet: name, or "name (2)"…
+  function freeTop(files, name) {
+    const tops = new Set([...files.keys()].filter((f) => f.includes('/')).map((f) => f.split('/')[0].toLowerCase()));
+    let out = name;
+    for (let n = 2; tops.has(out.toLowerCase()); n++) out = `${name} (${n})`;
+    return out;
+  }
+
+  /// A notebook's files as the export writes them.
+  async function filesOf(nb) {
     const pages = await allPages(true, nb);
     const files = layout(nb.index, pages);
     // The Bin too (layout leaves it out): its pages, as if on no shelf, in a
     // top-level "Bin" folder (one no shelf already takes).
     const binned = nb.pages({ binned: true });
     if (binned.length) {
-      const tops = new Set([...files.keys()].filter((f) => f.includes('/')).map((f) => f.split('/')[0].toLowerCase()));
-      let bin = 'Bin';
-      for (let n = 2; tops.has(bin.toLowerCase()); n++) bin = `Bin (${n})`;
+      const bin = freeTop(files, 'Bin');
       const index = { shelves: {}, pages: Object.fromEntries(binned.map(({ id, ...e }) => [id, { ...e, shelf: null, binned: null }])) };
       for (const [path, text] of layout(index, pages)) files.set(`${bin}/${path}`, text);
+    }
+    return files;
+  }
+
+  /// The notebook in front; or, all: the person's own with each of their
+  /// agents' notebooks opened here in an "Agents" folder, one folder each by
+  /// the agent's name (den-ui's Forget and Delete account).
+  async function exportZip(nb = nbook, all = false) {
+    if (!nb.nbKey) return say('This device has no notebook yet.');
+    await settle();
+    const files = await filesOf(nb);
+    const agents = all ? [...agentBooks.values()].filter((b) => b.nbKey) : [];
+    const top = agents.length ? freeTop(files, 'Agents') : '';
+    const names = new Map();
+    for (const b of agents) {
+      const name = agentName(b.agent).replace(/[\\/:*?"<>|]+/g, '-');
+      names.set(name.toLowerCase(), (names.get(name.toLowerCase()) || 0) + 1);
+      const n = names.get(name.toLowerCase());
+      for (const [path, text] of await filesOf(b)) files.set(`${top}/${n > 1 ? `${name} (${n})` : name}/${path}`, text);
     }
     const bytes = zip(files);
     const url = URL.createObjectURL(new Blob([bytes], { type: 'application/zip' }));
@@ -1077,7 +1109,11 @@ export function mountNotebook(den, root, { phone, ask, denName = () => location.
 
   return {
     on,
-    exportZip: () => exportZip(own),
+    exportZip: () => exportZip(own, true),
+    /// The agents' notebooks opened on this page, every listed one opened first
+    /// (den-ui's Forget and Delete account flush them and say what is unsent).
+    agentBooks: () => [...agentBooks.values()],
+    openAgents: () => Promise.all(own.agents().map((a) => agentBook(a.key).catch(() => null))),
     recoveryKey,
     async open() {
       shown = true;

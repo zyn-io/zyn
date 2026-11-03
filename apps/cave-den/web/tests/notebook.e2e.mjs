@@ -270,6 +270,80 @@ try {
   ok(await until(A2.p, async ([k]) => { await window.__den.notebook.sync(); return !!document.querySelector(`#notebook .nb-books [data-book="${k}"]`); }, [scout.key], 30000), "5c. A2's switcher lists the agent's notebook");
   await book(A2.p, scout.key).click();
   ok(await until(A2.p, () => [...document.querySelectorAll('#notebook .nb-tree [data-page]')].some((x) => x.textContent === 'Asks'), null, 20000), '5c. and A2 opens it: the page A wrote is there');
+  // Words typed in the agent's notebook that this device cannot keep yet:
+  // "My notebook" waits for them, and they go to the agent's notebook only.
+  await nb(A.p, 'backlog').click();
+  await row(A.p, 'Asks').click();
+  await nb(A.p, 'edit').click();
+  await A.p.waitForSelector('#notebook .nb-text');
+  await A.p.evaluate(() => { const kv = window.__den.kv; window.__put = kv.put; kv.put = (k, v) => (String(k).startsWith('nba:') ? Promise.reject(new Error('the disk is full')) : window.__put(k, v)); });
+  await A.p.press('#notebook .nb-text', 'Control+End');
+  await A.p.keyboard.type('\nkept through the switch');
+  ok(await until(A.p, () => /Not saved on this device yet/.test(document.querySelector('#notebook .nb-status')?.textContent || ''), null, 5000), '5c. a change in the agent\'s notebook this device cannot keep says so');
+  await book(A.p, '').click();
+  await A.p.waitForTimeout(500);
+  ok(await book(A.p, scout.key).getAttribute('aria-pressed') === 'true' && (await A.p.inputValue('#notebook .nb-text')).endsWith('kept through the switch') && /Not saved on this device yet/.test(await A.p.textContent('#notebook .nb-say')), '5c. "My notebook" meanwhile keeps the agent\'s notebook in front, the words in its editor, and says why');
+  await A.p.evaluate(() => { window.__den.kv.put = window.__put; });
+  ok(await until(A.p, () => !/Not saved/.test(document.querySelector('#notebook .nb-status')?.textContent || ''), null, 10000), '5c. once it can, the device keeps them');
+  await book(A.p, '').click();
+  ok(await until(A.p, () => document.querySelector('#notebook .nb-books [data-book=""]')?.getAttribute('aria-pressed') === 'true' && [...document.querySelectorAll('#notebook .nb-tree [data-page]')].some((x) => x.textContent === 'Plans'), null, 10000), '5c. then "My notebook" is in front');
+  const ownHas = await A.p.evaluate(async () => { const n = window.__den.notebook; const ts = await Promise.all(n.pages().map((x) => n.read(x.id).then((y) => y.text, () => ''))); return ts.some((t) => t.includes('kept through the switch')); });
+  ok(!ownHas, "5c. the words are in no page of A's own");
+  ok(!!(await eventually(() => /Asks/.test(String(agentCli('note-search', 'kept through the switch'))))), "5c. they are on the agent's page Asks");
+
+  // The agent's notebook gets a new key (its owner let go on the den's side,
+  // the agent clears its owner and is A's again) while A writes on a page of it.
+  await book(A.p, scout.key).click();
+  await until(A.p, () => [...document.querySelectorAll('#notebook .nb-tree [data-page]')].some((x) => x.textContent === 'Asks'), null, 10000);
+  await row(A.p, 'Asks').click();
+  await nb(A.p, 'edit').click();
+  await A.p.waitForSelector('#notebook .nb-text');
+  await A.p.press('#notebook .nb-text', 'Control+End');
+  await A.p.keyboard.type('\nduring the new key');
+  await A.p.waitForTimeout(3000);
+  const keyBefore = await A.p.evaluate(([k]) => window.__den.notebook.agents().find((x) => x.key === k)?.nbKey, [scout.key]);
+  await A.p.evaluate(([k]) => window.__den.setAgents(window.__den.myAgents.filter((x) => x !== k)), [scout.key]);
+  ok(!!(await eventually(() => { const st = agentCli('status', '--json'); return typeof st === 'string' && JSON.parse(st).owner?.confirmed === false; })), '5c. the agent sees it is no longer confirmed');
+  const cleared = agentCli('owner', '--clear');
+  ok(typeof cleared === 'string', `5c. the agent clears its owner, and makes a new notebook key (${cleared.err || 'ok'})`);
+  await A.p.press('#notebook .nb-text', 'Control+End');
+  await A.p.keyboard.type('\nafter the agent let go');
+  await A.p.waitForTimeout(500);
+  await A.p.click('#add-agent');
+  await A.p.waitForFunction(() => document.querySelector('#ask')?.open && /--owner \S+$|^epeaky-agent owner \S+$/.test(document.querySelector('#ask input')?.value || ''), null, { timeout: 15000 });
+  const reCode = /(?:--owner|owner) (\S+)$/.exec(await A.p.inputValue('#ask input'))[1];
+  await A.p.click('#ask [data-yes]');
+  const reOwned = agentCli('owner', reCode);
+  ok(typeof reOwned === 'string' && !reOwned.includes('not confirmed'), `5c. A's new code makes it A's again (${reOwned.err || reOwned})`);
+  ok(await until(A.p, ([k, was]) => { const a = window.__den.notebook.agents().find((x) => x.key === k); return !!a && a.nbKey !== was; }, [scout.key, keyBefore], 30000), "5c. A's notebook holds the agent's new key");
+  ok(await until(A.p, () => [...document.querySelectorAll('#notebook .nb-tree [data-page]')].some((x) => x.textContent === 'Asks'), null, 20000), "5c. A's screen shows the agent's notebook under its new key");
+  for (const words of ['during the new key', 'after the agent let go']) {
+    const hit = await eventually(() => { const r = agentCli('note-search', words); return typeof r === 'string' && /Asks/.test(r) && r; }, 30000);
+    ok(!!hit, `5c. "${words}" survives the new key, on Asks or its copy (${hit || agentCli('note-search', words).err || 'not found'})`);
+  }
+  if (await A.p.isVisible('#notebook [data-nb="edit"]') && /Done/.test(await nb(A.p, 'edit').textContent())) await nb(A.p, 'edit').click();
+
+  // Offline, A writes in the agent's notebook: Forget says that change goes
+  // with this device, and its Export holds the agent's notebook.
+  await A.ctx.route(`${DEN}/notes**`, (r) => r.abort());
+  await nb(A.p, 'new-page').click();
+  await answer(A.p, 'Offline ask');
+  await A.p.waitForSelector('#notebook .nb-text');
+  await A.p.fill('#notebook .nb-text', 'written offline');
+  await nb(A.p, 'edit').click();
+  await A.p.waitForSelector('#notebook .nb-body');
+  await A.p.evaluate(() => document.getElementById('forget').click());
+  await A.p.waitForSelector('#ask[open]');
+  ok(/Changes to your agents' notebooks that are not on the den yet are deleted with this device\./.test(await A.p.textContent('#ask')), "5c. Forget says the agent's notebook's unsent change goes with this device");
+  const [agentDl] = await Promise.all([A.p.waitForEvent('download'), A.p.click('#ask [data-more]')]);
+  const agentZip = readFileSync(await agentDl.path());
+  ok(agentZip.includes(Buffer.from('Agents/scout/Offline ask.md')) && agentZip.includes(Buffer.from('written offline')) && agentZip.includes(Buffer.from('Work/Plans.md')), "5c. its Export holds A's notebook and the agent's, under Agents/scout");
+  await A.p.click('#ask [data-close]');
+  await A.ctx.unroute(`${DEN}/notes**`);
+  await book(A.p, '').click();
+  await book(A.p, scout.key).click();
+  ok(!!(await eventually(() => /Offline ask/.test(String(agentCli('notes'))))), '5c. back online, the change goes up to the agent');
+
   // "Remove as your agent" on A's card for it.
   await A.p.click('[data-room="general"]');
   if (await A.p.isHidden('#members')) await A.p.click('#room-meta');

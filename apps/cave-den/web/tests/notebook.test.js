@@ -2309,3 +2309,24 @@ test('a push on its way stops once a new key is asked for', async () => {
   const texts = await Promise.all(allPages(next).map(async (p) => (await next.read(p.id)).text));
   assert.ok(texts.includes('one') && texts.includes('two'), texts.join('|'));
 });
+
+// ---- Task 4, fix round 1 ----------------------------------------------------------
+
+test("the agent's new key reaching the owner's index (addAgent) while the owner's device holds unsent words: they come along as a copy, and nothing of the old key stays listed", async () => {
+  const den = fakeDen();
+  const { g, o1, theirs, ids } = await agentNotebook(den);
+  await o1.nb.addAgent(G, unb64(await g.kv.get('nb:key')));
+  await theirs.edit(ids.fromOwner, { text: 'typed on the owner device' });
+  await g.nb.rotate();
+  // The owner's page hears the new key: its index entry changes (and the key it opened with is let go).
+  await o1.nb.addAgent(G, unb64(await g.kv.get('nb:key')));
+  const opened = new Notebook(o1.client, { fetch: den.fetch, flushMs: 0, prefix: `nba:${G}:`, key: await g.kv.get('nb:key') });
+  await opened.load();
+  await opened.sync();
+  const titles = allPages(opened).map((p) => p.title).sort();
+  assert.equal(titles.filter((t) => t === 'From the owner (copy from this device)').length, 1, titles.join('|'));
+  assert.equal(titles.filter((t) => t === 'From the owner').length, 1, `only the agent's rotated page, none under the old key: ${titles.join('|')}`);
+  const copy = allPages(opened).find((p) => p.title === 'From the owner (copy from this device)');
+  assert.equal((await opened.read(copy.id)).text, 'typed on the owner device');
+  assert.equal(opened.unsent(), 0, 'nothing stuck in the outbox');
+});

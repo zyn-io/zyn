@@ -191,7 +191,10 @@ export class Notebook {
   async switchKey(given) {
     const kv = this.kv;
     const kept = await kv.get(this.slot('key'));
-    if (!kept || kept === given) return;
+    if (kept === given) return;
+    // No key kept but pages are (addAgent and removeAgent let the key go):
+    // they are a key's before, so they go the same way.
+    if (!kept && !(await kv.get(this.slot('index')))) return;
     const index = (await kv.get(this.slot('index'))) || emptyIndex();
     const outbox = (await kv.get(this.slot('outbox'))) || [];
     const carry = (await kv.get(this.slot('carry'))) || [];
