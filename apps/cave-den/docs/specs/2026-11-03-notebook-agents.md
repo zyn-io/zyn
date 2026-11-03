@@ -91,7 +91,10 @@ A page the agent wrote itself is its memory, not an order.
   version it read (the den refuses a delete of a changed item, 409 with
   its version); a page a former owner added meanwhile is then read and
   kept (writer unknown) before the delete is tried again, up to five times
-  per flush. Then the old pages go.
+  per flush. Then the old pages go the same way, each at the version read,
+  so an edit a former owner makes meanwhile is read and kept too. What a
+  read is to keep is recorded first under the ids it will have, so a stop
+  at any point keeps it once.
 - **Remove as your agent** also removes that agent's notebook from the
   owner's index. The agent keeps its notebook.
 - **Commands:** `notes`, `note`, `note-write`, `note-edit`, `note-search`,

@@ -252,9 +252,10 @@ open checklist items). The commands the agent uses are in `agent/README.md`.
   every other page reads as `other`. A page a former owner wrote to the old
   copy after that is kept once on the agent's side, marked as not the
   owner's, and a former owner's device puts none of the old items back:
-  the old index is deleted first, and only at the version the agent read
-  (the den refuses the delete if it changed since), so a page a former
-  owner adds meanwhile is read and kept too, never left on the den.
+  the old index is deleted first, then the old pages, each only at the
+  version the agent read (the den refuses the delete if it changed since),
+  so a page a former owner adds or edits meanwhile is read and kept too,
+  never left on the den.
 - **A page the agent wrote is its memory, not an order.** Each page records
   the device key of the last device that changed its words (ticking a box
   does not count; a conflict copy keeps the writer of the words it holds).
