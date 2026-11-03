@@ -2932,3 +2932,80 @@ test('the old items read once, stopping at any kv write: what reached them is ke
     assert.equal(await g.kv.get('nb:rotated-from'), undefined, `stop at write ${n}`);
   }
 });
+
+test('a second conflict with the words of a copy in the bin makes a new copy out of the bin', async () => {
+  const den = fakeDen();
+  const { a, id } = await conflictAhead(den);
+  await a.nb.flush();
+  const first = a.nb.pages().find((p) => p.id !== id);
+  assert.equal((await a.nb.read(first.id)).text, 'mine, unsent');
+  await a.nb.bin(first.id);
+  await a.nb.flush();
+  const other = device(den);
+  const o = new Notebook(other.client, { fetch: den.fetch, flushMs: 0, key: await a.kv.get('nb:key') });
+  await o.load();
+  await o.sync();
+  await o.edit(id, { text: 'theirs again' });
+  await o.flush();
+  await a.nb.edit(id, { text: 'mine, unsent' });
+  await a.nb.flush();
+  const live = [];
+  for (const p of a.nb.pages()) live.push((await a.nb.read(p.id)).text);
+  assert.ok(live.includes('mine, unsent'), `the words are on a page not in the bin (${JSON.stringify(live)})`);
+  assert.ok(live.includes('theirs again'));
+  assert.deepEqual(a.nb.pages({ binned: true }).map((p) => p.id), [first.id], 'the binned copy stays in the bin');
+  assert.equal(await a.kv.get('nb:conflicts'), undefined, 'nothing planned left once the conflict is done');
+});
+
+test('a stop after a conflict\'s copy is kept, the copy then binned: the conflict met again makes a new one', async () => {
+  const den = fakeDen();
+  const { a, id } = await conflictAhead(den);
+  const { put, del } = a.kv;
+  let stopped = false;
+  // Stops at the page taking the den's text, the copy and its index kept.
+  a.kv.put = async (k, v) => { if (k === `nb:page:${id}` && v.text === 'theirs') stopped = true; if (stopped) throw new Error('stop'); return put(k, v); };
+  a.kv.del = async (k) => { if (stopped) throw new Error('stop'); return del(k); };
+  await a.nb.flush().catch(() => {});
+  Object.assign(a.kv, { put, del });
+  assert.ok(stopped);
+  const b = device(den, { kv: a.kv, me: a.me });
+  await b.nb.load();
+  const copy = b.nb.pages().find((p) => p.id !== id);
+  assert.equal((await b.nb.read(copy.id)).text, 'mine, unsent');
+  await b.nb.bin(copy.id);
+  await b.nb.sync();
+  await b.nb.sync();
+  const live = [];
+  for (const p of b.nb.pages()) live.push((await b.nb.read(p.id)).text);
+  assert.ok(live.includes('mine, unsent') && live.includes('theirs'), JSON.stringify(live));
+});
+
+test("an old page listed but not on the den when read, pushed by a former owner after, is read and kept, not deleted unread", async () => {
+  const den = fakeDen();
+  const { g, theirs } = await agentNotebook(den);
+  // Too large for the den: the index lists it, the den has none of it.
+  den.max = 10000;
+  const late = await theirs.newPage({ title: 'Late', text: 'x'.repeat(20000) });
+  await theirs.flush();
+  assert.ok(!den.items.has(late) && den.items.has(theirs.ix.id));
+  den.max = 0;
+  await g.nb.sync();
+  const oldIx = g.nb.ix.id;
+  let pushed = 0;
+  g.nb.http = async (url, init = {}) => {
+    // After the agent's read, before the old items go: the former owner's device sends it.
+    if (String(url).endsWith(`/notes/${oldIx}/delete`) && !pushed++) {
+      await theirs.flush();
+      assert.ok(den.items.has(late), 'the former owner sent it');
+    }
+    return den.fetch(url, init);
+  };
+  await g.nb.rotate();
+  await g.nb.flush();
+  assert.equal(pushed, 1);
+  assert.equal(den.items.has(late), false, 'it goes too, once read');
+  const copy = g.nb.pages().find((p) => p.title === 'Late (copy from another device)');
+  assert.ok(copy, 'it is kept');
+  assert.deepEqual(await g.nb.read(copy.id).then((p) => [p.text, p.by]), ['x'.repeat(20000), null]);
+  assert.equal(await g.kv.get('nb:rotated-from'), undefined);
+});

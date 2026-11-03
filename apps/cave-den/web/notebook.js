@@ -265,7 +265,7 @@ export class Notebook {
     }
     if (carry.length) await kv.put(this.slot('carry'), carry);
     for (const id of Object.keys(index.pages || {})) await kv.del(this.slot(`page:${id}`));
-    for (const name of ['ver', 'outbox', 'former', 'keyed', 'pending-key', 'remove-agents', 'rotate', 'rotated-from', 'vanished', 'mine', 'index']) await kv.del(this.slot(name));
+    for (const name of ['ver', 'outbox', 'former', 'keyed', 'pending-key', 'remove-agents', 'rotate', 'rotated-from', 'vanished', 'mine', 'conflicts', 'index']) await kv.del(this.slot(name));
     await kv.put(this.slot('key'), given);
   }
 
@@ -983,7 +983,7 @@ export class Notebook {
       // read and kept before it goes.
       for (const [id, r] of Object.entries(old.pages)) {
         tries = 0;
-        while (await this.remove(id, r.write, r.v || undefined) === 'changed') {
+        while (await this.remove(id, r.write, r.v) === 'changed') {
           if (++tries >= OLD_TRIES) return;
           await this.readOld(old, oix, save);
         }
@@ -1335,13 +1335,28 @@ export class Notebook {
     // Its words are whoever's last changed them here (this device's, when it did; a tick does not count).
     const own = this.wrote.has(id) && writer(mine.by) === this.client.me?.key;
     const title = [mine.title, COPY].filter(Boolean).join(' ');
-    // A copy of these words already kept (a stop came before the page took
-    // the den's text): the same conflict, met again, makes none twice.
-    const kept = Object.keys(this.index.pages).find((x) => {
-      const t = x !== id && this.texts.get(x);
-      return t && t.title === title && t.text === mine.text && JSON.stringify(t.tags) === JSON.stringify(mine.tags);
-    });
-    const copy = kept ?? this.addPage({ title, text: mine.text, shelf: e.shelf, tags: mine.tags, order: e.order, by: this.claimed(id, mine), own });
+    // The copy is planned under this page's id (conflicts) before it is kept,
+    // so the same conflict met again after a stop makes none twice: the
+    // planned copy is used while it is listed out of the bin with these words,
+    // and made under its planned id while it is not listed yet. Any other
+    // page, whatever its words, is never taken for it.
+    const plans = (await this.kv.get(this.slot('conflicts'))) || {};
+    const plan = plans[id];
+    const listed = plan && this.index.pages[plan.id];
+    const t = listed && this.texts.get(plan.id);
+    const kept = t && !listed.binned && t.title === title && t.text === mine.text
+      && JSON.stringify(t.tags) === JSON.stringify(mine.tags);
+    let copy = kept ? plan.id : null;
+    if (!copy) {
+      const ref = plan && !listed && !this.index.gone[plan.id] ? plan : newPageRef();
+      if (ref !== plan) {
+        // Plans of pages no longer waiting to go up are done with.
+        for (const x of Object.keys(plans)) if (!this.outbox.has(x)) delete plans[x];
+        plans[id] = ref;
+        await this.kv.put(this.slot('conflicts'), plans);
+      }
+      copy = this.addPage({ title, text: mine.text, shelf: e.shelf, tags: mine.tags, order: e.order, by: this.claimed(id, mine), own, ref });
+    }
     const gen = this.gen.get(id);
     if (theirs) {
       this.keepsWords(id, mine, theirs.page);
@@ -1364,6 +1379,11 @@ export class Notebook {
     if (this.gen.get(id) === gen) this.outbox.delete(id);
     if (!theirs) await this.kv.del(this.slot(`page:${id}`));
     await this.saveState();
+    // The conflict done: its plan goes (one left by a stop here is done with
+    // later, or finds its copy holding these words already).
+    const left = (await this.kv.get(this.slot('conflicts'))) || {};
+    delete left[id];
+    if (Object.keys(left).length) await this.kv.put(this.slot('conflicts'), left); else await this.kv.del(this.slot('conflicts'));
     // The copy, and the page whose editor now shows the den's text.
     this.emit('conflict', copy, { page: id });
   }
