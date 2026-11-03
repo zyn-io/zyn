@@ -54,6 +54,7 @@ export class Notebook {
     this.moved = new Map(); // a page's id before a new key → its id now
     this.writes = 0; // changes on their way (a new key waits for them)
     this.rotating = null; // a new key being made (changes wait for it)
+    this.unfinished = false; // a new key whose making failed part way: memory is read again from kv first
     this.clear();
   }
 
@@ -142,7 +143,7 @@ export class Notebook {
     // An agent's notebook whose key in the owner's index is not the one kept
     // here (the agent has a new key): the one given wins, and what was not
     // sent under the old one comes along as pages.
-    const carried = this.given && holding && this.prefix.startsWith('nba:') ? await this.switchKey(this.given) : [];
+    if (this.given && holding && this.prefix.startsWith('nba:')) await this.switchKey(this.given);
     this.pending = !!(await this.kv.get(this.slot('pending-key')));
     this.removing = (await this.kv.get(this.slot('remove-agents'))) || [];
     this.rotateDue = !!(await this.kv.get(this.slot('rotate')));
@@ -164,30 +165,44 @@ export class Notebook {
       const p = await this.kv.get(this.slot(`page:${id}`));
       if (p) this.texts.set(id, p);
     }
-    if (carried.length) {
-      const ids = carried.map((p) => this.addPage({ title: [p.title, COPY].filter(Boolean).join(' '), text: p.text || '', shelf: null, tags: p.tags || [] }));
-      await this.persist(ids, true);
-    }
+    if (holding) await this.takeCarried();
     return true;
   }
 
+  /// Pages carried over from a key this device no longer uses (carry), added
+  /// as pages of this notebook under the ids the record gives them, so a
+  /// second try adds none twice; the record goes once they are kept.
+  async takeCarried() {
+    const carry = (await this.kv.get(this.slot('carry'))) || [];
+    if (!carry.length) return;
+    const ids = [];
+    for (const c of carry) {
+      if (this.index.pages[c.ref.id]) continue;
+      const p = c.page;
+      ids.push(this.addPage({ title: [p.title, COPY].filter(Boolean).join(' '), text: typeof p.text === 'string' ? p.text : '', shelf: null, tags: Array.isArray(p.tags) ? p.tags.filter((t) => typeof t === 'string') : [], ref: c.ref }));
+    }
+    await this.persist(ids, true);
+    await this.kv.del(this.slot('carry'));
+  }
+
   /// Another key kept under this prefix than the one given: this prefix's
-  /// state goes, but the pages not yet sent are given back to be kept.
+  /// state goes. The pages not yet sent are kept first, in one record (carry)
+  /// that load takes once the given key is kept (takeCarried).
   async switchKey(given) {
     const kv = this.kv;
     const kept = await kv.get(this.slot('key'));
-    if (!kept || kept === given) return [];
+    if (!kept || kept === given) return;
     const index = (await kv.get(this.slot('index'))) || emptyIndex();
     const outbox = (await kv.get(this.slot('outbox'))) || [];
-    const carried = [];
+    const carry = (await kv.get(this.slot('carry'))) || [];
     for (const id of outbox) {
-      const p = index.pages?.[id] && await kv.get(this.slot(`page:${id}`));
-      if (p) carried.push(p);
+      const page = index.pages?.[id] && !carry.some((c) => c.from === id) && await kv.get(this.slot(`page:${id}`));
+      if (page) carry.push({ from: id, ref: newPageRef(), page });
     }
+    if (carry.length) await kv.put(this.slot('carry'), carry);
     for (const id of Object.keys(index.pages || {})) await kv.del(this.slot(`page:${id}`));
     for (const name of ['index', 'ver', 'outbox', 'former', 'keyed', 'pending-key', 'remove-agents', 'rotate', 'rotated-from', 'vanished']) await kv.del(this.slot(name));
     await kv.put(this.slot('key'), given);
-    return carried;
   }
 
   /// Read again from kv, in a tab that does not hold the notebook; one at a
@@ -448,8 +463,7 @@ export class Notebook {
     return id;
   }
 
-  addPage({ title, text, shelf, tags, order }) {
-    const ref = newPageRef();
+  addPage({ title, text, shelf, tags, order, ref = newPageRef() }) {
     const at = Date.now();
     this.texts.set(ref.id, this.written({ v: 1, title, text, tags: [...tags], at }));
     this.index.pages[ref.id] = {
@@ -696,6 +710,7 @@ export class Notebook {
   /// names it by its new one.
   async write(f, args) {
     while (this.rotating) await this.rotating;
+    if (this.unfinished) await this.settle();
     args = args.map((x) => (typeof x === 'string' && this.moved.has(x) ? this.moved.get(x) : x));
     this.writes++;
     try {
@@ -719,6 +734,8 @@ export class Notebook {
     this.rotating = new Promise((r) => { done = r; });
     try {
       while (this.writes) await new Promise((r) => { this.idle = r; });
+      // One already begun: finished from its record, never begun again.
+      if (await this.kv.get(this.slot('rotating'))) { this.unfinished = true; await this.settle(); return; }
       await this.pull();
       for (const id of Object.keys(this.index.pages)) {
         try { await this.read(id); } catch (e) { if (!e.missing) throw e; }
@@ -734,14 +751,34 @@ export class Notebook {
         r.index.pages[ref.id] = { ...clone(e), key: ref.key, write: ref.write };
       }
       await this.kv.put(this.slot('rotating'), r);
-      await this.finishRotation(r);
-      for (const [o, n] of Object.entries(r.map)) this.moved.set(o, n);
-      await this.load();
-      this.emit('changed');
+      // From here, a failure leaves this device's memory behind kv: it is
+      // read again from kv, the record finished, before anything else runs.
+      this.unfinished = true;
+      await this.settle();
+    } catch (e) {
+      if (this.unfinished) await this.settle().catch(() => {});
+      throw e;
     } finally {
       this.rotating = null;
       done();
     }
+  }
+
+  /// A new key's record left in kv (a failure part way, here or before a
+  /// reload): finished, and this notebook read again from kv. One at a time.
+  settle() {
+    this.settling ??= (async () => {
+      const r = await this.kv.get(this.slot('rotating'));
+      if (!r && !this.unfinished) return;
+      if (r) {
+        await this.finishRotation(r);
+        for (const [o, n] of Object.entries(r.map)) this.moved.set(o, n);
+      }
+      await this.load();
+      this.unfinished = false;
+      this.emit('changed');
+    })().finally(() => { this.settling = null; });
+    return this.settling;
   }
 
   /// A new key made from its record (rotating), here only: the pages under
@@ -953,6 +990,8 @@ export class Notebook {
 
   async syncNow() {
     if (!this.nbKey || !this.session() || this.readOnly) return;
+    await this.settle();
+    if (!this.nbKey) return;
     try {
       await this.takeRemovals();
       if (await this.rotationDue()) await this.rotateNow(); else await this.pull();
@@ -1022,6 +1061,8 @@ export class Notebook {
   /// Pages first, then the index that lists them.
   async push() {
     if (!this.nbKey || !this.session() || this.readOnly) return;
+    await this.settle();
+    if (!this.nbKey) return;
     if (this.vanished || await this.kv.get(this.slot('vanished'))) { this.vanished = true; return; }
     // Nothing goes up under a key whose new one is due: the new one first.
     if (await this.rotationDue()) {
@@ -1041,9 +1082,12 @@ export class Notebook {
       const tried = new Set();
       for (let id; (id = [...this.outbox].find((x) => x !== ix.id && !tried.has(x)));) {
         tried.add(id);
+        // A new key asked for meanwhile: nothing more under this one.
+        if (await this.rotationDue()) return;
         if (await this.pushPage(id) === 'stop') return;
         await this.saveState();
       }
+      if (await this.rotationDue()) return;
       if (this.outbox.has(ix.id)) await this.pushIndex();
       if (!this.outbox.size && this.rotated) await this.dropRotated();
     } catch (e) {

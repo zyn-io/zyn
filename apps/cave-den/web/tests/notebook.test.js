@@ -2101,3 +2101,105 @@ test('a tab that takes the notebook over finishes a new key left unfinished, and
   await second.sync();
   assert.ok(second.pages().some((p) => p.title === 'From the owner'));
 });
+
+// ---- Fix round 3 ----------------------------------------------------------------
+
+test('a key switch on an owner device that stops at any point keeps the pages it had not sent', async () => {
+  let crashed = true;
+  for (let n = 0; crashed; n++) {
+    const den = fakeDen();
+    const { g, o1, theirs } = await agentNotebook(den);
+    await theirs.newPage({ title: 'Not sent', text: 'owner words' });
+    await g.nb.rotate();
+    const now = await g.kv.get('nb:key');
+    const { put, del } = o1.kv;
+    let i = 0;
+    const step = (k) => { if (k.startsWith(`nba:${G}:`) && i++ === n) throw new Error('crash'); };
+    o1.kv.put = async (k, v) => { step(k); return put(k, v); };
+    o1.kv.del = async (k) => { step(k); return del(k); };
+    crashed = false;
+    const opened = new Notebook(o1.client, { fetch: den.fetch, flushMs: 0, prefix: `nba:${G}:`, key: now });
+    try { await opened.load(); } catch (e) { assert.equal(e.message, 'crash'); crashed = true; }
+    Object.assign(o1.kv, { put, del });
+    const again = new Notebook(o1.client, { fetch: den.fetch, flushMs: 0, prefix: `nba:${G}:`, key: now });
+    await again.load();
+    await again.sync();
+    const titles = again.pages().map((p) => p.title);
+    assert.equal(titles.filter((t) => t === 'Not sent (copy from this device)').length, 1, `stopped at write ${n}: ${titles}`);
+    assert.ok(titles.includes('From the owner'), `${n}: ${titles}`);
+    assert.equal(await o1.kv.get(`nba:${G}:carry`), undefined);
+    await again.flush();
+    await g.nb.sync();
+    assert.ok(g.nb.pages().some((p) => p.title === 'Not sent (copy from this device)'), `reaches the agent (${n})`);
+  }
+});
+
+test('a new key that fails part way is finished from its record by the same notebook, and nothing is lost', async () => {
+  for (const fail of ['page del', 'ver put']) for (const first of ['edit', 'rotate']) {
+    const den = fakeDen();
+    const { g, ids } = await agentNotebook(den);
+    await g.nb.edit(ids.own, { text: 'unsent words' });
+    const { put, del } = g.kv;
+    let flipped = false;
+    let broken = true; // the store refuses until it is restored, so the settling right after fails too
+    let dels = 0;
+    g.kv.put = async (k, v) => {
+      if (k === 'nb:key') flipped = true;
+      else if (fail === 'ver put' && flipped && broken && k === 'nb:ver') throw new Error('kv put failed');
+      return put(k, v);
+    };
+    g.kv.del = async (k) => {
+      if (fail === 'page del' && flipped && broken && k.startsWith('nb:page:') && ++dels >= 2) throw new Error('kv del failed');
+      return del(k);
+    };
+    await assert.rejects(g.nb.rotate());
+    assert.ok(await g.kv.get('nb:rotating'), 'left unfinished');
+    broken = false;
+    if (first === 'rotate') await g.nb.rotate();
+    await g.nb.edit(ids.own, { text: 'unsent words 2' });
+    await g.nb.newPage({ title: 'Later', text: 'later page' });
+    await g.nb.flush();
+    await g.nb.flush();
+    const want = ['unsent words 2', 'later page', '- [ ] fetch the report', 'in the bin', 'on a shelf'].sort();
+    const mine = await Promise.all(allPages(g.nb).map(async (p) => (await g.nb.read(p.id)).text));
+    assert.deepEqual(mine.sort(), want, `${fail}, ${first} first, in memory`);
+    const again = new Notebook(g.client, { fetch: den.fetch, flushMs: 0 });
+    await again.load();
+    await again.sync();
+    await again.flush();
+    const re = await Promise.all(allPages(again).map(async (p) => (await again.read(p.id)).text));
+    assert.deepEqual(re.sort(), want, `${fail}, ${first} first, reloaded`);
+    // No page kept here that no index lists.
+    const listed = new Set(Object.keys(again.index.pages));
+    const kept = [...g.kv.m.keys()].filter((k) => k.startsWith('nb:page:')).map((k) => k.slice(8));
+    assert.deepEqual(kept.filter((id) => !listed.has(id)), [], `${fail}, ${first} first`);
+    assert.equal(await g.kv.get('nb:rotating'), undefined);
+  }
+});
+
+test('a push on its way stops once a new key is asked for', async () => {
+  const den = fakeDen();
+  const { g, ids } = await agentNotebook(den);
+  const oldIds = new Set([g.nb.ix.id, ...Object.keys(g.nb.index.pages)]);
+  await g.nb.edit(ids.own, { text: 'one' });
+  await g.nb.edit(ids.shelved, { text: 'two' });
+  let asked = false;
+  g.nb.http = async (url, init = {}) => {
+    const r = await den.fetch(url, init);
+    if (!asked && init.method === 'POST' && /\/notes\/[0-9a-f]{64}$/.test(url)) { asked = true; await g.kv.put('nb:rotate', true); }
+    return r;
+  };
+  den.posts.length = 0;
+  await g.nb.flush();
+  assert.equal(den.posts.length, 1, 'only the page already on its way');
+  assert.ok(g.nb.unsent() > 0, 'the rest waits');
+  den.posts.length = 0;
+  await g.nb.flush();
+  assert.equal(den.posts.some((id) => oldIds.has(id)), false, 'nothing more under the old key');
+  const reader = device(den);
+  const next = new Notebook(reader.client, { fetch: den.fetch, flushMs: 0, prefix: `nba:${G}:`, key: await g.kv.get('nb:key') });
+  await next.load();
+  await next.sync();
+  const texts = await Promise.all(allPages(next).map(async (p) => (await next.read(p.id)).text));
+  assert.ok(texts.includes('one') && texts.includes('two'), texts.join('|'));
+});
