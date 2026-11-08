@@ -501,9 +501,17 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let parent = path.parent().ok_or("no parent directory")?;
     std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     let tmp = parent.join(format!(".{}.tmp", path.file_name().and_then(|n| n.to_str()).unwrap_or("file")));
-    std::fs::write(&tmp, bytes)
-        .and_then(|_| std::fs::rename(&tmp, path))
-        .map_err(|e| format!("{}: {e}", path.display()))
+    // Whole or not at all, and on disk before it is relied on (review L4):
+    // written, fsynced, renamed, and the directory fsynced.
+    (|| {
+        use std::io::Write as _;
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        std::fs::rename(&tmp, path)?;
+        std::fs::File::open(parent)?.sync_all()
+    })()
+    .map_err(|e| format!("{}: {e}", path.display()))
 }
 
 // ---------------------------------------------------------------------------
@@ -519,6 +527,10 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
 #[derive(Default, Clone, Debug, PartialEq, Eq)]
 pub struct Seen {
     map: BTreeMap<u64, ([u8; 32], [u8; 32])>,
+    /// The Zcash transaction and height the index gave each verified anchor,
+    /// when known (lines written before this was kept have none). A later
+    /// index that changes either is a second history (review S-2).
+    zcash: BTreeMap<u64, (String, u64)>,
 }
 
 impl Seen {
@@ -536,19 +548,57 @@ impl Seen {
         };
         let mut s = Seen::default();
         for (i, line) in text.lines().enumerate().filter(|(_, l)| !l.trim().is_empty()) {
-            let mut f = line.split_whitespace();
-            let parsed = (|| Some((f.next()?.parse::<u64>().ok()?, unhex32(f.next()?)?, unhex32(f.next()?)?)))();
+            let f: Vec<&str> = line.split_whitespace().collect();
+            let parsed = (|| Some((f.first()?.parse::<u64>().ok()?, unhex32(f.get(1)?)?, unhex32(f.get(2)?)?)))();
             let Some((e, r, a)) = parsed else {
                 return Err(format!("{} line {} does not parse", path.display(), i + 1));
             };
+            match f.len() {
+                3 => {}
+                5 if f[3].len() == 64 && f[3].bytes().all(|b| b.is_ascii_hexdigit()) => {
+                    let h = f[4].parse::<u64>().map_err(|_| format!("{} line {} does not parse", path.display(), i + 1))?;
+                    s.zcash.insert(e, (f[3].to_ascii_lowercase(), h));
+                }
+                _ => return Err(format!("{} line {} does not parse", path.display(), i + 1)),
+            }
             s.map.insert(e, (r, a));
         }
         Ok(s)
     }
 
     pub fn save(&self, path: &Path) -> Result<(), String> {
-        let text: String = self.map.iter().map(|(e, (r, a))| format!("{e} {} {}\n", hex(r), hex(a))).collect();
+        let text: String = self
+            .map
+            .iter()
+            .map(|(e, (r, a))| match self.zcash.get(e) {
+                Some((t, h)) => format!("{e} {} {} {t} {h}\n", hex(r), hex(a)),
+                None => format!("{e} {} {}\n", hex(r), hex(a)),
+            })
+            .collect();
         write_atomic(path, text.as_bytes())
+    }
+
+    /// The Zcash transaction and height remembered for `epoch`.
+    pub fn zcash_of(&self, epoch: u64) -> Option<&(String, u64)> {
+        self.zcash.get(&epoch)
+    }
+
+    /// Every verified anchor as an index line, oldest first, with the txid
+    /// and height remembered (or `fallback`'s, for a line kept before they
+    /// were): what a replica keeps as its index, never shorter than what it
+    /// verified (review S-6).
+    pub fn as_index(&self, fallback: &[IndexEntry]) -> Vec<IndexEntry> {
+        self.map
+            .iter()
+            .map(|(e, (r, a))| {
+                let (txid, height) = match (self.zcash.get(e), fallback.iter().find(|f| f.epoch == *e)) {
+                    (Some((t, h)), _) => (t.clone(), *h),
+                    (None, Some(f)) => (f.txid.clone(), f.height),
+                    (None, None) => ("0".repeat(64), 0),
+                };
+                IndexEntry { epoch: *e, root: *r, anchor_id: *a, txid, height }
+            })
+            .collect()
     }
 
     pub fn len(&self) -> usize {
@@ -590,7 +640,16 @@ impl Seen {
                         hex(&e.anchor_id)
                     ))
                 }
-                Some(_) => {}
+                Some(e) => {
+                    if let Some((t, h)) = self.zcash.get(epoch) {
+                        if !e.txid.eq_ignore_ascii_case(t) || e.height != *h {
+                            return Err(format!(
+                                "second history: epoch {epoch} was verified as anchored in {t} at height {h}, and the index now says {} at height {}",
+                                e.txid, e.height
+                            ));
+                        }
+                    }
+                }
             }
         }
         Ok(())
@@ -600,14 +659,38 @@ impl Seen {
     /// is refused, so a caller that skipped [`Self::check_index`] still
     /// cannot overwrite history.
     pub fn record(&mut self, epoch: u64, root: [u8; 32], id: [u8; 32]) -> Result<bool, String> {
-        match self.map.get(&epoch) {
-            Some((r, a)) if *r == root && *a == id => Ok(false),
+        self.record_on(epoch, root, id, None)
+    }
+
+    /// [`Self::record`], with the Zcash transaction and height the index
+    /// gives: kept the first time, and any other later is refused.
+    pub fn record_on(&mut self, epoch: u64, root: [u8; 32], id: [u8; 32], zcash: Option<(&str, u64)>) -> Result<bool, String> {
+        let mut changed = false;
+        if let Some((t, h)) = zcash {
+            match self.zcash.get(&epoch) {
+                Some((kt, kh)) if !kt.eq_ignore_ascii_case(t) || *kh != h => {
+                    return Err(format!("second history at epoch {epoch}: anchored in {kt} at {kh} was verified, {t} at {h} offered"))
+                }
+                Some(_) => {}
+                None if self.map.get(&epoch).is_none_or(|(r, a)| *r == root && *a == id) => {
+                    self.zcash.insert(epoch, (t.to_ascii_lowercase(), h));
+                    changed = true;
+                }
+                None => {}
+            }
+        }
+        let r = match self.map.get(&epoch) {
+            Some((r, a)) if *r == root && *a == id => Ok(changed),
             Some((r, _)) => Err(format!("second history at epoch {epoch}: {} was verified, {} offered", hex(r), hex(&root))),
             None => {
                 self.map.insert(epoch, (root, id));
                 Ok(true)
             }
+        };
+        if r.is_err() && changed {
+            self.zcash.remove(&epoch);
         }
+        r
     }
 }
 
@@ -673,13 +756,70 @@ pub fn judge(terms: &Terms, answers: &[MirrorAnswer], quorum: usize) -> FenceVie
     }
 }
 
+/// A reading of the clocks a lease is measured on (review S-7).
+///
+/// `Instant` is CLOCK_MONOTONIC on Linux (CLOCK_UPTIME_RAW on macOS), which
+/// stops while the host is suspended or the VM paused: a sequencer frozen for
+/// longer than its lease would wake still holding it. So a lease also reads
+/// the clock that keeps running through sleep (CLOCK_BOOTTIME on Linux,
+/// CLOCK_MONOTONIC on macOS) and the wall clock, and counts the **longest**
+/// of the three elapsed times. A clock that jumps forward ends the lease
+/// early, which only pauses the chain; none of them can make it longer.
+#[derive(Clone, Copy, Debug)]
+pub struct Stamp {
+    pub mono: std::time::Instant,
+    /// Since boot, counting sleep, where the platform has such a clock.
+    pub boot: Option<std::time::Duration>,
+    /// Since the Unix epoch.
+    pub wall: std::time::Duration,
+}
+
+/// The clock that keeps running while the host sleeps.
+fn boot_clock() -> Option<std::time::Duration> {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let id = libc::CLOCK_BOOTTIME;
+    #[cfg(target_os = "macos")]
+    let id = libc::CLOCK_MONOTONIC;
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+    {
+        let mut t = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+        // SAFETY: a valid clock id and a pointer to a timespec we own.
+        if unsafe { libc::clock_gettime(id, &mut t) } == 0 && t.tv_sec >= 0 && t.tv_nsec >= 0 {
+            return Some(std::time::Duration::new(t.tv_sec as u64, t.tv_nsec as u32));
+        }
+    }
+    None
+}
+
+impl Stamp {
+    pub fn now() -> Stamp {
+        Stamp {
+            mono: std::time::Instant::now(),
+            boot: boot_clock(),
+            wall: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default(),
+        }
+    }
+
+    /// How long since `earlier`: the longest any of the clocks says. A clock
+    /// that went back counts nothing.
+    pub fn since(&self, earlier: &Stamp) -> std::time::Duration {
+        let mono = self.mono.saturating_duration_since(earlier.mono);
+        let boot = match (self.boot, earlier.boot) {
+            (Some(a), Some(b)) => a.saturating_sub(b),
+            _ => std::time::Duration::ZERO,
+        };
+        mono.max(boot).max(self.wall.saturating_sub(earlier.wall))
+    }
+}
+
 /// How long a fence check vouches for: sealing is allowed only while the
-/// last clear check *started* less than `secs` ago. `secs == 0` turns the
-/// lease off (a handoff seen still fences).
+/// last clear check *started* less than `secs` ago, by every clock
+/// ([`Stamp::since`]). `secs == 0` turns the lease off (a handoff seen still
+/// fences).
 #[derive(Clone, Copy, Debug)]
 pub struct Lease {
     pub secs: u64,
-    renewed_at: Option<std::time::Instant>,
+    renewed_at: Option<Stamp>,
 }
 
 impl Lease {
@@ -688,16 +828,44 @@ impl Lease {
     }
 
     /// A clear check that started at `started`.
-    pub fn renew(&mut self, started: std::time::Instant) {
-        if self.renewed_at.is_none_or(|t| started > t) {
+    pub fn renew(&mut self, started: Stamp) {
+        if self.renewed_at.is_none_or(|t| started.mono > t.mono) {
             self.renewed_at = Some(started);
         }
     }
 
-    pub fn held(&self, now: std::time::Instant) -> bool {
-        self.secs == 0
-            || self.renewed_at.is_some_and(|t| now.saturating_duration_since(t) < std::time::Duration::from_secs(self.secs))
+    pub fn held(&self, now: Stamp) -> bool {
+        self.secs == 0 || self.renewed_at.is_some_and(|t| now.since(&t) < std::time::Duration::from_secs(self.secs))
     }
+}
+
+/// The longest lease a sequencer may run with on mainnet: the node refuses a
+/// longer `ZYN_FENCE_LEASE_SECS`, and a promotion waits this out whatever its
+/// own environment says (review S-8).
+pub const MAX_LEASE_SECS: u64 = 600;
+/// The longest interval between a node's fence checks (`ZYN_FENCE_CHECK_SECS`
+/// is clamped to it): with the lease off, how long a node may go on after a
+/// handoff appears.
+pub const MAX_CHECK_SECS: u64 = 20;
+pub const ENV_MAX_LEASE: &str = "ZYN_FENCE_MAX_LEASE_SECS";
+
+/// The lease cap for `chain`: [`MAX_LEASE_SECS`] on mainnet, always; on other
+/// chains `ZYN_FENCE_MAX_LEASE_SECS` may lower or raise it (drills).
+pub fn max_lease(chain: u32) -> Result<u64, String> {
+    if chain == 26460 {
+        return Ok(MAX_LEASE_SECS);
+    }
+    match std::env::var(ENV_MAX_LEASE).ok().filter(|v| !v.trim().is_empty()) {
+        None => Ok(MAX_LEASE_SECS),
+        Some(v) => v.trim().parse().map_err(|_| format!("{ENV_MAX_LEASE} must be a number of seconds, not {v:?}")),
+    }
+}
+
+/// How long a promotion waits after its handoff is on every mirror before the
+/// new node may seal: the longest lease any node of the chain may hold, or
+/// the longest gap between fence checks, whichever is more.
+pub fn promotion_wait(chain: u32) -> Result<u64, String> {
+    Ok(max_lease(chain)?.max(MAX_CHECK_SECS))
 }
 
 /// Ask every mirror for `rel`. A 404 is an answer; anything else that is
@@ -994,6 +1162,20 @@ pub fn next_handoff(chain: u32, terms: &Terms, rebuilt: &Rebuilt, sequencer: [u8
 /// Write the data directory `zyn-object-node` resumes from. `out` must not
 /// hold a chain already.
 pub fn write_data_dir(out: &Path, chain: u32, rebuilt: &Rebuilt, terms: &Terms, bundles: &[Bundled], not_before: u64) -> Result<(), String> {
+    write_data_dir_following(out, chain, rebuilt, terms, bundles, not_before, &[])
+}
+
+/// [`write_data_dir`], with exit payments the promotion scan found on Zcash
+/// for the new node to follow (`chain-<id>.exits-inflight`).
+pub fn write_data_dir_following(
+    out: &Path,
+    chain: u32,
+    rebuilt: &Rebuilt,
+    terms: &Terms,
+    bundles: &[Bundled],
+    not_before: u64,
+    inflight: &[crate::object_exit::InFlight],
+) -> Result<(), String> {
     if out.join(format!("chain-{chain}.object-state")).exists() || zyn::journal::dir_for(out, chain).exists() {
         return Err(format!("{} already holds chain {chain}; promote into an empty directory", out.display()));
     }
@@ -1037,6 +1219,9 @@ pub fn write_data_dir(out: &Path, chain: u32, rebuilt: &Rebuilt, terms: &Terms, 
         )
         .as_bytes(),
     )?;
+    if !inflight.is_empty() {
+        write_atomic(&out.join(format!("chain-{chain}.exits-inflight")), crate::object_exit::encode_inflight(inflight).as_bytes())?;
+    }
     // State last: a node finding a state file trusts the directory, so it
     // appears only once everything beside it is in place.
     write_atomic(&out.join(format!("chain-{chain}.object-state")), &rebuilt.vm.encode())?;
@@ -1054,6 +1239,15 @@ pub struct VaultSend {
     pub txid: String,
     /// `(chain, epoch, anchor id)` for each anchor memo it carries.
     pub anchors: Vec<(u32, u64, [u8; 32])>,
+    /// `(chain, exits)` of each ZYX memo the vault wrote in it.
+    pub exits: Vec<(u32, Vec<u32>)>,
+    /// Payments out of the vault it makes, as the vault's keys see them:
+    /// shielded outputs its OVK recovers that are not the vault's own, and
+    /// transparent outputs.
+    pub outflows: usize,
+    pub expiry: u32,
+    /// The transaction, to follow (or rebroadcast) after a promotion.
+    pub raw: Vec<u8>,
 }
 
 /// One transaction as the vault-spend scan reads it.
@@ -1068,6 +1262,11 @@ pub struct TxView {
     pub by_vault: bool,
     /// `(chain, epoch, anchor id)` of the anchor memos the vault sent in it.
     pub anchors: Vec<(u32, u64, [u8; 32])>,
+    /// `(chain, exits)` of the ZYX memos the vault sent in it.
+    pub exits: Vec<(u32, Vec<u32>)>,
+    pub outflows: usize,
+    pub expiry: u32,
+    pub raw: Vec<u8>,
 }
 
 impl TxView {
@@ -1084,6 +1283,15 @@ impl TxView {
             .iter()
             .filter_map(|s| Anchor::parse_memo(&s.memo))
             .collect();
+        let exits = scanned
+            .actions
+            .iter()
+            .filter(|a| a.by_vault)
+            .filter_map(|a| a.memo.as_deref().and_then(zyn_custody::memo::exits_of))
+            .collect();
+        let (shielded, transparent, expiry) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| keys.outflows_seen(raw)))
+            .map_err(|_| format!("transaction {} at height {height}: reading its outputs panicked", hex(&display)))?
+            .map_err(|e| format!("transaction {} at height {height}: its outputs do not parse ({e:?})", hex(&display)))?;
         Ok(TxView {
             txid,
             height,
@@ -1091,6 +1299,10 @@ impl TxView {
             received: scanned.actions.iter().filter_map(|a| a.ours).collect(),
             by_vault: scanned.actions.iter().any(|a| a.by_vault),
             anchors,
+            exits,
+            outflows: shielded + transparent,
+            expiry,
+            raw: raw.to_vec(),
         })
     }
 }
@@ -1142,17 +1354,31 @@ impl VaultSpendScan {
         self.received.contains(&nf.to_bytes()) || store.holds_nullifier(nf, &self.fvk)
     }
 
+    /// Whether `tx` spends a note of the vault's (one the trees hold, or one
+    /// paid to it during the scan).
+    pub fn spends_vault(&self, tx: &TxView) -> bool {
+        tx.spent.iter().any(|(pool, nf)| self.is_vault_nullifier(*pool, nf))
+    }
+
     /// Take one transaction, in chain order.
     pub fn take(&mut self, tx: TxView) {
         self.transactions += 1;
-        let spends = tx.spent.iter().any(|(pool, nf)| self.is_vault_nullifier(*pool, nf));
+        let spends = self.spends_vault(&tx);
         for n in &tx.received {
             self.received.insert(n.nullifier(&self.fvk).to_bytes());
         }
         if spends || tx.by_vault {
             let mut display = tx.txid;
             display.reverse();
-            self.sends.push(VaultSend { height: tx.height, txid: hex(&display), anchors: tx.anchors });
+            self.sends.push(VaultSend {
+                height: tx.height,
+                txid: hex(&display),
+                anchors: tx.anchors,
+                exits: tx.exits,
+                outflows: tx.outflows,
+                expiry: tx.expiry,
+                raw: tx.raw,
+            });
         }
     }
 
@@ -1233,25 +1459,57 @@ pub fn check_trees(
 
 /// Vault spends past the base that this history does not explain. Anything
 /// here is money the old sequencer moved that the standby does not know
-/// about: an anchor whose bundle never reached a mirror (and any exits it
-/// carried), or an exit paid on its own. Promoting over one pays it twice.
+/// about: an anchor whose bundle never reached a mirror, a payment out of the
+/// vault that names no exits, or a transaction that names nothing of this
+/// history. Promoting over one pays it twice.
 ///
-/// Explained: a transaction the index lists (an anchor this history has).
+/// Explained only by what the scan decoded from the transaction itself
+/// (review S-2): an anchor memo this history holds, or a ZYX memo naming the
+/// exits it pays. A txid the index lists explains nothing — the index is a
+/// file anyone with a mirror token can rewrite. A transaction that pays out
+/// (outputs the vault's OVK recovers, or transparent outputs) must name its
+/// exits, anchor or not: that is how an exit riding the last anchor is seen
+/// (review S-1).
 pub fn unexplained_sends(chain: u32, sends: &[VaultSend], bundles: &[Bundled]) -> Vec<String> {
-    let known: std::collections::BTreeSet<String> = bundles.iter().map(|b| b.entry.txid.to_lowercase()).collect();
+    let held: std::collections::BTreeSet<(u64, [u8; 32])> = bundles.iter().map(|b| (b.anchor.checkpoint.epoch, b.anchor.id())).collect();
     let mut out = Vec::new();
     for s in sends {
-        if known.contains(&s.txid.to_lowercase()) {
-            continue;
-        }
-        let ours: Vec<&(u32, u64, [u8; 32])> = s.anchors.iter().filter(|(c, _, _)| *c == chain).collect();
-        if ours.is_empty() {
-            out.push(format!("{} at height {}: a vault payment no anchor in this history carries (an exit paid alone?)", s.txid, s.height));
-        } else {
-            for (_, epoch, id) in ours {
+        let anchors: Vec<&(u32, u64, [u8; 32])> = s.anchors.iter().filter(|(c, _, _)| *c == chain).collect();
+        let exits: Vec<&u32> = s.exits.iter().filter(|(c, _)| *c == chain).flat_map(|(_, x)| x).collect();
+        for (_, epoch, id) in &anchors {
+            if !held.contains(&(*epoch, *id)) {
                 out.push(format!("{} at height {}: anchor {} for epoch {epoch}, which this history does not hold", s.txid, s.height, hex(id)));
             }
         }
+        if s.outflows > 0 && exits.is_empty() {
+            out.push(format!(
+                "{} at height {}: it pays {} output(s) out of the vault and names no exits (no ZYX memo) — an exit paid that the ledger cannot match",
+                s.txid, s.height, s.outflows
+            ));
+        } else if anchors.is_empty() && exits.is_empty() {
+            out.push(format!("{} at height {}: a vault payment that names no anchor of this history and no exits", s.txid, s.height));
+        }
+    }
+    out
+}
+
+/// The exits the promoted state still owes that a vault send in the scan
+/// pays (its ZYX memo names them): followed by the new node as payments in
+/// flight, to `SettleExit` once buried, instead of paid again (review S-1).
+pub fn paid_exits(chain: u32, sends: &[VaultSend], owed: &std::collections::BTreeSet<u32>) -> Vec<crate::object_exit::InFlight> {
+    let mut out: Vec<crate::object_exit::InFlight> = Vec::new();
+    for s in sends {
+        let mut covers: Vec<u32> = s.exits.iter().filter(|(c, _)| *c == chain).flat_map(|(_, x)| x.iter().copied()).filter(|i| owed.contains(i)).collect();
+        covers.sort();
+        covers.dedup();
+        if covers.is_empty() {
+            continue;
+        }
+        out.push(crate::object_exit::InFlight {
+            txid: s.txid.clone(),
+            covers,
+            sent: Some(crate::object_exit::Sent { expiry: u64::from(s.expiry), raw: hex(&s.raw) }),
+        });
     }
     out
 }
@@ -1427,38 +1685,134 @@ mod tests {
 
     #[test]
     fn the_lease_runs_from_the_start_of_the_last_clear_check() {
-        let t0 = std::time::Instant::now();
+        let t0 = Stamp::now();
+        let at = |secs: u64| Stamp {
+            mono: t0.mono + std::time::Duration::from_secs(secs),
+            boot: t0.boot.map(|b| b + std::time::Duration::from_secs(secs)),
+            wall: t0.wall + std::time::Duration::from_secs(secs),
+        };
         let mut l = Lease::new(10);
         assert!(!l.held(t0), "no check yet: no lease");
         l.renew(t0);
-        assert!(l.held(t0 + std::time::Duration::from_secs(9)));
-        assert!(!l.held(t0 + std::time::Duration::from_secs(10)));
+        assert!(l.held(at(9)));
+        assert!(!l.held(at(10)));
         // A slower, older check finishing late does not move it back.
-        l.renew(t0 + std::time::Duration::from_secs(5));
-        l.renew(t0 + std::time::Duration::from_secs(1));
-        assert!(l.held(t0 + std::time::Duration::from_secs(14)));
+        l.renew(at(5));
+        l.renew(at(1));
+        assert!(l.held(at(14)));
         assert!(Lease::new(0).held(t0), "0 turns the lease off");
     }
 
+    /// Review S-7: a host suspended (or a VM paused) for longer than the
+    /// lease wakes without it. `Instant` stood still; the clock that counts
+    /// sleep and the wall clock did not. A wall clock stepped back gives
+    /// nothing back.
+    #[test]
+    fn a_lease_does_not_survive_a_suspend() {
+        let t0 = Stamp::now();
+        assert!(cfg!(not(any(target_os = "linux", target_os = "macos"))) || t0.boot.is_some(), "this platform has a clock that counts sleep");
+        let mut l = Lease::new(120);
+        l.renew(t0);
+        let woke = Stamp {
+            mono: t0.mono + std::time::Duration::from_secs(1),
+            boot: t0.boot.map(|b| b + std::time::Duration::from_secs(900)),
+            wall: t0.wall + std::time::Duration::from_secs(900),
+        };
+        assert!(!l.held(woke), "slept 15 minutes on a 2-minute lease");
+        // No boot clock, only the wall clock moved: still gone.
+        let wall_only = Stamp { mono: woke.mono, boot: None, wall: woke.wall };
+        assert!(!l.held(wall_only));
+        // The wall clock stepped back an hour: the lease is not longer.
+        let back = Stamp { mono: t0.mono + std::time::Duration::from_secs(130), boot: t0.boot.map(|b| b + std::time::Duration::from_secs(130)), wall: t0.wall.saturating_sub(std::time::Duration::from_secs(3600)) };
+        assert!(!l.held(back));
+        // A real reading a moment later still holds it.
+        assert!(l.held(Stamp::now()));
+    }
+
+    /// Review S-8: the promotion waits the longest lease a node may hold,
+    /// not its own setting; mainnet's cap is fixed.
+    #[test]
+    fn a_promotion_waits_the_cap_not_its_own_setting() {
+        assert_eq!(max_lease(26460).unwrap(), MAX_LEASE_SECS);
+        assert_eq!(promotion_wait(26460).unwrap(), MAX_LEASE_SECS);
+        assert!(promotion_wait(7).unwrap() >= MAX_CHECK_SECS);
+    }
+
+    fn send(txid: &str, anchors: Vec<(u32, u64, [u8; 32])>, exits: Vec<(u32, Vec<u32>)>, outflows: usize) -> VaultSend {
+        VaultSend { height: 5, txid: txid.into(), anchors, exits, outflows, expiry: 77, raw: vec![1, 2, 3] }
+    }
+
+    /// Review S-1 and S-2, as regression tests: a vault send is explained
+    /// only by what its own transaction says. The last anchor's transaction
+    /// that also paid an exit is seen paying it (and handed to the new node
+    /// to follow); a payment out with no ZYX memo stops the promotion, even
+    /// riding an anchor this history holds; and a txid the index lists
+    /// explains nothing.
     #[test]
     fn a_vault_send_the_history_does_not_hold_stops_a_promotion() {
-        let sends = vec![
-            VaultSend { height: 5, txid: "AA".into(), anchors: vec![(7, 3, [1; 32])] },
-            VaultSend { height: 6, txid: "bb".into(), anchors: vec![] },
-            VaultSend { height: 7, txid: "cc".into(), anchors: vec![(7, 9, [2; 32]), (8, 1, [3; 32])] },
-        ];
+        let anchor = Anchor { checkpoint: Checkpoint { epoch: 3, ..Default::default() }, previous_root: [0; 32], epochs: 1, actions: 1 };
+        let id = anchor.id();
         let b = Bundled {
-            entry: IndexEntry { epoch: 3, root: [0; 32], anchor_id: [1; 32], txid: "aa".into(), height: 5 },
-            anchor: Anchor { checkpoint: Checkpoint::default(), previous_root: [0; 32], epochs: 1, actions: 1 },
+            entry: IndexEntry { epoch: 3, root: [0; 32], anchor_id: id, txid: "aa".into(), height: 5 },
+            anchor,
             certificate: Certificate::new([1; 32]),
             term_sig: None,
             journals: vec![],
             files: vec![],
         };
+        let rider = send("t1", vec![(7, 3, id)], vec![(7, vec![0, 4])], 2);
+        assert!(unexplained_sends(7, std::slice::from_ref(&rider), std::slice::from_ref(&b)).is_empty());
+        let owed: std::collections::BTreeSet<u32> = [0u32, 9].into_iter().collect();
+        let follow = paid_exits(7, std::slice::from_ref(&rider), &owed);
+        assert_eq!(follow.len(), 1);
+        assert_eq!((follow[0].txid.as_str(), follow[0].covers.clone()), ("t1", vec![0]), "exit 4 is settled already; 0 is followed");
+        assert_eq!(follow[0].sent, Some(crate::object_exit::Sent { expiry: 77, raw: "010203".into() }));
+        let sends = vec![
+            send("bb", vec![], vec![], 0),
+            send("cc", vec![(7, 9, [2; 32]), (8, 1, [3; 32])], vec![], 0),
+            // The index's txid for epoch 3, with nothing of its own to say.
+            send("aa", vec![], vec![], 1),
+            // A rider on a held anchor, paid without naming its exit.
+            send("t5", vec![(7, 3, id)], vec![], 2),
+        ];
         let found = unexplained_sends(7, &sends, &[b]);
-        assert_eq!(found.len(), 2, "{found:?}");
-        assert!(found[0].contains("exit paid alone"));
+        assert_eq!(found.len(), 4, "{found:?}");
+        assert!(found[0].contains("names no anchor of this history and no exits"));
         assert!(found[1].contains("epoch 9"));
+        assert!(found[2].starts_with("aa") && found[2].contains("names no exits"));
+        assert!(found[3].starts_with("t5") && found[3].contains("names no exits"));
+        // Another chain's exits are not this chain's.
+        assert!(paid_exits(8, &[rider], &owed).is_empty());
+    }
+
+    /// Review S-2, replica side: what a follower verified includes the txid
+    /// and height; an index that rewrites either is a second history.
+    #[test]
+    fn a_rewritten_txid_or_height_is_a_second_history() {
+        let e = |epoch: u64, root: u8, txid: &str, height: u64| IndexEntry { epoch, root: [root; 32], anchor_id: [root; 32], txid: txid.into(), height };
+        let honest = vec![e(10, 1, &"aa".repeat(32), 3_600_000), e(20, 2, &"bb".repeat(32), 3_610_000)];
+        let mut seen = Seen::default();
+        for h in &honest {
+            seen.record_on(h.epoch, h.root, h.anchor_id, Some((&h.txid, h.height))).unwrap();
+        }
+        assert!(seen.check_index(&honest).is_ok());
+        let forged = vec![honest[0].clone(), e(20, 2, &"cc".repeat(32), 3_609_999)];
+        assert!(seen.check_index(&forged).unwrap_err().contains("second history"));
+        let shifted = vec![honest[0].clone(), e(20, 2, &"bb".repeat(32), 3_610_012)];
+        assert!(seen.check_index(&shifted).is_err());
+        assert!(seen.record_on(20, [2; 32], [2; 32], Some((&"cc".repeat(32), 3_610_000))).is_err());
+        // Round trip, and an old three-field file still loads.
+        let d = std::env::temp_dir().join(format!("zyn-seen-{}-{}", std::process::id(), rand::random::<u32>()));
+        let p = d.join("chain-7.seen");
+        seen.save(&p).unwrap();
+        assert_eq!(Seen::load(&p).unwrap(), seen);
+        std::fs::write(&p, format!("10 {} {}\n", hex(&[1; 32]), hex(&[1; 32]))).unwrap();
+        assert_eq!(Seen::load(&p).unwrap().len(), 1);
+        std::fs::write(&p, format!("10 {} {} zz 5\n", hex(&[1; 32]), hex(&[1; 32]))).unwrap();
+        assert!(Seen::load(&p).is_err());
+        // Never shorter: the kept index is everything verified.
+        assert_eq!(seen.as_index(&[]).len(), 2);
+        assert_eq!(seen.as_index(&[])[1].txid, "bb".repeat(32));
     }
 
     /// A vault note held in a fresh tree, as the node's note store keeps it.
@@ -1484,7 +1838,7 @@ mod tests {
     }
 
     fn view(txid: u8, height: u64, spent: Vec<orchard::note::Nullifier>, received: Vec<orchard::Note>, by_vault: bool) -> TxView {
-        TxView { txid: [txid; 32], height, spent: spent.into_iter().map(|n| (orchard::ValuePool::Orchard, n)).collect(), received, by_vault, anchors: vec![] }
+        TxView { txid: [txid; 32], height, spent: spent.into_iter().map(|n| (orchard::ValuePool::Orchard, n)).collect(), received, by_vault, anchors: vec![], exits: vec![], outflows: 0, expiry: 0, raw: vec![] }
     }
 
     /// The case the old scan missed: the vault pays one note out exactly, so
@@ -1506,7 +1860,7 @@ mod tests {
         assert_eq!(scan.sends.len(), 1, "found by its nullifier alone");
         let found = unexplained_sends(7, &scan.sends, &[]);
         assert_eq!(found.len(), 1);
-        assert!(found[0].contains("exit paid alone"), "{found:?}");
+        assert!(found[0].contains("names no anchor of this history and no exits"), "{found:?}");
 
         // A note paid to the vault during the scan, then spent exactly: the
         // second transaction is found too.

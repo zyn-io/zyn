@@ -29,7 +29,8 @@
 //!                         with the tokens it held: each must now refuse them (promote)
 //!   ZYN_FENCE_TERM        <term>:<handoff id>, the latest term followers are
 //!                         configured with: must be held before anything is planned
-//!   ZYN_FENCE_LEASE_SECS  the retiring sequencer's lease              (120)
+//!   ZYN_FENCE_MAX_LEASE_SECS  the longest lease any node may hold; what a
+//!                         promotion waits out (600; fixed on 26460)
 //!   ZYN_FENCE_MARGIN_SECS added to the lease before the first seal    (30)
 //!   ZYN_EXTRA_JOURNAL     a journal/chain-<id> directory recovered from the old
 //!                         sequencer: its sealed epochs past the last anchor are
@@ -213,6 +214,11 @@ struct Plan {
     dropped: Option<String>,
     zcash: String,
     sequencer: Option<[u8; 32]>,
+    /// Exit payments found on Zcash that the rebuilt state still owes: the
+    /// new node follows them instead of paying again (review S-1).
+    paid: Vec<zynzapd::object_exit::InFlight>,
+    /// The last anchor's height on this host's Zebra, when checked.
+    anchor_height: Option<u64>,
 }
 
 impl Plan {
@@ -247,7 +253,9 @@ impl Plan {
     }
 }
 
-fn plan() -> Result<Plan, String> {
+/// `executing`: a promotion, not a dry run. The custody rotation's height is
+/// then required on mainnet.
+fn plan_for(executing: bool) -> Result<Plan, String> {
     let chain = chain()?;
     let replica = PathBuf::from(need("ZYN_REPLICA_DIR")?);
     let key = match std::env::var("ZYN_DA_KEY").ok().filter(|k| !k.is_empty()) {
@@ -257,13 +265,26 @@ fn plan() -> Result<Plan, String> {
     let max_io: u32 = env("ZYN_MAX_IO", &zynzapd::object_verify::DEFAULT_MAX_IO.to_string()).parse().map_err(|_| "ZYN_MAX_IO")?;
     let terms = load_terms(chain, Some(&replica))?;
     let bundles = standby::read_da_root(&replica.join("da"), chain, key.as_ref())?;
+    // Review S-6: the kept index must reach what the replica verified. A
+    // shorter one is a mirror that was behind (or truncated): promoting from
+    // it would re-sequence anchored epochs.
+    let seen = standby::Seen::load(&standby::Seen::path(&replica, chain))?;
+    if let Some(top) = seen.last() {
+        let kept = bundles.last().map(|b| b.entry.epoch);
+        if kept != Some(top) {
+            return Err(format!(
+                "the replica verified through epoch {top}, and its kept index ends at {}: refusing to promote from a shorter history",
+                kept.map(|e| e.to_string()).unwrap_or_else(|| "nothing".into())
+            ));
+        }
+    }
     let next = bundles.last().map(|b| b.entry.epoch + 1).unwrap_or(0);
     let (extra, dropped) = match std::env::var("ZYN_EXTRA_JOURNAL").ok().filter(|d| !d.is_empty()) {
         Some(d) => standby::read_extra_journal(Path::new(&d), chain, next)?,
         None => (Vec::new(), None),
     };
     let rebuilt = standby::rebuild(chain, max_io, &bundles, &extra, &terms)?;
-    let zcash = zcash_check(chain, &bundles)?;
+    let (zcash, paid, anchor_height) = zcash_check(chain, &bundles, &rebuilt, executing)?;
     let sequencer = match std::env::var("ZYN_SEQUENCER_KEY").ok().filter(|p| !p.is_empty()) {
         Some(p) => Some(standby::load_key_file(Path::new(&p))?.verifying_key().to_bytes()),
         None => None,
@@ -273,31 +294,52 @@ fn plan() -> Result<Plan, String> {
             return Err(format!("ZYN_SEQUENCER_KEY ({}) already sequenced a term; every term gets a new key", hex(&k)));
         }
     }
-    Ok(Plan { chain, terms, bundles, rebuilt, adopted: extra.len(), dropped, zcash, sequencer })
+    Ok(Plan { chain, terms, bundles, rebuilt, adopted: extra.len(), dropped, zcash, sequencer, paid, anchor_height })
 }
 
-/// Scan Zcash from the last anchor's height for vault sends this history
-/// does not explain. Refuses on any.
-fn zcash_check(chain: u32, bundles: &[standby::Bundled]) -> Result<String, String> {
+fn plan() -> Result<Plan, String> {
+    plan_for(false)
+}
+
+/// The height at which an anchor's transaction is mined, from this host's
+/// own Zebra, after checking that the transaction is the vault's and carries
+/// that anchor's memo (review S-2: the index's txid and height are a file
+/// anyone with a mirror token can rewrite).
+fn anchor_height(zebra: &zyn_custody::zebra::Zebra, keys: &zyn_custody::shielded::VaultKeys, chain: u32, b: &standby::Bundled) -> Result<u64, String> {
+    let txid = b.entry.txid.to_ascii_lowercase();
+    let mut internal = standby::unhex32(&txid).ok_or_else(|| format!("the index's txid for epoch {} is not 32 hex bytes", b.entry.epoch))?;
+    internal.reverse();
+    let height = match zebra.transaction_height(&txid).map_err(|e| format!("looking up {txid}: {e:?}"))? {
+        Some(Some(h)) if h > 0 => h,
+        _ => return Err(format!("the anchor for epoch {} names transaction {txid}, which this Zcash node has not mined", b.entry.epoch)),
+    };
+    let raw = zebra.raw_transaction_bytes(&txid).map_err(|e| format!("fetching {txid}: {e:?}"))?;
+    let view = standby::TxView::parse(keys, &raw, internal, height)?;
+    if !view.by_vault || !view.anchors.contains(&(chain, b.anchor.checkpoint.epoch, b.anchor.id())) {
+        return Err(format!(
+            "transaction {txid}, which the index gives for epoch {}, does not carry that anchor from the vault: the index was rewritten",
+            b.entry.epoch
+        ));
+    }
+    Ok(height)
+}
+
+/// Scan Zcash for vault sends this history does not explain, from before the
+/// oldest exit the rebuilt state still owes (or the last anchor, if earlier).
+/// Refuses on any; returns the exit payments it found to follow.
+type Checked = (String, Vec<zynzapd::object_exit::InFlight>, Option<u64>);
+
+fn zcash_check(chain: u32, bundles: &[standby::Bundled], rebuilt: &standby::Rebuilt, executing: bool) -> Result<Checked, String> {
     let Some(fvk_hex) = std::env::var("ZYN_VAULT_FVK").ok().filter(|v| !v.is_empty()) else {
         if chain == 26460 {
             return Err("chain 26460: the Zcash check is required (ZYN_VAULT_FVK and ZYN_ZEBRA_HOST) — a vault send the standby does not know is an exit it pays twice".into());
         }
         if env("ZYN_STANDBY_SKIP_ZCASH_CHECK", "") == "yes" {
-            return Ok("SKIPPED (ZYN_STANDBY_SKIP_ZCASH_CHECK=yes)".into());
+            return Ok(("SKIPPED (ZYN_STANDBY_SKIP_ZCASH_CHECK=yes)".into(), Vec::new(), None));
         }
         return Err("no ZYN_VAULT_FVK: cannot check Zcash for vault sends past the last anchor (ZYN_STANDBY_SKIP_ZCASH_CHECK=yes for a devnet)".into());
     };
-    let from = match bundles.last() {
-        Some(b) if b.entry.height == 0 => {
-            return Err(format!(
-                "the last anchor (epoch {}) has no confirmed height: it may still be in flight. Wait until it confirms or expires",
-                b.entry.epoch
-            ))
-        }
-        Some(b) => b.entry.height,
-        None => env("ZYN_BRIDGE_FROM_HEIGHT", "0").parse().unwrap_or(0),
-    };
+    let birth: u64 = env("ZYN_BRIDGE_FROM_HEIGHT", "0").parse().unwrap_or(0);
     let bytes: Vec<u8> = (0..fvk_hex.len() / 2)
         .map(|i| u8::from_str_radix(fvk_hex.get(i * 2..i * 2 + 2).unwrap_or("zz"), 16).ok())
         .collect::<Option<Vec<u8>>>()
@@ -316,9 +358,44 @@ fn zcash_check(chain: u32, bundles: &[standby::Bundled]) -> Result<String, Strin
         .map_err(|e| format!("the Zcash node: {e:?}"))?;
     zebra.verify_network().map_err(|e| format!("the Zcash node is not on this network: {e:?}"))?;
     let tip = zebra.block_count().map_err(|e| format!("the Zcash tip: {e:?}"))?;
+    // Review S-5: a payment or anchor the old box broadcast just before the
+    // custody rotation can still be mined until its expiry. The scan waits
+    // until none can.
+    let confirmations: u64 = env("ZYN_CONFIRMATIONS", "6").parse().map_err(|_| "ZYN_CONFIRMATIONS")?;
+    let expiry = u64::from(zyn_custody::payout::EXPIRY_DELTA.max(zyn_custody::payout::EXPIRY_DELTA_NU7));
+    match std::env::var("ZYN_STANDBY_ROTATED_AT").ok().filter(|v| !v.is_empty()) {
+        Some(h) => {
+            let rotated: u64 = h.trim().parse().map_err(|_| "ZYN_STANDBY_ROTATED_AT must be a Zcash height")?;
+            let ready = rotated + expiry + confirmations;
+            if tip < ready {
+                return Err(format!(
+                    "the custody rotation finished at height {rotated}; a transaction the old sequencer signed before it can land until {}. Run again at height {ready} or later (now {tip})",
+                    rotated + expiry
+                ));
+            }
+        }
+        None if executing && chain == 26460 => {
+            return Err("ZYN_STANDBY_ROTATED_AT (the Zcash height at which the custody rotation finished) is required to promote on 26460: the scan must wait until nothing the old sequencer signed can still land".into())
+        }
+        None => {}
+    }
+    // Heights from this host's Zebra, never the index (review S-2).
+    let last = bundles.last().map(|b| anchor_height(&zebra, &keys, chain, b)).transpose()?;
+    // Review S-1: an exit can be paid from the anchor before it was
+    // recorded on (blind or observe mode pays before attesting). Start no
+    // later than that anchor for the oldest exit still owed.
+    let oldest_owed = rebuilt.vm.exits.iter().filter(|e| e.paid_by.is_none()).map(|e| e.since_epoch).min();
+    let owed_from = match oldest_owed {
+        None => None,
+        Some(since) => match bundles.iter().rev().find(|b| b.anchor.checkpoint.epoch < since) {
+            Some(b) => Some(anchor_height(&zebra, &keys, chain, b)?),
+            None => Some(birth),
+        },
+    };
+    let from = [last, owed_from].into_iter().flatten().min().unwrap_or(birth);
     let max: u64 = env("ZYN_STANDBY_SCAN_MAX", "20000").parse().unwrap_or(20000);
     if tip.saturating_sub(from) > max {
-        return Err(format!("{} blocks since the last anchor; more than ZYN_STANDBY_SCAN_MAX ({max})", tip - from));
+        return Err(format!("{} blocks to scan from {from} (the last anchor, or the anchor before the oldest exit still owed); more than ZYN_STANDBY_SCAN_MAX ({max})", tip - from));
     }
     let mut scan = vault_notes(chain, fvk.clone())?;
     let synced = scan.synced_to().ok_or("the vault note trees have no synced height")?;
@@ -330,6 +407,17 @@ fn zcash_check(chain: u32, bundles: &[standby::Bundled]) -> Result<String, Strin
     }
     scan.scan(&keys, from, tip, |h| zebra.block_transactions(h).map_err(|e| format!("{e:?}")))
         .map_err(|e| format!("the Zcash check stops: {e}. A transaction that cannot be read could be a vault spend, so nothing is promoted"))?;
+    // Review S-5: nothing in the mempool spends the vault.
+    let pool = zebra.mempool_txids().map_err(|e| format!("the mempool: {e:?}"))?;
+    for t in &pool {
+        let Ok(raw) = zebra.raw_transaction_bytes(t) else { continue };
+        let mut internal = standby::unhex32(t).ok_or("a mempool txid is not 32 hex bytes")?;
+        internal.reverse();
+        let view = standby::TxView::parse(&keys, &raw, internal, tip + 1)?;
+        if scan.spends_vault(&view) || view.by_vault {
+            return Err(format!("the mempool holds {t}, which spends the vault: wait until it is mined or expires, then run again"));
+        }
+    }
     let sends = scan.sends.clone();
     let bad = standby::unexplained_sends(chain, &sends, bundles);
     if !bad.is_empty() {
@@ -338,12 +426,20 @@ fn zcash_check(chain: u32, bundles: &[standby::Bundled]) -> Result<String, Strin
             bad.join("\n  ")
         ));
     }
-    Ok(format!(
-        "{} block(s), {} transaction(s) from {from} to {tip}, against {} vault note(s): {} vault send(s), all explained",
-        tip - from + 1,
-        scan.transactions,
-        scan.notes_known(),
-        sends.len()
+    let owed: std::collections::BTreeSet<u32> =
+        rebuilt.vm.exits.iter().enumerate().filter(|(_, e)| e.paid_by.is_none()).map(|(i, _)| i as u32).collect();
+    let paid = standby::paid_exits(chain, &sends, &owed);
+    Ok((
+        format!(
+            "{} block(s), {} transaction(s) from {from} to {tip}, against {} vault note(s): {} vault send(s), all explained; {} exit payment(s) the new node follows; mempool clear",
+            tip - from + 1,
+            scan.transactions,
+            scan.notes_known(),
+            sends.len(),
+            paid.iter().map(|f| f.covers.len()).sum::<usize>()
+        ),
+        paid,
+        last,
     ))
 }
 
@@ -400,7 +496,7 @@ fn vault_notes(chain: u32, fvk: orchard::keys::FullViewingKey) -> Result<standby
 }
 
 fn promote() -> Result<(), String> {
-    let p = plan()?;
+    let p = plan_for(true)?;
     let out = PathBuf::from(need("ZYN_DATA_DIR")?);
     let fence = standby::load_key_file(Path::new(&need("ZYN_FENCE_KEY")?))?;
     if !p.terms.fence_keys().contains(&fence.verifying_key().to_bytes()) {
@@ -417,8 +513,19 @@ fn promote() -> Result<(), String> {
     terms.accept(h)?;
     // Written with no start time: the node takes no intent until the handoff
     // is on every mirror and the old lease has had time to run out.
-    standby::write_data_dir(&out, p.chain, &p.rebuilt, &terms, &p.bundles, u64::MAX)?;
+    standby::write_data_dir_following(&out, p.chain, &p.rebuilt, &terms, &p.bundles, u64::MAX, &p.paid)?;
     println!("wrote {} (term {}, from epoch {})", out.display(), h.term, h.from_epoch);
+    // The deposit bridge resumes from before the base anchor, never from a
+    // cursor a backup carries past deposits this ledger never credited
+    // (review S-3). Replays are safe: each transaction is credited once.
+    if let Some(at) = p.anchor_height {
+        let confirmations: u64 = env("ZYN_CONFIRMATIONS", "6").parse().map_err(|_| "ZYN_CONFIRMATIONS")?;
+        let replay: u64 = env("ZYN_STANDBY_BRIDGE_REPLAY_BLOCKS", "288").parse().map_err(|_| "ZYN_STANDBY_BRIDGE_REPLAY_BLOCKS")?;
+        let cursor = at.saturating_sub(confirmations + replay);
+        let path = out.join(format!("chain-{}.bridge", p.chain));
+        std::fs::write(&path, format!("{cursor}\n")).map_err(|e| format!("{}: {e}", path.display()))?;
+        println!("  bridge cursor         {cursor} ({replay} blocks before the base anchor's height {at}, less the confirmation depth)");
+    }
     publish(&out, p.chain, &terms)?;
     println!(
         "set in every replica's, signer's and node's configuration (it is public):\n  {}={}",
@@ -443,7 +550,15 @@ fn publish(out: &Path, chain: u32, terms: &Terms) -> Result<(), String> {
             other => return Err(format!("{} does not serve the term {} handoff back ({other:?}); nothing will seal until `zyn-standby publish` succeeds", m.url, latest.term)),
         }
     }
-    let lease: u64 = env("ZYN_FENCE_LEASE_SECS", "120").parse().map_err(|_| "ZYN_FENCE_LEASE_SECS")?;
+    // Review S-8: the old node's lease is not this host's to assume. Every
+    // node refuses a lease above the cap, so the cap is what is waited out.
+    let lease = standby::promotion_wait(chain)?;
+    if let Some(v) = std::env::var("ZYN_FENCE_LEASE_SECS").ok().filter(|v| !v.is_empty()) {
+        let said: u64 = v.parse().map_err(|_| "ZYN_FENCE_LEASE_SECS")?;
+        if said > lease {
+            return Err(format!("ZYN_FENCE_LEASE_SECS ({said}) is above the cap ({lease} s) every node refuses to exceed"));
+        }
+    }
     let margin: u64 = env("ZYN_FENCE_MARGIN_SECS", "30").parse().map_err(|_| "ZYN_FENCE_MARGIN_SECS")?;
     let not_before = now_secs() + lease + margin;
     let path = standby::promoted_path(out, chain);

@@ -507,6 +507,16 @@ impl Zebra {
     /// Verbose 0 rather than 1: a shielded deposit is not visible in the JSON
     /// view at all, and the only way to look at it is to parse the transaction
     /// and trial-decrypt its actions.
+    /// The txids waiting in the node's mempool.
+    pub fn mempool_txids(&self) -> Result<Vec<String>, RpcError> {
+        let v = self.call("getrawmempool", serde_json::json!([]))?;
+        v.as_array()
+            .ok_or(RpcError::Malformed("mempool"))?
+            .iter()
+            .map(|t| t.as_str().map(str::to_string).ok_or(RpcError::Malformed("mempool txid")))
+            .collect()
+    }
+
     pub fn raw_transaction_bytes(&self, txid: &str) -> Result<Vec<u8>, RpcError> {
         let v = self.call("getrawtransaction", serde_json::json!([txid, 0]))?;
         let hex = v.as_str().ok_or(RpcError::Malformed("raw transaction"))?;

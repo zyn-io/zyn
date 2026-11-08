@@ -192,6 +192,40 @@ impl VaultKeys {
         self.scan_actions_with(raw, txid, height, &BTreeMap::new())
     }
 
+    /// What a transaction pays out of the vault, as far as the vault's own
+    /// keys can see: how many shielded outputs its outgoing viewing key
+    /// recovers that are not the vault's own, how many transparent outputs it
+    /// has, and its expiry height. A transaction the vault built with its OVK
+    /// shows every payment it made (the promotion scan, standby S-1).
+    pub fn outflows_seen(&self, raw: &[u8]) -> Result<(usize, usize, u32), ScanError> {
+        let tx = Transaction::read(raw, BranchId::Nu6_3).map_err(|_| ScanError::Undecodable)?;
+        let mut shielded = 0usize;
+        if let Some(bundle) = tx.orchard_bundle() {
+            for action in bundle.actions() {
+                let domain = OrchardDomain::for_action(action);
+                if try_note_decryption(&domain, &self.ivk, action).is_none()
+                    && try_output_recovery_with_ovk(&domain, &self.ovk, action, action.cv_net(), &action.encrypted_note().out_ciphertext)
+                        .is_some_and(|(n, _, _)| n.value().inner() > 0)
+                {
+                    shielded += 1;
+                }
+            }
+        }
+        if let Some(bundle) = tx.ironwood_bundle() {
+            for action in bundle.actions() {
+                let domain = IronwoodDomain::for_action(action);
+                if try_note_decryption(&domain, &self.ivk, action).is_none()
+                    && try_output_recovery_with_ovk(&domain, &self.ovk, action, action.cv_net(), &action.encrypted_note().out_ciphertext)
+                        .is_some_and(|(n, _, _)| n.value().inner() > 0)
+                {
+                    shielded += 1;
+                }
+            }
+        }
+        let transparent = tx.transparent_bundle().map(|b| b.vout.len()).unwrap_or(0);
+        Ok((shielded, transparent, u32::from(tx.expiry_height())))
+    }
+
     /// As [`scan_actions`](Self::scan_actions), but a note without a memo is
     /// simply ours — a wallet, not a vault, has no account to attribute it to.
     pub fn scan_actions_lenient(

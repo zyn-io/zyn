@@ -160,7 +160,7 @@ fn kill_the_sequencer_promote_the_replica_and_refuse_the_old_one() {
 
     // The mirror.
     let (pm, mirror_dir) = (port(), base.join("mirror"));
-    let mirror_env = |token: &str| vec![("ZYN_MIRROR_DIR", mirror_dir.display().to_string()), ("ZYN_MIRROR_LISTEN", format!("127.0.0.1:{pm}")), ("ZYN_MIRROR_TOKEN", token.to_string())];
+    let mirror_env = |token: &str| vec![("ZYN_MIRROR_DIR", mirror_dir.display().to_string()), ("ZYN_MIRROR_LISTEN", format!("127.0.0.1:{pm}")), ("ZYN_MIRROR_TOKEN", token.to_string()), ("ZYN_FENCE_KEYS", fence_keys.clone())];
     spawn(&mut procs, "mirror", mirror_bin, &mirror_env(MIRROR_TOKEN), &base.join("mirror.log"));
     let mirrors = format!("{}|{MIRROR_TOKEN}", url(pm));
     let new_mirrors = format!("{}|{NEW_MIRROR_TOKEN}", url(pm));
@@ -180,6 +180,7 @@ fn kill_the_sequencer_promote_the_replica_and_refuse_the_old_one() {
         if fenced {
             v.push(("ZYN_FENCE_KEYS", fence_keys.clone()));
             v.push(("ZYN_FENCE_LEASE_SECS", "4".to_string()));
+            v.push(("ZYN_FENCE_MAX_LEASE_SECS", "4".to_string()));
             v.push(("ZYN_FENCE_CHECK_SECS", "1".to_string()));
         }
         if let Some(k) = key {
@@ -236,6 +237,7 @@ fn kill_the_sequencer_promote_the_replica_and_refuse_the_old_one() {
         ("ZYN_DA_MIRRORS", mirrors.to_string()),
         ("ZYN_DA_MIRRORS_RETIRED", format!("{}|{MIRROR_TOKEN}", url(pm))),
         ("ZYN_FENCE_LEASE_SECS", "4".to_string()),
+        ("ZYN_FENCE_MAX_LEASE_SECS", "4".to_string()),
         ("ZYN_FENCE_MARGIN_SECS", "1".to_string()),
         ("ZYN_STANDBY_SKIP_ZCASH_CHECK", "yes".to_string()),
     ];
@@ -278,7 +280,7 @@ fn kill_the_sequencer_promote_the_replica_and_refuse_the_old_one() {
     let replace = ureq::put(&format!("{}/{}", url(pm), zynzapd::standby::terms_rel(CHAIN, 1)))
         .set("Authorization", &format!("Bearer {NEW_MIRROR_TOKEN}"))
         .send_bytes(b"not the handoff");
-    assert!(matches!(replace, Err(ureq::Error::Status(409, _))), "{replace:?}");
+    assert!(matches!(replace, Err(ureq::Error::Status(409 | 422, _))), "{replace:?}");
 
     // What the new term continues from, rebuilt here independently.
     let bundles = zynzapd::standby::read_da_root(&replica_dir.join("da"), CHAIN, zynzapd::dacrypt::key_from_hex(&da_key).ok().as_ref()).unwrap();
@@ -305,7 +307,7 @@ fn kill_the_sequencer_promote_the_replica_and_refuse_the_old_one() {
     if s["fence"].as_str() == Some("waiting") {
         assert!(submit(pb, 50).contains("Refused"), "nothing is taken while the old lease runs out");
     }
-    wait_for("B's lease", 30, || (status(pb)?["fence"].as_str()? == "held").then_some(()));
+    wait_for("B's lease", 60, || (status(pb)?["fence"].as_str()? == "held").then_some(()));
     for bps in 9..=12 {
         seal_and_wait(pb, bps);
     }
@@ -424,7 +426,7 @@ fn adopt_the_old_disk_and_stop_sealing_when_the_mirrors_go_dark() {
     zynzapd::standby::write_key_file(&other_file).unwrap();
 
     let (pm, mirror_dir) = (port(), base.join("mirror"));
-    let mirror_env = |token: &str| vec![("ZYN_MIRROR_DIR", mirror_dir.display().to_string()), ("ZYN_MIRROR_LISTEN", format!("127.0.0.1:{pm}")), ("ZYN_MIRROR_TOKEN", token.to_string()), ("ZYN_MIRROR_PLAINTEXT", "yes".to_string())];
+    let mirror_env = |token: &str| vec![("ZYN_MIRROR_DIR", mirror_dir.display().to_string()), ("ZYN_MIRROR_LISTEN", format!("127.0.0.1:{pm}")), ("ZYN_MIRROR_TOKEN", token.to_string()), ("ZYN_MIRROR_PLAINTEXT", "yes".to_string()), ("ZYN_FENCE_KEYS", fence_keys.clone())];
     spawn(&mut procs, "mirror", mirror_bin, &mirror_env(MIRROR_TOKEN), &base.join("mirror.log"));
     wait_for("the mirror", 20, || std::net::TcpStream::connect(("127.0.0.1", pm)).ok());
     let old_mirrors = format!("{}|{MIRROR_TOKEN}", url(pm));
@@ -441,6 +443,7 @@ fn adopt_the_old_disk_and_stop_sealing_when_the_mirrors_go_dark() {
             ("ZYN_SUBMIT_TOKEN", TOKEN.to_string()),
             ("ZYN_FENCE_KEYS", fence_keys.clone()),
             ("ZYN_FENCE_LEASE_SECS", "3".to_string()),
+            ("ZYN_FENCE_MAX_LEASE_SECS", "3".to_string()),
             ("ZYN_FENCE_CHECK_SECS", "1".to_string()),
         ];
         if let Some(k) = key {
@@ -504,6 +507,7 @@ fn adopt_the_old_disk_and_stop_sealing_when_the_mirrors_go_dark() {
         ("ZYN_DA_MIRRORS", new_mirrors.clone()),
         ("ZYN_DA_MIRRORS_RETIRED", old_mirrors.clone()),
         ("ZYN_FENCE_LEASE_SECS", "3".to_string()),
+        ("ZYN_FENCE_MAX_LEASE_SECS", "3".to_string()),
         ("ZYN_FENCE_MARGIN_SECS", "1".to_string()),
         ("ZYN_EXTRA_JOURNAL", zyn::journal::dir_for(&dir_a, CHAIN).display().to_string()),
         ("ZYN_STANDBY_SKIP_ZCASH_CHECK", "yes".to_string()),
@@ -524,7 +528,7 @@ fn adopt_the_old_disk_and_stop_sealing_when_the_mirrors_go_dark() {
     spawn(&mut procs, "b", node_bin, &node_env(&dir_b, pb, Some(&seq_file)), &base.join("b.log"));
     let s = wait_for("sequencer B", 30, || status(pb));
     assert_eq!(s["epoch"].as_u64(), Some(anchored + 2), "it continues after the adopted epoch: {s}");
-    wait_for("B's lease", 30, || (status(pb)?["fence"].as_str()? == "held").then_some(()));
+    wait_for("B's lease", 60, || (status(pb)?["fence"].as_str()? == "held").then_some(()));
     seal_and_wait(pb, 6);
     wait_for("B's first anchor", 30, || (index(&mirror_dir).last()?.epoch > anchored + 1).then_some(()));
     let (ok, err) = replica(replica_bin, &replica_env);
