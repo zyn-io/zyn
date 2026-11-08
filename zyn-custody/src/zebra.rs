@@ -86,6 +86,14 @@ impl From<std::io::Error> for RpcError {
     }
 }
 
+/// Whether a node's error object is "no such transaction": JSON-RPC code
+/// exactly -5 (`RPC_INVALID_ADDRESS_OR_KEY`, what zcashd and Zebra answer for
+/// an unknown txid). Anything else, or an error that is not the JSON object,
+/// is not an answer.
+pub fn is_not_found(error: &str) -> bool {
+    serde_json::from_str::<Value>(error).ok().and_then(|v| v.get("code").and_then(Value::as_i64)) == Some(-5)
+}
+
 impl std::fmt::Display for RpcError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -487,7 +495,9 @@ impl Zebra {
                     _ => None,
                 }))
             }
-            Err(RpcError::Node(e)) if e.contains("-5") || e.contains("No such mempool or main chain transaction") => Ok(None),
+            // Exactly code -5 (not -50, not -5xx): a misread here lapses a
+            // spend, which frees its caps and its exits (review L6).
+            Err(RpcError::Node(e)) if is_not_found(&e) => Ok(None),
             Err(e) => Err(e),
         }
     }
@@ -561,11 +571,7 @@ impl Zebra {
     pub fn confirmations(&self, txid: &str) -> Result<Option<u64>, RpcError> {
         let v = match self.call("getrawtransaction", serde_json::json!([txid, 1])) {
             Ok(v) => v,
-            Err(RpcError::Node(e))
-                if e.contains("-5") || e.to_lowercase().contains("not found") =>
-            {
-                return Ok(None)
-            }
+            Err(RpcError::Node(e)) if is_not_found(&e) => return Ok(None),
             Err(e) => return Err(e),
         };
         if let Some(c) = v.get("confirmations").and_then(Value::as_u64) {
@@ -778,6 +784,20 @@ pub(crate) fn base64(input: &[u8]) -> String {
         });
     }
     out
+}
+
+#[cfg(test)]
+mod not_found_tests {
+    use super::is_not_found;
+
+    #[test]
+    fn only_code_minus_five_is_not_found() {
+        assert!(is_not_found(r#"{"code":-5,"message":"No such mempool or main chain transaction"}"#));
+        assert!(is_not_found(r#"{"message":"x","code":-5}"#));
+        for e in [r#"{"code":-50,"message":"x"}"#, r#"{"code":-500}"#, r#"{"code":-25,"message":"-5"}"#, r#"{"code":"-5"}"#, "-5", "", "not found", r#"{"message":"not found"}"#] {
+            assert!(!is_not_found(e), "{e}");
+        }
+    }
 }
 
 #[cfg(test)]

@@ -281,6 +281,23 @@ pub fn build(
     payments: &[Payment],
     change_to: Address,
     version: BundleVersion,
+    rng: impl rand::RngCore + rand::CryptoRng,
+) -> Result<Payout, PayoutError> {
+    build_with_change_memo(store, fvk, ovk, payments, change_to, version, None, rng)
+}
+
+/// [`build`], with `change_memo` on the change output. With a memo there is
+/// always change (at least one zatoshi), so the memo always has an output to
+/// ride: an exit payment names its exits there (`memo::encode_exits`).
+#[allow(clippy::too_many_arguments)]
+pub fn build_with_change_memo(
+    store: &NoteStore,
+    fvk: &FullViewingKey,
+    ovk: Option<OutgoingViewingKey>,
+    payments: &[Payment],
+    change_to: Address,
+    version: BundleVersion,
+    change_memo: Option<[u8; 512]>,
     mut rng: impl rand::RngCore + rand::CryptoRng,
 ) -> Result<Payout, PayoutError> {
     if payments.is_empty() {
@@ -301,7 +318,8 @@ pub fn build(
     // change, which depends on the fee. Two passes settle it.
     let mut fee = zip317_fee(2, transparent_out);
     for _ in 0..2 {
-        let spent = store.select(owed + fee)?;
+        let floor = u64::from(change_memo.is_some());
+        let spent = store.select(owed + fee + floor)?;
         let held: u64 = spent.iter().map(HeldNote::value).sum();
         let change = held - owed - fee;
         let outputs = shielded_out + usize::from(change > 0);
@@ -327,6 +345,7 @@ pub fn build(
             spent,
             change,
             fee,
+            change_memo.unwrap_or([0u8; 512]),
             &mut rng,
         );
     }
@@ -344,6 +363,7 @@ fn assemble(
     spent: Vec<HeldNote>,
     change: u64,
     fee: u64,
+    change_memo: [u8; 512],
     rng: &mut (impl rand::RngCore + rand::CryptoRng),
 ) -> Result<Payout, PayoutError> {
     let anchor: Anchor = store.anchor()?;
@@ -378,7 +398,7 @@ fn assemble(
                 ovk,
                 change_to,
                 NoteValue::from_raw(change),
-                [0u8; 512],
+                change_memo,
             )
             .map_err(|e| PayoutError::Build(format!("{:?}", e)))?;
     }
@@ -799,7 +819,7 @@ pub fn sign_all_with(
             self.q.round2(self.id, chosen, packages)
         }
     }
-    sign_rounds(payout, sighash, threshold, group, public, &mut Blind { q: quorum, id: request_id, sighash, now })
+    sign_rounds(payout, sighash, usize::from(threshold), group, public, &mut Blind { q: quorum, id: request_id, sighash, now })
 }
 
 /// [`sign_all_with`] through the **spend-request** ops (CU-1): every
@@ -834,7 +854,19 @@ pub fn sign_spend_with(
             self.q.spend_round2(self.id, chosen, packages, self.now)
         }
     }
-    sign_rounds(payout, sighash, threshold, group, public, &mut Spend { q: quorum, id: request_id, request, now })
+    // An exit payment is signed by every share of the vault (the
+    // custodians refuse one signed by a pair alone, unless they run
+    // `ZYN_CUSTODY_EXIT_SIGNERS=threshold`): that is what makes "an exit is
+    // paid once" hold across custodians, not only within each.
+    let exit = crate::spend_request::Wire::read(request).is_ok_and(|w| w.kind == crate::spend_request::SpendKind::Exit.byte());
+    let signers = match crate::spend_policy::exit_signers_from_env() {
+        Ok(crate::spend_policy::ExitSigners::All) if exit => public.verifying_shares().len(),
+        Ok(_) => usize::from(threshold),
+        // Unparseable: the safe reading.
+        Err(_) if exit => public.verifying_shares().len(),
+        Err(_) => usize::from(threshold),
+    };
+    sign_rounds(payout, sighash, signers.max(usize::from(threshold)), group, public, &mut Spend { q: quorum, id: request_id, request, now })
 }
 
 type R1 = std::collections::BTreeMap<Identifier, Vec<frost_core::round1::SigningCommitments<crate::ceremony::Zcash>>>;
@@ -846,10 +878,12 @@ trait Rounds {
     fn two(&mut self, chosen: &[Identifier], packages: &[frost_core::SigningPackage<crate::ceremony::Zcash>]) -> R2;
 }
 
+/// `threshold`: how many shares sign — the vault's threshold, or every share
+/// for an exit payment.
 fn sign_rounds(
     payout: &mut Payout,
     sighash: [u8; 32],
-    threshold: u16,
+    threshold: usize,
     group: &reddsa::frost::redpallas::VerifyingKey,
     public: &reddsa::frost::redpallas::keys::PublicKeyPackage,
     rounds: &mut dyn Rounds,
@@ -863,10 +897,10 @@ fn sign_rounds(
 
     // Round one: collect commitments; keep a threshold of whoever answered.
     let r1 = rounds.one(&alphas);
-    if r1.len() < usize::from(threshold) {
-        return Err(PayoutError::TooFewSigners { round: 1, answered: r1.len(), needed: threshold });
+    if r1.len() < threshold {
+        return Err(PayoutError::TooFewSigners { round: 1, answered: r1.len(), needed: threshold as u16 });
     }
-    let chosen: Vec<Identifier> = r1.keys().take(usize::from(threshold)).copied().collect();
+    let chosen: Vec<Identifier> = r1.keys().take(threshold).copied().collect();
 
     // One package per action, from the chosen participants' i-th commitments.
     let mut packages = Vec::with_capacity(alphas.len());
@@ -881,8 +915,8 @@ fn sign_rounds(
 
     // Round two: the chosen participants each return a share per action.
     let r2 = rounds.two(&chosen, &packages);
-    if r2.len() < usize::from(threshold) {
-        return Err(PayoutError::TooFewSigners { round: 2, answered: r2.len(), needed: threshold });
+    if r2.len() < threshold {
+        return Err(PayoutError::TooFewSigners { round: 2, answered: r2.len(), needed: threshold as u16 });
     }
 
     for (i, n) in needed.iter().enumerate() {
