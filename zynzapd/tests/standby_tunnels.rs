@@ -170,6 +170,58 @@ fn the_standby_tunnels_are_idle_until_promotion_and_live_after() {
     assert_eq!(code, Some(1), "{out}");
     let (code, _) = run("--down");
     assert_eq!(code, Some(0));
+    // The same key written the ways sshd also accepts: tabs, runs of spaces,
+    // a CRLF ending. Each is found, fails the check, and goes on the rewrite.
+    let (kt, kb) = blob.split_once(' ').unwrap();
+    for planted in [
+        format!("restrict,port-forwarding,permitlisten=\"127.0.0.1:{p2}\"\t{kt}\t{kb}\ttabbed"),
+        format!("restrict,port-forwarding,permitlisten=\"127.0.0.1:{p2}\"   {kt}    {kb}"),
+        format!("{kt}  {kb} crlf\r"),
+        format!("  command=\"/bin/echo a b\",restrict {kt} {kb}"),
+    ] {
+        append(&planted);
+        let (code, out) = run("--check-idle");
+        assert_eq!(code, Some(1), "{planted:?}: {out}");
+        assert!(out.contains("duplicated"), "{planted:?}: {out}");
+        let (code, out) = run("--down");
+        assert_eq!(code, Some(0), "{out}");
+        let after = std::fs::read_to_string(&ak).unwrap();
+        assert_eq!(after.lines().filter(|l| l.contains(kb)).count(), 1, "{planted:?} was removed: {after}");
+    }
+    // A line it cannot parse: the check fails (it cannot say what the line
+    // allows), and a rewrite leaves it for a human.
+    let unparseable = format!("restrict,permitlisten=\"127.0.0.1:{p2} {kt} {kb}");
+    for line in [unparseable.as_str(), "garbage-without-a-key"] {
+        append(line);
+        let (code, out) = run("--check-idle");
+        assert_eq!(code, Some(1), "{out}");
+        assert!(out.contains("cannot parse"), "{out}");
+        assert!(!out.contains(kb), "the key itself is not printed: {out}");
+        run("--down");
+        let after = std::fs::read_to_string(&ak).unwrap();
+        assert!(after.contains(line), "kept for a human");
+        std::fs::write(&ak, after.replace(&format!("{line}\n"), "")).unwrap();
+    }
+    let (code, out) = run("--check-idle");
+    assert_eq!(code, Some(0), "{out}");
+
+    // A far host that does not answer is not shown to refuse: not idle,
+    // unless the operator says so, loudly.
+    let env2 = d.join("unreachable.env");
+    let closed = port();
+    std::fs::write(&env2, std::fs::read_to_string(&env).unwrap().replace(&format!(":{ps}\""), &format!(":{closed}\""))).unwrap();
+    chmod(&env2, 0o600);
+    let run2 = |extra: &[(&str, &str)]| {
+        let o = Command::new("bash").arg(script()).args(["--env", env2.to_str().unwrap(), "--check-idle"]).envs(extra.iter().copied()).output().unwrap();
+        (o.status.code(), format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr)))
+    };
+    let (code, out) = run2(&[]);
+    assert_eq!(code, Some(1), "{out}");
+    assert!(out.contains("does not answer"), "{out}");
+    let (code, out) = run2(&[("ZYN_STANDBY_ALLOW_UNREACHABLE", "yes")]);
+    assert_eq!(code, Some(0), "{out}");
+    assert!(out.contains("!!") && out.contains("NOT CHECKED"), "{out}");
+
     // The far host's line live before a promotion: --check-idle opens the
     // forward and refuses.
     let text = std::fs::read_to_string(&ak).unwrap();

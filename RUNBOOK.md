@@ -2851,8 +2851,12 @@ nothing else (`ops/custodian/tunnel-key-line.sh` writes the line). Every client 
 the far host key (`StrictHostKeyChecking=yes` against a file of one key). The script
 finds a key's lines by the key itself (type and base64), never by comment: every
 rewrite removes all lines carrying that key, and `--check-idle` fails if a key appears
-twice or with any options other than the idle set. `--check-idle` also opens each
-forward once for real (`ssh -W`); the far host must refuse it.
+twice or with any options other than the idle set. It reads `authorized_keys` the way
+sshd does (tabs, runs of spaces, CRLF, quoted options), and a line it cannot parse fails
+the check. `--check-idle` also opens each forward once for real (`ssh -W`): only the far
+host's "administratively prohibited" answer counts as idle. A far host that does not
+answer fails the check too. If it is down for good, `ZYN_STANDBY_ALLOW_UNREACHABLE=yes`
+lets the check pass with a warning, and its operator confirms its line by hand.
 
 ### Set it up, before it is needed
 

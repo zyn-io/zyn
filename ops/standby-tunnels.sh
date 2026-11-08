@@ -38,6 +38,8 @@
 #   ZYN_STANDBY_WAIT              seconds --up waits for custodians to connect (120)
 #   ZYN_STANDBY_UNIT_DIR          where forward units go (/etc/systemd/system)
 #   ZYN_STANDBY_SYSTEMCTL         systemctl (a stub for rehearsals)
+#   ZYN_STANDBY_ALLOW_UNREACHABLE=yes   --check-idle passes a forward whose far host
+#                                 does not answer (loudly). Default: that fails
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 env_file="" action=""
@@ -77,10 +79,49 @@ for f in ${forward[@]+"${forward[@]}"}; do
   [[ $idx =~ ^[0-9]+$ ]] && [[ $lport =~ ^[0-9]+$ ]] && [[ $rport =~ ^[0-9]+$ ]] && [[ $hostspec == *@* ]] && [[ ${sshport:-22} =~ ^[0-9]+$ ]] || die "bad ZYN_STANDBY_FORWARD entry: $f"
 done
 
-# The key of a .pub file as it appears in authorized_keys: "<type> <base64>".
-blob_of() { awk '{print $1, $2; exit}' "$1"; }
-# Lines of authorized_keys that carry this key, whatever their options or comment.
-lines_with() { awk -v b="$1" 'index(" " $0 " ", " " b " ") > 0' "$ak" 2>/dev/null; }
+# authorized_keys, read the way sshd reads it: a trailing \r dropped, blank
+# and # lines skipped, then either "<type> <base64> …" or "<options> <type>
+# <base64> …", where the options end at the first space or tab outside double
+# quotes (a backslash escapes the next character). Fields split on any run of
+# spaces and tabs. A line that is neither is unparseable: --check-idle fails
+# on it, and rewrites keep it untouched.
+#   mode=match  print the lines carrying key type kt and base64 kb
+#   mode=drop   print every line except those
+#   mode=bad    print the unparseable lines
+AK_AWK='
+function parse(line,   n, a, i, c, q, rest) {
+  T = ""; B = ""
+  if (line ~ /^[ \t]*(#|$)/) return "skip"
+  sub(/^[ \t]+/, "", line)
+  n = split(line, a, /[ \t]+/)
+  if (a[1] ~ KT) { if (n >= 2 && a[2] != "") { T = a[1]; B = a[2]; return "ok" } return "bad" }
+  q = 0
+  for (i = 1; i <= length(line); i++) {
+    c = substr(line, i, 1)
+    if (c == "\\") { i++; continue }
+    if (c == "\"") q = !q
+    else if (!q && (c == " " || c == "\t")) break
+  }
+  if (q || i > length(line)) return "bad"
+  rest = substr(line, i + 1); sub(/^[ \t]+/, "", rest)
+  n = split(rest, a, /[ \t]+/)
+  if (a[1] ~ KT && n >= 2 && a[2] != "") { T = a[1]; B = a[2]; return "ok" }
+  return "bad"
+}
+BEGIN { KT = "^(ssh-ed25519|ssh-rsa|ssh-dss|ecdsa-sha2-nistp(256|384|521)|sk-ssh-ed25519@openssh[.]com|sk-ecdsa-sha2-nistp256@openssh[.]com)$" }
+{
+  line = $0; sub(/\r$/, "", line)
+  r = parse(line)
+  hit = (r == "ok" && T == kt && B == kb)
+  if (mode == "match" && hit) print line
+  else if (mode == "drop" && !hit) print $0
+  else if (mode == "bad" && r == "bad") print line
+}'
+ak_awk() { local mode=$1 kt=${2:-} kb=${3:-} file=${4:-$ak}; awk -v mode="$mode" -v kt="$kt" -v kb="$kb" "$AK_AWK" "$file" 2>/dev/null; }
+# The key type and base64 of a .pub file.
+key_of() { awk '{print $1, $2; exit}' "$1"; }
+# Lines of authorized_keys that carry this key, whatever their options, spacing or comment.
+lines_with() { local t b; read -r t b <<< "$(key_of "$1")"; ak_awk match "$t" "$b"; }
 
 # set_lines idle|live: rewrite this box's authorized_keys lines for the
 # custodians' standby keys, keeping every other line. Every line that carries
@@ -93,7 +134,8 @@ set_lines() {
   for r in ${reverse[@]+"${reverse[@]}"}; do
     IFS=: read -r idx port pub comment <<< "$r"
     if [ "$want" = live ]; then new=$(line_for "$pub" "$port" "$comment"); else new=$(line_for --idle "$pub" "$port" "$comment"); fi
-    awk -v b="$(blob_of "$pub")" 'index(" " $0 " ", " " b " ") == 0' "$tmp" > "$tmp.n"
+    read -r kt kb <<< "$(key_of "$pub")"
+    ak_awk drop "$kt" "$kb" "$tmp" > "$tmp.n"
     printf '%s\n' "$new" >> "$tmp.n"
     mv "$tmp.n" "$tmp"
   done
@@ -107,7 +149,7 @@ set_lines() {
 
 state_of() {  # reverse entry <pub> <port> <comment>: idle, live, absent, duplicated or altered
   local pub=$1 port=$2 comment=$3 l n
-  l=$(lines_with "$(blob_of "$pub")")
+  l=$(lines_with "$pub")
   n=$(printf '%s' "$l" | grep -c . || true)
   if [ "$n" = 0 ]; then echo absent
   elif [ "$n" -gt 1 ]; then echo "duplicated ($n lines carry this key)"
@@ -181,6 +223,12 @@ install)
   ;;
 check-idle)
   bad=0
+  unparsed=$(ak_awk bad)
+  if [ -n "$unparsed" ]; then
+    echo "  $ak has line(s) this cannot parse, so it cannot tell what they allow:"
+    printf '%s\n' "$unparsed" | sed -E 's/(ssh|ecdsa|sk)-[^ ]+ [A-Za-z0-9+\/=]+/<key>/; s/^/    /'
+    bad=1
+  fi
   for r in ${reverse[@]+"${reverse[@]}"}; do
     IFS=: read -r idx port pub comment <<< "$r"
     s=$(state_of "$pub" "$port" "$comment")
@@ -194,7 +242,17 @@ check-idle)
     p=$(probe_forward "$f")
     case "$p" in
       refused) echo "  share $idx: the far host refuses this box's forward (idle)" ;;
-      unreachable) echo "  share $idx: the far host does not answer; it cannot be reached from here now" ;;
+      unreachable)
+        # Only a refusal from the far host proves its line is idle. One that
+        # does not answer could open the forward the moment it does.
+        if [ "${ZYN_STANDBY_ALLOW_UNREACHABLE:-}" = yes ]; then
+          echo "  !! share $idx: the far host does not answer. ITS LINE IS NOT CHECKED (ZYN_STANDBY_ALLOW_UNREACHABLE=yes)."
+          echo "  !! Its operator must confirm the standby's key there is idle (permitopen 127.0.0.1:9) before it answers again."
+        else
+          echo "  share $idx: the far host does not answer, so it cannot be shown to refuse this box's forward"
+          echo "    (if it is down for good: ZYN_STANDBY_ALLOW_UNREACHABLE=yes, and its operator confirms its line by hand)"
+          bad=1
+        fi ;;
       open) echo "  share $idx: the far host OPENS this box's forward: its line is live before a promotion"; bad=1 ;;
       *) echo "  share $idx: cannot tell whether the forward is refused ($p)"; bad=1 ;;
     esac
