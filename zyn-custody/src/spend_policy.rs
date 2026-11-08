@@ -35,6 +35,7 @@ pub const ENV_VAULT_FVK: &str = "ZYN_CUSTODY_VAULT_FVK";
 pub const ENV_MAX_TX: &str = "ZYN_CUSTODY_MAX_TX_ZAT";
 pub const ENV_MAX_DAY: &str = "ZYN_CUSTODY_MAX_DAY_ZAT";
 pub const ENV_MAX_FEE_DAY: &str = "ZYN_CUSTODY_MAX_FEE_DAY_ZAT";
+pub const ENV_MAX_ANCHOR_FEE_DAY: &str = "ZYN_CUSTODY_MAX_ANCHOR_FEE_DAY_ZAT";
 pub const ENV_LEDGER_INIT: &str = "ZYN_CUSTODY_LEDGER_INIT";
 /// The loudly named way to run a mainnet custodian with no spend policy.
 pub const ENV_UNSAFE_BLIND_MAINNET: &str = "ZYN_CUSTODY_UNSAFE_BLIND_MAINNET";
@@ -51,6 +52,9 @@ pub const DEFAULT_MAX_TX_ZAT: u64 = ZEC;
 pub const DEFAULT_MAX_DAY_ZAT: u64 = 2 * ZEC;
 /// 0.01 ZEC: 200 actions' worth of ZIP-317 fees a day.
 pub const DEFAULT_MAX_FEE_DAY_ZAT: u64 = ZEC / 100;
+/// 0.05 ZEC: about 500 two-action anchors a day, against Zcash's own ceiling
+/// of roughly 190 (one in flight, six confirmations each).
+pub const DEFAULT_MAX_ANCHOR_FEE_DAY_ZAT: u64 = 5 * ZEC / 100;
 /// The longest an approval may be written for.
 pub const MAX_APPROVAL_HOURS: u64 = 7 * 24;
 
@@ -62,13 +66,25 @@ pub struct Caps {
     pub max_tx_zat: u64,
     /// The largest outflow in any rolling 24 hours.
     pub max_day_zat: u64,
-    /// The largest total of fees in any rolling 24 hours.
+    /// The largest total of fees in any rolling 24 hours, anchors aside.
     pub max_fee_day_zat: u64,
+    /// The anchors' own allowance: the largest total of anchor fees in any
+    /// rolling 24 hours. Anchors (which pay nothing out but their fee) count
+    /// here and nowhere else, so neither a run of small deposits nor exits
+    /// filling the other caps can stop anchoring (review M4). Sized well
+    /// above Zcash's own cadence: one anchor in flight at a time, each
+    /// waiting on the last one's change.
+    pub max_anchor_fee_day_zat: u64,
 }
 
 impl Default for Caps {
     fn default() -> Caps {
-        Caps { max_tx_zat: DEFAULT_MAX_TX_ZAT, max_day_zat: DEFAULT_MAX_DAY_ZAT, max_fee_day_zat: DEFAULT_MAX_FEE_DAY_ZAT }
+        Caps {
+            max_tx_zat: DEFAULT_MAX_TX_ZAT,
+            max_day_zat: DEFAULT_MAX_DAY_ZAT,
+            max_fee_day_zat: DEFAULT_MAX_FEE_DAY_ZAT,
+            max_anchor_fee_day_zat: DEFAULT_MAX_ANCHOR_FEE_DAY_ZAT,
+        }
     }
 }
 
@@ -90,6 +106,7 @@ impl Caps {
             max_tx_zat: zat_env(get, ENV_MAX_TX, DEFAULT_MAX_TX_ZAT)?,
             max_day_zat: zat_env(get, ENV_MAX_DAY, DEFAULT_MAX_DAY_ZAT)?,
             max_fee_day_zat: zat_env(get, ENV_MAX_FEE_DAY, DEFAULT_MAX_FEE_DAY_ZAT)?,
+            max_anchor_fee_day_zat: zat_env(get, ENV_MAX_ANCHOR_FEE_DAY, DEFAULT_MAX_ANCHOR_FEE_DAY_ZAT)?,
         };
         if c.max_tx_zat > c.max_day_zat {
             return Err(format!(
@@ -120,6 +137,62 @@ pub enum Mode {
 pub enum Blind {
     Allow,
     Refuse,
+}
+
+/// What a refusal says of an exit that pays the vault's own address.
+pub const PAYS_THE_VAULT: &str = "pays the vault's own address";
+
+/// Why one exit of a request was refused, in a form a coordinator can act on
+/// without reading prose: `[zyn-refusal <code> exit=<index>]`, appended to the
+/// sentence. A coordinator treats it as a claim by one custodian — grounds for
+/// a time-limited backoff of that exit, never for setting it aside for good
+/// (that needs the coordinator's own check).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RefusalCode {
+    /// The exit pays one of the vault's own addresses.
+    ExitToVault,
+    /// The exit is not an unpaid exit the trusted replicas attest.
+    ExitNotAttested,
+    /// The exit was already signed for in a payment that can still land.
+    ExitPaid,
+}
+
+impl RefusalCode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RefusalCode::ExitToVault => "exit-to-vault",
+            RefusalCode::ExitNotAttested => "exit-not-attested",
+            RefusalCode::ExitPaid => "exit-paid",
+        }
+    }
+
+    fn parse(s: &str) -> Option<RefusalCode> {
+        [RefusalCode::ExitToVault, RefusalCode::ExitNotAttested, RefusalCode::ExitPaid].into_iter().find(|c| c.as_str() == s)
+    }
+}
+
+/// The tag for one refused exit.
+pub fn refusal_tag(code: RefusalCode, exit: u32) -> String {
+    format!("[zyn-refusal {} exit={}]", code.as_str(), exit)
+}
+
+/// Every well-formed tag in `text`, strictly: a known code, `exit=` and a
+/// decimal index, and the closing bracket. Anything else is prose.
+pub fn refusal_tags(text: &str) -> Vec<(RefusalCode, u32)> {
+    let mut out = Vec::new();
+    for part in text.split("[zyn-refusal ").skip(1) {
+        let Some((body, _)) = part.split_once(']') else { continue };
+        let mut f = body.split(' ');
+        let (Some(code), Some(exit), None) = (f.next(), f.next(), f.next()) else { continue };
+        let Some(code) = RefusalCode::parse(code) else { continue };
+        let Some(n) = exit.strip_prefix("exit=").filter(|n| !n.is_empty() && n.len() <= 10 && n.bytes().all(|b| b.is_ascii_digit())) else { continue };
+        if let Ok(i) = n.parse::<u32>() {
+            if !out.contains(&(code, i)) {
+                out.push((code, i));
+            }
+        }
+    }
+    out
 }
 
 /// What a custodian says to a blind op it no longer serves.
@@ -244,7 +317,53 @@ pub fn settings_for(get: &dyn Fn(&str) -> Option<String>, chain: u32, n: &Names)
             MAINNET_CHAIN, n.what, n.policy, n.needs, n.unsafe_mainnet, UNSAFE_BLIND_MAINNET_YES
         ));
     }
+    // Observe mode signs what it would refuse, and blind ops sign a bare
+    // sighash: on mainnet either is the same as no policy, so it needs the
+    // same named override (review L1).
+    if chain == MAINNET_CHAIN && policy == Some(Mode::Observe) && !unsafe_blind_mainnet {
+        return Err(format!(
+            "this is a mainnet custodian (chain {}) with {}=observe: observe mode signs what it would refuse, which is no policy at all. \
+             Set {}=enforce — or, for the observe week, {}={}",
+            MAINNET_CHAIN, n.policy, n.policy, n.unsafe_mainnet, UNSAFE_BLIND_MAINNET_YES
+        ));
+    }
+    if chain == MAINNET_CHAIN && policy == Some(Mode::Enforce) && blind == Blind::Allow && !unsafe_blind_mainnet {
+        return Err(format!(
+            "this is a mainnet custodian (chain {}) with {}=enforce and {}=allow: the blind ops sign a bare sighash, around the policy. \
+             Set {}=refuse — or, while the coordinator still sends blind requests, {}={}",
+            MAINNET_CHAIN, n.policy, n.blind, n.blind, n.unsafe_mainnet, UNSAFE_BLIND_MAINNET_YES
+        ));
+    }
     Ok(Settings { policy, blind, unsafe_blind_mainnet: unsafe_blind_mainnet && chain == MAINNET_CHAIN })
+}
+
+/// Who signs a transaction that pays exits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExitSigners {
+    /// Every share of the vault (the default). Each custodian then holds every
+    /// payment of every exit in its own ledger, so an exit is paid once
+    /// across custodians, with one custodian taken. While any custodian is
+    /// down, exits wait; anchors alone still need only the threshold.
+    All,
+    /// The threshold, as anchors. An exit can then be paid once per honest
+    /// custodian (each remembers only what it signed), inside the caps.
+    Threshold,
+}
+
+pub const ENV_EXIT_SIGNERS: &str = "ZYN_CUSTODY_EXIT_SIGNERS";
+
+/// `ZYN_CUSTODY_EXIT_SIGNERS`: `all` (default) or `threshold`. Read the same
+/// way by the custodians and the coordinator.
+pub fn exit_signers(get: &dyn Fn(&str) -> Option<String>) -> Result<ExitSigners, String> {
+    match get(ENV_EXIT_SIGNERS).map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        None | Some("") | Some("all") => Ok(ExitSigners::All),
+        Some("threshold") => Ok(ExitSigners::Threshold),
+        Some(o) => Err(format!("{} must be all or threshold, not {:?}", ENV_EXIT_SIGNERS, o)),
+    }
+}
+
+pub fn exit_signers_from_env() -> Result<ExitSigners, String> {
+    exit_signers(&|k| std::env::var(k).ok())
 }
 
 /// The coordinator's switch: `ZYN_CUSTODY_SPEND_OPS=on` sends spend requests
@@ -506,6 +625,8 @@ pub struct Checked {
     pub txid: [u8; 32],
     /// The anchor memo the vault pays itself, if the transaction carries one.
     pub anchor_memo: Option<[u8; 512]>,
+    /// The `(chain, exits)` its change names (`memo::exits_of`), if any.
+    pub exit_memo: Option<(u32, Vec<u32>)>,
     /// The ledger exits it pays, once matched ([`SpendPolicy::round1`]).
     pub exits: Vec<u32>,
 }
@@ -651,7 +772,12 @@ pub fn check(req: &SpendRequest, s: &Signable, cx: &Context) -> Result<Checked, 
 
     // 7. Kind. Any transaction may carry at most one anchor; an anchor
     // carries exactly one and pays nothing out but its fee.
-    let memos = anchor_memos(req, fvk)?;
+    let vault_memos = vault_memos(req, fvk)?;
+    let memos: Vec<[u8; 512]> = vault_memos.iter().filter(|m| crate::memo::is_anchor(&m[..])).copied().collect();
+    let exit_memos: Vec<(u32, Vec<u32>)> = vault_memos.iter().filter_map(|m| crate::memo::exits_of(&m[..])).collect();
+    if exit_memos.len() > 1 {
+        return refuse(format!("a transaction names its exits in one memo, and this one carries {}", exit_memos.len()));
+    }
     if memos.len() > 1 {
         return refuse(format!("a transaction carries at most one anchor memo, and this one carries {}", memos.len()));
     }
@@ -661,6 +787,9 @@ pub fn check(req: &SpendRequest, s: &Signable, cx: &Context) -> Result<Checked, 
         }
         if memos.len() != 1 {
             return refuse(format!("an anchor carries exactly one anchor memo to the vault, and this one carries {}", memos.len()));
+        }
+        if !exit_memos.is_empty() {
+            return refuse("an anchor pays no exit, and this one names exits in a memo");
         }
     }
 
@@ -676,12 +805,13 @@ pub fn check(req: &SpendRequest, s: &Signable, cx: &Context) -> Result<Checked, 
         digest,
         txid: s.txid,
         anchor_memo: memos.into_iter().next(),
+        exit_memo: exit_memos.into_iter().next(),
         exits: Vec::new(),
     })
 }
 
-/// The anchor memos of outputs that decrypt with the vault's own keys.
-fn anchor_memos(req: &SpendRequest, fvk: &FullViewingKey) -> Result<Vec<[u8; 512]>, Refusal> {
+/// The memos of outputs that decrypt with the vault's own keys.
+fn vault_memos(req: &SpendRequest, fvk: &FullViewingKey) -> Result<Vec<[u8; 512]>, Refusal> {
     let effects = match req.bundle.extract_effects::<ZatBalance>() {
         Ok(Some(b)) => b,
         _ => return refuse("the bundle's outputs cannot be read for the anchor memo"),
@@ -699,7 +829,7 @@ fn anchor_memos(req: &SpendRequest, fvk: &FullViewingKey) -> Result<Vec<[u8; 512
                 ivks.iter().find_map(|k| try_note_decryption(&d, k, action)).map(|(_, _, m)| m)
             }
         };
-        if let Some(m) = memo.filter(|m| crate::memo::is_anchor(m)) {
+        if let Some(m) = memo {
             out.push(m);
         }
     }
@@ -712,16 +842,26 @@ fn anchor_memos(req: &SpendRequest, fvk: &FullViewingKey) -> Result<Vec<[u8; 512
 /// its id is the memo's, that it extends the anchors this custodian already
 /// trusts, and that the sequencer term in force signed it. Implemented where
 /// anchors and terms are known (`zynzapd::custody_fence`).
+/// The transaction an anchor rides in, as the fence remembers it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AnchorTx {
+    pub txid: [u8; 32],
+    pub expiry: u32,
+    /// The vault notes it spends.
+    pub nullifiers: Vec<[u8; 32]>,
+}
+
 pub trait AnchorFence: Send {
     /// `memo` is the anchor memo decrypted from the vault's own output;
-    /// `bases` the anchors `(epoch, root, id)` the trusted replicas verified.
-    /// `Ok` is a token for [`Self::commit`], applied when the share is
-    /// released.
+    /// `bases` the anchors `(epoch, root, id)` the trusted replicas verified;
+    /// `tx` the transaction it rides in. `Ok` is a token for
+    /// [`Self::commit`], applied when the share is released.
     fn check(
         &mut self,
         memo: &[u8; 512],
         evidence: Option<&crate::exit_evidence::AnchorEvidence>,
         bases: &[(u64, [u8; 32], [u8; 32])],
+        tx: &AnchorTx,
         now: u64,
     ) -> Result<Vec<u8>, String>;
     fn commit(&mut self, token: &[u8]) -> Result<(), String>;
@@ -731,7 +871,7 @@ pub trait AnchorFence: Send {
 pub struct NoFence;
 
 impl AnchorFence for NoFence {
-    fn check(&mut self, _: &[u8; 512], _: Option<&crate::exit_evidence::AnchorEvidence>, _: &[(u64, [u8; 32], [u8; 32])], _: u64) -> Result<Vec<u8>, String> {
+    fn check(&mut self, _: &[u8; 512], _: Option<&crate::exit_evidence::AnchorEvidence>, _: &[(u64, [u8; 32], [u8; 32])], _: &AnchorTx, _: u64) -> Result<Vec<u8>, String> {
         Err("no anchor fence is configured on this custodian".into())
     }
     fn commit(&mut self, _: &[u8]) -> Result<(), String> {
@@ -874,6 +1014,7 @@ pub struct SpendPolicy {
     fence: Box<dyn AnchorFence>,
     view: Option<Box<dyn ZcashView>>,
     last_lapse: u64,
+    exit_signers: ExitSigners,
 }
 
 /// Read a viewing key file: 96 bytes of hex, owner-only.
@@ -944,7 +1085,18 @@ impl SpendPolicy {
             fence: Box::new(NoFence),
             view: None,
             last_lapse: 0,
+            exit_signers: ExitSigners::All,
         })
+    }
+
+    /// Who must sign an exit payment for this custodian to release its share.
+    pub fn with_exit_signers(mut self, s: ExitSigners) -> SpendPolicy {
+        self.exit_signers = s;
+        self
+    }
+
+    pub fn exit_signers(&self) -> ExitSigners {
+        self.exit_signers
     }
 
     pub fn caps(&self) -> Caps {
@@ -997,9 +1149,10 @@ impl SpendPolicy {
             for e in self.ledger.paying(*i) {
                 if !e.nullifiers.iter().any(|n| c.nullifiers.contains(n)) {
                     return Some(format!(
-                        "exit {} was already signed for in a payment that can still land (txid {}), and this one spends other notes — an exit is paid once",
+                        "exit {} was already signed for in a payment that can still land (txid {}), and this one spends other notes — an exit is paid once {}",
                         i,
-                        e.txid.map(|t| hex(&t)).unwrap_or_else(|| "unknown".into())
+                        e.txid.map(|t| hex(&t)).unwrap_or_else(|| "unknown".into()),
+                        refusal_tag(RefusalCode::ExitPaid, *i)
                     ));
                 }
             }
@@ -1053,9 +1206,18 @@ impl SpendPolicy {
         if self.ledger.approved_in_window(&c.digest, now) {
             return Ok(Coverage::RecordedApproval);
         }
-        let sums = self.ledger.sums(now, Some(&self.entry(c, now, false)));
+        let anchor = c.kind == SpendKind::Anchor;
+        let sums = self.ledger.sums_of(now, Some(&self.entry(c, now, false)), |e| (e.kind == "anchor") == anchor);
         let over = if c.outflow > self.caps.max_tx_zat {
             Some(format!("its outflow {} zat is over the per-transaction cap of {}", c.outflow, self.caps.max_tx_zat))
+        } else if anchor {
+            // An anchor pays nothing out but its fee: its own allowance only.
+            (sums.fee > self.caps.max_anchor_fee_day_zat).then(|| {
+                format!(
+                    "it would bring the last 24 hours' anchor fees to {} zat, over the anchors' allowance of {} ({})",
+                    sums.fee, self.caps.max_anchor_fee_day_zat, ENV_MAX_ANCHOR_FEE_DAY
+                )
+            })
         } else if sums.outflow > self.caps.max_day_zat {
             Some(format!("it would bring the last 24 hours' outflow to {} zat, over the daily cap of {}", sums.outflow, self.caps.max_day_zat))
         } else if sums.fee > self.caps.max_fee_day_zat {
@@ -1115,8 +1277,41 @@ impl SpendPolicy {
         let r = |why: String| Refusal(format!("zyn-custodian: refused {} spend: {}", kind, why));
         let cx = Context { fvk: &self.fvk, network: self.network, chain: self.chain, vault };
         let mut c = check(req, s, &cx).map_err(|e| r(e.0))?;
+        // An exit to one of the vault's own addresses can never be paid: its
+        // payment is change. Said by name, so the coordinator parks it
+        // instead of offering it with every anchor (review H1).
+        for cl in &req.evidence.claims {
+            if let To::Shielded(raw) = &cl.to {
+                let own = Option::<orchard::Address>::from(orchard::Address::from_raw_address_bytes(raw))
+                    .is_some_and(|a| self.fvk.scope_for_address(&a).is_some());
+                if own {
+                    return Err(r(format!(
+                        "exit {} {}: its payment would be change, so it can never be paid {}",
+                        cl.index,
+                        PAYS_THE_VAULT,
+                        refusal_tag(RefusalCode::ExitToVault, cl.index)
+                    )));
+                }
+            }
+        }
         let attested = self.trust.admit(self.chain, &req.evidence.attestations, now);
-        c.exits = crate::exit_evidence::match_exits(self.chain, &attested, &c.outflows, &req.evidence.claims, c.fee).map_err(|e| r(e.0))?;
+        c.exits = crate::exit_evidence::match_exits(self.chain, &attested, &c.outflows, &req.evidence.claims, &req.evidence.proofs, c.fee).map_err(|e| r(e.0))?;
+        match (&c.exit_memo, c.exits.is_empty()) {
+            (None, true) => {}
+            (Some((chain, named)), false) if *chain == self.chain && *named == c.exits => {}
+            (None, false) => {
+                return Err(r(format!(
+                    "the payment does not name its exits on Zcash: the vault's change must carry a ZYX memo naming exits {:?}",
+                    c.exits
+                )))
+            }
+            (Some((chain, named)), _) => {
+                return Err(r(format!(
+                    "the payment's ZYX memo names exits {:?} of chain {}, and it pays exits {:?} of chain {}",
+                    named, chain, c.exits, self.chain
+                )))
+            }
+        }
         if let Some(why) = self.paid_twice(&c) {
             return Err(r(why));
         }
@@ -1124,7 +1319,13 @@ impl SpendPolicy {
             None => None,
             Some(memo) => Some(
                 self.fence
-                    .check(memo, req.evidence.anchor.as_ref(), &attested.anchors(), now)
+                    .check(
+                        memo,
+                        req.evidence.anchor.as_ref(),
+                        &attested.anchors(),
+                        &AnchorTx { txid: c.txid, expiry: c.expiry, nullifiers: c.nullifiers.clone() },
+                        now,
+                    )
                     .map_err(|e| r(format!("the anchor is refused: {}", e)))?,
             ),
         };
@@ -1136,6 +1337,27 @@ impl SpendPolicy {
     /// ledger as it is now, then the record (fsync), then the approval
     /// consumed. `Ok` means release.
     pub fn round2(&mut self, a: &Admitted, now: u64) -> Result<(), Refusal> {
+        self.round2_signed(a, now, true)
+    }
+
+    /// [`Self::round2`], told whether the round-two packages name every share
+    /// of the vault (`all_sign`). An exit payment signed by fewer is refused
+    /// under [`ExitSigners::All`], before anything is recorded.
+    pub fn round2_signed(&mut self, a: &Admitted, now: u64, all_sign: bool) -> Result<(), Refusal> {
+        if let Some(c) = &a.checked {
+            if !c.exits.is_empty() && self.exit_signers == ExitSigners::All && !all_sign {
+                let r = Refusal(format!(
+                    "zyn-custodian: refused an exit spend: an exit payment is signed by every custodian of the vault ({}=all), \
+                     and this round two leaves one out — no exit is paid by a pair alone, so that it is paid once",
+                    ENV_EXIT_SIGNERS
+                ));
+                if self.mode == Mode::Enforce {
+                    self.say(&r.0);
+                    return Err(r);
+                }
+                self.say(&format!("zyn-custodian: observe mode — would refuse at round two, signing anyway: {}", r));
+            }
+        }
         let Some(c) = &a.checked else {
             // Observe mode, a request whose outflow could not be read.
             return match self.mode {
@@ -1318,13 +1540,43 @@ pub(crate) mod fixtures {
         crate::exit_evidence::Claim { index: e.index, amount: e.gross, salt: e.salt, to: to_of(&e.to) }
     }
 
+    /// Every leaves list a fixture signed, by root: what a coordinator
+    /// fetches from the mirrors beside each attestation.
+    static LEAVES: std::sync::Mutex<Vec<crate::exit_evidence::Leaves>> = std::sync::Mutex::new(Vec::new());
+
+    /// Sign an attestation over `leaves` and remember them for proofs.
+    pub fn signed(chain: u32, epoch: u64, at: u64, leaves: Vec<[u8; 32]>, key: &ed25519_dalek::SigningKey) -> Vec<u8> {
+        LEAVES.lock().unwrap().push(crate::exit_evidence::Leaves::new(leaves.clone()));
+        crate::exit_evidence::Attestation::sign(chain, epoch, [epoch as u8; 32], [2; 32], true, at, leaves, key).encode()
+    }
+
+    pub fn leaf_of(e: &Exit) -> [u8; 32] {
+        crate::exit_evidence::leaf(CHAIN, e.index, e.gross, &crate::exit_evidence::commitment(&to_of(&e.to), &e.salt).unwrap())
+    }
+
     /// An attestation by the fixture replica listing `exits` as unpaid.
     pub fn attest(exits: &[Exit], signed_at: u64) -> Vec<u8> {
-        let leaves = exits
-            .iter()
-            .map(|e| crate::exit_evidence::leaf(CHAIN, e.index, e.gross, &crate::exit_evidence::commitment(&to_of(&e.to), &e.salt).unwrap()))
-            .collect();
-        crate::exit_evidence::Attestation::sign(CHAIN, 9, [1; 32], [2; 32], true, signed_at, leaves, &replica()).encode()
+        signed(CHAIN, 9, signed_at, exits.iter().map(leaf_of).collect(), &replica())
+    }
+
+    /// The proofs a coordinator would send for `claims` under `atts`.
+    pub fn proofs(atts: &[Vec<u8>], claims: &[crate::exit_evidence::Claim]) -> Vec<crate::exit_evidence::Proof> {
+        let known = LEAVES.lock().unwrap().clone();
+        let mut out = Vec::new();
+        for raw in atts {
+            let Ok(a) = crate::exit_evidence::Attestation::decode(raw) else { continue };
+            for l in known.iter().filter(|l| a.commits_to(l)) {
+                for (i, c) in claims.iter().enumerate() {
+                    let Some(d) = crate::exit_evidence::commitment(&c.to, &c.salt) else { continue };
+                    if let Some(p) = l.prove(&crate::exit_evidence::leaf(CHAIN, c.index, c.amount, &d), i as u16) {
+                        if !out.contains(&p) {
+                            out.push(p);
+                        }
+                    }
+                }
+            }
+        }
+        out
     }
 
     /// Pay `exits` (and `own`, payments to the vault itself) from `notes`,
@@ -1334,10 +1586,15 @@ pub(crate) mod fixtures {
         let env = env();
         let version = env.bundle_version_for(pool).unwrap();
         let store = v.store(notes, version.note_version());
+        // An exit payment names its exits on the vault's change.
+        let mut named: Vec<u32> = exits.iter().map(|e| e.index).collect();
+        named.sort();
+        named.dedup();
+        let memo = crate::memo::encode_exits(CHAIN, &named);
         let build = |amounts: &[u64]| {
             let mut ps: Vec<Payment> = exits.iter().zip(amounts).map(|(e, a)| Payment::new(e.to, *a)).collect();
             ps.extend_from_slice(own);
-            payout::build(&store, &v.fvk, Some(v.fvk.to_ovk(Scope::External)), &ps, v.address(), version, rand::rngs::OsRng)
+            payout::build_with_change_memo(&store, &v.fvk, Some(v.fvk.to_ovk(Scope::External)), &ps, v.address(), version, memo, rand::rngs::OsRng)
                 .expect("the vault can pay this")
         };
         let gross: Vec<u64> = exits.iter().map(|e| e.gross).collect();
@@ -1348,9 +1605,12 @@ pub(crate) mod fixtures {
             let net = crate::exit_evidence::net_of_fee(&gross, probe.fee).expect("each exit covers its share");
             build(&net)
         };
+        let attestations = atts.unwrap_or_else(|| vec![attest(exits, NOW)]);
+        let claims: Vec<_> = exits.iter().map(claim_of).collect();
         let evidence = crate::exit_evidence::Evidence {
-            attestations: atts.unwrap_or_else(|| vec![attest(exits, NOW)]),
-            claims: exits.iter().map(claim_of).collect(),
+            proofs: proofs(&attestations, &claims),
+            attestations,
+            claims,
             anchor: own.iter().any(|p| p.memo != [0u8; 512]).then(crate::exit_evidence::AnchorEvidence::default),
         };
         let req = p.to_spend_request(&env, kind, Network::TestNetwork, &evidence).unwrap();
@@ -1371,7 +1631,7 @@ pub(crate) mod fixtures {
     pub struct OpenFence(pub std::sync::Arc<std::sync::atomic::AtomicUsize>);
 
     impl AnchorFence for OpenFence {
-        fn check(&mut self, _: &[u8; 512], e: Option<&crate::exit_evidence::AnchorEvidence>, _: &[(u64, [u8; 32], [u8; 32])], _: u64) -> Result<Vec<u8>, String> {
+        fn check(&mut self, _: &[u8; 512], e: Option<&crate::exit_evidence::AnchorEvidence>, _: &[(u64, [u8; 32], [u8; 32])], _: &AnchorTx, _: u64) -> Result<Vec<u8>, String> {
             e.map(|_| vec![1]).ok_or_else(|| "no anchor evidence".to_string())
         }
         fn commit(&mut self, _: &[u8]) -> Result<(), String> {
@@ -1712,9 +1972,11 @@ mod tests {
         // Not refused by the checks (it is a well-formed transaction), but
         // it is counted as outflow: the caps see it.
         let v = Vault::new();
-        let (_, req) = payout(&v, ValuePool::Ironwood, &[1_000_000], &[Payment::new(Destination::Shielded(stranger()), 990_000)], SpendKind::Exit);
+        // All but one zatoshi: an exit payment always keeps change for its
+        // ZYX memo.
+        let (_, req) = payout(&v, ValuePool::Ironwood, &[1_000_000], &[Payment::new(Destination::Shielded(stranger()), 989_999)], SpendKind::Exit);
         let c = checked(&v, &req).unwrap();
-        assert_eq!(c.outflow, 990_000, "everything that left: the payment and the fee it paid");
+        assert_eq!(c.outflow, 989_999, "everything that left: the payment and the fee it paid");
     }
 
     #[test]
@@ -1787,7 +2049,7 @@ mod tests {
     // ---- the caps, the ledger and approvals ----
 
     fn caps(tx: u64, day: u64, fee: u64) -> Caps {
-        Caps { max_tx_zat: tx, max_day_zat: day, max_fee_day_zat: fee }
+        Caps { max_tx_zat: tx, max_day_zat: day, max_fee_day_zat: fee, max_anchor_fee_day_zat: DEFAULT_MAX_ANCHOR_FEE_DAY_ZAT }
     }
 
     /// Round one and round two of the policy, as a custodian runs them.
@@ -1868,8 +2130,54 @@ mod tests {
     #[test]
     fn the_daily_fee_cap_holds() {
         let v = Vault::new();
+        // Room for two exits' fees a day.
+        let fee = crate::payout::zip317_fee(2, 1);
+        let (mut p, _, _) = policy(&v, Mode::Enforce, caps(ZEC, ZEC, 2 * fee));
+        for i in 0..2u64 {
+            let (_, x) = payout(&v, ValuePool::Ironwood, &[1_000_000 + i], &[Payment::new(t_dest(3), 100_000)], SpendKind::Exit);
+            sign(&mut p, &v, &x, NOW + i).unwrap();
+        }
+        let (_, third) = payout(&v, ValuePool::Ironwood, &[1_000_009], &[Payment::new(t_dest(3), 100_000)], SpendKind::Exit);
+        assert!(sign(&mut p, &v, &third, NOW + 5).unwrap_err().0.contains("daily fee cap"));
+        assert!(sign(&mut p, &v, &third, NOW + crate::outflow::WINDOW_SECS + 1).is_ok(), "a day later it fits");
+    }
+
+    /// Review M4: anchors count against their own allowance and nothing else,
+    /// so exits filling the fee and outflow caps never stop anchoring, and a
+    /// run of anchors never stops exits.
+    #[test]
+    fn anchors_have_their_own_allowance() {
+        let v = Vault::new();
+        let fee = crate::payout::zip317_fee(2, 1);
+        let mut c = caps(ZEC, ZEC, fee);
+        c.max_anchor_fee_day_zat = 2 * crate::payout::zip317_fee(2, 0);
+        let (mut p, _, _) = policy(&v, Mode::Enforce, c);
+        // The exit fee cap is full…
+        let (_, x) = payout(&v, ValuePool::Ironwood, &[1_000_000], &[Payment::new(t_dest(3), 100_000)], SpendKind::Exit);
+        sign(&mut p, &v, &x, NOW).unwrap();
+        let (_, y) = payout(&v, ValuePool::Ironwood, &[1_000_003], &[Payment::new(t_dest(3), 100_000)], SpendKind::Exit);
+        assert!(sign(&mut p, &v, &y, NOW + 1).unwrap_err().0.contains("daily fee cap"));
+        // …and anchors still go out, within their own allowance.
+        let anchor_from = |n: u64| {
+            payout(&v, ValuePool::Ironwood, &[n], &[{
+                let mut pm = Payment::new(Destination::Shielded(v.address()), 10_000);
+                pm.memo = anchor_memo();
+                pm
+            }], SpendKind::Anchor)
+            .1
+        };
+        sign(&mut p, &v, &anchor_from(2_000_001), NOW + 2).unwrap();
+        sign(&mut p, &v, &anchor_from(2_000_002), NOW + 3).unwrap();
+        assert!(sign(&mut p, &v, &anchor_from(2_000_003), NOW + 4).unwrap_err().0.contains("anchors' allowance"));
+    }
+
+    #[test]
+    fn the_anchor_allowance_is_its_own_setting() {
+        let v = Vault::new();
         // Room for two anchors' fees a day.
-        let (mut p, _, _) = policy(&v, Mode::Enforce, caps(ZEC, ZEC, 2 * crate::payout::zip317_fee(2, 0)));
+        let mut c = caps(ZEC, ZEC, 1);
+        c.max_anchor_fee_day_zat = 2 * crate::payout::zip317_fee(2, 0);
+        let (mut p, _, _) = policy(&v, Mode::Enforce, c);
         // Different notes each time, as consecutive anchors spend the last
         // one's change.
         for i in 0..2u64 {
@@ -1885,7 +2193,7 @@ mod tests {
             pm.memo = anchor_memo();
             pm
         }], SpendKind::Anchor);
-        assert!(sign(&mut p, &v, &third, NOW + 5).unwrap_err().0.contains("daily fee cap"));
+        assert!(sign(&mut p, &v, &third, NOW + 5).unwrap_err().0.contains("anchors' allowance"));
         assert!(sign(&mut p, &v, &third, NOW + crate::outflow::WINDOW_SECS + 1).is_ok(), "a day later it fits");
     }
 
@@ -2185,10 +2493,18 @@ mod tests {
         // With a policy it starts; enforce refuses blind ops unless told.
         let s = settings(&env_of(&[(ENV_POLICY, "enforce")]), MAINNET_CHAIN).unwrap();
         assert_eq!((s.policy, s.blind), (Some(Mode::Enforce), Blind::Refuse));
-        let s = settings(&env_of(&[(ENV_POLICY, "enforce"), (ENV_BLIND, "allow")]), MAINNET_CHAIN).unwrap();
+        // Review L1: observe mode, or blind ops beside enforce, sign around
+        // the policy; on mainnet they need the same named override.
+        let e = settings(&env_of(&[(ENV_POLICY, "enforce"), (ENV_BLIND, "allow")]), MAINNET_CHAIN).unwrap_err();
+        assert!(e.contains(ENV_UNSAFE_BLIND_MAINNET), "{e}");
+        let s = settings(&env_of(&[(ENV_POLICY, "enforce"), (ENV_BLIND, "allow"), (ENV_UNSAFE_BLIND_MAINNET, UNSAFE_BLIND_MAINNET_YES)]), MAINNET_CHAIN).unwrap();
         assert_eq!(s.blind, Blind::Allow);
-        let s = settings(&env_of(&[(ENV_POLICY, "observe")]), MAINNET_CHAIN).unwrap();
-        assert_eq!((s.policy, s.blind), (Some(Mode::Observe), Blind::Allow));
+        let e = settings(&env_of(&[(ENV_POLICY, "observe")]), MAINNET_CHAIN).unwrap_err();
+        assert!(e.contains("observe") && e.contains(ENV_UNSAFE_BLIND_MAINNET), "{e}");
+        let s = settings(&env_of(&[(ENV_POLICY, "observe"), (ENV_UNSAFE_BLIND_MAINNET, UNSAFE_BLIND_MAINNET_YES)]), MAINNET_CHAIN).unwrap();
+        assert_eq!((s.policy, s.blind, s.unsafe_blind_mainnet), (Some(Mode::Observe), Blind::Allow, true));
+        // Testnet observe needs nothing.
+        assert_eq!(settings(&env_of(&[(ENV_POLICY, "observe")]), CHAIN).unwrap().policy, Some(Mode::Observe));
         // Testnet keeps working as before.
         assert_eq!(settings(&env_of(&[]), CHAIN).unwrap().policy, None);
         // Nonsense is refused, never read as a default.
@@ -2217,5 +2533,238 @@ mod tests {
             _ => None,
         };
         assert!(Caps::from_lookup(&upside).is_err());
+    }
+}
+
+#[cfg(test)]
+mod review_poc {
+    use super::fixtures::*;
+    use super::*;
+    use crate::payout::Destination;
+
+    fn sign(p: &mut SpendPolicy, v: &Vault, req: &[u8], now: u64) -> Result<(), Refusal> {
+        let a = p.round1(req, v.id, now)?;
+        p.round2(&a, now)
+    }
+
+    /// PoC A (review H1), now a regression test: an exit whose destination is
+    /// the vault's own address is refused by name. (The node refuses such a
+    /// reveal at the door, and parks a refused rider; see zynzapd.)
+    #[test]
+    fn poc_exit_to_the_vaults_own_address_is_refused_forever() {
+        let v = Vault::new();
+        let (mut p, _, _) = policy(&v, Mode::Enforce, Caps::default());
+        let e = exit(Destination::Shielded(v.address()), 300_000);
+        let (_, req) = pay(&v, ValuePool::Ironwood, &[1_000_000], &[e.clone()], &[], SpendKind::Exit, None);
+        let err = sign(&mut p, &v, &req, NOW).unwrap_err();
+        // Regression (review H1): refused by name, with its index, so the
+        // coordinator parks that exit instead of offering it again.
+        assert!(err.0.contains(&format!("exit {} {}", e.index, PAYS_THE_VAULT)), "{}", err);
+        // A legit exit batched with it is refused too.
+        let e1 = exit(Destination::Shielded(v.address()), 300_000);
+        let e2 = exit(t_dest(9), 300_000);
+        let (_, both) = pay(&v, ValuePool::Ironwood, &[1_000_000], &[e1, e2], &[], SpendKind::Exit, None);
+        assert!(sign(&mut p, &v, &both, NOW + 1).is_err());
+    }
+
+    /// PoC B (review H2): each policy on its own still admits its first
+    /// payment of X — what closes it is that an exit is signed by every
+    /// custodian (`custody_net` test `poc_two_honest_custodians_each_pay_the_same_exit`).
+    /// Here: a policy told a round two leaves a share out refuses the exit.
+    #[test]
+    fn poc_two_honest_custodians_each_pay_the_same_exit() {
+        let v = Vault::new();
+        let (mut a, _, _) = policy(&v, Mode::Enforce, Caps::default());
+        let (mut b, _, _) = policy(&v, Mode::Enforce, Caps::default());
+        let e = exit(t_dest(1), 400_000);
+        let (_, first) = pay(&v, ValuePool::Orchard, &[1_000_000], &[e.clone()], &[], SpendKind::Exit, None);
+        let (_, second) = pay(&v, ValuePool::Orchard, &[2_000_000], &[e.clone()], &[], SpendKind::Exit, None);
+        sign(&mut a, &v, &first, NOW).unwrap();
+        let adm = b.round1(&second, v.id, NOW + 1).unwrap();
+        assert!(b.round2_signed(&adm, NOW + 1, false).unwrap_err().0.contains("signed by every custodian"));
+        assert!(b.ledger().entries().is_empty(), "nothing recorded");
+        // The two spend different notes: both would be valid on Zcash.
+        let n1 = checked(&v, &first).unwrap().nullifiers;
+        let n2 = checked(&v, &second).unwrap().nullifiers;
+        assert!(n1.iter().all(|n| !n2.contains(n)));
+        // Under ZYN_CUSTODY_EXIT_SIGNERS=threshold the old, per-custodian
+        // bound is back, by choice.
+        let (c, _, _) = policy(&v, Mode::Enforce, Caps::default());
+        let mut c = c.with_exit_signers(ExitSigners::Threshold);
+        let adm = c.round1(&second, v.id, NOW + 2).unwrap();
+        assert!(c.round2_signed(&adm, NOW + 2, false).is_ok());
+    }
+
+    /// PoC C (review M6), now a regression test: the memory of which exits
+    /// were signed for outlives KEEP_SECS, so an exit whose settlement the
+    /// coordinator withholds is not signed again after a restart.
+    #[test]
+    fn poc_exit_signed_again_after_the_ledger_prunes() {
+        let v = Vault::new();
+        let dir = tmpdir("prune");
+        let (mut p, _) = policy_in(&v, &dir, Mode::Enforce, Caps::default());
+        let e = exit(t_dest(1), 400_000);
+        let (_, first) = pay(&v, ValuePool::Orchard, &[1_000_000], &[e.clone()], &[], SpendKind::Exit, None);
+        sign(&mut p, &v, &first, NOW).unwrap();
+        let (_, again) = pay(&v, ValuePool::Orchard, &[2_000_000], &[e.clone()], &[], SpendKind::Exit, None);
+        assert!(sign(&mut p, &v, &again, NOW + 10).unwrap_err().0.contains("paid once"));
+        drop(p);
+        let later = NOW + crate::outflow::KEEP_SECS + 1;
+        let ledger = Ledger::open(&dir.join("outflow.jsonl"), false, later).unwrap();
+        let mut p = SpendPolicy::new(Mode::Enforce, v.fvk.clone(), &v.group(), CHAIN, Caps::default(), ledger, Approvals::new(dir.join("approvals")), Box::new(|_| {}))
+            .unwrap()
+            .with_trust(fixture_trust())
+            .with_fence(Box::new(OpenFence(Default::default())));
+        // A fresh attestation (the replica still lists the exit unpaid).
+        // Regression (review M6): the line that paid it was kept past
+        // KEEP_SECS, so the exit is still refused.
+        assert!(p.ledger().entries().iter().any(|l| l.exits.contains(&e.index)), "kept");
+        let atts = vec![attest(&[e.clone()], later)];
+        let (_, third) = pay(&v, ValuePool::Orchard, &[3_000_000], &[e], &[], SpendKind::Exit, Some(atts));
+        assert!(sign(&mut p, &v, &third, later).unwrap_err().0.contains("paid once"));
+    }
+}
+
+#[cfg(test)]
+mod exactly_once {
+    use super::fixtures::*;
+    use super::*;
+    use crate::payout::{self, Destination, Payment};
+
+    fn sign(p: &mut SpendPolicy, v: &Vault, req: &[u8], now: u64) -> Result<(), Refusal> {
+        let a = p.round1(req, v.id, now)?;
+        p.round2(&a, now)
+    }
+
+    /// An exit payment built with `memo` on its change (`None`: no memo).
+    fn exit_with(v: &Vault, e: &Exit, memo: Option<[u8; 512]>) -> Vec<u8> {
+        let env = env();
+        let version = env.bundle_version_for(ValuePool::Orchard).unwrap();
+        let store = v.store(&[1_000_000], version.note_version());
+        let ovk = Some(v.fvk.to_ovk(orchard::keys::Scope::External));
+        let probe = payout::build_with_change_memo(&store, &v.fvk, ovk.clone(), &[Payment::new(e.to, e.gross)], v.address(), version, memo, rand::rngs::OsRng).unwrap();
+        let net = crate::exit_evidence::net_of_fee(&[e.gross], probe.fee).unwrap();
+        let p = payout::build_with_change_memo(&store, &v.fvk, ovk, &[Payment::new(e.to, net[0])], v.address(), version, memo, rand::rngs::OsRng).unwrap();
+        let atts = vec![attest(std::slice::from_ref(e), NOW)];
+        let claims = vec![claim_of(e)];
+        let evidence = crate::exit_evidence::Evidence { proofs: proofs(&atts, &claims), attestations: atts, claims, anchor: None };
+        p.to_spend_request(&env, crate::spend_request::SpendKind::Exit, Network::TestNetwork, &evidence).unwrap()
+    }
+
+    #[test]
+    fn an_exit_payment_names_exactly_its_exits_on_zcash() {
+        let v = Vault::new();
+        let (mut p, _, _) = policy(&v, Mode::Enforce, Caps::default());
+        let e = exit(t_dest(5), 400_000);
+        let err = sign(&mut p, &v, &exit_with(&v, &e, None), NOW).unwrap_err();
+        assert!(err.0.contains("does not name its exits on Zcash"), "{err}");
+        let other = crate::memo::encode_exits(CHAIN, &[e.index + 1]);
+        assert!(sign(&mut p, &v, &exit_with(&v, &e, other), NOW).unwrap_err().0.contains("ZYX memo names exits"));
+        let foreign = crate::memo::encode_exits(CHAIN + 1, &[e.index]);
+        assert!(sign(&mut p, &v, &exit_with(&v, &e, foreign), NOW).unwrap_err().0.contains("of chain"));
+        assert!(sign(&mut p, &v, &exit_with(&v, &e, crate::memo::encode_exits(CHAIN, &[e.index])), NOW).is_ok());
+    }
+
+    #[test]
+    fn an_anchor_names_no_exits() {
+        let v = Vault::new();
+        let env = env();
+        let version = env.bundle_version_for(ValuePool::Ironwood).unwrap();
+        let store = v.store(&[1_000_000], version.note_version());
+        let mut a = Payment::new(Destination::Shielded(v.address()), 10_000);
+        a.memo = anchor_memo();
+        let p = payout::build_with_change_memo(&store, &v.fvk, Some(v.fvk.to_ovk(orchard::keys::Scope::External)), &[a], v.address(), version, crate::memo::encode_exits(CHAIN, &[1]), rand::rngs::OsRng).unwrap();
+        let evidence = crate::exit_evidence::Evidence { attestations: vec![], claims: vec![], proofs: vec![], anchor: Some(Default::default()) };
+        let req = p.to_spend_request(&env, crate::spend_request::SpendKind::Anchor, Network::TestNetwork, &evidence).unwrap();
+        assert!(checked(&v, &req).unwrap_err().0.contains("names exits"));
+    }
+
+    #[test]
+    fn exit_signers_and_the_replica_quorum_are_read_strictly() {
+        let get = |pairs: &'static [(&'static str, &'static str)]| move |k: &str| pairs.iter().find(|(n, _)| *n == k).map(|(_, v)| v.to_string());
+        assert_eq!(exit_signers(&get(&[])).unwrap(), ExitSigners::All);
+        assert_eq!(exit_signers(&get(&[(ENV_EXIT_SIGNERS, "threshold")])).unwrap(), ExitSigners::Threshold);
+        assert!(exit_signers(&get(&[(ENV_EXIT_SIGNERS, "two")])).is_err());
+        use crate::exit_evidence::{check_mainnet_quorum, ENV_UNSAFE_SINGLE_REPLICA, UNSAFE_SINGLE_REPLICA_YES};
+        let one = fixture_trust();
+        let mut two = fixture_trust();
+        two.keys.push([9; 32]);
+        two.quorum = 2;
+        // Review H3: one trusted replica (or a quorum of one) on mainnet
+        // refuses to start, unless the override says it, exactly.
+        let e = check_mainnet_quorum(&one, &get(&[]), true).unwrap_err();
+        assert!(e.contains(ENV_UNSAFE_SINGLE_REPLICA), "{e}");
+        let mut two_q1 = two.clone();
+        two_q1.quorum = 1;
+        assert!(check_mainnet_quorum(&two_q1, &get(&[]), true).is_err());
+        assert!(check_mainnet_quorum(&one, &get(&[(ENV_UNSAFE_SINGLE_REPLICA, "yes")]), true).is_err());
+        assert_eq!(check_mainnet_quorum(&one, &get(&[(ENV_UNSAFE_SINGLE_REPLICA, UNSAFE_SINGLE_REPLICA_YES)]), true), Ok(true));
+        assert_eq!(check_mainnet_quorum(&two, &get(&[]), true), Ok(false));
+        assert_eq!(check_mainnet_quorum(&one, &get(&[]), false), Ok(false), "testnet");
+    }
+
+    /// With a replica quorum of two, an exit is paid only when both replicas
+    /// list it, whichever anchor each is at.
+    #[test]
+    fn a_replica_quorum_of_two_works() {
+        let v = Vault::new();
+        let second = ed25519_dalek::SigningKey::from_bytes(&[78u8; 32]);
+        let (p, _, _) = policy(&v, Mode::Enforce, Caps::default());
+        let mut trust = fixture_trust();
+        trust.keys.push(second.verifying_key().to_bytes());
+        trust.quorum = 2;
+        let mut p = p.with_trust(trust);
+        let e = exit(t_dest(6), 400_000);
+        let leaf = leaf_of;
+        let by_second = |epoch: u64, leaves: Vec<[u8; 32]>| signed(CHAIN, epoch, NOW, leaves, &second);
+        // Only one replica lists it: refused.
+        let (_, req) = pay(&v, ValuePool::Orchard, &[1_000_000], &[e.clone()], &[], crate::spend_request::SpendKind::Exit, Some(vec![attest(&[e.clone()], NOW), by_second(12, vec![])]));
+        assert!(sign(&mut p, &v, &req, NOW).unwrap_err().0.contains("1 of 2 replica(s) list it"));
+        // Both list it, the second one anchor ahead: signed.
+        let (_, req) = pay(&v, ValuePool::Orchard, &[1_000_000], &[e.clone()], &[], crate::spend_request::SpendKind::Exit, Some(vec![attest(&[e.clone()], NOW), by_second(12, vec![leaf(&e)])]));
+        sign(&mut p, &v, &req, NOW).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod refusal_tags_tests {
+    use super::*;
+
+    #[test]
+    fn tags_parse_strictly() {
+        let t = format!("refused: x {} y {}", refusal_tag(RefusalCode::ExitToVault, 5), refusal_tag(RefusalCode::ExitPaid, 7));
+        assert_eq!(refusal_tags(&t), vec![(RefusalCode::ExitToVault, 5), (RefusalCode::ExitPaid, 7)]);
+        for junk in ["[zyn-refusal exit-to-vault exit=]", "[zyn-refusal nope exit=1]", "[zyn-refusal exit-paid exit=1 more]", "[zyn-refusal exit-paid exit=-1]", "[zyn-refusal exit-paid exit=99999999999]", "[zyn-refusal exit-paid exit=1", "exit 5 pays the vault's own address"] {
+            assert!(refusal_tags(junk).is_empty(), "{junk}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod review_fuzz {
+    use super::fixtures::*;
+    use super::*;
+
+    #[test]
+    fn mutated_requests_never_panic() {
+        let v = Vault::new();
+        let (mut p, _, _) = policy(&v, Mode::Enforce, Caps::default());
+        let reqs = vec![orchard_exit(&v, 400_000).1, ironwood_exit(&v, 300_000).1, anchor(&v).1];
+        let mut panics = 0;
+        for base in &reqs {
+            // 400 per request here (the review ran 4,000, in six minutes).
+            for i in 0..400u32 {
+                let mut b = base.clone();
+                let n = 1 + (rand::random::<u8>() % 4) as usize;
+                for _ in 0..n {
+                    let at = rand::random::<usize>() % b.len();
+                    b[at] = rand::random();
+                }
+                if i % 50 == 0 { b.truncate(rand::random::<usize>() % b.len()); }
+                let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| { let _ = p.round1(&b, v.id, NOW); }));
+                if r.is_err() { panics += 1; }
+            }
+        }
+        assert_eq!(panics, 0);
     }
 }

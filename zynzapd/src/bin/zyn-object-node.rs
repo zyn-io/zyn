@@ -421,7 +421,11 @@ static FENCE: std::sync::OnceLock<Mutex<Fence>> = std::sync::OnceLock::new();
 /// Why this node may not take intents or seal right now, if it may not.
 /// `None` when fencing is off.
 fn fence_gate() -> Option<String> {
-    let f = FENCE.get()?.lock().ok()?;
+    let lock = FENCE.get()?;
+    // A poisoned fence fails closed (review S-9), never open.
+    let Ok(f) = lock.lock() else {
+        return Some("the fence state is poisoned (a thread panicked holding it); nothing is taken until a restart".into());
+    };
     if !f.enabled {
         return None;
     }
@@ -435,7 +439,7 @@ fn fence_gate() -> Option<String> {
             f.not_before
         ));
     }
-    if !f.lease.held(std::time::Instant::now()) {
+    if !f.lease.held(zynzapd::standby::Stamp::now()) {
         return Some(format!(
             "the fence lease lapsed: fewer than {} DA mirror(s) confirmed in the last {} s that no later term exists",
             f.quorum, f.lease.secs
@@ -454,7 +458,7 @@ fn fence_status() -> (u64, String) {
                 "fenced".to_string()
             } else if now_secs() < f.not_before {
                 "waiting".to_string()
-            } else if f.lease.held(std::time::Instant::now()) {
+            } else if f.lease.held(zynzapd::standby::Stamp::now()) {
                 "held".to_string()
             } else {
                 "lapsed".to_string()
@@ -535,6 +539,12 @@ fn fence_setup(dir: &str, chain: u32) {
         fail(format!("ZYN_FENCE_QUORUM must be between 1 and the {} mirror(s)", mirrors.len()));
     }
     let lease_secs: u64 = env("ZYN_FENCE_LEASE_SECS", "120").parse().unwrap_or_else(|_| fail("ZYN_FENCE_LEASE_SECS is not a number".into()));
+    // Review S-8: a promotion waits out the cap, not this node's setting, so
+    // a lease above it would let two sequencers seal.
+    let cap = zynzapd::standby::max_lease(chain).unwrap_or_else(|e| fail(e));
+    if lease_secs > cap {
+        fail(format!("ZYN_FENCE_LEASE_SECS is {lease_secs}, above the {cap} s a promotion waits out ({}); lower it", zynzapd::standby::ENV_MAX_LEASE));
+    }
     let not_before = zynzapd::standby::promoted_not_before(std::path::Path::new(dir), chain).unwrap_or(0);
     let mut fenced = None;
     let mut own_terms = zynzapd::standby::Terms::new(chain, keys);
@@ -590,7 +600,7 @@ fn fence_check(agent: &ureq::Agent, dir: &str, chain: u32, at: Option<(u64, u64)
         Ok(f) => return f.fenced.is_some(),
         Err(_) => return false,
     };
-    let started = std::time::Instant::now();
+    let started = zynzapd::standby::Stamp::now();
     let answers = zynzapd::standby::ask_mirrors(agent, &mirrors, &zynzapd::standby::terms_rel(chain, terms.current() + 1));
     let view = zynzapd::standby::judge(&terms, &answers, quorum);
     let Ok(mut f) = lock.lock() else { return false };
@@ -2433,6 +2443,11 @@ fn handle(
             let Some(dest) = zynzapd::settle::parse_destination(address.trim(), consensus_network(keys.1)) else {
                 return err("not a transparent or unified address for this network");
             };
+            // The vault's own address can never be paid: its payment would be
+            // change, which no custodian counts as the exit (review H1).
+            if zynzapd::object_exit::pays_the_vault(keys.0.fvk(), &dest) {
+                return err("that is this vault's own address; an exit cannot be paid to it");
+            }
             let commitment = zynzapd::settle::zcash_commitment(&dest, &salt);
             if method == "zyn_exitCommitment" {
                 return format!(
@@ -3922,6 +3937,8 @@ fn main() {
             let lease = FENCE.get().and_then(|f| f.lock().ok().map(|f| f.lease.secs)).unwrap_or(0);
             if lease == 0 { 20 } else { (lease / 4).clamp(1, 20) }
         });
+        // A promotion counts on a check at least this often (S-8).
+        let every = every.min(zynzapd::standby::MAX_CHECK_SECS);
         let node = Arc::clone(&node);
         let dir = dir.clone();
         std::thread::spawn(move || loop {
@@ -4611,6 +4628,10 @@ fn main() {
                 if let Some((txid, covers)) = settler.take_carried() {
                     ex.carried(txid, covers);
                 }
+                if let Some((riders, why)) = settler.take_refused() {
+                    let offered: Vec<_> = riders.iter().map(|r| (r.index, r.to)).collect();
+                    ex.refused(&offered, &why, now_secs());
+                }
                 let dropped = settler.take_dropped();
                 if !dropped.is_empty() {
                     ex.dropped(&dropped);
@@ -4626,7 +4647,10 @@ fn main() {
             let just_confirmed = matches!(polled, Ok(Some(_)));
             let pass_ok = polled.is_ok();
             zynzapd::alert::report("anchor pass", polled.as_ref().map(|c| c.as_ref().map_or(0, |c| c.height)).map_err(|e| e.clone()));
-            let hold = waiting_exits && (settler.in_flight().is_some() || just_confirmed);
+            // Whatever is waiting: an exit paid alone while an anchor is in
+            // flight would spend the note that anchor spent.
+            let _ = waiting_exits;
+            let hold = settler.in_flight().is_some() || just_confirmed;
             // A pass can propose, confirm or drop epochs: keep disk in step.
             if let Ok(n) = node.lock() {
                 save_anchoring(&data_dir, &n);

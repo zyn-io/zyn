@@ -24,7 +24,13 @@
 #   ZYN_FENCE_KEYS        the fence public keys (hex, comma-separated)
 #   ZYN_FENCE_KEY         path to the fence key file that signs the handoff
 #   ZYN_SEQUENCER_KEY     path to this box's NEW sequencer key file
-#   ZYN_FENCE_LEASE_SECS  the lease the old sequencer ran with (120)
+#   ZYN_STANDBY_ROTATED_AT the Zcash height at which the custody step below finished:
+#                         required with --execute on 26460. The Zcash scan waits until
+#                         nothing the old sequencer signed before it can still land
+#                         (rotation + 120 blocks + ZYN_CONFIRMATIONS)
+#   ZYN_FENCE_MAX_LEASE_SECS  not on 26460 (fixed at 600 there): the longest lease any
+#                         node of the chain may hold; the promotion waits it out
+#                         whatever the old node's setting was
 #   ZYN_VAULT_FVK, ZYN_ZEBRA_HOST, ZYN_ZEBRA_PORT, ZYN_NETWORK
 #                         the vault viewing key and a Zcash node: required on 26460
 #   ZYN_VAULT_NOTES       directory with the vault note trees (notes-<id>-*.tree),
@@ -175,6 +181,9 @@ if [ "$execute" != 1 ]; then
   exit 0
 fi
 [ "$custody" = 1 ] || fail "--execute needs --custody-rotated: do the custody step above first"
+if [ "${ZYN_CHAIN_ID:-}" = 26460 ] && [ -z "${ZYN_STANDBY_ROTATED_AT:-}" ]; then
+  fail "ZYN_STANDBY_ROTATED_AT: the Zcash height at which the custody rotation finished (zyn-standby promote refuses without it on 26460)"
+fi
 
 echo "== promote"
 "$standby" promote

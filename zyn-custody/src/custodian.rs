@@ -250,11 +250,26 @@ impl Participant {
         {
             return Err(CustodyError::WrongMessage);
         }
+        // Who signs: the same set in every package, this share among them.
+        // A share that is not chosen records nothing and uses up no
+        // approval (review L5); an exit is signed by every share (H2).
+        let signers: std::collections::BTreeSet<Identifier> =
+            packages.first().map(|p| p.signing_commitments().keys().copied().collect()).unwrap_or_default();
+        if packages.iter().any(|p| p.signing_commitments().keys().copied().collect::<std::collections::BTreeSet<_>>() != signers) {
+            return Err(CustodyError::ShapeMismatch);
+        }
+        if !signers.contains(&self.id()) {
+            return Err(CustodyError::Refused(
+                "zyn-custodian: refused spend round two: this share is not among the signers it names; nothing is recorded".into(),
+            ));
+        }
+        let all: std::collections::BTreeSet<Identifier> = self.keys.public_package.verifying_shares().keys().copied().collect();
+        let all_sign = signers == all;
         let policy = self
             .policy
             .as_mut()
             .ok_or_else(|| CustodyError::Refused("no spend policy".into()))?;
-        policy.round2(&admitted, now).map_err(|r| CustodyError::Refused(r.0))?;
+        policy.round2_signed(&admitted, now, all_sign).map_err(|r| CustodyError::Refused(r.0))?;
         let mut shares = Vec::with_capacity(packages.len());
         for (i, package) in packages.iter().enumerate() {
             let session = req.sessions[i].take().ok_or(CustodyError::NoSuchRequest)?;

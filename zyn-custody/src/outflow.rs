@@ -45,9 +45,10 @@ use std::path::{Path, PathBuf};
 
 /// The rolling window the caps are over.
 pub const WINDOW_SECS: u64 = 86_400;
-/// Lines older than this are dropped at start. Long, because a line also
-/// remembers which exits were signed for (no exit is paid twice), and an exit
-/// stays unsettled on the ledger at most until its payment confirms.
+/// Lines older than this are dropped at start, except a line that pays exits
+/// and has not lapsed: that one is kept for good, because it is what stops
+/// the exit being paid again however long the coordinator withholds its
+/// settlement.
 pub const KEEP_SECS: u64 = 90 * 86_400;
 /// No clock that reads earlier than this (1 Jan 2026) is set: refuse rather
 /// than count a window from 1970.
@@ -263,7 +264,9 @@ impl Ledger {
         let mut ledger = Ledger { path: path.to_path_buf(), entries };
         ledger.check_clock(now)?;
         let before = ledger.entries.len();
-        ledger.entries.retain(|e| e.t > now.saturating_sub(KEEP_SECS));
+        // A line that pays exits and can still have landed is kept however
+        // old it is: it is what stops the exit being paid again (review M6).
+        ledger.entries.retain(|e| e.t > now.saturating_sub(KEEP_SECS) || (!e.exits.is_empty() && !e.lapsed));
         if ledger.entries.len() != before {
             ledger.rewrite()?;
         }
@@ -293,10 +296,16 @@ impl Ledger {
 
     /// The rolling 24-hour sums, with `extra` counted as if recorded.
     pub fn sums(&self, now: u64, extra: Option<&Entry>) -> Sums {
+        self.sums_of(now, extra, |_| true)
+    }
+
+    /// [`Self::sums`] over the lines `which` selects (anchors have their own
+    /// allowance).
+    pub fn sums_of(&self, now: u64, extra: Option<&Entry>, which: impl Fn(&Entry) -> bool) -> Sums {
         let from = now.saturating_sub(WINDOW_SECS);
         let mut groups: BTreeMap<[u8; 33], Sums> = BTreeMap::new();
         for e in self.entries.iter().chain(extra) {
-            if e.t <= from || e.lapsed || e.approved {
+            if e.t <= from || e.lapsed || e.approved || !which(e) {
                 continue;
             }
             let g = groups.entry(e.group()).or_default();

@@ -265,6 +265,56 @@ pub fn publication(memo: &[u8]) -> Option<[u8; 32]> {
     Some(out)
 }
 
+/// The tag of an **exit memo**: the vault's change output of a transaction
+/// that pays ledger exits names them, so anyone holding the vault viewing key
+/// can find every payment of an exit on Zcash without the coordinator's word
+/// (spend-policy addendum, "every exit is paid exactly once"). Recorded,
+/// never credited.
+pub const EXIT_TAG: &[u8; 3] = b"ZYX";
+/// tag + version + chain + count.
+pub const EXIT_HEADER: usize = 3 + 1 + 4 + 1;
+/// The most exit indices one memo names.
+pub const EXIT_MAX: usize = (MEMO_FIELD - EXIT_HEADER) / 4;
+
+/// The memo naming the exits `indices` (sorted, distinct, 1 to [`EXIT_MAX`])
+/// of `chain`. `None` for any other list.
+pub fn encode_exits(chain: u32, indices: &[u32]) -> Option<[u8; MEMO_FIELD]> {
+    if indices.is_empty() || indices.len() > EXIT_MAX || indices.windows(2).any(|w| w[0] >= w[1]) {
+        return None;
+    }
+    let mut out = [0u8; MEMO_FIELD];
+    out[..3].copy_from_slice(EXIT_TAG);
+    out[3] = MEMO_VERSION;
+    out[4..8].copy_from_slice(&chain.to_be_bytes());
+    out[8] = indices.len() as u8;
+    for (i, x) in indices.iter().enumerate() {
+        out[EXIT_HEADER + 4 * i..EXIT_HEADER + 4 * i + 4].copy_from_slice(&x.to_be_bytes());
+    }
+    Some(out)
+}
+
+/// The chain and exits an exit memo names, if it is exactly one: the tag and
+/// version, a count of 1 to [`EXIT_MAX`], indices sorted and distinct, and
+/// zero padding after them.
+pub fn exits_of(memo: &[u8]) -> Option<(u32, Vec<u32>)> {
+    if memo.len() < EXIT_HEADER || &memo[..3] != EXIT_TAG || memo[3] != MEMO_VERSION {
+        return None;
+    }
+    let chain = u32::from_be_bytes(memo[4..8].try_into().ok()?);
+    let n = memo[8] as usize;
+    let end = EXIT_HEADER.checked_add(n.checked_mul(4)?)?;
+    if n == 0 || n > EXIT_MAX || memo.len() < end || memo[end..].iter().any(|b| *b != 0) {
+        return None;
+    }
+    let indices: Vec<u32> = (0..n)
+        .map(|i| u32::from_be_bytes(memo[EXIT_HEADER + 4 * i..EXIT_HEADER + 4 * i + 4].try_into().expect("4")))
+        .collect();
+    if indices.windows(2).any(|w| w[0] >= w[1]) {
+        return None;
+    }
+    Some((chain, indices))
+}
+
 /// Whether a memo is a publication. Used by the scanner to keep it out of the
 /// deposit path without knowing what it commits to.
 pub fn is_publication(memo: &[u8]) -> bool {
@@ -707,5 +757,44 @@ mod publication_tests {
         other[31] ^= 1;
         assert_ne!(encode_publication(&D), encode_publication(&other));
         assert_eq!(publication(&encode_publication(&other)), Some(other));
+    }
+}
+
+#[cfg(test)]
+mod exit_memo_tests {
+    use super::*;
+
+    #[test]
+    fn an_exit_memo_round_trips_and_anything_else_is_refused() {
+        let m = encode_exits(26460, &[3, 9, 70_000]).unwrap();
+        assert_eq!(exits_of(&m), Some((26460, vec![3, 9, 70_000])));
+        assert!(!is_anchor(&m) && !is_publication(&m));
+        assert_eq!(encode_exits(1, &[]), None);
+        assert_eq!(encode_exits(1, &[2, 2]), None);
+        assert_eq!(encode_exits(1, &[3, 2]), None);
+        assert_eq!(encode_exits(1, &vec![0; EXIT_MAX + 1]), None);
+        let all: Vec<u32> = (0..EXIT_MAX as u32).collect();
+        assert_eq!(exits_of(&encode_exits(1, &all).unwrap()).unwrap().1.len(), EXIT_MAX);
+        // Junk after the indices, a wrong count, an unsorted list, another tag.
+        let mut junk = m;
+        junk[EXIT_HEADER + 12] = 1;
+        assert_eq!(exits_of(&junk), None);
+        let mut zero = m;
+        zero[8] = 0;
+        assert_eq!(exits_of(&zero), None);
+        let mut big = m;
+        big[8] = 255;
+        assert_eq!(exits_of(&big), None);
+        let mut back = m;
+        back[EXIT_HEADER + 4..EXIT_HEADER + 8].copy_from_slice(&1u32.to_be_bytes());
+        assert_eq!(exits_of(&back), None);
+        let mut other = m;
+        other[2] = b'A';
+        assert_eq!(exits_of(&other), None);
+        assert_eq!(exits_of(&[]), None);
+        assert_eq!(exits_of(&m[..EXIT_HEADER + 4]), None);
+        for n in 0..EXIT_HEADER + 13 {
+            let _ = exits_of(&m[..n]);
+        }
     }
 }

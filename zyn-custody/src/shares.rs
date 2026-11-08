@@ -46,6 +46,21 @@ fn private_dir(dir: &Path) -> std::io::Result<()> {
 
 /// Write a file only its owner can read, replacing any earlier contents.
 /// For key material next to a share: `public.bin`, `viewing.hex`.
+/// [`write_private`], atomically: written whole beside `path`, fsynced, then
+/// renamed over it and the directory fsynced. A crash leaves the old file or
+/// the new one, never a truncated one that a strict reader refuses.
+pub fn write_private_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
+    let tmp = path.with_file_name(format!(".{name}.tmp"));
+    write_private(&tmp, bytes)?;
+    std::fs::rename(&tmp, path)?;
+    if let Some(dir) = path.parent() {
+        let dir = if dir.as_os_str().is_empty() { Path::new(".") } else { dir };
+        std::fs::File::open(dir)?.sync_all()?;
+    }
+    Ok(())
+}
+
 pub fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
     let mut options = std::fs::OpenOptions::new();

@@ -303,7 +303,9 @@ impl Follow {
 
     /// Remember a verified anchor and copy its files.
     fn keep(&mut self, chain: u32, e: &zynzapd::publish::IndexEntry, files: &[(String, Vec<u8>)], verified: &[zynzapd::publish::IndexEntry]) -> Result<(), String> {
-        let new = self.seen.record(e.epoch, e.root, e.anchor_id)?;
+        // The txid and height too: a later index that rewrites either is a
+        // second history (review S-2).
+        let new = self.seen.record_on(e.epoch, e.root, e.anchor_id, Some((&e.txid, e.height)))?;
         let Some(dir) = self.dir.clone() else { return Ok(()) };
         if new {
             self.seen.save(&zynzapd::standby::Seen::path(&dir, chain))?;
@@ -312,7 +314,14 @@ impl Follow {
         for (rel, bytes) in files {
             write_file(&root.join(rel), bytes)?;
         }
-        let index: String = verified
+        // Never shorter than what was verified (review S-6): the kept index
+        // is every anchor this replica holds, not this pass's view of a
+        // mirror that may be behind.
+        let kept = std::fs::read_to_string(root.join(zynzapd::publish::index_rel(chain))).map(|t| zynzapd::publish::parse_index(&t)).unwrap_or_default();
+        let fallback: Vec<zynzapd::publish::IndexEntry> = verified.iter().cloned().chain(kept).collect();
+        let index: String = self
+            .seen
+            .as_index(&fallback)
             .iter()
             .map(|v| format!("{} {} {} {} {}\n", v.epoch, hex(&v.root), hex(&v.anchor_id), v.txid, v.height))
             .collect();
@@ -353,21 +362,36 @@ impl Attest {
 
     fn publish(&self, agent: &ureq::Agent, chain: u32, follow: &Follow, zcash_checked: bool) {
         let Some((epoch, root, id, leaves)) = &follow.latest else { return };
+        // Review S-6: never attest an older state than one already verified
+        // (a mirror serving a shorter index). The last attestation ages out
+        // instead, and the custodians refuse until this replica is current.
+        if follow.seen.last().is_some_and(|top| top > *epoch) {
+            eprintln!(
+                "zyn-object-replica: not attesting epoch {epoch}: epoch {} was verified before and this pass did not reach it (a mirror behind?)",
+                follow.seen.last().unwrap_or(0)
+            );
+            return;
+        }
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
         let a = zyn_custody::exit_evidence::Attestation::sign(chain, *epoch, *root, *id, zcash_checked, now, leaves.clone(), &self.key).encode();
+        // The leaves first: an attestation whose leaves are not yet beside it
+        // proves nothing for a pass, while leaves without it are harmless.
+        let l = zyn_custody::exit_evidence::Leaves::new(leaves.clone()).encode();
         if let Some(d) = &self.dir {
-            if let Err(e) = write_file(&zynzapd::exit_attest::local_path(d, chain), &a) {
+            if let Err(e) = write_file(&zynzapd::exit_attest::local_leaves_path(d, chain), &l).and_then(|_| write_file(&zynzapd::exit_attest::local_path(d, chain), &a)) {
                 eprintln!("zyn-object-replica: attestation not written: {e}");
             }
         }
-        let rel = zynzapd::exit_attest::attest_rel(chain, &self.key.verifying_key().to_bytes());
+        let key = self.key.verifying_key().to_bytes();
         for m in &self.mirrors {
-            let mut req = agent.put(&format!("{}/{}", m.url, rel)).set("Content-Type", "application/octet-stream");
-            if let Some(t) = &m.token {
-                req = req.set("Authorization", &format!("Bearer {t}"));
-            }
-            if let Err(e) = req.send_bytes(&a) {
-                eprintln!("zyn-object-replica: attestation not published to {}: {e}", m.url);
+            for (rel, body, what) in [(zynzapd::exit_attest::leaves_rel(chain, &key), &l, "leaves"), (zynzapd::exit_attest::attest_rel(chain, &key), &a, "attestation")] {
+                let mut req = agent.put(&format!("{}/{}", m.url, rel)).set("Content-Type", "application/octet-stream");
+                if let Some(t) = &m.token {
+                    req = req.set("Authorization", &format!("Bearer {t}"));
+                }
+                if let Err(e) = req.send_bytes(body) {
+                    eprintln!("zyn-object-replica: {what} not published to {}: {e}", m.url);
+                }
             }
         }
     }

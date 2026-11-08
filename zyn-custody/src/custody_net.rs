@@ -921,6 +921,12 @@ pub struct RemoteQuorum {
     /// address only addressed to its pinned identifier, and only after the
     /// far end has said it is that custodian.
     pins: Result<BTreeMap<String, [u8; 32]>, String>,
+    /// Which entry answered the last spend round one as which share: round
+    /// two goes to the chosen ones only (review L5, M2).
+    answered: BTreeMap<String, Identifier>,
+    /// What the custodians answered when they refused, since the last spend
+    /// round one: the coordinator parks the exit a refusal names.
+    refusals: Vec<String>,
 }
 
 /// The address part of a custodian entry (`host:port@pin` → `host:port`).
@@ -1002,6 +1008,18 @@ impl RemoteQuorum {
             custodians,
             timeout: std::time::Duration::from_secs(30),
             auth,
+            answered: BTreeMap::new(),
+            refusals: Vec::new(),
+        }
+    }
+
+    /// The custodians' refusals since the last spend round one, as a clause
+    /// to append to an error (empty when there were none).
+    pub fn refusals_said(&self) -> String {
+        if self.refusals.is_empty() {
+            String::new()
+        } else {
+            format!(" (custodians: {})", self.refusals.join("; "))
         }
     }
 
@@ -1192,15 +1210,21 @@ impl crate::signing::SpendQuorum for RemoteQuorum {
     ) -> BTreeMap<Identifier, Vec<Commitments>> {
         let frame = encode_spend_round1(request_id, request);
         let mut out = BTreeMap::new();
+        self.answered.clear();
+        self.refusals.clear();
         for addr in self.custodians.clone() {
             match self.call(&addr, &frame).map(|b| decode_commitments(&b)) {
                 Ok(Some((id, commitments))) if commitments.len() == actions => {
+                    self.answered.insert(addr.clone(), id);
                     out.insert(id, commitments);
                 }
                 Ok(_) => eprintln!("zyn-custody: {} answered spend round one with the wrong shape", addr),
                 // A refusal names its reason; the coordinator's log is where
                 // the operator reads it.
-                Err(e) => eprintln!("zyn-custody: spend round one: {}", e),
+                Err(e) => {
+                    eprintln!("zyn-custody: spend round one: {}", e);
+                    self.refusals.push(e);
+                }
             }
         }
         out
@@ -1218,12 +1242,20 @@ impl crate::signing::SpendQuorum for RemoteQuorum {
         };
         let mut out = BTreeMap::new();
         for addr in self.custodians.clone() {
+            // Only the chosen: a share asked for round two records the spend
+            // (and commits an anchor's fence point) before it signs.
+            if !self.answered.get(&addr).is_some_and(|id| chosen.contains(id)) {
+                continue;
+            }
             match self.call(&addr, &frame).map(|b| decode_shares(&b)) {
                 Ok(Some((id, shares))) if chosen.contains(&id) && shares.len() == packages.len() => {
                     out.insert(id, shares);
                 }
                 Ok(_) => {}
-                Err(e) => eprintln!("zyn-custody: spend round two: {}", e),
+                Err(e) => {
+                    eprintln!("zyn-custody: spend round two: {}", e);
+                    self.refusals.push(e);
+                }
             }
         }
         out
@@ -2111,7 +2143,7 @@ mod tests {
         let n = crate::payout::sign_spend_with(&mut p, &req, sighash, &mut q, 2, &v.group(), &public, fx::NOW).unwrap();
         assert_eq!(n, 2, "the real spend and the change action's spend");
         let recorded: usize = q.participants().iter().map(|p| p.policy().unwrap().ledger().entries().len()).sum();
-        assert_eq!(recorded, 2, "the two that released shares each recorded it");
+        assert_eq!(recorded, 3, "an exit is signed by every custodian, and each recorded it");
     }
 
     #[test]
@@ -2151,11 +2183,68 @@ mod tests {
         let e = handle(&mut parts[0], &encode_spend_round2(5, &packages).unwrap(), fx::NOW).unwrap_err();
         assert!(e.contains("WrongMessage"), "{}", e);
         assert!(parts[0].policy().unwrap().ledger().entries().is_empty(), "nothing recorded, nothing released");
-        // The right message signs.
+        // The right message signs (an exit: every share in the package).
         let r1 = handle(&mut parts[0], &encode_spend_round1(6, &req), fx::NOW).unwrap();
         let r1b = handle(&mut parts[1], &encode_spend_round1(6, &req), fx::NOW).unwrap();
-        let packages = first_package(&r1, sighash, &[decode_commitments(&r1b).unwrap()]);
+        let r1c = handle(&mut parts[2], &encode_spend_round1(6, &req), fx::NOW).unwrap();
+        let packages = first_package(&r1, sighash, &[decode_commitments(&r1b).unwrap(), decode_commitments(&r1c).unwrap()]);
         assert!(handle(&mut parts[0], &encode_spend_round2(6, &packages).unwrap(), fx::NOW).is_ok());
+    }
+
+    /// PoC B (review H2), now a regression test. Contabo plus one custodian
+    /// `C` taken: the coordinator asks `{A, C}` to pay exit X from note N1,
+    /// then `{B, C}` to pay X from N2. An exit is signed by every custodian,
+    /// so neither pair is enough, and once all three signed X, each honest
+    /// custodian refuses any other payment of it.
+    #[test]
+    fn poc_two_honest_custodians_each_pay_the_same_exit() {
+        let v = Vault::new();
+        let mut parts = policed(&v, Blind::Refuse, Caps::default());
+        let e = fx::exit(fx::t_dest(1), 400_000);
+        let (p1, first) = fx::pay(&v, orchard::ValuePool::Orchard, &[1_000_000], &[e.clone()], &[], crate::spend_request::SpendKind::Exit, None);
+        let (_, second) = fx::pay(&v, orchard::ValuePool::Orchard, &[2_000_000], &[e.clone()], &[], crate::spend_request::SpendKind::Exit, None);
+        let sighash = p1.sighash(&fx::env()).unwrap();
+        // {A, C}: A is asked to sign with C alone. Refused; nothing recorded.
+        let ra = handle(&mut parts[0], &encode_spend_round1(1, &first), fx::NOW).unwrap();
+        let rc = handle(&mut parts[2], &encode_spend_round1(1, &first), fx::NOW).unwrap();
+        let pair = first_package(&ra, sighash, &[decode_commitments(&rc).unwrap()]);
+        let err = handle(&mut parts[0], &encode_spend_round2(1, &pair).unwrap(), fx::NOW).unwrap_err();
+        assert!(err.contains("signed by every custodian"), "{err}");
+        assert!(parts[0].policy().unwrap().ledger().entries().is_empty());
+        // All three sign the first payment.
+        let rs: Vec<Vec<u8>> = (0..3).map(|i| handle(&mut parts[i], &encode_spend_round1(2, &first), fx::NOW).unwrap()).collect();
+        for i in 0..3 {
+            let others: Vec<_> = (0..3).filter(|j| *j != i).map(|j| decode_commitments(&rs[j]).unwrap()).collect();
+            let packages = first_package(&rs[i], sighash, &others);
+            handle(&mut parts[i], &encode_spend_round2(2, &packages).unwrap(), fx::NOW).unwrap();
+        }
+        // A second payment of X from other notes: every honest custodian
+        // refuses it at round one, so no pair holding one can sign it.
+        for i in 0..2 {
+            let err = handle(&mut parts[i], &encode_spend_round1(3, &second), fx::NOW + 1).unwrap_err();
+            assert!(err.contains("paid once"), "{err}");
+        }
+    }
+
+    /// Review L5: a share left out of round two's signers records nothing,
+    /// commits no fence point and uses up no approval.
+    #[test]
+    fn a_share_not_among_the_signers_records_nothing() {
+        let v = Vault::new();
+        let mut parts = policed(&v, Blind::Refuse, Caps::default());
+        let (p, req) = fx::anchor(&v);
+        let sighash = p.sighash(&fx::env()).unwrap();
+        let r0 = handle(&mut parts[0], &encode_spend_round1(9, &req), fx::NOW).unwrap();
+        let r1 = handle(&mut parts[1], &encode_spend_round1(9, &req), fx::NOW).unwrap();
+        let r2 = handle(&mut parts[2], &encode_spend_round1(9, &req), fx::NOW).unwrap();
+        // The coordinator chose 0 and 1, and sends round two to 2 as well.
+        let packages = first_package(&r0, sighash, &[decode_commitments(&r1).unwrap()]);
+        let err = handle(&mut parts[2], &encode_spend_round2(9, &packages).unwrap(), fx::NOW).unwrap_err();
+        assert!(err.contains("not among the signers"), "{err}");
+        assert!(parts[2].policy().unwrap().ledger().entries().is_empty());
+        let _ = r2;
+        // An anchor needs only the threshold: the chosen two sign.
+        assert!(handle(&mut parts[0], &encode_spend_round2(9, &packages).unwrap(), fx::NOW).is_ok());
     }
 
     #[test]
@@ -2199,7 +2288,7 @@ mod tests {
     #[test]
     fn a_refused_spend_request_says_why_over_the_wire() {
         let v = Vault::new();
-        let mut parts = policed(&v, Blind::Refuse, Caps { max_tx_zat: 1_000, max_day_zat: 1_000, max_fee_day_zat: 1_000 });
+        let mut parts = policed(&v, Blind::Refuse, Caps { max_tx_zat: 1_000, max_day_zat: 1_000, max_fee_day_zat: 1_000, max_anchor_fee_day_zat: 1_000 });
         let (_, req) = fx::orchard_exit(&v, 400_000);
         let e = handle(&mut parts[0], &encode_spend_round1(1, &req), fx::NOW).unwrap_err();
         assert!(e.contains("per-transaction cap") && e.contains("zyn-custodian approve"), "{}", e);
