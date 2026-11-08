@@ -198,16 +198,64 @@ test('a node cannot stretch the validity window with a wild epoch', async () => 
     const c = new ZynClient({ chain: 212, url: n.url });
     assert.equal((await c.submit(signer, op)).validUntilEpoch, 150n);
     epoch = 2 ** 40; // jumps implausibly
-    await assert.rejects(c.submit(signer, op), /jumped/);
+    await assert.rejects(c.submit(signer, op), /clock allows|jumped/);
     epoch = 20; // a node behind never lowers the baseline
     assert.equal((await c.submit(signer, op)).validUntilEpoch, 150n);
     // an explicit expiry is honoured within the door's window, refused beyond it
     epoch = 60;
     assert.equal((await c.submit(signer, op, { validUntilEpoch: 70 })).validUntilEpoch, 70n);
-    await assert.rejects(c.submit(signer, op, { validUntilEpoch: 60 + 1441 }), ZynInputError);
+    await assert.rejects(c.submit(signer, op, { validUntilEpoch: 5000 }), ZynInputError);
     await assert.rejects(c.submit(signer, op, { validUntilEpoch: 10 }), ZynInputError);
   } finally { await n.close(); }
   // the very first epoch is checked against a ceiling when the caller has one
   const far = await node(({ body }, res) => ok(res, body.id, { ...status, epoch: 1e12 }));
-  try { await assert.rejects(new ZynClient({ chain: 212, url: far.url, epochCeiling: 1_000_000 }).status(), /ceiling/); } finally { await far.close(); }
+  try { await assert.rejects(new ZynClient({ chain: 212, url: far.url, epochCeiling: 1_000_000 }).status(), /clock allows/); } finally { await far.close(); }
+});
+
+test('a node that steps its epoch up by the jump limit on every reading is refused, not followed', async () => {
+  let epoch = 50;
+  let clock = 1_000_000;
+  const n = await node(({ body }, res) => ok(res, body.id, { ...status, epoch }));
+  try {
+    const c = new ZynClient({ chain: 212, url: n.url, maxEpochJump: 10_000, now: () => clock });
+    assert.equal((await c.status()).epoch, 50);
+    // Each step is within maxEpochJump of the last, but no time passes: a ratchet would follow it for ever.
+    epoch = 50 + 1_500;                       // inside slack: fine
+    assert.equal((await c.status()).epoch, 1_550);
+    for (let i = 0; i < 5; i++) {
+      epoch += 9_999;
+      await assert.rejects(c.status(), /clock allows|jumped/, `step ${i}`);
+    }
+    // Real time passing raises the ceiling at the pace of the epoch clock.
+    clock += 1000 * 10 * 5_000;               // 5,000 epochs at 10 s
+    epoch = 50 + 5_000 + 1_000;
+    assert.equal((await c.status()).epoch, epoch);
+  } finally { await n.close(); }
+});
+
+test('a trusted anchor and a hard ceiling bound the epoch from outside the node', async () => {
+  let epoch = 1_000;
+  const n = await node(({ body }, res) => ok(res, body.id, { ...status, epoch }));
+  try {
+    // 900 + 100 s / 10 s + 50 slack = 960 < 1000: refused
+    const anchored = new ZynClient({ chain: 212, url: n.url, trustedAnchor: { epoch: 900, atMs: 0 }, now: () => 100 * 1000, epochSlack: 50 });
+    await assert.rejects(anchored.status(), /clock allows/);
+  } finally { await n.close(); }
+  const n2 = await node(({ body }, res) => ok(res, body.id, { ...status, epoch: 950 }));
+  try {
+    const ok950 = new ZynClient({ chain: 212, url: n2.url, trustedAnchor: { epoch: 900, atMs: 0 }, now: () => 100 * 1000, epochSlack: 50 });
+    assert.equal((await ok950.status()).epoch, 950);
+    // an explicit expiry beyond the ceiling plus the door's window is refused
+    const signer = new RawKeySigner(new Uint8Array(32).fill(7));
+    const op = build.Register({ account: signer.account, viewing: new Uint8Array(32).fill(1) });
+    await assert.rejects(ok950.submit(signer, op, { validUntilEpoch: 960 + 1441 + 100 }), ZynInputError);
+    const capped = new ZynClient({ chain: 212, url: n2.url, epochCeiling: 900 });
+    await assert.rejects(capped.status(), /clock allows/);
+  } finally { await n2.close(); }
+});
+
+test('the epoch options are validated', () => {
+  for (const bad of [{ maxEpochJump: -1 }, { maxEpochJump: 1.5 }, { epochCeiling: -5 }, { epochCeiling: NaN }, { epochSlack: -1 }, { epochSeconds: 0 }, { trustedAnchor: { epoch: -1, atMs: 0 } }]) {
+    assert.throws(() => new ZynClient({ chain: 212, url: 'http://127.0.0.1:1', ...bad } as never), ZynInputError, JSON.stringify(bad));
+  }
 });

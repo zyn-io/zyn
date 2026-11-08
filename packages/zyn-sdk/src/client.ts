@@ -25,9 +25,20 @@ export interface ClientOptions {
   /// refused as implausible rather than signed over.
   maxEpochJump?: number;
   /// An epoch the chain cannot have passed yet, if you know one (for example
-  /// from a block explorer). The first epoch the node reports is checked
-  /// against it, since there is nothing earlier to compare with.
+  /// from a block explorer). No epoch above it is ever accepted.
   epochCeiling?: number;
+  /// A trusted reading of the chain's clock from outside the node: an epoch
+  /// and the time (ms since the Unix epoch) it was true. When given, the
+  /// ceiling grows from it rather than from the node's own first answer.
+  trustedAnchor?: { epoch: number; atMs: number };
+  /// Seconds an epoch takes at most (the node's `ZYN_EPOCH_SECS`; its default
+  /// is 10, the runbook uses 15). Epochs can come faster than this when a
+  /// burst of intents seals one early, which `epochSlack` absorbs. Default 10.
+  epochSeconds?: number;
+  /// Epochs allowed above the time-based ceiling. Default 2,000.
+  epochSlack?: number;
+  /// Clock for the ceiling; tests replace it.
+  now?: () => number;
   timeoutMs?: number;
   /// Epochs a signature stays valid after the current one. Default 100.
   validityEpochs?: number;
@@ -63,6 +74,11 @@ export class ZynClient {
   readonly #maxJump: number;
   readonly #ceiling: number | undefined;
   #highest = -1;
+  readonly #epochSecs: number;
+  readonly #slack: number;
+  readonly #now: () => number;
+  readonly #anchor: { epoch: number; atMs: number } | undefined;
+  #first: { epoch: number; atMs: number } | undefined;
   readonly #timeout: number;
   readonly #validity: number;
   readonly #fetch: FetchLike;
@@ -75,8 +91,20 @@ export class ZynClient {
     this.url = u.toString();
     if (!Number.isSafeInteger(o.chain) || o.chain < 0 || o.chain > 0xffff_ffff) throw new ZynInputError('chain is required: the chain id to sign for');
     this.chain = o.chain;
+    const nonNeg = (v: number | undefined, what: string) => {
+      if (v !== undefined && (!Number.isSafeInteger(v) || v < 0)) throw new ZynInputError(`${what} must be a non-negative safe integer`);
+    };
+    nonNeg(o.maxEpochJump, 'maxEpochJump');
+    nonNeg(o.epochCeiling, 'epochCeiling');
+    nonNeg(o.epochSlack, 'epochSlack');
+    if (o.epochSeconds !== undefined && (!Number.isSafeInteger(o.epochSeconds) || o.epochSeconds < 1)) throw new ZynInputError('epochSeconds must be a positive integer');
+    if (o.trustedAnchor) { nonNeg(o.trustedAnchor.epoch, 'trustedAnchor.epoch'); nonNeg(o.trustedAnchor.atMs, 'trustedAnchor.atMs'); }
     this.#maxJump = o.maxEpochJump ?? 10_000;
     this.#ceiling = o.epochCeiling;
+    this.#epochSecs = o.epochSeconds ?? 10;
+    this.#slack = o.epochSlack ?? 2_000;
+    this.#now = o.now ?? Date.now;
+    this.#anchor = o.trustedAnchor;
     this.#timeout = o.timeoutMs ?? 15_000;
     this.#validity = o.validityEpochs ?? 100;
     if (!Number.isInteger(this.#validity) || this.#validity < 1 || this.#validity > DOOR_LIMITS.maxFrameWindowEpochs) {
@@ -129,6 +157,18 @@ export class ZynClient {
     return json.result as T;
   }
 
+  /// The highest epoch the chain can plausibly be at now, from wall-clock time:
+  /// the trusted anchor (or the first epoch this client accepted) plus the
+  /// epochs that time allows, plus slack, and never above `epochCeiling`.
+  /// Undefined only before the first reading, with no anchor and no ceiling.
+  #epochCeilingNow(): number | undefined {
+    const from = this.#anchor ?? this.#first;
+    const limits: number[] = [];
+    if (this.#ceiling !== undefined) limits.push(this.#ceiling);
+    if (from) limits.push(from.epoch + Math.floor(Math.max(0, this.#now() - from.atMs) / 1000 / this.#epochSecs) + this.#slack);
+    return limits.length ? Math.min(...limits) : undefined;
+  }
+
   // ---- public reads --------------------------------------------------------
 
   async status(): Promise<Status> {
@@ -140,12 +180,14 @@ export class ZynClient {
       throw new ZynProtocolError(`wrong chain: expected ${this.chain}, the node is on ${String(s.chain)}`);
     }
     const epoch = s.epoch as number;
-    if (this.#highest < 0 && this.#ceiling !== undefined && epoch > this.#ceiling) {
-      throw new ZynProtocolError(`the node reports epoch ${epoch}, past the ceiling ${this.#ceiling}`);
+    const ceiling = this.#epochCeilingNow();
+    if (ceiling !== undefined && epoch > ceiling) {
+      throw new ZynProtocolError(`the node reports epoch ${epoch}, past what the clock allows (${ceiling}); refusing to trust it`);
     }
     if (this.#highest >= 0 && epoch > this.#highest + this.#maxJump) {
       throw new ZynProtocolError(`the node's epoch jumped from ${this.#highest} to ${epoch}; refusing to trust it`);
     }
+    if (!this.#first) this.#first = { epoch, atMs: this.#now() };
     if (epoch > this.#highest) this.#highest = epoch;
     return s as unknown as Status;
   }
@@ -202,9 +244,11 @@ export class ZynClient {
     const problem = doorProblem(intent);
     if (problem) throw new ZynInputError(`the node would refuse this: ${problem}`);
     const status = await this.status();
-    // The window counts from the highest epoch seen, capped by what the door takes.
-    const base = BigInt(this.#highest);
-    const latest = base + BigInt(DOOR_LIMITS.maxFrameWindowEpochs);
+    // The window counts from the highest epoch seen, but never past the
+    // clock's ceiling plus what the door takes: a node cannot walk it up.
+    const ceiling = BigInt(this.#epochCeilingNow() ?? this.#highest);
+    const base = BigInt(this.#highest) < ceiling ? BigInt(this.#highest) : ceiling;
+    const latest = ceiling + BigInt(DOOR_LIMITS.maxFrameWindowEpochs);
     const validUntilEpoch = o.validUntilEpoch === undefined ? base + BigInt(this.#validity) : BigInt(o.validUntilEpoch);
     if (validUntilEpoch < BigInt(status.epoch) || validUntilEpoch > latest) {
       throw new ZynInputError(`validUntilEpoch must be between ${status.epoch} and ${latest}`);
