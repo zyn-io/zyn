@@ -43,7 +43,7 @@ The hierarchy, which keeps getting flattened:
 | users can publish signed intents through Zcash, making censorship **detectable** | you can always get a transaction in; censorship-resistant execution | a `Censored` record evidences a refusal; it does not compel execution |
 | users hold a **verifiable account-state proof** against an anchored root | trustless exit; you can always leave; nobody can trap your assets | nothing on Zcash consumes an exit proof; `confirm_withdrawal` needs a settlement signer |
 | **withdrawals depend on the Zyn-operated threshold custodians** | trustless bridge | say it plainly; it is the single most important disclosure |
-| account reads require the holder's signature | private by default; private to your key; known only to your wallet | the operator and authorised verifiers see the journal |
+| a stranger **cannot see who holds what, or how much**: notes are published sealed to their owner, and each wallet decrypts its own | private by default; private to your key; known only to your wallet; account reads require the holder's signature | the operator and authorised verifiers see the journal; there is no signed read either: wallets scan `zyn_published`, and a stranger still sees that notes moved, when, and of what kind |
 | operator-sequenced; progressively minimising trust | decentralised; L2; rollup | one operator, and no fraud or validity proofs |
 | a **programmable architecture** for ZEC applications | anyone can deploy; permissionless applications; Zcash smart contracts | `host.rs`: applications compile into the node |
 | threshold-vault-backed ZEC | fully backed / 1:1 without qualification | backed, by a vault two of three of our machines can move |
