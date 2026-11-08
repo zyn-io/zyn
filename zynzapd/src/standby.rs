@@ -555,7 +555,8 @@ impl Seen {
             };
             match f.len() {
                 3 => {}
-                5 if f[3].len() == 64 && f[3].bytes().all(|b| b.is_ascii_hexdigit()) => {
+                // The txid as the index gave it (a devnet's is not hex).
+                5 if !f[3].is_empty() && f[3].len() <= 128 => {
                     let h = f[4].parse::<u64>().map_err(|_| format!("{} line {} does not parse", path.display(), i + 1))?;
                     s.zcash.insert(e, (f[3].to_ascii_lowercase(), h));
                 }
@@ -1808,7 +1809,9 @@ mod tests {
         assert_eq!(Seen::load(&p).unwrap(), seen);
         std::fs::write(&p, format!("10 {} {}\n", hex(&[1; 32]), hex(&[1; 32]))).unwrap();
         assert_eq!(Seen::load(&p).unwrap().len(), 1);
-        std::fs::write(&p, format!("10 {} {} zz 5\n", hex(&[1; 32]), hex(&[1; 32]))).unwrap();
+        std::fs::write(&p, format!("10 {} {} zz five\n", hex(&[1; 32]), hex(&[1; 32]))).unwrap();
+        assert!(Seen::load(&p).is_err());
+        std::fs::write(&p, format!("10 {} {} zz\n", hex(&[1; 32]), hex(&[1; 32]))).unwrap();
         assert!(Seen::load(&p).is_err());
         // Never shorter: the kept index is everything verified.
         assert_eq!(seen.as_index(&[]).len(), 2);

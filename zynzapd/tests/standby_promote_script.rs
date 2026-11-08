@@ -92,7 +92,7 @@ fn the_promote_script_needs_rotated_tokens_and_idle_tunnels_and_brings_the_tunne
     zynzapd::standby::write_key_file(&seq_file).unwrap();
 
     let (pm, mirror_dir) = (port(), base.join("mirror"));
-    let mirror_env = |t: &str| vec![("ZYN_MIRROR_DIR", mirror_dir.display().to_string()), ("ZYN_MIRROR_LISTEN", format!("127.0.0.1:{pm}")), ("ZYN_MIRROR_TOKEN", t.to_string()), ("ZYN_MIRROR_PLAINTEXT", "yes".to_string())];
+    let mirror_env = |t: &str| vec![("ZYN_MIRROR_DIR", mirror_dir.display().to_string()), ("ZYN_MIRROR_LISTEN", format!("127.0.0.1:{pm}")), ("ZYN_MIRROR_TOKEN", t.to_string()), ("ZYN_MIRROR_PLAINTEXT", "yes".to_string()), ("ZYN_FENCE_KEYS", fence_keys.clone())];
     spawn(&mut procs, "mirror", mirror_bin, &mirror_env(OLD_MIRROR_TOKEN), &base.join("mirror.log"));
     wait_for("the mirror", 20, || std::net::TcpStream::connect(("127.0.0.1", pm)).ok());
     let pa = port();
