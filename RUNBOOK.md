@@ -2842,13 +2842,17 @@ coordinators never reach the custodians at once.
 
 | share | today (to Contabo) | the standby's own | idle means |
 |---|---|---|---|
-| 01 Hetzner | Contabo `-L 8212:127.0.0.1:8210` | `zyn-standby-forward-1.service` on the standby, its own key, Hetzner's host key pinned | the unit is installed and **stopped** |
+| 01 Hetzner | Contabo `-L 8212:127.0.0.1:8210` | `zyn-standby-forward-1.service` on the standby, its own key, Hetzner's host key pinned | the unit is installed and **stopped**, and Hetzner authorizes its key with `permitopen="127.0.0.1:9"`: it logs in and opens nothing |
 | 02 Air | reverse into Contabo :8213 | the Air's `zyn-custody-tunnel@standby`, a second key, the standby's host key pinned | its key is in the standby's `authorized_keys` with `permitlisten="127.0.0.1:9"`: it logs in and forwards nothing. The Air's unit is stopped too |
 | 03 Windows | reverse into Contabo :8211 | the same, on the Windows box (WSL `zyn`) | the same |
 
 Every key is forward-only (`restrict,port-forwarding,command="/bin/false"`), one port,
 nothing else (`ops/custodian/tunnel-key-line.sh` writes the line). Every client pins
-the far host key (`StrictHostKeyChecking=yes` against a file of one key).
+the far host key (`StrictHostKeyChecking=yes` against a file of one key). The script
+finds a key's lines by the key itself (type and base64), never by comment: every
+rewrite removes all lines carrying that key, and `--check-idle` fails if a key appears
+twice or with any options other than the idle set. `--check-idle` also opens each
+forward once for real (`ssh -W`); the far host must refuse it.
 
 ### Set it up, before it is needed
 
@@ -2864,8 +2868,9 @@ the far host key (`StrictHostKeyChecking=yes` against a file of one key).
 2. On the Air and the Windows box: a second tunnel key (`ops/custodian/install.sh
    --tunnel standby`, or `ssh-keygen` by hand), its `.pub` copied to the standby, and the
    standby's host key pinned. The unit is `zyn-custody-tunnel@standby`, **disabled**.
-3. On Hetzner: authorize the standby's forward key with `permitopen="127.0.0.1:8210"`
-   (the line `--install` prints).
+3. On Hetzner: authorize the standby's forward key **idle**, `permitopen="127.0.0.1:9"`
+   (the first line `--install` prints). The live line it prints second is for a
+   promotion only.
 4. `ops/standby-tunnels.sh --env /etc/zyn/standby-tunnels-26460.env --install` writes the
    idle lines and the stopped unit. `--check-idle` confirms that nothing reaches a
    custodian from this box. Run `--status` any time.
@@ -2884,6 +2889,11 @@ The reverse shares need their own operators, in this order on each box:
    custodian (the money fence, §5h-bis);
 3. `systemctl disable --now zyn-custody-tunnel@primary` (or the box's old unit) and
    `systemctl enable --now zyn-custody-tunnel@standby`.
+
+Hetzner's operator does the same for share 01: check the handoff, set the coordinator
+key, then replace the standby forward key's idle line with the live one
+(`permitopen="127.0.0.1:8210"`) and stop Contabo's `zyn-mirror-tunnel` forward to 8210.
+`--up` counts a forward as reachable only when the far host actually opens it.
 
 Two of three reachable is enough to anchor and pay. Until then the new node waits.
 

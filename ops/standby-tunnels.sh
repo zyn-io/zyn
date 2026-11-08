@@ -14,7 +14,14 @@
 #     stays stopped until its operator has checked the handoff (CUSTODIAN.md).
 #   forward (this box dials out, e.g. to Hetzner's share 01): an ssh -L unit
 #     with its own key and the far host key pinned, installed and not started.
-#     --up starts it.
+#     On the far host the key is authorized idle too (permitopen to the dead
+#     port 9); the far host's operator switches it to the share's port only
+#     after checking the handoff, as the reverse custodians do. --up starts it.
+#
+# Entries are matched by the KEY (type and base64), never by comment: a second
+# line for the same key, under any comment and with any options, is removed by
+# every rewrite and makes --check-idle fail. --check-idle also tries each
+# forward for real (ssh -W): the far host must refuse it.
 #
 #   ops/standby-tunnels.sh --env <file> --install      write idle lines and units; start nothing
 #   ops/standby-tunnels.sh --env <file> --check-idle   exit 1 unless every tunnel is idle
@@ -24,7 +31,7 @@
 #
 # <file> (mode 600):
 #   ZYN_STANDBY_REVERSE   "<index>:<port>:<custodian tunnel .pub>:<comment> …"
-#   ZYN_STANDBY_FORWARD   "<index>:<local port>:<user@host>:<remote port>:<key file>:<known_hosts file> …"
+#   ZYN_STANDBY_FORWARD   "<index>:<local port>:<user@host>:<remote port>:<key file>:<known_hosts file>[:<ssh port>] …"
 #   ZYN_STANDBY_TUNNEL_USER       the account reverse tunnels log in as (zyn-tunnel)
 #   ZYN_STANDBY_AUTHORIZED_KEYS   its authorized_keys (default ~<user>/.ssh/authorized_keys)
 #   ZYN_STANDBY_THRESHOLD         custodians needed to sign (2)
@@ -66,12 +73,18 @@ for r in ${reverse[@]+"${reverse[@]}"}; do
   [ -r "$pub" ] || die "cannot read $pub"
 done
 for f in ${forward[@]+"${forward[@]}"}; do
-  IFS=: read -r idx lport hostspec rport key kh <<< "$f"
-  [[ $idx =~ ^[0-9]+$ ]] && [[ $lport =~ ^[0-9]+$ ]] && [[ $rport =~ ^[0-9]+$ ]] && [[ $hostspec == *@* ]] || die "bad ZYN_STANDBY_FORWARD entry: $f"
+  IFS=: read -r idx lport hostspec rport key kh sshport <<< "$f"
+  [[ $idx =~ ^[0-9]+$ ]] && [[ $lport =~ ^[0-9]+$ ]] && [[ $rport =~ ^[0-9]+$ ]] && [[ $hostspec == *@* ]] && [[ ${sshport:-22} =~ ^[0-9]+$ ]] || die "bad ZYN_STANDBY_FORWARD entry: $f"
 done
 
+# The key of a .pub file as it appears in authorized_keys: "<type> <base64>".
+blob_of() { awk '{print $1, $2; exit}' "$1"; }
+# Lines of authorized_keys that carry this key, whatever their options or comment.
+lines_with() { awk -v b="$1" 'index(" " $0 " ", " " b " ") > 0' "$ak" 2>/dev/null; }
+
 # set_lines idle|live: rewrite this box's authorized_keys lines for the
-# custodians' standby keys (matched by comment), keeping every other line.
+# custodians' standby keys, keeping every other line. Every line that carries
+# one of those keys is removed first, whatever its comment or options.
 set_lines() {
   local want=$1 tmp new
   mkdir -p "$(dirname "$ak")"; [ -f "$ak" ] || { : > "$ak"; chmod 600 "$ak"; }
@@ -80,7 +93,7 @@ set_lines() {
   for r in ${reverse[@]+"${reverse[@]}"}; do
     IFS=: read -r idx port pub comment <<< "$r"
     if [ "$want" = live ]; then new=$(line_for "$pub" "$port" "$comment"); else new=$(line_for --idle "$pub" "$port" "$comment"); fi
-    awk -v c=" $comment" 'substr($0, length($0) - length(c) + 1) != c' "$tmp" > "$tmp.n"
+    awk -v b="$(blob_of "$pub")" 'index(" " $0 " ", " " b " ") == 0' "$tmp" > "$tmp.n"
     printf '%s\n' "$new" >> "$tmp.n"
     mv "$tmp.n" "$tmp"
   done
@@ -92,20 +105,42 @@ set_lines() {
   fi
 }
 
-state_of() {  # the state of reverse entry <comment>: idle, live or absent
-  local comment=$1 l
-  l=$(awk -v c=" $comment" 'substr($0, length($0) - length(c) + 1) == c' "$ak" 2>/dev/null | tail -1)
-  case "$l" in
-    "") echo absent ;;
-    *'permitlisten="127.0.0.1:9"'*) echo idle ;;
-    *) echo live ;;
-  esac
+state_of() {  # reverse entry <pub> <port> <comment>: idle, live, absent, duplicated or altered
+  local pub=$1 port=$2 comment=$3 l n
+  l=$(lines_with "$(blob_of "$pub")")
+  n=$(printf '%s' "$l" | grep -c . || true)
+  if [ "$n" = 0 ]; then echo absent
+  elif [ "$n" -gt 1 ]; then echo "duplicated ($n lines carry this key)"
+  elif [ "$l" = "$(line_for --idle "$pub" "$port" "$comment")" ]; then echo idle
+  elif [ "$l" = "$(line_for "$pub" "$port" "$comment")" ]; then echo live
+  else echo "altered (options are not the idle set)"
+  fi
+}
+
+# probe_forward <entry>: open the forward once, for real, with ssh -W. The far
+# host refusing the channel is the idle answer.
+probe_forward() {
+  local idx lport hostspec rport key kh sshport out pid i
+  IFS=: read -r idx lport hostspec rport key kh sshport <<< "$1"
+  out=$(mktemp)
+  ssh -o BatchMode=yes -o IdentitiesOnly=yes -i "$key" -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$kh" \
+      -o GlobalKnownHostsFile=/dev/null -o ConnectTimeout=10 -p "${sshport:-22}" -W "127.0.0.1:$rport" "$hostspec" \
+      < /dev/null > /dev/null 2> "$out" &
+  pid=$!
+  for i in $(seq 1 30); do kill -0 "$pid" 2>/dev/null || break; sleep 0.5; done
+  if kill -0 "$pid" 2>/dev/null; then kill "$pid" 2>/dev/null; wait "$pid" 2>/dev/null; rm -f "$out"; echo open; return; fi
+  wait "$pid" 2>/dev/null && { rm -f "$out"; echo open; return; }
+  if grep -qiE 'administratively prohibited|open failed' "$out"; then echo refused
+  elif grep -qiE 'connect to (host|address)|could not resolve|timed out|No route|refused' "$out"; then echo unreachable
+  else echo "unknown: $(tr '\n' ' ' < "$out")"
+  fi
+  rm -f "$out"
 }
 
 unit_name() { echo "zyn-standby-forward-$1.service"; }
 
 write_unit() {
-  local idx=$1 lport=$2 hostspec=$3 rport=$4 key=$5 kh=$6 u
+  local idx=$1 lport=$2 hostspec=$3 rport=$4 key=$5 kh=$6 sshp=$7 u
   u="$unit_dir/$(unit_name "$idx")"
   cat > "$u.tmp" <<EOF
 # Written by ops/standby-tunnels.sh: the standby's forward to custodian share $idx.
@@ -116,7 +151,7 @@ After=network-online.target
 
 [Service]
 Type=simple
-ExecStart=/usr/bin/ssh -N -T -o BatchMode=yes -o IdentitiesOnly=yes -o IdentityFile=$key -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$kh -o GlobalKnownHostsFile=/dev/null -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -o ForwardAgent=no -L 127.0.0.1:$lport:127.0.0.1:$rport $hostspec
+ExecStart=/usr/bin/ssh -N -T -o BatchMode=yes -o IdentitiesOnly=yes -o IdentityFile=$key -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$kh -o GlobalKnownHostsFile=/dev/null -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -o ForwardAgent=no -p $sshp -L 127.0.0.1:$lport:127.0.0.1:$rport $hostspec
 Restart=always
 RestartSec=20
 NoNewPrivileges=yes
@@ -127,14 +162,17 @@ EOF
 case "$action" in
 install)
   for f in ${forward[@]+"${forward[@]}"}; do
-    IFS=: read -r idx lport hostspec rport key kh <<< "$f"
+    IFS=: read -r idx lport hostspec rport key kh sshport <<< "$f"
     [ -r "$key" ] || die "cannot read $key (ssh-keygen -t ed25519 -N '' -f $key)"
     [ "$(mode_of "$key")" = 600 ] || die "$key is mode $(mode_of "$key"); 600"
     [ -s "$kh" ] || die "$kh is empty: pin the far host key (ssh-keyscan, then compare its fingerprint by voice)"
     [ "$(grep -cvE '^\s*(#|$)' "$kh")" -ge 1 ] || die "$kh holds no host key"
-    write_unit "$idx" "$lport" "$hostspec" "$rport" "$key" "$kh"
-    echo "  share $idx: $(unit_name "$idx") written, not started. On the far host, authorize this line:"
-    printf '    restrict,port-forwarding,command="/bin/false",permitopen="127.0.0.1:%s",permitlisten="127.0.0.1:9" %s zyn-standby-forward-%s\n' "$rport" "$(cut -d' ' -f1-2 "$key.pub" 2>/dev/null || echo '<'"$key"'.pub>')" "$idx"
+    write_unit "$idx" "$lport" "$hostspec" "$rport" "$key" "$kh" "${sshport:-22}"
+    kb=$(cut -d' ' -f1-2 "$key.pub" 2>/dev/null || echo "<$key.pub>")
+    echo "  share $idx: $(unit_name "$idx") written, not started. On the far host, authorize this line NOW (idle):"
+    printf '    restrict,port-forwarding,command="/bin/false",permitopen="127.0.0.1:9",permitlisten="127.0.0.1:9" %s zyn-standby-forward-%s\n' "$kb" "$idx"
+    echo "    and only at a promotion, after checking the handoff, the far host's operator replaces it with:"
+    printf '    restrict,port-forwarding,command="/bin/false",permitopen="127.0.0.1:%s",permitlisten="127.0.0.1:9" %s zyn-standby-forward-%s\n' "$rport" "$kb" "$idx"
   done
   [ ${#forward[@]} = 0 ] || "$sc" daemon-reload
   set_lines idle
@@ -145,7 +183,7 @@ check-idle)
   bad=0
   for r in ${reverse[@]+"${reverse[@]}"}; do
     IFS=: read -r idx port pub comment <<< "$r"
-    s=$(state_of "$comment")
+    s=$(state_of "$pub" "$port" "$comment")
     [ "$s" = idle ] || { echo "  share $idx: $comment is $s, not idle"; bad=1; }
     listening "$port" && { echo "  share $idx: something already listens on 127.0.0.1:$port"; bad=1; }
   done
@@ -153,6 +191,13 @@ check-idle)
     IFS=: read -r idx lport _ <<< "$f"
     "$sc" is-active --quiet "$(unit_name "$idx")" 2>/dev/null && { echo "  share $idx: $(unit_name "$idx") is running"; bad=1; }
     listening "$lport" && { echo "  share $idx: something already listens on 127.0.0.1:$lport"; bad=1; }
+    p=$(probe_forward "$f")
+    case "$p" in
+      refused) echo "  share $idx: the far host refuses this box's forward (idle)" ;;
+      unreachable) echo "  share $idx: the far host does not answer; it cannot be reached from here now" ;;
+      open) echo "  share $idx: the far host OPENS this box's forward: its line is live before a promotion"; bad=1 ;;
+      *) echo "  share $idx: cannot tell whether the forward is refused ($p)"; bad=1 ;;
+    esac
   done
   [ $bad = 0 ] || die "the standby's custody tunnels are not idle: this box may already reach custodians"
   echo "  ok  the standby's custody tunnels are idle (${#reverse[@]} reverse, ${#forward[@]} forward)"
@@ -163,16 +208,21 @@ up)
   echo "  tunnels live: custodians' standby keys may now listen on their ports; forwards started"
   ports=()
   for r in ${reverse[@]+"${reverse[@]}"}; do IFS=: read -r idx port _ <<< "$r"; ports+=("$idx:$port"); done
-  for f in ${forward[@]+"${forward[@]}"}; do IFS=: read -r idx lport _ <<< "$f"; ports+=("$idx:$lport"); done
+  total=$(( ${#ports[@]} + ${#forward[@]} ))
   deadline=$(( $(date +%s) + wait_secs ))
   while :; do
     up=0 missing=""
     for p in ${ports[@]+"${ports[@]}"}; do if listening "${p#*:}"; then up=$((up + 1)); else missing="$missing ${p%%:*}"; fi; done
-    [ "$up" -ge "${#ports[@]}" ] && break
+    # A forward's local listener says nothing: the far host may still refuse it.
+    for f in ${forward[@]+"${forward[@]}"}; do
+      IFS=: read -r idx _ <<< "$f"
+      if [ "$(probe_forward "$f")" = open ]; then up=$((up + 1)); else missing="$missing $idx"; fi
+    done
+    [ "$up" -ge "$total" ] && break
     [ "$(date +%s)" -ge "$deadline" ] && break
     sleep 2
   done
-  echo "  $up of ${#ports[@]} custodian share(s) reachable here${missing:+; waiting for share(s):$missing}"
+  echo "  $up of $total custodian share(s) reachable here${missing:+; waiting for share(s):$missing}"
   if [ "$up" -lt "$threshold" ]; then
     echo "  fewer than $threshold: the new node can neither anchor nor pay yet. Each custodian's operator checks"
     echo "  the handoff, switches ZYN_CUSTODY_COORDINATORS and starts its standby tunnel (CUSTODIAN.md)"
@@ -196,11 +246,11 @@ down)
 status)
   for r in ${reverse[@]+"${reverse[@]}"}; do
     IFS=: read -r idx port pub comment <<< "$r"
-    echo "  share $idx  reverse  $comment  $(state_of "$comment")  127.0.0.1:$port $(listening "$port" && echo connected || echo 'not connected')"
+    echo "  share $idx  reverse  $comment  $(state_of "$pub" "$port" "$comment")  127.0.0.1:$port $(listening "$port" && echo connected || echo 'not connected')"
   done
   for f in ${forward[@]+"${forward[@]}"}; do
     IFS=: read -r idx lport hostspec _ <<< "$f"
-    echo "  share $idx  forward  $hostspec  $("$sc" is-active "$(unit_name "$idx")" 2>/dev/null || true)  127.0.0.1:$lport $(listening "$lport" && echo connected || echo 'not connected')"
+    echo "  share $idx  forward  $hostspec  $("$sc" is-active "$(unit_name "$idx")" 2>/dev/null || true)  127.0.0.1:$lport $(listening "$lport" && echo listening || echo 'not listening'); far host: $(probe_forward "$f")"
   done
   ;;
 esac

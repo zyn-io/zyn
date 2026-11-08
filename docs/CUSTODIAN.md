@@ -79,6 +79,10 @@ zyn-custodian 127.0.0.1:8210  <── ssh -R ──────  127.0.0.1:<your
    A stolen tunnel key is worth one forward to your own share's port, and nothing
    else. On the standby box, your key is installed **idle** (`--idle`, listen
    pinned to the dead port 9) until a promotion.
+   If your host is reached the other way round (the coordinator dials **in** to
+   you, as Hetzner's share 01 is), authorize the standby's key with
+   `permitopen="127.0.0.1:9"` until a promotion, and switch it to your share's port
+   yourself, after checking the handoff (below).
 3. The team sends you, for each box: the host, the tunnel account, your port and
    the box's SSH **host key**. Pin the host key, so the tunnel never trusts any
    other:

@@ -96,7 +96,7 @@ fn the_standby_tunnels_are_idle_until_promotion_and_live_after() {
     std::fs::write(
         &env,
         format!(
-            "ZYN_STANDBY_REVERSE=\"2:{p2}:{}:air-custody-standby 3:{p3}:{}:win-custody-standby\"\nZYN_STANDBY_FORWARD=\"1:{pf}:root@127.0.0.1:8210:{}:{}\"\nZYN_STANDBY_AUTHORIZED_KEYS={}\nZYN_STANDBY_UNIT_DIR={}\nZYN_STANDBY_SYSTEMCTL={}\nZYN_STANDBY_WAIT=2\n",
+            "ZYN_STANDBY_REVERSE=\"2:{p2}:{}:air-custody-standby 3:{p3}:{}:win-custody-standby\"\nZYN_STANDBY_FORWARD=\"1:{pf}:{user}@127.0.0.1:{ps}:{}:{}:{ps}\"\nZYN_STANDBY_AUTHORIZED_KEYS={}\nZYN_STANDBY_UNIT_DIR={}\nZYN_STANDBY_SYSTEMCTL={}\nZYN_STANDBY_WAIT=2\n",
             d.join("cust2.pub").display(),
             d.join("cust3.pub").display(),
             d.join("fwd1").display(),
@@ -129,14 +129,59 @@ fn the_standby_tunnels_are_idle_until_promotion_and_live_after() {
 
     let (code, out) = run("--install");
     assert_eq!(code, Some(0), "{out}");
+    // This sshd is also the forward's far host: its operator authorizes the
+    // standby's forward key idle, as --install says.
+    let idle_far = out.lines().map(str::trim).find(|l| l.starts_with("restrict") && l.contains("permitopen=\"127.0.0.1:9\"") && l.ends_with("zyn-standby-forward-1")).unwrap().to_string();
+    let live_far = out.lines().map(str::trim).find(|l| l.starts_with("restrict") && l.contains(&format!("permitopen=\"127.0.0.1:{ps}\""))).unwrap().to_string();
+    let append = |line: &str| {
+        let mut t = std::fs::read_to_string(&ak).unwrap();
+        t.push_str(line);
+        t.push('\n');
+        std::fs::write(&ak, t).unwrap();
+    };
+    append(&idle_far);
     let text = std::fs::read_to_string(&ak).unwrap();
     assert!(text.contains(" admin\n"), "other lines are kept");
-    assert_eq!(text.matches("permitlisten=\"127.0.0.1:9\"").count(), 2, "{text}");
+    assert_eq!(text.lines().filter(|l| l.ends_with("custody-standby") && l.contains("permitopen=\"127.0.0.1:9\",permitlisten=\"127.0.0.1:9\"")).count(), 2, "{text}");
     assert!(d.join("zyn-standby-forward-1.service").exists());
     assert!(std::fs::read_to_string(d.join("zyn-standby-forward-1.service")).unwrap().contains("StrictHostKeyChecking=yes"));
     assert!(!std::fs::read_to_string(&calls).unwrap_or_default().contains("start"), "install starts nothing");
     let (code, out) = run("--check-idle");
     assert_eq!(code, Some(0), "{out}");
+    assert!(out.contains("refuses this box's forward"), "the forward was tried for real: {out}");
+
+    // A planted duplicate: the same custodian key under another comment (or
+    // none), with a live listen. Not idle, whatever the comments say.
+    let blob = std::fs::read_to_string(d.join("cust2.pub")).unwrap().split_whitespace().take(2).collect::<Vec<_>>().join(" ");
+    append(&format!("restrict,port-forwarding,permitlisten=\"127.0.0.1:{p2}\" {blob}"));
+    let (code, out) = run("--check-idle");
+    assert_eq!(code, Some(1), "{out}");
+    assert!(out.contains("duplicated"), "{out}");
+    // Every rewrite removes it.
+    let (code, out) = run("--down");
+    assert_eq!(code, Some(0), "{out}");
+    let text = std::fs::read_to_string(&ak).unwrap();
+    assert_eq!(text.matches(&blob).count(), 1, "{text}");
+    assert!(text.contains(" admin\n") && text.contains(&idle_far), "other lines are kept");
+    // Same key, other options, alone: altered, not idle.
+    let altered = text.replace(&format!("permitlisten=\"127.0.0.1:9\" {blob}"), &format!("permitlisten=\"127.0.0.1:{p2}\" {blob}"));
+    std::fs::write(&ak, &altered).unwrap();
+    let (code, out) = run("--check-idle");
+    assert_eq!(code, Some(1), "{out}");
+    let (code, _) = run("--down");
+    assert_eq!(code, Some(0));
+    // The far host's line live before a promotion: --check-idle opens the
+    // forward and refuses.
+    let text = std::fs::read_to_string(&ak).unwrap();
+    std::fs::write(&ak, text.replace(&idle_far, &live_far)).unwrap();
+    let (code, out) = run("--check-idle");
+    assert_eq!(code, Some(1), "{out}");
+    assert!(out.contains("OPENS this box's forward"), "{out}");
+    let text = std::fs::read_to_string(&ak).unwrap();
+    std::fs::write(&ak, text.replace(&live_far, &idle_far)).unwrap();
+    let (code, out) = run("--check-idle");
+    assert_eq!(code, Some(0), "{out}");
+
     // Idle: the key logs in and its forward is refused, so the tunnel ends.
     let mut idle = tunnel("cust2", p2);
     let until = Instant::now() + Duration::from_secs(10);
@@ -179,7 +224,7 @@ fn the_standby_tunnels_are_idle_until_promotion_and_live_after() {
     let (code, out) = run("--down");
     assert_eq!(code, Some(0), "{out}");
     wait("the session on port 2 to end", 10, || !listening(p2));
-    assert_eq!(std::fs::read_to_string(&ak).unwrap().matches("permitlisten=\"127.0.0.1:9\"").count(), 2);
+    assert_eq!(std::fs::read_to_string(&ak).unwrap().matches("permitlisten=\"127.0.0.1:9\"").count(), 3, "the two custodians idle, and the far-side forward line");
     let mut again = tunnel("cust2", p2);
     std::thread::sleep(Duration::from_secs(2));
     assert!(!listening(p2), "after --down the key forwards nothing");
