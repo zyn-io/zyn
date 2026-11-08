@@ -768,7 +768,8 @@ pub enum Op {
         inputs: Vec<(Hash, Hash)>,
         change: Vec<Output>,
     },
-    /// After its term, the operator takes what is left of a bond.
+    /// After its term, the operator takes back a bond no claim was recorded
+    /// against; a bond with a claim is forfeit (`witness::settlement`).
     ReleaseBond {
         operator: AccountId,
         program: ProgramId,
@@ -799,14 +800,25 @@ pub enum Op {
         cert: Vec<witness::Cosig>,
     },
     /// A witnessed spend that could not apply because a witness key
-    /// countersigned one of its nullifiers for another spend: the bond pays
-    /// the claimant what it was paid there.
+    /// countersigned one of its nullifiers for another spend. In the bond's
+    /// term the claim is recorded and posts a deposit (`deposit_inputs`,
+    /// `deposit_change`, in the bond's asset); after the term the same op
+    /// collects the award (`payout`) and funds nothing.
     ClaimEquivocation {
         claimant: AccountId,
         program: ProgramId,
         body: witness::Body,
         cert: Vec<witness::Cosig>,
         payout: Output,
+        deposit_inputs: Vec<(Hash, Hash)>,
+        deposit_change: Vec<Output>,
+    },
+    /// Burn what is left of a forfeit bond once its claims' collection window
+    /// has passed. Anyone (`closer`) may send it; it pays nobody.
+    CloseBond {
+        closer: AccountId,
+        program: ProgramId,
+        witness: Hash,
     },
     Seal,
 }
@@ -866,7 +878,14 @@ pub enum Receipt {
     Locked { witness: Hash, notes: u32 },
     Unlocked { notes: u32 },
     WitnessSpent { spent: Vec<Hash>, created: Vec<Hash> },
+    /// A claim recorded against a bond, asking `claimed`; it settles, with
+    /// every other claim on the bond, after the bond's term.
+    EquivocationClaimed { witness: Hash, claimed: Fixed },
+    /// A settled claim's award, collected.
     EquivocationPaid { witness: Hash, paid: Fixed },
+    /// A forfeit bond closed after its collection window: `burned` left the
+    /// supply.
+    BondBurned { witness: Hash, burned: Fixed },
     Refused(&'static str),
     Sealed(Checkpoint),
 }
@@ -904,6 +923,7 @@ impl Op {
             | Op::LendInsure { inputs, .. }
             | Op::LendBid { inputs, .. }
             | Op::WitnessBond { inputs, .. }
+            | Op::ClaimEquivocation { deposit_inputs: inputs, .. }
             | Op::Redeem { inputs, .. } => inputs,
             Op::WitnessedSpend { body, .. } => &body.inputs,
             Op::TakeOffer {
@@ -952,7 +972,8 @@ impl Op {
             Op::ClaimDeposit { output, .. } => vec![output],
             Op::WitnessBond { change, .. } => change.iter().collect(),
             Op::WitnessedSpend { body, .. } => body.outputs.iter().map(|o| &o.output).collect(),
-            Op::ReleaseBond { payout, .. } | Op::ClaimEquivocation { payout, .. } => vec![payout],
+            Op::ReleaseBond { payout, .. } => vec![payout],
+            Op::ClaimEquivocation { payout, deposit_change, .. } => std::iter::once(payout).chain(deposit_change.iter()).collect(),
             _ => Vec::new(),
         }
     }
@@ -1221,8 +1242,9 @@ pub fn hardening_from(chain_id: u32) -> u64 {
 /// replaced by another (`Op::Register` of a different key is refused; the
 /// same key again is a no-op). Earlier epochs overwrite, as they always did,
 /// so old journals replay to the same roots. `u64::MAX` on the live chains
-/// until the operator picks an epoch after a journal scan; every other chain
-/// has it from genesis.
+/// until the operator picks an epoch after a journal scan; the devnet chains
+/// in [`NEW_RULES_FROM_GENESIS`] have it from genesis and every other chain
+/// keeps it off (C-8).
 pub const MAINNET_REGISTER_ONCE_FROM: u64 = u64::MAX;
 pub const TESTNET_REGISTER_ONCE_FROM: u64 = u64::MAX;
 
@@ -1230,8 +1252,24 @@ pub fn register_once_from(chain_id: u32) -> u64 {
     match chain_id {
         26460 => MAINNET_REGISTER_ONCE_FROM,
         212 => TESTNET_REGISTER_ONCE_FROM,
-        _ => 0,
+        c if new_rules_from_genesis(c) => 0,
+        _ => u64::MAX,
     }
+}
+
+/// The chains that take the rules added after the 31 Oct 2026 audit
+/// (witnessed notes, `witness::witness_from`; the typed EVM rendering,
+/// `typed::typed_from`) from genesis: the devnet chain the test suites run
+/// on. Every other chain id, known or not (a staging chain, the retired
+/// chain 11, a partner's deployment), keeps them off (`u64::MAX`) until a
+/// constant names it, so a build never switches rules on for a chain nobody
+/// scanned (C-8). Add a chain here only for a devnet started on this build.
+pub const NEW_RULES_FROM_GENESIS: &[u32] = &[7];
+
+/// Whether `chain_id` takes the post-audit rules from genesis
+/// ([`NEW_RULES_FROM_GENESIS`]).
+pub fn new_rules_from_genesis(chain_id: u32) -> bool {
+    NEW_RULES_FROM_GENESIS.contains(&chain_id)
 }
 
 /// The highest price a listing may ask: 10^15 whole units of anything. Far
@@ -1254,6 +1292,37 @@ impl ObjectVm {
             Op::Deposit { enc, .. } | Op::DepositWithFee { enc, .. } | Op::MintItem { enc, .. } => long(enc),
             _ => intent.created().iter().any(|o| long(&o.enc)),
         }
+    }
+
+    /// Why `intent` is an op this chain does not take yet, if it is one: an op
+    /// tag added after the hardening build (b8c44d8), before its activation.
+    /// The VM refuses it with this reason, and the node's doors refuse it with
+    /// the same reason *without journalling it* (C-2), so no record a build
+    /// older than the activation cannot decode ever reaches a follower. Every
+    /// op added later is listed here with its gate.
+    pub fn not_yet_active(&self, intent: &Op) -> Option<&'static str> {
+        match intent {
+            Op::WitnessBond { .. }
+            | Op::ReleaseBond { .. }
+            | Op::Lock { .. }
+            | Op::Unlock { .. }
+            | Op::WitnessedSpend { .. }
+            | Op::ClaimEquivocation { .. }
+            | Op::CloseBond { .. }
+                if !self.witness_active() =>
+            {
+                Some("witnessed notes are not active on this chain")
+            }
+            _ => None,
+        }
+    }
+
+    /// The op tags (first byte of `encode_intent`) the hardening build,
+    /// b8c44d8, decodes: 0 to 68. This build adds the witness ops, 80–86. A
+    /// record whose tag is outside this set must never be journalled before
+    /// its op is active (C-2); `not_yet_active` is that rule.
+    pub fn is_b8c44d8_tag(tag: u8) -> bool {
+        tag <= 68
     }
 
     /// Whether this epoch runs under `hardening_from`'s rules.
@@ -2206,17 +2275,10 @@ impl MicrochainVm for ObjectVm {
         if let Some(why) = self.witness_guard(intent) {
             return vec![Receipt::Refused(why)];
         }
+        if let Some(why) = self.not_yet_active(intent) {
+            return vec![Receipt::Refused(why)];
+        }
         match intent {
-            Op::WitnessBond { .. }
-            | Op::ReleaseBond { .. }
-            | Op::Lock { .. }
-            | Op::Unlock { .. }
-            | Op::WitnessedSpend { .. }
-            | Op::ClaimEquivocation { .. }
-                if !self.witness_active() =>
-            {
-                vec![Receipt::Refused("witnessed notes are not active on this chain")]
-            }
             Op::WitnessBond { operator, program, keys, threshold, asset, amount, until_epoch, inputs, change } => one(if *program != witness::bond_program() {
                 Err("wrong program for a witness bond")
             } else {
@@ -2242,10 +2304,15 @@ impl MicrochainVm for ObjectVm {
             } else {
                 self.apply_witnessed_spend(body, cert)
             }),
-            Op::ClaimEquivocation { claimant, program, body, cert, payout } => one(if *program != witness::claim_program() {
+            Op::CloseBond { program, witness, .. } => one(if *program != witness::bond_program() {
+                Err("wrong program for a witness bond")
+            } else {
+                self.apply_close_bond(witness)
+            }),
+            Op::ClaimEquivocation { claimant, program, body, cert, payout, deposit_inputs, deposit_change } => one(if *program != witness::claim_program() {
                 Err("wrong program for a witness claim")
             } else {
-                self.apply_equivocation_claim(claimant, body, cert, payout)
+                self.apply_equivocation_claim(claimant, body, cert, payout, deposit_inputs, deposit_change)
             }),
             Op::Mint { .. } if !faucet_open(self.chain_id) => {
                 vec![Receipt::Refused("Mint is the devnet faucet; mainnet issues only against deposits")]
@@ -3077,6 +3144,7 @@ impl MicrochainVm for ObjectVm {
             // and checked by the VM; the payer signs the frame.
             Op::WitnessedSpend { body, .. } => vec![body.spender],
             Op::ClaimEquivocation { claimant, .. } => vec![*claimant],
+            Op::CloseBond { closer, .. } => vec![*closer],
             // LendList, LendPrices, LendLimits, LendRules and LendTime stay
             // operator-only: no user signs them.
             _ => Vec::new(),
@@ -3663,6 +3731,9 @@ impl MicrochainVm for ObjectVm {
                 e.u8(81).bytes(operator).bytes(&program.0).bytes(witness);
                 wire::output(&mut e, payout);
             }
+            Op::CloseBond { closer, program, witness } => {
+                e.u8(86).bytes(closer).bytes(&program.0).bytes(witness);
+            }
             Op::Lock { owner, program, witness, expires_at_epoch, notes } => {
                 e.u8(82).bytes(owner).bytes(&program.0).bytes(witness).u64(*expires_at_epoch);
                 wire::inputs(&mut e, notes);
@@ -3678,11 +3749,13 @@ impl MicrochainVm for ObjectVm {
                 body.encode(&mut e);
                 witness::encode_cert(&mut e, cert);
             }
-            Op::ClaimEquivocation { claimant, program, body, cert, payout } => {
+            Op::ClaimEquivocation { claimant, program, body, cert, payout, deposit_inputs, deposit_change } => {
                 e.u8(85).bytes(claimant).bytes(&program.0);
                 body.encode(&mut e);
                 witness::encode_cert(&mut e, cert);
                 wire::output(&mut e, payout);
+                wire::inputs(&mut e, deposit_inputs);
+                wire::outputs(&mut e, deposit_change);
             }
             Op::Seal => {
                 e.u8(0);
@@ -4378,6 +4451,7 @@ impl MicrochainVm for ObjectVm {
                 witness: d.hash().ok()?,
                 payout: wire::read_output(d)?,
             }),
+            86 => Some(Op::CloseBond { closer: d.account().ok()?, program: ProgramId(d.hash().ok()?), witness: d.hash().ok()? }),
             82 => Some(Op::Lock {
                 owner: d.account().ok()?,
                 program: ProgramId(d.hash().ok()?),
@@ -4406,6 +4480,8 @@ impl MicrochainVm for ObjectVm {
                 body: witness::Body::decode(d)?,
                 cert: witness::decode_cert(d)?,
                 payout: wire::read_output(d)?,
+                deposit_inputs: wire::read_inputs(d)?,
+                deposit_change: wire::read_outputs(d)?,
             }),
             _ => None,
         }
@@ -4634,8 +4710,8 @@ impl MicrochainVm for ObjectVm {
         let live = self.held_all();
         // What witness bonds hold counts with the market's escrow.
         let market = self.market.holdings_all().map(|mut m| {
-            for b in self.witness.bonds.values() {
-                market::add(&mut m, &b.asset, b.remaining.0);
+            for (asset, v) in self.witness.held() {
+                market::add(&mut m, &asset, v);
             }
             m
         });

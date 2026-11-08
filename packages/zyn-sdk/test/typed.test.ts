@@ -9,7 +9,7 @@ import {
 import { here, fill } from './helpers.ts';
 
 const T = JSON.parse(readFileSync(join(here, 'fixtures', 'typed-vectors.json'), 'utf8'));
-const WITNESS = new Set(['WitnessBond', 'ReleaseBond', 'Lock', 'Unlock', 'WitnessedSpend', 'ClaimEquivocation']);
+const WITNESS = new Set(['WitnessBond', 'ReleaseBond', 'Lock', 'Unlock', 'WitnessedSpend', 'ClaimEquivocation', 'CloseBond']);
 const ours = T.vectors.filter((v: { op: string }) => !WITNESS.has(v.op));
 
 test('the fixture covers every op the SDK builds', () => {

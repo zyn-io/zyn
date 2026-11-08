@@ -58,6 +58,24 @@
 //! proves, op by op, that changing any other byte of an intent changes the
 //! readable rendering.
 //!
+//! # What an EVM prompt still cannot show (C-9)
+//!
+//! Two things a field-complete rendering leaves to the wallet, which an EVM
+//! wallet (MetaMask and the like) cannot check:
+//!
+//! - **A withdrawal's destination** is `destination`, a commitment to the
+//!   address and a salt. The prompt shows the commitment, never the address,
+//!   so a front end that swapped it would show a prompt that looks right.
+//! - **The signer's own outputs' delivery data.** Change sealed to a key the
+//!   signer does not hold is still the signer's note, but their wallet never
+//!   finds it.
+//!
+//! [`evm_unshown`] lists both for an op, and [`evm_prompt_vouched`] refuses
+//! unless the app handing the frame to an EVM wallet computed every
+//! destination itself and built and opened every output addressed to the
+//! signer. Nap and the SDK must pass an EVM frame on only when it holds.
+//! Ed25519 frames are unaffected: Nap builds and checks both itself.
+//!
 //! # Validity window
 //!
 //! The frame's `validUntilEpoch` is not part of the op: EIP-712 wallets see it
@@ -72,8 +90,9 @@
 //! frames sign the EIP-712 digest of the rendering, and replaying a journal
 //! re-verifies them; so on chains 26460 and 212 the rendering EVM signatures
 //! are checked against stays the opaque default until [`typed_from`]
-//! (`u64::MAX` today) and is this one from then on. Other chains use this one
-//! from genesis.
+//! (`u64::MAX` today) and is this one from then on. The devnet chains of
+//! [`crate::NEW_RULES_FROM_GENESIS`] use this one from genesis; every other
+//! chain id keeps the opaque default.
 
 use sha2::{Digest, Sha256};
 use zyn_vm::commit::{Hash, ProofStep};
@@ -94,12 +113,15 @@ pub const MAINNET_TYPED_FROM: u64 = u64::MAX;
 pub const TESTNET_TYPED_FROM: u64 = u64::MAX;
 
 /// First epoch at which `chain_id` checks EVM signatures against the typed
-/// rendering. Chains other than 26460 and 212 do from genesis.
+/// rendering. The devnet chains of [`crate::NEW_RULES_FROM_GENESIS`] do from
+/// genesis; every other chain id keeps the opaque rendering, as every chain
+/// did before this build, until a constant names it (C-8).
 pub fn typed_from(chain_id: u32) -> u64 {
     match chain_id {
         26460 => MAINNET_TYPED_FROM,
         212 => TESTNET_TYPED_FROM,
-        _ => 0,
+        c if crate::new_rules_from_genesis(c) => 0,
+        _ => u64::MAX,
     }
 }
 
@@ -724,6 +746,7 @@ pub fn readable(op: &Op) -> TypedData {
             .field("program", p(program))
             .field("witness", b32(witness))
             .field("payout", note(payout)),
+        Op::CloseBond { closer, program, witness } => t("CloseBond").field("closer", b32(closer)).field("program", p(program)).field("witness", b32(witness)),
         Op::Lock { owner, program, witness, expires_at_epoch, notes: n } => t("Lock")
             .field("owner", b32(owner))
             .field("program", p(program))
@@ -741,7 +764,7 @@ pub fn readable(op: &Op) -> TypedData {
             .field("inputs", inputs(&body.inputs))
             .field("outputs", locked(&body.outputs))
             .field("cert", cert(c)),
-        Op::ClaimEquivocation { claimant, program, body, cert: c, payout } => t("ClaimEquivocation")
+        Op::ClaimEquivocation { claimant, program, body, cert: c, payout, deposit_inputs, deposit_change } => t("ClaimEquivocation")
             .field("claimant", b32(claimant))
             .field("program", p(program))
             .field("spender", b32(&body.spender))
@@ -749,7 +772,57 @@ pub fn readable(op: &Op) -> TypedData {
             .field("inputs", inputs(&body.inputs))
             .field("outputs", locked(&body.outputs))
             .field("cert", cert(c))
-            .field("payout", note(payout)),
+            .field("payout", note(payout))
+            .field("depositInputs", inputs(deposit_inputs))
+            .field("depositChange", notes(deposit_change)),
         Op::Seal => t("Seal"),
     }
+}
+
+/// What an EVM wallet's prompt for `op` cannot show its signer (C-9, SPEC
+/// S13), and what the app that hands it the frame must vouch for instead.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Unshown {
+    /// A withdrawal's destination commitment: the prompt shows it, never the
+    /// address it commits to.
+    ExitDestination(Hash),
+    /// The commitment of a note created for the signer: its nonce and sealed
+    /// copy decide whether the signer's wallet ever finds it, and the prompt
+    /// shows neither.
+    OwnOutput(Hash),
+}
+
+/// Everything about `op` that an EVM prompt cannot show `signer`: every
+/// withdrawal destination, and every note it creates for `signer`.
+pub fn evm_unshown(op: &Op, signer: &zyn_vm::spec::AccountId) -> Vec<Unshown> {
+    let mut out = Vec::new();
+    if let Op::Withdraw { destination, .. } = op {
+        out.push(Unshown::ExitDestination(*destination));
+    }
+    for o in op.created() {
+        if &o.note.owner == signer {
+            if let Ok(c) = zyn_vm::object::commitment(&o.note) {
+                out.push(Unshown::OwnOutput(c));
+            }
+        }
+    }
+    out
+}
+
+/// Whether the app may hand `op` to an EVM wallet for `signer`: every
+/// destination is one it computed itself from an address the holder gave
+/// (`destinations`), and every note for the signer is one it built and whose
+/// sealed copy it opened with the signer's viewing key (`opened`, by
+/// commitment). The first thing not vouched for, otherwise.
+pub fn evm_prompt_vouched(op: &Op, signer: &zyn_vm::spec::AccountId, destinations: &[Hash], opened: &[Hash]) -> Result<(), Unshown> {
+    for u in evm_unshown(op, signer) {
+        let ok = match u {
+            Unshown::ExitDestination(d) => destinations.contains(&d),
+            Unshown::OwnOutput(c) => opened.contains(&c),
+        };
+        if !ok {
+            return Err(u);
+        }
+    }
+    Ok(())
 }

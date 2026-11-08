@@ -16,9 +16,15 @@
 //! - `WitnessedSpend`: spends locked notes under a quorum certificate.
 //!   Every output stays locked to the same witness.
 //! - `ClaimEquivocation`: two certificates over one nullifier and two
-//!   different spends prove a witness key signed twice; the bond pays the
-//!   recipient of the spend that could not apply.
-//! - `ReleaseBond`: after the bond's term, the operator takes it back.
+//!   different spends prove a witness key signed twice. A claim made in the
+//!   bond's term is recorded and posts a deposit; the bond is then forfeit.
+//!   After the term each claimant settles its own claim with the same op,
+//!   pro rata against totals kept as claims arrived (one claim per op, S5).
+//! - `CloseBond`: anyone, once the collection window after the term has
+//!   passed, burns what is left of a forfeit bond. The last claim settled
+//!   closes it too.
+//! - `ReleaseBond`: after the bond's term, the operator takes it back, unless
+//!   a claim was recorded against it: then it is forfeit.
 //!
 //! # What a witness learns
 //!
@@ -59,6 +65,23 @@ pub const RECENT_SNAPSHOTS: usize = 168;
 
 /// The longest a lock may run, from the epoch it is made. About 28 days.
 pub const MAX_LOCK_EPOCHS: u64 = 241_920;
+
+/// A claim's deposit, in basis points of what it asks: posted when the claim
+/// is recorded, paid back with the award only if the claim is paid in full,
+/// burned otherwise. What makes a claim the witness operator files against
+/// its own bond to dilute a victim cost it money (see [`claim_share`]). A user
+/// decision; 10% by default.
+pub const CLAIM_DEPOSIT_BPS: u32 = 1_000;
+
+/// The deposit a claim asking `want` posts: [`CLAIM_DEPOSIT_BPS`] of it,
+/// rounded up, so any claim posts something.
+pub fn claim_deposit(want: Fixed) -> Option<Fixed> {
+    zyn_vm::fixed::mul_div_ceil(want.0, CLAIM_DEPOSIT_BPS as i128, 10_000).map(Fixed)
+}
+
+/// The most nullifiers one claim names: a body's inputs are at most `max_io`,
+/// which no chain sets above this.
+pub const MAX_CLAIM_NULLIFIERS: usize = 1024;
 
 /// The index of the witness section in `sections()`, when there is one. The
 /// market leaf sits at 7 whenever this does, empty or not.
@@ -162,14 +185,66 @@ pub struct Lock {
     pub nullifier: Hash,
 }
 
-/// What a witnessed spend retired: under which witness, by which body, and
-/// how much the note held. A second certificate over the nullifier is
-/// checked against this.
+/// What a witnessed spend retired: under which witness, by which body, which
+/// note, whose, and how much it held. A second certificate over the nullifier
+/// is checked against this, and a claim on it is paid at most `amount`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Retired {
     pub witness: Hash,
     pub digest: Hash,
     pub amount: Fixed,
+    pub commitment: Hash,
+    pub owner: AccountId,
+}
+
+/// A claim recorded during a bond's term, under `claim_key(digest,
+/// claimant)`. Nothing is paid until the term ends ([`ObjectVm`] settles
+/// every claim on the bond at once), so the order claims arrive in decides
+/// nothing.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Claim {
+    pub witness: Hash,
+    pub claimant: AccountId,
+    /// What the claimed body paid the claimant, at most what its conflicting
+    /// nullifiers held.
+    pub want: Fixed,
+    /// The body's nullifiers that another body retired under this witness.
+    pub nullifiers: Vec<Hash>,
+    /// What the claimant posted ([`claim_deposit`] of `want`).
+    pub deposit: Fixed,
+}
+
+/// A forfeit bond's running totals (C-1, S5), kept as claims are recorded so
+/// that each claim settles by its own op in O(1), never all at once.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Forfeit {
+    /// What the bond held when its first claim was recorded. Nothing changes
+    /// it after: top-ups and release are refused, and spends do not touch it.
+    pub pot: Fixed,
+    /// The sum of every recorded claim's `want`.
+    pub demand: Fixed,
+    /// Claims recorded and not yet settled, and the deposits they posted.
+    pub open: u64,
+    pub deposits_open: Fixed,
+}
+
+/// What a claim asking `want` is paid from a forfeit bond: all of it when the
+/// claims together ask no more than the bond held, else `want × pot /
+/// demand`, one multiplication and one division last, rounded down. So the
+/// claims together are paid at most `pot`, in any order.
+pub fn claim_share(f: &Forfeit, want: Fixed) -> Fixed {
+    let (w, pot, demand) = (want.0.max(0), f.pot.0.max(0), f.demand.0.max(0));
+    if demand <= pot {
+        Fixed(w)
+    } else {
+        Fixed(zyn_vm::fixed::mul_div(w, pot, demand).unwrap_or(0))
+    }
+}
+
+/// The last epoch a claim on a forfeit bond can be collected: a claim window
+/// after the bond's term. After it, `CloseBond` burns the rest.
+pub fn collect_until(b: &Bond) -> u64 {
+    b.until_epoch.saturating_add(CLAIM_WINDOW)
 }
 
 /// The witness section at one snapshot seal, kept so the node can serve lock
@@ -318,8 +393,12 @@ pub struct Witnessed {
     pub locks: BTreeMap<Hash, Lock>,
     /// Nullifier → what retired it. Pruned when its witness's bond is released.
     pub retired: BTreeMap<Hash, Retired>,
-    /// `H(digest ‖ claimant)` → witness, for each claim paid. Pruned likewise.
-    pub claimed: BTreeMap<Hash, Hash>,
+    /// `H(digest ‖ claimant)` → a claim recorded in its bond's term, until
+    /// the bond settles.
+    pub claims: BTreeMap<Hash, Claim>,
+    /// Witness → a forfeit bond's running totals, from its first claim until
+    /// it closes.
+    pub forfeits: BTreeMap<Hash, Forfeit>,
     pub snapshot: Option<Snapshot>,
     /// `(epoch, root)` of recent snapshot seals, oldest first.
     pub roots: Vec<(u64, Hash)>,
@@ -350,13 +429,28 @@ pub fn bond_leaf(id: &Hash, b: &Bond) -> Hash {
 
 fn retired_leaf(n: &Hash, r: &Retired) -> Hash {
     let mut e = Encoder::new();
-    e.bytes(b"objectvm.witness.retired.v1").bytes(n).bytes(&r.witness).bytes(&r.digest).fixed(r.amount);
+    e.bytes(b"objectvm.witness.retired.v2")
+        .bytes(n)
+        .bytes(&r.witness)
+        .bytes(&r.digest)
+        .fixed(r.amount)
+        .bytes(&r.commitment)
+        .bytes(&r.owner);
     e.leaf()
 }
 
-fn claimed_leaf(k: &Hash, w: &Hash) -> Hash {
+fn claim_leaf(k: &Hash, c: &Claim) -> Hash {
     let mut e = Encoder::new();
-    e.bytes(b"objectvm.witness.claimed.v1").bytes(k).bytes(w);
+    e.bytes(b"objectvm.witness.claim-record.v1").bytes(k).bytes(&c.witness).bytes(&c.claimant).fixed(c.want).fixed(c.deposit).u32(c.nullifiers.len() as u32);
+    for n in &c.nullifiers {
+        e.bytes(n);
+    }
+    e.leaf()
+}
+
+fn forfeit_leaf(w: &Hash, f: &Forfeit) -> Hash {
+    let mut e = Encoder::new();
+    e.bytes(b"objectvm.witness.forfeit.v1").bytes(w).fixed(f.pot).fixed(f.demand).u64(f.open).fixed(f.deposits_open);
     e.leaf()
 }
 
@@ -382,7 +476,8 @@ impl Witnessed {
         self.bonds.is_empty()
             && self.locks.is_empty()
             && self.retired.is_empty()
-            && self.claimed.is_empty()
+            && self.claims.is_empty()
+            && self.forfeits.is_empty()
             && self.snapshot.is_none()
             && self.roots.is_empty()
     }
@@ -396,7 +491,7 @@ impl Witnessed {
     }
 
     fn idle(&self) -> bool {
-        self.bonds.is_empty() && self.locks.is_empty() && self.retired.is_empty() && self.claimed.is_empty()
+        self.bonds.is_empty() && self.locks.is_empty() && self.retired.is_empty() && self.claims.is_empty() && self.forfeits.is_empty()
     }
 
     /// The locked note that declared `n`, if any.
@@ -427,8 +522,11 @@ impl Witnessed {
         merkle_root(&self.retired.iter().map(|(n, r)| retired_leaf(n, r)).collect::<Vec<_>>())
     }
 
+    /// The claims still to settle, then the forfeit bonds' totals.
     fn claimed_root(&self) -> Hash {
-        merkle_root(&self.claimed.iter().map(|(k, w)| claimed_leaf(k, w)).collect::<Vec<_>>())
+        let mut leaves: Vec<Hash> = self.claims.iter().map(|(k, c)| claim_leaf(k, c)).collect();
+        leaves.extend(self.forfeits.iter().map(|(w, f)| forfeit_leaf(w, f)));
+        merkle_root(&leaves)
     }
 
     pub fn leaf(&self) -> Hash {
@@ -440,15 +538,29 @@ impl Witnessed {
         )
     }
 
-    /// What the bonds hold, per asset, for the conservation check.
+    /// What the bonds hold, per asset, for the conservation check: what is
+    /// left in each bond and the deposits its open claims posted.
     pub fn bonded(&self, asset: &Address) -> Option<i128> {
         let mut t: i128 = 0;
-        for b in self.bonds.values() {
-            if &b.asset == asset {
-                t = t.checked_add(b.remaining.0)?;
+        for (a, v) in self.held() {
+            if &a == asset {
+                t = t.checked_add(v)?;
             }
         }
         Some(t)
+    }
+
+    /// Every amount the witness state holds, with its asset: each bond's
+    /// remainder and each forfeit bond's open deposits.
+    pub fn held(&self) -> impl Iterator<Item = (Address, i128)> + '_ {
+        let deposits = |(w, f): (&Hash, &Forfeit)| self.bonds.get(w).map(|b| (b.asset, f.deposits_open.0));
+        self.bonds.values().map(|b| (b.asset, b.remaining.0)).chain(self.forfeits.iter().filter_map(deposits))
+    }
+
+    /// Whether a claim was recorded against `witness`: then its bond is
+    /// forfeit.
+    pub fn is_forfeit(&self, witness: &Hash) -> bool {
+        self.forfeits.contains_key(witness)
     }
 
     /// At a seal whose root is `root`: keep the lock set if this is a
@@ -479,7 +591,7 @@ impl Witnessed {
     }
 
     pub fn encode(&self, e: &mut Encoder) {
-        e.bytes(b"WITNESS1").u32(self.bonds.len() as u32);
+        e.bytes(b"WITNESS2").u32(self.bonds.len() as u32);
         for (id, b) in &self.bonds {
             encode_bond(e, id, b);
         }
@@ -489,11 +601,18 @@ impl Witnessed {
         }
         e.u32(self.retired.len() as u32);
         for (n, r) in &self.retired {
-            e.bytes(n).bytes(&r.witness).bytes(&r.digest).fixed(r.amount);
+            e.bytes(n).bytes(&r.witness).bytes(&r.digest).fixed(r.amount).bytes(&r.commitment).bytes(&r.owner);
         }
-        e.u32(self.claimed.len() as u32);
-        for (k, w) in &self.claimed {
-            e.bytes(k).bytes(w);
+        e.u32(self.claims.len() as u32);
+        for (k, c) in &self.claims {
+            e.bytes(k).bytes(&c.witness).bytes(&c.claimant).fixed(c.want).fixed(c.deposit).u32(c.nullifiers.len() as u32);
+            for n in &c.nullifiers {
+                e.bytes(n);
+            }
+        }
+        e.u32(self.forfeits.len() as u32);
+        for (w, f) in &self.forfeits {
+            e.bytes(w).fixed(f.pot).fixed(f.demand).u64(f.open).fixed(f.deposits_open);
         }
         match &self.snapshot {
             None => {
@@ -522,7 +641,7 @@ impl Witnessed {
     }
 
     pub fn decode(d: &mut Decoder) -> Option<Witnessed> {
-        if d.take_bytes(8).ok()? != b"WITNESS1" {
+        if d.take_bytes(8).ok()? != b"WITNESS2" {
             return None;
         }
         let mut w = Witnessed::default();
@@ -539,10 +658,26 @@ impl Witnessed {
         }
         for _ in 0..d.u32().ok()? {
             let n = d.hash().ok()?;
-            w.retired.insert(n, Retired { witness: d.hash().ok()?, digest: d.hash().ok()?, amount: d.fixed().ok()? });
+            let r = Retired { witness: d.hash().ok()?, digest: d.hash().ok()?, amount: d.fixed().ok()?, commitment: d.hash().ok()?, owner: d.account().ok()? };
+            w.retired.insert(n, r);
         }
         for _ in 0..d.u32().ok()? {
-            w.claimed.insert(d.hash().ok()?, d.hash().ok()?);
+            let k = d.hash().ok()?;
+            let (witness, claimant, want, deposit) = (d.hash().ok()?, d.account().ok()?, d.fixed().ok()?, d.fixed().ok()?);
+            let n = d.u32().ok()? as usize;
+            if n > MAX_CLAIM_NULLIFIERS {
+                return None;
+            }
+            let mut nullifiers = Vec::with_capacity(n);
+            for _ in 0..n {
+                nullifiers.push(d.hash().ok()?);
+            }
+            w.claims.insert(k, Claim { witness, claimant, want, nullifiers, deposit });
+        }
+        for _ in 0..d.u32().ok()? {
+            let k = d.hash().ok()?;
+            let f = Forfeit { pot: d.fixed().ok()?, demand: d.fixed().ok()?, open: d.u64().ok()?, deposits_open: d.fixed().ok()? };
+            w.forfeits.insert(k, f);
         }
         w.snapshot = match d.u8().ok()? {
             0 => None,
@@ -622,9 +757,11 @@ fn decode_bond(d: &mut Decoder) -> Option<(Hash, Bond)> {
 
 /// The epoch from which a chain takes witnessed notes. `u64::MAX` is "not
 /// yet": the live chains take them at an epoch the operator picks at
-/// rollout. Every other chain has them from genesis. Before it, every
-/// witness op is refused and nothing else changes, so a replayed journal
-/// reaches the roots it always did.
+/// rollout. The devnet chains of [`crate::NEW_RULES_FROM_GENESIS`] have them
+/// from genesis; every other chain id never, until a constant names it
+/// (C-8). Before it, every witness op is refused (and the node's door does
+/// not journal one, `ObjectVm::not_yet_active`), and nothing else changes,
+/// so a replayed journal reaches the roots it always did.
 pub const MAINNET_WITNESS_FROM: u64 = u64::MAX;
 pub const TESTNET_WITNESS_FROM: u64 = u64::MAX;
 
@@ -632,7 +769,8 @@ pub fn witness_from(chain_id: u32) -> u64 {
     match chain_id {
         26460 => MAINNET_WITNESS_FROM,
         212 => TESTNET_WITNESS_FROM,
-        _ => 0,
+        c if crate::new_rules_from_genesis(c) => 0,
+        _ => u64::MAX,
     }
 }
 
@@ -692,6 +830,11 @@ impl ObjectVm {
             if &b.operator != operator {
                 return Err("that witness is bonded by another operator");
             }
+            // A top-up that moved the term would move the settlement with it,
+            // and keep recorded claims from ever settling.
+            if self.witness.is_forfeit(&id) {
+                return Err("that witness has claims recorded against it; it can be topped up once they settle");
+            }
             if &b.asset != asset {
                 return Err("a bond is topped up in its own asset");
             }
@@ -709,6 +852,10 @@ impl ObjectVm {
         Ok(Receipt::WitnessBonded { witness: id, bond: remaining })
     }
 
+    /// After the term, a bond nobody proved an equivocation against goes back
+    /// to its operator. One with a claim recorded against it is forfeit: its
+    /// claims settle after the term and the rest is burned (`settle`), so it
+    /// is never released.
     pub(crate) fn apply_release_bond(&mut self, operator: &AccountId, witness: &Hash, payout: &Output) -> Result<Receipt, &'static str> {
         let b = self.witness.bonds.get(witness).ok_or("no such witness bond")?;
         if &b.operator != operator {
@@ -717,12 +864,45 @@ impl ObjectVm {
         if self.epoch <= b.until_epoch {
             return Err("a bond is released only after its term");
         }
+        if self.witness.is_forfeit(witness) {
+            return Err("that bond is forfeit: an equivocation was proven against it, so its claims are paid from it and the rest is burned");
+        }
         let out = self.check_payout(payout, operator, &b.asset, b.remaining)?;
         self.witness.bonds.remove(witness);
         self.witness.retired.retain(|_, r| &r.witness != witness);
-        self.witness.claimed.retain(|_, w| w != witness);
         self.create_note(out, payout.note);
         Ok(Receipt::BondReleased { witness: *witness })
+    }
+
+    /// Close a forfeit bond: what is left of it and the deposits of claims
+    /// never settled are burned, and the bond and its records go. Run once
+    /// per bond, by the last claim settled or by `CloseBond`.
+    fn close_forfeit(&mut self, witness: &Hash) -> Result<Fixed, &'static str> {
+        let b = self.witness.bonds.get(witness).ok_or("no such witness bond")?;
+        let f = self.witness.forfeits.get(witness).ok_or("that bond is not forfeit")?;
+        let (asset, burned) = (b.asset, b.remaining.0.checked_add(f.deposits_open.0).ok_or("overflow")?);
+        if burned > 0 {
+            self.burn(asset, Fixed(burned))?;
+        }
+        self.witness.bonds.remove(witness);
+        self.witness.forfeits.remove(witness);
+        self.witness.retired.retain(|_, r| &r.witness != witness);
+        Ok(Fixed(burned))
+    }
+
+    /// `CloseBond`: anyone, after a forfeit bond's collection window, burns
+    /// the rest. Claims not settled by then are not paid; their records
+    /// stay and are refused.
+    pub(crate) fn apply_close_bond(&mut self, witness: &Hash) -> Result<Receipt, &'static str> {
+        let b = self.witness.bonds.get(witness).ok_or("no such witness bond")?;
+        if !self.witness.is_forfeit(witness) {
+            return Err("that bond is not forfeit; its operator releases it after its term");
+        }
+        if self.epoch <= collect_until(b) {
+            return Err("a forfeit bond closes only after its claims' collection window");
+        }
+        let burned = self.close_forfeit(witness)?;
+        Ok(Receipt::BondBurned { witness: *witness, burned })
     }
 
     pub(crate) fn apply_lock(&mut self, owner: &AccountId, witness: &Hash, expires_at_epoch: u64, notes: &[(Hash, Hash)]) -> Result<Receipt, &'static str> {
@@ -852,7 +1032,7 @@ impl ObjectVm {
             self.witness.remove_lock(c);
             self.live.remove(c);
             self.nullifiers.insert(*n);
-            self.witness.retired.insert(*n, Retired { witness: body.witness, digest, amount });
+            self.witness.retired.insert(*n, Retired { witness: body.witness, digest, amount, commitment: *c, owner: body.spender });
         }
         let mut made = Vec::with_capacity(created.len());
         for ((c, note), o) in created.into_iter().zip(&body.outputs) {
@@ -865,58 +1045,150 @@ impl ObjectVm {
         Ok(Receipt::WitnessSpent { spent: body.nullifiers(), created: made })
     }
 
-    pub(crate) fn apply_equivocation_claim(&mut self, claimant: &AccountId, body: &Body, cert: &[Cosig], payout: &Output) -> Result<Receipt, &'static str> {
-        let b = self.witness.bonds.get(&body.witness).ok_or("no such witness bond")?;
-        if self.epoch > b.until_epoch {
-            return Err("that witness's claim window has closed");
+    /// A claim against a bond (C-1). In the bond's term it is recorded, not
+    /// paid: the body must be one the chain would have taken but for a
+    /// nullifier another body retired (its certificate, [`check_shape`], and
+    /// inputs that are this witness's notes), and `payout` must ask exactly
+    /// what the body paid the claimant, capped at what the conflicting
+    /// nullifiers held; the claim posts its deposit ([`claim_deposit`]) and the
+    /// bond is forfeit. After the term every claim on the bond settles at once
+    /// ([`claim_share`]), the rest of the bond is burned, and the same op, with
+    /// no deposit, collects the claimant's award: then `payout` must be
+    /// exactly the award, and it is paid.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn apply_equivocation_claim(
+        &mut self,
+        claimant: &AccountId,
+        body: &Body,
+        cert: &[Cosig],
+        payout: &Output,
+        deposit_inputs: &[(Hash, Hash)],
+        deposit_change: &[Output],
+    ) -> Result<Receipt, &'static str> {
+        let digest = body.digest(self.chain_id);
+        let key = claim_key(&digest, claimant);
+        let in_term = self.witness.bonds.get(&body.witness).is_some_and(|b| self.epoch <= b.until_epoch);
+        if !in_term {
+            if !deposit_inputs.is_empty() || !deposit_change.is_empty() {
+                return Err("collecting an award posts no deposit");
+            }
+            return self.collect_award(claimant, &body.witness, &key, payout);
         }
+        let b = self.witness.bonds.get(&body.witness).ok_or("no such witness bond")?;
         if claimant == &body.spender {
             return Err("the spender cannot claim on their own spend");
         }
         if body.inputs.is_empty() || body.inputs.len() as u32 > self.limits.max_io || body.outputs.len() as u32 > self.limits.max_io {
             return Err("a witnessed spend has between one and max_io notes each way");
         }
-        let digest = body.digest(self.chain_id);
         quorum(&b.set, cert, &cosign_message(self.chain_id, &body.witness, &body.nullifiers(), &digest))?;
-        // The conflicting inputs: retired under this witness by another body.
+        // Every input is this witness's: a note still locked to it, or one a
+        // witnessed spend retired. What each held is what the chain recorded,
+        // never what the body says.
+        let mut in_amount: i128 = 0;
         let mut lost: i128 = 0;
-        for (i, (_, n)) in body.inputs.iter().enumerate() {
-            if body.inputs[..i].iter().any(|(_, y)| y == n) {
-                return Err("the same nullifier twice in one spend");
+        let mut conflicting: Vec<Hash> = Vec::new();
+        for (i, (c, n)) in body.inputs.iter().enumerate() {
+            if body.inputs[..i].iter().any(|(x, y)| x == c || y == n) {
+                return Err("the same note or nullifier twice in one spend");
             }
-            if let Some(r) = self.witness.retired.get(n) {
-                if r.witness == body.witness && r.digest != digest {
-                    lost = lost.checked_add(r.amount.0).ok_or("overflow")?;
+            let held = if let Some(r) = self.witness.retired.get(n).filter(|r| r.witness == body.witness) {
+                if &r.commitment != c {
+                    return Err("an input of that spend is not the note its nullifier retired");
                 }
-            }
+                if r.owner != body.spender {
+                    return Err("not the spender's note");
+                }
+                if r.digest != digest {
+                    lost = lost.checked_add(r.amount.0).ok_or("overflow")?;
+                    conflicting.push(*n);
+                }
+                r.amount.0
+            } else {
+                let l = self.witness.locks.get(c).ok_or("an input of that spend is neither locked to this witness nor retired by it")?;
+                if l.witness != body.witness || &l.nullifier != n {
+                    return Err("an input of that spend is neither locked to this witness nor retired by it");
+                }
+                if l.owner != body.spender {
+                    return Err("not the spender's note");
+                }
+                self.live.get(c).ok_or("no such live object")?.amount.0
+            };
+            in_amount = in_amount.checked_add(held).ok_or("input overflow")?;
         }
-        if lost == 0 {
+        if conflicting.is_empty() {
             return Err("no nullifier of that spend was retired by a different one");
         }
+        // The body conserves value in the bond's asset, as the chain would
+        // have held it to: no output can be inflated to claim more.
+        let asset = b.asset;
+        check_shape(body, self.limits.max_io, in_amount, &asset)?;
         let mut owed: i128 = 0;
         for o in &body.outputs {
-            if &o.output.note.owner == claimant && o.output.note.asset == b.asset && o.output.note.amount.0 > 0 {
+            if &o.output.note.owner == claimant {
                 owed = owed.checked_add(o.output.note.amount.0).ok_or("overflow")?;
             }
         }
         if owed == 0 {
             return Err("that spend paid the claimant nothing");
         }
-        let key = claim_key(&digest, claimant);
-        if self.witness.claimed.contains_key(&key) {
-            return Err("that claim was already paid");
+        if self.witness.claims.contains_key(&key) {
+            return Err("that claim is already recorded");
         }
-        let pay = owed.min(lost).min(b.remaining.0);
-        if pay <= 0 {
-            return Err("that witness's bond is spent");
+        let want = owed.min(lost);
+        // The claim names what it asks; the note is made only at collection.
+        self.check_payout(payout, claimant, &asset, Fixed(want))?;
+        let deposit = claim_deposit(Fixed(want)).ok_or("overflow")?;
+        let mut f = self.witness.forfeits.get(&body.witness).copied().unwrap_or(Forfeit { pot: b.remaining, demand: Fixed::ZERO, open: 0, deposits_open: Fixed::ZERO });
+        f.demand = Fixed(f.demand.0.checked_add(want).ok_or("overflow")?);
+        f.deposits_open = Fixed(f.deposits_open.0.checked_add(deposit.0).ok_or("overflow")?);
+        f.open = f.open.checked_add(1).ok_or("overflow")?;
+        let plan = self.plan_funding(claimant, deposit_inputs, deposit_change, &[(asset, deposit)])?;
+        self.apply_funding(claimant, deposit_inputs, plan);
+        self.witness.forfeits.insert(body.witness, f);
+        self.witness.claims.insert(key, Claim { witness: body.witness, claimant: *claimant, want: Fixed(want), nullifiers: conflicting, deposit });
+        Ok(Receipt::EquivocationClaimed { witness: body.witness, claimed: Fixed(want) })
+    }
+
+    /// After the term, in the collection window: settle this one claim, in
+    /// O(1) (S5). Its share against the bond's running totals
+    /// ([`claim_share`]), with its deposit back if that is all it asked;
+    /// otherwise the deposit is burned. The last claim settled closes the
+    /// bond.
+    fn collect_award(&mut self, claimant: &AccountId, witness: &Hash, key: &Hash, payout: &Output) -> Result<Receipt, &'static str> {
+        const CLOSED: &str = "that witness's claim window has closed: after it only a claim recorded in the term is paid, until its collection window ends";
+        let (Some(b), Some(f), Some(c)) = (self.witness.bonds.get(witness), self.witness.forfeits.get(witness), self.witness.claims.get(key)) else {
+            return Err(CLOSED);
+        };
+        if self.epoch > collect_until(b) {
+            return Err(CLOSED);
         }
-        let asset = b.asset;
-        let out = self.check_payout(payout, claimant, &asset, Fixed(pay))?;
-        let bond = self.witness.bonds.get_mut(&body.witness).ok_or("no such witness bond")?;
-        bond.remaining = Fixed(bond.remaining.0 - pay);
-        self.witness.claimed.insert(key, body.witness);
+        if &c.claimant != claimant || &c.witness != witness {
+            return Err("not this claimant's claim");
+        }
+        let (asset, deposit) = (b.asset, c.deposit);
+        let paid = claim_share(f, c.want);
+        let full = paid == c.want;
+        let amount = if full { paid.0.checked_add(deposit.0).ok_or("overflow")? } else { paid.0 };
+        if amount <= 0 {
+            return Err("that claim's share rounds to nothing; it is burned when the bond closes");
+        }
+        let out = self.check_payout(payout, claimant, &asset, Fixed(amount))?;
+        if !full && deposit.0 > 0 {
+            self.burn(asset, deposit)?;
+        }
+        let b = self.witness.bonds.get_mut(witness).ok_or("no such witness bond")?;
+        b.remaining = Fixed(b.remaining.0 - paid.0);
+        let f = self.witness.forfeits.get_mut(witness).ok_or("that bond is not forfeit")?;
+        f.open -= 1;
+        f.deposits_open = Fixed(f.deposits_open.0 - deposit.0);
+        let last = f.open == 0;
+        self.witness.claims.remove(key);
         self.create_note(out, payout.note);
-        Ok(Receipt::EquivocationPaid { witness: body.witness, paid: Fixed(pay) })
+        if last {
+            self.close_forfeit(witness)?;
+        }
+        Ok(Receipt::EquivocationPaid { witness: *witness, paid: Fixed(amount) })
     }
 
     /// A payout the VM computed, as the claimant wrote it: it must be exactly
@@ -1068,6 +1340,111 @@ pub fn prove_lock(vm: &ObjectVm, c: &Hash) -> Option<LockProof> {
         retired_root: s.retired_root,
         claimed_root: s.claimed_root,
     })
+}
+
+/// A snapshot's lock and bond trees, built once, so a node answers lock
+/// proofs in O(log n) hashes and outside its state lock (C-4). Built from a
+/// copy of [`Snapshot`]; [`ProofCache::prove`] gives exactly what
+/// [`prove_lock`] gives.
+#[derive(Clone, Debug)]
+pub struct ProofCache {
+    pub epoch: u64,
+    pub root: Hash,
+    sections: Vec<Hash>,
+    index: BTreeMap<Hash, usize>,
+    locks: Vec<(Hash, Lock)>,
+    lock_levels: Vec<Vec<Hash>>,
+    bonds: BTreeMap<Hash, (usize, Bond)>,
+    bond_levels: Vec<Vec<Hash>>,
+    retired_root: Hash,
+    claimed_root: Hash,
+}
+
+/// Every level of the tree `merkle_root` builds over `leaves`, leaves first:
+/// pairs hashed, an odd last node promoted unchanged.
+fn levels(leaves: Vec<Hash>) -> Vec<Vec<Hash>> {
+    let mut out = vec![leaves];
+    while out.last().is_some_and(|l| l.len() > 1) {
+        let level = out.last().map(|l| l.as_slice()).unwrap_or(&[]);
+        let mut next = Vec::with_capacity(level.len().div_ceil(2));
+        let mut i = 0;
+        while i + 1 < level.len() {
+            next.push(zyn_vm::commit::hash_node(&level[i], &level[i + 1]));
+            i += 2;
+        }
+        if i < level.len() {
+            next.push(level[i]);
+        }
+        out.push(next);
+    }
+    out
+}
+
+/// The path `merkle_proof` gives for leaf `index`, read off `levels`.
+fn level_path(levels: &[Vec<Hash>], index: usize) -> Vec<ProofStep> {
+    let mut path = Vec::new();
+    let mut idx = index;
+    for level in levels.iter().take(levels.len().saturating_sub(1)) {
+        if idx % 2 == 0 {
+            if let Some(s) = level.get(idx + 1) {
+                path.push(ProofStep { sibling: *s, node_is_right: false });
+            }
+        } else if let Some(s) = level.get(idx - 1) {
+            path.push(ProofStep { sibling: *s, node_is_right: true });
+        }
+        idx /= 2;
+    }
+    path
+}
+
+fn level_root(levels: &[Vec<Hash>]) -> Hash {
+    levels.last().and_then(|l| l.first()).copied().unwrap_or([0u8; 32])
+}
+
+impl ProofCache {
+    pub fn new(s: &Snapshot) -> ProofCache {
+        let index = s.locks.iter().enumerate().map(|(i, (c, _))| (*c, i)).collect();
+        let lock_levels = levels(s.locks.iter().map(|(c, l)| lock_leaf(c, l)).collect());
+        let bonds = s.bonds.iter().enumerate().map(|(i, (id, b))| (*id, (i, b.clone()))).collect();
+        let bond_levels = levels(s.bonds.iter().map(|(i, b)| bond_leaf(i, b)).collect());
+        ProofCache {
+            epoch: s.epoch,
+            root: s.root,
+            sections: s.sections.clone(),
+            index,
+            locks: s.locks.clone(),
+            lock_levels,
+            bonds,
+            bond_levels,
+            retired_root: s.retired_root,
+            claimed_root: s.claimed_root,
+        }
+    }
+
+    /// Whether this cache was built from `s`.
+    pub fn is_for(&self, s: &Snapshot) -> bool {
+        self.epoch == s.epoch && self.root == s.root
+    }
+
+    /// The lock on `c` at this snapshot, as [`prove_lock`] proves it.
+    pub fn prove(&self, c: &Hash) -> Option<LockProof> {
+        let i = *self.index.get(c)?;
+        let lock = self.locks.get(i)?.1;
+        let (j, bond) = self.bonds.get(&lock.witness)?;
+        Some(LockProof {
+            epoch: self.epoch,
+            root: self.root,
+            sections: self.sections.clone(),
+            commitment: *c,
+            lock,
+            lock_path: level_path(&self.lock_levels, i),
+            bond: bond.clone(),
+            bond_path: level_path(&self.bond_levels, *j),
+            locks_root: level_root(&self.lock_levels),
+            retired_root: self.retired_root,
+            claimed_root: self.claimed_root,
+        })
+    }
 }
 
 /// Why a recipient should not accept a payment.
@@ -1249,10 +1626,20 @@ fn walk(chain_id: u32, proofs: &[(LockProof, Note)], steps: &[(&Body, StepAuth)]
                     return Err(Refusal::FrameTooLong);
                 }
                 quorum(&set, &hop.cert, &cosign_message(chain_id, &witness, &body.nullifiers(), &digest)).map_err(Refusal::BadCertificate)?;
+                // The frame is judged as the chain will judge it: through the
+                // chain's own signer resolution at the epoch it applies (C-5).
+                // That epoch is unknown offline but lies between `now` and the
+                // frame's last epoch, and a rendering changes at most once
+                // (`typed::typed_from`), so a signature that verifies at both
+                // ends verifies wherever in between it lands. An Ed25519 frame
+                // signs the canonical encoding, the same at every epoch.
                 let auth = zyn_vm::auth::Authorization { chain_id, vm_id: zyn_vm::zvm::vm_id::<ObjectVm>(), valid_until_epoch: hop.valid_until_epoch };
-                match zyn_vm::verify::signer_of::<ObjectVm>(&hop.credential, &auth, &hop.intent()) {
-                    Ok(a) if a == body.spender => {}
-                    _ => return Err(Refusal::BadSignature),
+                let intent = hop.intent();
+                for epoch in [now, hop.valid_until_epoch] {
+                    match zyn_vm::verify::signer_at::<ObjectVm>(&hop.credential, &auth, epoch, &intent) {
+                        Ok(a) if a == body.spender => {}
+                        _ => return Err(Refusal::BadSignature),
+                    }
                 }
             }
             StepAuth::Request { key, signature } => {

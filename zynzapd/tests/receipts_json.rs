@@ -74,7 +74,9 @@ fn every() -> Vec<Receipt> {
         Locked { witness: h(27), notes: 2 },
         Unlocked { notes: 2 },
         WitnessSpent { spent: vec![h(28)], created: vec![h(29), h(30)] },
+        EquivocationClaimed { witness: h(27), claimed: f(10) },
         EquivocationPaid { witness: h(27), paid: Fixed(-1) },
+        BondBurned { witness: h(27), burned: f(11) },
         Refused("a note may be spent once, and \"this\" one was"),
         Sealed(Checkpoint {
             chain_id: 212,

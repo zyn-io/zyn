@@ -450,6 +450,15 @@
       "type": "WitnessSpent"
     },
     {
+      "debug": "[EquivocationClaimed { witness: [27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 251], claimed: 10.25 }]",
+      "json": {
+        "claimed": "10250000000000000000",
+        "type": "EquivocationClaimed",
+        "witness": "1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1bfb"
+      },
+      "type": "EquivocationClaimed"
+    },
+    {
       "debug": "[EquivocationPaid { witness: [27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 251], paid: -0.000000000000000001 }]",
       "json": {
         "paid": "-1",
@@ -457,6 +466,15 @@
         "witness": "1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1bfb"
       },
       "type": "EquivocationPaid"
+    },
+    {
+      "debug": "[BondBurned { witness: [27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 251], burned: 11.25 }]",
+      "json": {
+        "burned": "11250000000000000000",
+        "type": "BondBurned",
+        "witness": "1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1bfb"
+      },
+      "type": "BondBurned"
     },
     {
       "debug": "[Refused(\"a note may be spent once, and \\\"this\\\" one was\")]",

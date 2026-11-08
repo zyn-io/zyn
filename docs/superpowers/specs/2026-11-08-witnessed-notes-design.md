@@ -1,7 +1,10 @@
 # Witnessed notes: offline payments (design)
 
 Date: 8 Nov 2026. Status: built behind `objectvm::witness_from` (`u64::MAX` on
-26460 and 212), not deployed. Code: `objectvm/src/witness.rs`,
+26460, 212 and every chain id but the devnet 7), not deployed. Revised the same
+day after the pre-rollout review (C-1: a proven equivocation forfeits the bond,
+claims post deposits and settle after the term, the remainder is burned; C-2: the node's doors refuse witness ops before activation without
+journalling them). Code: `objectvm/src/witness.rs`,
 `zynzapd/src/witness.rs`, `zynzapd/src/bin/zyn-witness.rs`, Nap `src/offline.js`.
 
 ## The problem
@@ -29,13 +32,15 @@ The design reuses the ledger's existing rules:
 | Encumbrance without moving (`PlaceOffer`) | A lock is an encumbrance. The note stays in `live` and stays the owner's |
 | Forced inclusion (`ZYF` memos) | A queued intent the operator ignores can be forced in through Zcash like any other |
 
-## Rules (ops 80–85)
+## Rules (ops 80–86)
 
 1. **`WitnessBond`**: an operator account bonds a witness set `W = (keys, k)` in one
    asset, funded from its own notes. It needs `1 ≤ n ≤ 7` ed25519 keys, sorted and
    unique, and `2k > n`, so any two quorums share a key. The bond is kept until
    `until_epoch`. A second `WitnessBond` for the same `W` tops it up and can only
-   extend `until_epoch`. `witness_id = H("objectvm.witness.set.v1" ‖ k ‖ n ‖ keys)`.
+   extend `until_epoch`, and is refused while claims are recorded against the
+   bond (moving the term would move their settlement).
+   `witness_id = H("objectvm.witness.set.v1" ‖ k ‖ n ‖ keys)`.
 2. **`Lock`**: while online, the owner encumbers notes to `W` until
    `expires_at_epoch`. Each note *declares the nullifier it will be spent under*.
    The asset must be the bond's asset, and `expires_at_epoch + CLAIM_WINDOW ≤ bond.until`.
@@ -49,19 +54,52 @@ The design reuses the ledger's existing rules:
    - A quorum certificate (≥ k distinct key signatures) covers
      `cosign = H("objectvm.witness.cosign.v1" ‖ chain ‖ W ‖ nullifiers ‖ body_digest)`,
      where `body_digest` hashes the whole intent except the certificate.
-   - The VM records `nullifier → (W, body_digest, amount)` for each input.
+   - The VM records `nullifier → (W, body_digest, amount, commitment, owner)`
+     for each input.
 5. **`ClaimEquivocation`**: a recipient presents a witnessed spend that cannot
    apply, because one of its nullifiers was already retired by a witnessed spend
    with a *different* body digest, and its certificate is valid. Two quorum
    certificates over one nullifier and two bodies are proof that a witness key
-   signed twice. The VM pays the claimant from the bond. The payout is the
-   lesser of three amounts: the claimant's outputs in that body, the recorded
-   value of the conflicting inputs, and what remains of the bond. The VM
-   computes the amount and the claimant's output must match it (S4). Each
-   `(body, claimant)` is paid once. The spender of the body cannot claim on it.
-   Claims are accepted while `epoch ≤ bond.until`.
-6. **`ReleaseBond`**: after `until_epoch`, the operator takes the remainder back.
-   This prunes the bond's spent and claimed records, so the state stays bounded.
+   signed twice. The claim has two steps, both this op:
+   - **Recorded, in the term** (`epoch ≤ bond.until`). The body must be one the
+     chain would have taken but for the conflict: every input is a note locked
+     to `W` or one a witnessed spend of `W` retired (same commitment, same
+     owner as the body's spender), and the body passes `check_shape` against
+     what the chain recorded those inputs held, so its outputs conserve value
+     in the bond's asset. The claim asks `want`: the claimant's outputs in the
+     body, at most the recorded value of the conflicting inputs. `payout` must
+     name exactly that (S4). The claim posts a **deposit** of
+     `CLAIM_DEPOSIT_BPS` (10%) of `want`, rounded up, in the bond's asset,
+     funded by `deposit_inputs`/`deposit_change`. Nothing is paid yet (receipt
+     `EquivocationClaimed`). Each `(body, claimant)` is recorded once; the
+     body's spender cannot claim on it.
+   - **The bond is forfeit** from the first recorded claim. It is never
+     released to the operator, and cannot be topped up (moving its term).
+   - **The bond keeps running totals** (`witness::Forfeit`) from the first
+     claim: what it held then (`pot`, which nothing can change after), the
+     sum of every claim's `want` (`demand`), and the claims and deposits still
+     open.
+   - **Settled one claim per op, after the term** (S5: each op's work is
+     constant, whatever the number of claims). In the collection window
+     (`until_epoch < epoch ≤ until_epoch + CLAIM_WINDOW`) a claimant sends the
+     same op again, with no deposit and `payout` exactly its award
+     (`witness::claim_share`): `want` if `demand ≤ pot`, else
+     `want × pot / demand`, one division, last, rounded down. So the claims
+     together never take more than `pot`. A claim paid in full gets its
+     deposit back with its award; any other claim's deposit is burned in
+     that op (receipt `EquivocationPaid`).
+   - **Closed.** The last open claim settled closes the bond: what is left of
+     it is **burned**, never returned to the operator. After the collection
+     window, anyone may send **`CloseBond`** (op 86): it burns the remainder
+     and the deposits of claims never settled (receipt `BondBurned`). Those
+     claims are no longer paid.
+
+   So the order claims arrive in decides nothing and a victim cannot be
+   front-run into "the bond is spent".
+6. **`ReleaseBond`**: after `until_epoch`, for a bond no claim was recorded
+   against, the operator takes it back. This prunes the bond's retired records,
+   so the state stays bounded. A forfeit bond is refused; closing it prunes the
+   same records. A claim never settled leaves its record behind.
 
 The guard: while a note is locked, the only intent that may consume it is a
 `WitnessedSpend`, and no other intent may use a declared nullifier. The guard
@@ -135,7 +173,7 @@ taken at, and the node checks that root right after sealing (S7).
 | Payer | Sign two spends of one note | Get both countersigned by an honest witness quorum; spend a locked note any other way before expiry |
 | Witness (one key, honest quorum) | Refuse service; read the requests it is sent (amounts, recipients' ids) | Keep more than nullifier and digest by design; sign a spend the payer did not sign |
 | Stranger near the witness | Send it requests | Get a nullifier recorded: only an owner-signed spend of a proven lock is |
-| Witness quorum (dishonest) | Countersign a nullifier twice | Do it without leaving proof: the second recipient claims the bond |
+| Witness quorum (dishonest) | Countersign a nullifier twice; sign extra bodies to accounts of its own and claim on them, diluting the real victim (each such claim posts a deposit it loses when it dilutes) | Do it without leaving proof (the second recipient claims the bond); get any of the forfeit bond back except its own claims' shares; take the bond back or move its term once a claim is recorded |
 | Recipient | Refuse or delay sync | Change the intent: the payer's signature and the certificate both cover it |
 | Operator | Read amounts (tier 2, as today); censor | Apply a spend without a valid certificate; censor without a `ZYF` refusal record |
 | Anyone | Submit a queued intent | Use a lock's declared nullifier to block the note (the guard refuses it) |
@@ -147,13 +185,39 @@ taken at, and the node checks that root right after sealing (S7).
    certificate from a bonded witness. A payer and recipient can name either
    party's own phone as the witness, but a witness controlled by the payer
    protects nobody, and the bond is then the payer's own.
-2. **Witness equivocation.** The bond limits the loss, and it does not prevent it.
-   - A bond smaller than the value locked to it covers only the first claims.
-     Nap shows the bond size inline.
+2. **Witness equivocation.** The bond limits the loss and deters; it does not
+   prevent equivocation, and against a witness quorum that equivocates on
+   purpose it is only a deterrent.
+   - The chain cannot tell a fake recipient from a real one: both are
+     accounts that signed. A quorum that double-signs can also sign any number
+     of extra bodies over the same nullifier to accounts of its own, and claim
+     on them. Those claims share the bond pro rata with the real victim's.
+   - What it costs the operator: the whole bond is forfeit and the remainder
+     burned, so the only money it gets back is its own fake claims' shares,
+     and every fake claim that dilutes anyone loses its deposit. With a
+     deposit rate `d`, fakes lose the operator money once the claims ask more
+     than `bond / d` (ten times the bond at 10%). Below that, a few fakes still
+     bring the operator back part of its bond at the victim's expense: with a
+     50 ZEC bond, one 10 ZEC victim and five 10 ZEC fakes, the victim gets
+     8.33 instead of 10 and the operator gets back 36.67 net of deposits
+     (`objectvm/tests/witnessed.rs`, `the_residual_a_few_fake_claims_still_dilute_the_victim`).
+     When the bond covers every claim, fakes are paid in full and get their
+     deposits back, so they recover what would otherwise be burned without
+     hurting any victim.
+   - The real protection is a witness of `k` of `n` keys held by independent
+     people: one honest key refuses the second countersignature. Who may be a
+     witness is a user decision. A wallet that shows the bond must say it
+     insures against a witness that signs twice by accident, not against its
+     own quorum (Nap: a follow-up for the Nap stream).
+   - A bond smaller than what is claimed pays every claim its share, settled
+     after the term, whatever order the claims came in. Nap shows the bond
+     size inline.
    - In a chain A→B→C, the bond pays the recipient of the hop that was
      double-signed (B). C's recourse is to B, outside the chain.
    - `2k > n` stops two disjoint quorums from each signing honestly once
      without sharing state.
+   - Settlement is one claim per op, against running totals, so no op's
+     cost grows with the number of claims.
 3. **Expiry races.** After `expires_at_epoch` the owner can `Unlock`. That
    needs no witness, so a payer can unlock and spend a note they already paid
    away offline. The VM accepts a witnessed spend after expiry for as long as
@@ -182,6 +246,10 @@ taken at, and the node checks that root right after sealing (S7).
 ## User decisions (defaults set in code)
 
 - `CLAIM_WINDOW = 8_640` epochs (about a day).
+- `CLAIM_DEPOSIT_BPS = 1_000` (a claim's deposit, 10% of what it asks).
+- Who may be a witness (independent k-of-n members are the real protection).
+- What happens to burned ZEC.zy: the supply shrinks and the vault holds the
+  ZEC unbacked by any note.
 - `SNAPSHOT_EVERY = 360`, `RECENT_SNAPSHOTS = 168`.
 - `MAX_LOCK_EPOCHS = 241_920` (about 28 days).
 - `MAX_WITNESS_KEYS = 7`.

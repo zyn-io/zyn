@@ -103,15 +103,16 @@ impl From<AuthError> for VerifyError {
 
 /// The account that signed this intent under this envelope.
 ///
-/// Checks an EVM signature against the VM's current rendering. A chain
-/// applying the intent uses [`signer_at`], which checks the rendering in force
-/// at its epoch.
+/// [`signer_at`] at epoch 0 (see [`signed_bytes_as`]): the same at every
+/// epoch for a VM whose EVM rendering never changes. A chain applying the
+/// intent, and anything judging a frame the way it will (an offline check of
+/// a payment, say), uses [`signer_at`] with the epoch it applies at.
 pub fn signer_of<V: MicrochainVm>(
     cred: &Credential,
     auth: &Authorization,
     intent: &V::Intent,
 ) -> Result<AccountId, VerifyError> {
-    signer_from::<V>(cred, signed_bytes_as::<V>(cred.scheme(), auth, intent))
+    signer_at::<V>(cred, auth, 0, intent)
 }
 
 /// [`signer_of`] as a chain checks it when it applies the intent at `epoch`.
@@ -973,7 +974,8 @@ pub struct Pending {
 }
 
 impl Pending {
-    /// Reduce one submission to the bytes its signature covers.
+    /// Reduce one submission to the bytes its signature covers, at epoch 0
+    /// ([`signed_bytes_as`]); a chain uses [`Pending::at`] with its epoch.
     pub fn of<V: MicrochainVm>(
         credential: Credential,
         auth: &Authorization,

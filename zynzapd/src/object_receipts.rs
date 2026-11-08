@@ -121,7 +121,9 @@ fn item(r: &Receipt) -> (&'static str, Value) {
         Locked { witness, notes } => ("Locked", json!({ "witness": h(witness), "notes": notes })),
         Unlocked { notes } => ("Unlocked", json!({ "notes": notes })),
         WitnessSpent { spent, created } => ("WitnessSpent", json!({ "spent": hs(spent), "created": hs(created) })),
+        EquivocationClaimed { witness, claimed } => ("EquivocationClaimed", json!({ "witness": h(witness), "claimed": f(*claimed) })),
         EquivocationPaid { witness, paid } => ("EquivocationPaid", json!({ "witness": h(witness), "paid": f(*paid) })),
+        BondBurned { witness, burned } => ("BondBurned", json!({ "witness": h(witness), "burned": f(*burned) })),
         Refused(reason) => ("Refused", json!({ "reason": reason })),
         Sealed(cp) => ("Sealed", json!({ "checkpoint": checkpoint(cp) })),
     }

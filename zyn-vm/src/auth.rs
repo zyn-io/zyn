@@ -240,22 +240,18 @@ pub enum Signed {
 /// here because a cross-scheme confusion is not a bug that gets noticed, it is
 /// a bug that gets exploited.
 ///
-/// This is the VM's *current* rendering for EVM wallets. A chain applying the
-/// intent checks [`signed_bytes_at`] at its own epoch, which differs from this
-/// only for a VM that moves to a new rendering at an activation epoch
-/// ([`MicrochainVm::signed_typed_intent`]).
+/// This is [`signed_bytes_at`] at epoch 0: what the chain checks at genesis.
+/// For a VM whose EVM rendering never changes (every VM but objectvm) that is
+/// what it checks at every epoch. A VM that moves to a new rendering at an
+/// activation epoch ([`MicrochainVm::signed_typed_intent`]) checks the epoch's
+/// own, so code signing for or verifying against a live chain passes the
+/// chain's epoch to [`signed_bytes_at`].
 pub fn signed_bytes_as<V: MicrochainVm>(
     scheme: Scheme,
     auth: &Authorization,
     intent: &V::Intent,
 ) -> Signed {
-    match scheme {
-        Scheme::Ed25519 => Signed::Message(signing_payload::<V>(auth, intent)),
-        Scheme::Secp256k1Eip712 => Signed::Prehash(eip712_digest::<V>(auth, intent)),
-        // Solana wallets sign the bytes they display, so the message is the
-        // payload — hashing it first would verify something the user never saw.
-        Scheme::Ed25519Solana => Signed::Message(solana_message::<V>(auth, intent).into_bytes()),
-    }
+    signed_bytes_at::<V>(scheme, auth, 0, intent)
 }
 
 /// [`signed_bytes_as`] as a chain checks it when it applies the intent at
@@ -286,11 +282,16 @@ pub fn signed_bytes_at<V: MicrochainVm>(
 /// The intent is nested rather than flattened so that a VM can never collide
 /// with `validUntilEpoch` by naming a field that way. A VM author should not
 /// have to know a reserved word to keep expiry signed.
+///
+/// At epoch 0, as [`signed_bytes_as`]: for a VM that changes its rendering at
+/// an activation epoch, [`typed_data_at`] with the chain's epoch is what its
+/// wallets sign. [`MicrochainVm::typed_intent`] is the VM's newest rendering,
+/// for display.
 pub fn typed_data<V: MicrochainVm>(
     auth: &Authorization,
     intent: &V::Intent,
 ) -> (crate::eip712::Domain, crate::eip712::TypedData) {
-    typed_data_with::<V>(auth, V::typed_intent(intent))
+    typed_data_at::<V>(auth, 0, intent)
 }
 
 /// [`typed_data`] as a chain checks it when it applies the intent at `epoch`:
@@ -340,9 +341,10 @@ fn domain_salt(auth: &Authorization) -> Hash {
     h.finalize().into()
 }
 
+/// The EIP-712 digest at epoch 0, as [`typed_data`]. For a live chain of a VM
+/// that changes its rendering at an activation epoch, use [`eip712_digest_at`].
 pub fn eip712_digest<V: MicrochainVm>(auth: &Authorization, intent: &V::Intent) -> Hash {
-    let (domain, message) = typed_data::<V>(auth, intent);
-    crate::eip712::digest(&domain, &message)
+    eip712_digest_at::<V>(auth, 0, intent)
 }
 
 /// [`eip712_digest`] as a chain checks it when it applies the intent at

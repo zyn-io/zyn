@@ -92,7 +92,8 @@ fn witness_ops() -> Vec<(&'static str, Op)> {
         ("Lock", Op::Lock { owner: [0xA1; 32], program: p, witness: [0x57; 32], expires_at_epoch: 9_000, notes: vec![([0xC1; 32], [0xD1; 32]), ([0xC2; 32], [0xD2; 32])] }),
         ("Unlock", Op::Unlock { owner: [0xA1; 32], program: p, notes: vec![[0xC1; 32]] }),
         ("WitnessedSpend", Op::WitnessedSpend { program: p, body: body.clone(), cert: cert.clone() }),
-        ("ClaimEquivocation", Op::ClaimEquivocation { claimant: [0xA2; 32], program: p, body, cert, payout: out(0x70) }),
+        ("CloseBond", Op::CloseBond { closer: [0xA3; 32], program: p, witness: [0x74; 32] }),
+        ("ClaimEquivocation", Op::ClaimEquivocation { claimant: [0xA2; 32], program: p, body, cert, payout: out(0x70), deposit_inputs: vec![([0x71; 32], [0x72; 32])], deposit_change: vec![out(0x73)] }),
         // A proposal with no payment, and the route's other hop shapes are in ts-ops.
         ("Propose", Op::Propose { proposer: [0xA1; 32], program: program::dao(), collection: [0xC0; 32], item: [0xC3; 32], text: [0x7e; 32], pay: None }),
     ]

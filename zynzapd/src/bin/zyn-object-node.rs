@@ -243,9 +243,20 @@ fn relay_key() -> Option<&'static str> {
 /// the VM applies, or applied before `hardening_from`, that no honest wallet
 /// sends and that costs the node or the chain for good.
 fn door_refusal(vm: &ObjectVm, op: &Op, expiry: u64) -> Option<&'static str> {
+    // C-2: an op added after the hardening build (the witness ops, tags
+    // 80–85) is refused here while this chain does not take it, before
+    // anything is counted, recorded in the replay index or journalled. A
+    // follower still on that build cannot decode such a record, so one in the
+    // journal would stop it; and its activation epoch is set only once every
+    // follower runs a build that can.
+    if let Some(why) = vm.not_yet_active(op) {
+        return Some(why);
+    }
     // A witnessed spend is signed offline and queued until someone syncs, so
-    // its frame runs to its lock's expiry. It cannot apply twice: its notes
-    // are gone once it has, so the longer replay entry costs nothing.
+    // its frame runs to its lock's expiry; only once witnesses are active,
+    // which the check above holds. It cannot apply twice: its notes are gone
+    // once it has. Its replay entry is still kept only for the ordinary
+    // window (`replay_until`, C-3).
     if matches!(op, Op::WitnessedSpend { .. }) {
         if expiry > vm.epoch.saturating_add(objectvm::witness::MAX_LOCK_EPOCHS) {
             return Some("a witnessed spend's frame may be valid for at most a lock's 241,920 epochs");
@@ -1444,8 +1455,8 @@ fn backfill_act_keys(r: &mut zyn::replay::ReplayIndex, dir: &str, chain: u32, no
         for (_, bytes) in &file.records {
             records += 1;
             match zyn_vm::verify::committed_replay_key::<ObjectVm>(bytes) {
-                Ok(Some((k, until))) if until >= now_epoch => {
-                    if r.fresh(k, until) {
+                Ok(Some((k, until))) if replay_until(epoch, until) >= now_epoch => {
+                    if r.fresh(k, replay_until(epoch, until)) {
                         added += 1;
                     }
                 }
@@ -1464,6 +1475,132 @@ fn backfill_act_keys(r: &mut zyn::replay::ReplayIndex, dir: &str, chain: u32, no
         "zyn-object-node: replay index: {added} act key(s) rebuilt from {records} journal record(s){}",
         if unreadable == 0 { String::new() } else { format!("; {unreadable} unreadable, will retry at the next start") }
     );
+}
+
+/// The last epoch a frame's replay entry is kept (C-3): its own expiry, but
+/// never more than [`MAX_FRAME_WINDOW`] past the epoch it arrived in. Every
+/// frame but a witnessed spend expires inside that window anyway (the door
+/// caps it). A witnessed spend's frame may run to its lock's expiry, but
+/// once applied its notes are gone, so after the window the VM itself
+/// refuses a second application; holding its entry for 28 days bought
+/// nothing and let one frame pin 40 bytes of index for 168 times the window.
+/// So the index holds at most the entries of the last `MAX_FRAME_WINDOW`
+/// epochs, and the journal's last `MAX_FRAME_WINDOW` epochs rebuild it.
+fn replay_until(epoch: u64, expiry: u64) -> u64 {
+    expiry.min(epoch.saturating_add(MAX_FRAME_WINDOW))
+}
+
+/// Prune the replay index once per epoch, not on every submission: an entry
+/// expires only when the epoch moves.
+fn prune_replay(r: &mut zyn::replay::ReplayIndex, epoch: u64) {
+    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+    if LAST.swap(epoch, std::sync::atomic::Ordering::Relaxed) != epoch {
+        r.prune(epoch);
+    }
+}
+
+/// Submissions between two writes of the replay index file, at most.
+const REPLAY_SAVE_EVERY: u64 = 256;
+/// Seconds between two writes of the replay index file, at most, while
+/// submissions arrive.
+const REPLAY_SAVE_SECS: u64 = 30;
+
+/// Write the replay index when [`REPLAY_SAVE_EVERY`] submissions or
+/// [`REPLAY_SAVE_SECS`] seconds have gone by since the last write (C-3). What
+/// a crash loses between two writes, the next start rebuilds from the
+/// journal, which holds every frame applied (`backfill_act_keys`).
+fn save_replay_batched(r: &zyn::replay::ReplayIndex, dir: &std::path::Path, chain: u32) -> Result<bool, String> {
+    static STATE: Mutex<(u64, u64)> = Mutex::new((0, 0));
+    let mut g = STATE.lock().unwrap_or_else(|p| p.into_inner());
+    g.0 += 1;
+    let now = now_secs();
+    if !replay_save_due(g.0, g.1, now) {
+        return Ok(false);
+    }
+    r.save(dir, chain)?;
+    *g = (0, now);
+    Ok(true)
+}
+
+/// Whether the index file is due a write: `unsaved` submissions since the
+/// last one, made at `last` (unix seconds).
+fn replay_save_due(unsaved: u64, last: u64, now: u64) -> bool {
+    unsaved >= REPLAY_SAVE_EVERY || now >= last.saturating_add(REPLAY_SAVE_SECS)
+}
+
+/// Where the sequencer reads the activation proposal it must not run past
+/// (C-6): `ZYN_ACTIVATION_PROPOSAL`, else `<data>/activation-proposal-<chain>.txt`.
+fn activation_proposal_path(dir: &str, chain: u32) -> std::path::PathBuf {
+    match std::env::var("ZYN_ACTIVATION_PROPOSAL") {
+        Ok(p) if !p.trim().is_empty() => std::path::PathBuf::from(p.trim()),
+        _ => std::path::Path::new(dir).join(format!("activation-proposal-{chain}.txt")),
+    }
+}
+
+/// The epoch this build must stop before, given an activation proposal
+/// (C-6): the earliest epoch the proposal activates a rule at that this
+/// build would activate later (its constant is larger). `None` when this
+/// build carries every activation the proposal names (it is the new build),
+/// or names none. A proposal for another chain, or one that does not parse,
+/// holds from epoch 0: the sequencer stops rather than guess.
+fn activation_hold_epoch(text: &str, chain: u32) -> Option<u64> {
+    let kv = |k: &str| text.lines().find_map(|l| l.trim().strip_prefix(k)?.strip_prefix('=').map(|v| v.trim().to_string()));
+    if kv("format").as_deref() != Some("1") || kv("chain").and_then(|c| c.parse::<u32>().ok()) != Some(chain) {
+        return Some(0);
+    }
+    let net = if chain == 26460 { "MAINNET" } else { "TESTNET" };
+    let compiled = [
+        ("HARDENING_FROM", objectvm::hardening_from(chain)),
+        ("EXIT_RULES_FROM", objectvm::exit_rules_from(chain)),
+        ("WITNESS_FROM", objectvm::witness::witness_from(chain)),
+        ("TYPED_FROM", objectvm::typed::typed_from(chain)),
+    ];
+    let mut hold: Option<u64> = None;
+    for (name, here) in compiled {
+        let Some(v) = kv(&format!("{net}_{name}")) else { continue };
+        let Ok(want) = v.parse::<u64>() else { return Some(0) };
+        if want < here {
+            hold = Some(hold.map_or(want, |h| h.min(want)));
+        }
+    }
+    hold
+}
+
+/// C-6: why this sequencer must not apply or seal anything now, if it must
+/// not. During phase 5 of the rollout the followers run the build with the
+/// activation constants first and the sequencer last; an activation is
+/// counted in epochs, and anyone with funds can make epochs seal faster.
+/// Were the old sequencer still running when the epoch arrived, it would
+/// journal a record the followers refuse. With the proposal in its data
+/// directory, it stops one epoch short instead: nothing it applies or seals
+/// is in an epoch the new rules govern, however fast epochs seal, and the
+/// chain waits for the new build. Read at most once a second.
+fn activation_hold(vm: &ObjectVm, dir: &str, chain: u32) -> Option<String> {
+    static CACHE: Mutex<Option<(std::path::PathBuf, u64, Option<u64>)>> = Mutex::new(None);
+    let now = now_secs();
+    let path = activation_proposal_path(dir, chain);
+    let hold = {
+        let mut g = CACHE.lock().unwrap_or_else(|p| p.into_inner());
+        match &*g {
+            Some((p, at, h)) if *at == now && p == &path => *h,
+            _ => {
+                let h = match std::fs::read_to_string(&path) {
+                    Ok(text) => activation_hold_epoch(&text, chain),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                    Err(_) => Some(0),
+                };
+                *g = Some((path.clone(), now, h));
+                h
+            }
+        }
+    }?;
+    (vm.epoch.saturating_add(1) >= hold).then(|| {
+        format!(
+            "the activation proposal at {} turns rules on at epoch {hold}, which this build does not carry; it stops at epoch {} until the build that does replaces it",
+            path.display(),
+            hold.saturating_sub(1)
+        )
+    })
 }
 
 fn frame_key(frame: &[u8]) -> [u8; 32] {
@@ -1580,7 +1717,7 @@ fn issues_on_its_word(op: &Op) -> bool {
         | Op::LendTime { .. } | Op::LendInsure { .. } | Op::LendBid { .. } | Op::Seal => false,
         // Witnessed notes move what exists, under a holder's signature.
         Op::WitnessBond { .. } | Op::ReleaseBond { .. } | Op::Lock { .. } | Op::Unlock { .. }
-        | Op::WitnessedSpend { .. } | Op::ClaimEquivocation { .. } => false,
+        | Op::WitnessedSpend { .. } | Op::ClaimEquivocation { .. } | Op::CloseBond { .. } => false,
     }
 }
 
@@ -1843,8 +1980,7 @@ fn handle(
             let Ok(c) = zyn_vm::object::commitment(&note) else {
                 return err("that is not a note");
             };
-            let n = node.lock().unwrap();
-            match objectvm::witness::prove_lock(n.state(), &c) {
+            match witness_proof_cache(node).and_then(|cache| cache.prove(&c)) {
                 Some(p) => format!("{{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}}", zynzapd::witness::lock_proof_json(&p)),
                 None => err("that note was not locked at the latest snapshot; snapshots are every 360 epochs"),
             }
@@ -2356,6 +2492,10 @@ fn handle(
             if let Some(why) = operator_door_refusal(chain, &op) {
                 return err(why);
             }
+            // C-2: never journal an op this chain does not take yet.
+            if let Some(why) = node.lock().unwrap().state().not_yet_active(&op) {
+                return err(why);
+            }
             let receipts = apply_operator(&op, node, journal, pub_log, dir, chain);
             zynzapd::object_receipts::result_body(&receipts)
         }
@@ -2583,20 +2723,27 @@ fn handle(
             };
             if let Some(r) = REPLAY.get() {
                 let mut r = r.lock().unwrap();
-                r.prune(epoch_now);
+                prune_replay(&mut r, epoch_now);
                 // Keyed by what was signed, not the signature bytes, so a
                 // re-encoded copy of an applied action is the same action.
                 // The frame hash stays checked too: entries written before
                 // this key existed are frame hashes, and must still refuse.
-                let fresh_frame = r.fresh(frame_key(&frame), expiry);
-                let fresh_act = r.fresh(act_key, expiry);
+                // Kept for the ordinary window at most (C-3).
+                let until = replay_until(epoch_now, expiry);
+                let fresh_frame = r.fresh(frame_key(&frame), until);
+                let fresh_act = r.fresh(act_key, until);
                 if !fresh_frame || !fresh_act {
                     refund_free(&charge);
                     return err("already applied: this exact authorization has been used");
                 }
-                // Nothing is applied that the index could forget (RPC-7): a
-                // save that fails stops the node, as a journal write does.
-                if let Err(e) = r.save(std::path::Path::new(dir), chain) {
+                // Nothing is applied that the index could forget (RPC-7). The
+                // journal is that record: it is fsynced on every intent, and a
+                // start reads its last `MAX_FRAME_WINDOW` epochs back into the
+                // index (`backfill_act_keys`), which holds every entry still
+                // open. So the index file is written in batches (C-3), not on
+                // every submission; a save that fails stops the node, as a
+                // journal write does.
+                if let Err(e) = save_replay_batched(&r, std::path::Path::new(dir), chain) {
                     refund_free(&charge);
                     halt(format!("cannot save the replay index: {e}"));
                     return err("the node could not record this authorization; nothing was applied");
@@ -2615,6 +2762,27 @@ fn handle(
         // different method table.
         other => err(&unknown_method(other)),
     }
+}
+
+/// The latest snapshot's lock and bond trees, built once per snapshot (C-4).
+/// The node lock is held only to compare the snapshot's epoch and root and,
+/// once per snapshot, to copy it; the trees are built and every proof is
+/// answered outside it, in O(log n) hashes. Concurrent askers wait on the
+/// cache, never on the node.
+fn witness_proof_cache(node: &Arc<Mutex<Node<ObjectVm>>>) -> Option<Arc<objectvm::witness::ProofCache>> {
+    static CACHE: Mutex<Option<Arc<objectvm::witness::ProofCache>>> = Mutex::new(None);
+    let mut g = CACHE.lock().unwrap_or_else(|p| p.into_inner());
+    let snapshot = {
+        let n = node.lock().unwrap();
+        let s = n.state().witness.snapshot.as_ref()?;
+        if let Some(c) = g.as_ref().filter(|c| c.is_for(s)) {
+            return Some(Arc::clone(c));
+        }
+        s.clone()
+    };
+    let built = Arc::new(objectvm::witness::ProofCache::new(&snapshot));
+    *g = Some(Arc::clone(&built));
+    Some(built)
 }
 
 /// Why a method this ledger does not serve was refused.
@@ -3238,6 +3406,17 @@ fn apply_authorized(
             return vec![objectvm::Receipt::Refused(
                 "the authorization does not hold where the intent would apply; nothing was applied",
             )];
+        }
+        // C-2, whichever door it came in by: an op this chain does not take
+        // yet is never journalled, so no follower meets a record it cannot
+        // decode. C-6: nor is anything applied past an activation this build
+        // does not carry.
+        if let Some(why) = n.state().not_yet_active(&op) {
+            return vec![objectvm::Receipt::Refused(why)];
+        }
+        if let Some(why) = activation_hold(n.state(), dir, chain) {
+            eprintln!("zyn-object-node: refused an intent: {why}");
+            return vec![objectvm::Receipt::Refused("this sequencer waits for the build that carries the next activation; nothing was applied")];
         }
         let step = n.submit(authorized, now_secs());
         
@@ -4283,7 +4462,7 @@ fn main() {
             // before rules v2, prices aged and auctions stepped per epoch),
             // so while anything is listed epochs keep sealing on the clock.
             let lending = !n.state().market.lend.listed.is_empty();
-            if halted().is_some() || fence_gate().is_some() {
+            if halted().is_some() || fence_gate().is_some() || activation_hold(n.state(), &dir, chain).is_some() {
                 continue;
             }
             let sealed = n.seal_if_due(now_secs()).is_some()
@@ -5575,6 +5754,146 @@ mod signed_door {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A frame for `intent`, signed by `key`, valid until `expiry`.
+    fn frame_for(key: &SigningKey, intent: Op, expiry: u64) -> (Vec<u8>, [u8; 32]) {
+        let auth = Authorization { chain_id: CHAIN, vm_id: zyn_vm::zvm::vm_id::<ObjectVm>(), valid_until_epoch: expiry };
+        let cred = Credential::Ed25519 { key: key.verifying_key().to_bytes(), signature: key.sign(&signing_payload::<ObjectVm>(&auth, &intent)).to_bytes() };
+        let a = authorize_intent::<ObjectVm>(&[cred], &auth, intent, &ObjectVm::genesis(CHAIN, objectvm::Limits { max_io: 8 })).expect("authorizes");
+        (encode_authorized::<ObjectVm>(&a), zyn_vm::verify::replay_key::<ObjectVm>(&a))
+    }
+
+    /// Every record in a rig's journal, decoded.
+    fn journalled(dir: &str) -> Vec<Op> {
+        let mut out = Vec::new();
+        let jdir = zyn::journal::dir_for(dir, CHAIN);
+        let mut files: Vec<_> = std::fs::read_dir(&jdir).map(|d| d.flatten().map(|e| e.path()).collect()).unwrap_or_default();
+        files.sort();
+        for f in files {
+            let file = zyn::journal::read_epoch(&std::fs::read(&f).unwrap()).unwrap();
+            for (_, bytes) in &file.records {
+                out.push(zyn_vm::verify::decode_committed_intent::<ObjectVm>(bytes).unwrap());
+            }
+        }
+        out
+    }
+
+    /// C-2: before witnesses are active on a chain, no door journals a
+    /// witness op (tags 80–85), so a follower still on the hardening build
+    /// (b8c44d8), whose decoder knows tags 0–68, never meets a record it
+    /// cannot decode. C-3: nor does a refused frame leave a replay entry, the
+    /// 28-day window of a witnessed spend included.
+    #[test]
+    fn a_pre_activation_witness_op_is_never_journalled_nor_remembered() {
+        use objectvm::witness;
+        let r = rig("witness-pre-activation");
+        let k = SigningKey::from_bytes(&[0x42; 32]);
+        let me = zyn_vm::auth::account_of(zyn_vm::auth::Scheme::Ed25519, k.verifying_key().as_bytes());
+        // Something ordinary, journalled.
+        let v = r.submit(&register_frame(&k, &k, 1_000));
+        assert!(v.get("error").is_none(), "{v}");
+        let body = witness::Body { spender: me, witness: [2; 32], inputs: vec![([3; 32], [4; 32])], outputs: vec![] };
+        let payout = objectvm::Output {
+            note: zyn_vm::object::Note { asset: [0x0e; 32], amount: zyn_vm::Fixed::whole(1), owner: me, nonce: [5; 32] },
+            enc: zyn_vm::note_enc::EncryptedNote { epk: [6; 32], ciphertext: vec![7; 144] },
+        };
+        let ops = vec![
+            Op::WitnessBond { operator: me, program: witness::bond_program(), keys: vec![[9; 32]], threshold: 1, asset: [0x0e; 32], amount: zyn_vm::Fixed::whole(1), until_epoch: 10, inputs: vec![], change: vec![] },
+            Op::ReleaseBond { operator: me, program: witness::bond_program(), witness: [2; 32], payout: payout.clone() },
+            Op::Lock { owner: me, program: witness::lock_program(), witness: [2; 32], expires_at_epoch: 100, notes: vec![([3; 32], [4; 32])] },
+            Op::Unlock { owner: me, program: witness::lock_program(), notes: vec![[3; 32]] },
+            Op::WitnessedSpend { program: witness::spend_program(), body: body.clone(), cert: vec![] },
+            Op::ClaimEquivocation { claimant: me, program: witness::claim_program(), body, cert: vec![], payout, deposit_inputs: vec![([8; 32], [9; 32])], deposit_change: vec![] },
+            Op::CloseBond { closer: me, program: witness::bond_program(), witness: [2; 32] },
+        ];
+        for (i, op) in ops.into_iter().enumerate() {
+            let tag = <ObjectVm as MicrochainVm>::encode_intent(&op)[0];
+            assert!(!ObjectVm::is_b8c44d8_tag(tag));
+            for expiry in [100u64, 200_000] {
+                let (frame, act_key) = frame_for(&k, op.clone(), expiry + i as u64);
+                let v = r.submit(&frame);
+                assert_eq!(v["error"]["message"].as_str(), Some("witnessed notes are not active on this chain"), "tag {tag}: {v}");
+                assert!(!REPLAY.get().unwrap().lock().unwrap().contains(&act_key), "tag {tag}: no replay entry");
+            }
+            // The operator's own door, and the shared apply path under it.
+            let receipts = apply_operator(&op, &r.node, &r.journal, &r.pub_log, &r.dir, CHAIN);
+            assert!(receipts.iter().all(ObjectVm::rejected), "{receipts:?}");
+        }
+        let records = journalled(&r.dir);
+        let held: Vec<&Op> = records.iter().filter(|op| !matches!(op, Op::Seal)).collect();
+        assert_eq!(held.len(), 1, "only the registration (and seals): {records:?}");
+        for op in &records {
+            let tag = <ObjectVm as MicrochainVm>::encode_intent(op)[0];
+            assert!(ObjectVm::is_b8c44d8_tag(tag), "a b8c44d8 follower decodes tag {tag}");
+        }
+        let _ = std::fs::remove_dir_all(&r.dir);
+    }
+
+    /// C-3: every replay entry lives at most the ordinary window from the
+    /// epoch it was recorded in, at the door and when a start rebuilds the
+    /// index from the journal; and the index file is written in batches.
+    #[test]
+    fn replay_entries_are_bounded_by_the_window_and_saved_in_batches() {
+        assert_eq!(replay_until(10, 50), 50);
+        assert_eq!(replay_until(10, 241_920), 10 + MAX_FRAME_WINDOW);
+        assert_eq!(replay_until(u64::MAX - 1, u64::MAX), u64::MAX);
+        let dir = std::env::temp_dir().join(format!("zyn-replay-cap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let d = dir.to_str().unwrap();
+        let key = SigningKey::from_bytes(&[12u8; 32]);
+        let long = register_frame(&key, &key, 200_000);
+        {
+            let mut j = Journal::open(d, CHAIN).unwrap();
+            j.record(3, 1, &long).unwrap();
+        }
+        let (k_long, _) = zyn_vm::verify::committed_replay_key::<ObjectVm>(&long).unwrap().unwrap();
+        let mut idx = zyn::replay::ReplayIndex::default();
+        backfill_act_keys(&mut idx, d, CHAIN, 10);
+        assert!(idx.contains(&k_long));
+        let enc = idx.encode();
+        let until = (0..u32::from_be_bytes(enc[8..12].try_into().unwrap()) as usize)
+            .map(|i| &enc[12 + i * 40..12 + i * 40 + 40])
+            .find(|e| e[..32] == k_long)
+            .map(|e| u64::from_be_bytes(e[32..].try_into().unwrap()))
+            .unwrap();
+        assert_eq!(until, 3 + MAX_FRAME_WINDOW, "rebuilt with the capped window");
+        idx.prune(3 + MAX_FRAME_WINDOW + 1);
+        assert!(!idx.contains(&k_long));
+        // Batches: a write every REPLAY_SAVE_EVERY submissions or REPLAY_SAVE_SECS.
+        assert!(!replay_save_due(1, 1_000, 1_001));
+        assert!(replay_save_due(REPLAY_SAVE_EVERY, 1_000, 1_001));
+        assert!(replay_save_due(1, 1_000, 1_000 + REPLAY_SAVE_SECS));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// C-6: with an activation proposal in its data directory, a sequencer
+    /// whose build does not carry it stops one epoch short of it, applying
+    /// and sealing nothing, however fast epochs sealed; the build that
+    /// carries it is not held.
+    #[test]
+    fn a_sequencer_stops_short_of_an_activation_its_build_does_not_carry() {
+        let p = |body: &str| format!("format=1\nchain=212\nverdict=clean\n{body}");
+        assert_eq!(activation_hold_epoch(&p("TESTNET_HARDENING_FROM=5000\nTESTNET_EXIT_RULES_FROM=5000\nTESTNET_WITNESS_FROM=18446744073709551615\nTESTNET_TYPED_FROM=4000\n"), 212), Some(4000));
+        assert_eq!(activation_hold_epoch(&p("TESTNET_WITNESS_FROM=18446744073709551615\n"), 212), None, "nothing this build lacks");
+        assert_eq!(activation_hold_epoch(&p("MAINNET_HARDENING_FROM=5000\n"), 212), None, "another network's keys");
+        assert_eq!(activation_hold_epoch(&p("TESTNET_HARDENING_FROM=50x0\n"), 212), Some(0), "unparsable: stop");
+        assert_eq!(activation_hold_epoch(&p("TESTNET_HARDENING_FROM=5000\n"), 26460), Some(0), "another chain's proposal: stop");
+        assert_eq!(activation_hold_epoch("junk", 212), Some(0));
+
+        let r = rig("activation-hold");
+        let vm = ObjectVm::genesis(CHAIN, objectvm::Limits { max_io: 8 });
+        assert_eq!(activation_hold(&vm, &r.dir, CHAIN), None, "no proposal, no hold");
+        std::fs::write(activation_proposal_path(&r.dir, CHAIN), p("TESTNET_HARDENING_FROM=1\n")).unwrap();
+        // The hold is read at most once a second.
+        std::thread::sleep(std::time::Duration::from_millis(1_100));
+        assert!(activation_hold(&vm, &r.dir, CHAIN).is_some(), "epoch 0 is one short of 1");
+        let key = SigningKey::from_bytes(&[13u8; 32]);
+        let v = r.submit(&register_frame(&key, &key, 100));
+        assert!(v.to_string().contains("waits for the build"), "{v}");
+        assert!(journalled(&r.dir).iter().all(|op| matches!(op, Op::Seal)) && journalled(&r.dir).is_empty(), "nothing applied, nothing journalled");
+        let _ = std::fs::remove_dir_all(&r.dir);
+    }
+
     /// The attack the door exists to stop: a valid signature, from the wrong
     /// key, over an intent naming someone else's account.
     #[test]
@@ -6172,6 +6491,15 @@ mod witness_door {
         let unlock = Op::Unlock { owner: [1; 32], program: witness::lock_program(), notes: vec![] };
         assert!(door_refusal(&vm, &unlock, 100_000).is_some(), "every other frame keeps the 1,440-epoch window");
         assert!(!issues_on_its_word(&spend));
+        // C-2/C-3: where witnesses are not active, every witness op is refused
+        // at the door, the long window included, before it is recorded.
+        for chain in [212u32, 26460, 99] {
+            let off = ObjectVm::genesis(chain, Limits { max_io: 8 });
+            for op in [&spend, &unlock] {
+                assert_eq!(door_refusal(&off, op, 10), Some("witnessed notes are not active on this chain"));
+                assert_eq!(door_refusal(&off, op, 100_000), Some("witnessed notes are not active on this chain"));
+            }
+        }
     }
 
     #[test]
