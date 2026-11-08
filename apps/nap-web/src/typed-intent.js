@@ -93,7 +93,10 @@ export const OPS = {
   83: ['Unlock', 'owner', { notes: 'hashes' }],
   // The body's spender signs; it comes after the program on the wire.
   84: ['WitnessedSpend', null, { body: 'body', cert: 'cert' }],
-  85: ['ClaimEquivocation', 'claimant', { body: 'body', cert: 'cert', payout: 'bareOutput' }],
+  // In the bond's term a claim posts a deposit; collecting after it posts none.
+  85: ['ClaimEquivocation', 'claimant', { body: 'body', cert: 'cert', payout: 'bareOutput', depositInputs: IN, depositChange: OUT }],
+  // Anyone burns a forfeit bond's remainder after its collection window.
+  86: ['CloseBond', 'closer', { witness: H }],
 };
 
 /// Amount fields and the asset field each is denominated in.

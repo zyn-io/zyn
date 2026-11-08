@@ -145,7 +145,9 @@ export function bindOffline(ctx) {
     const w = s.witness;
     $('off-witness').textContent = w ? `${short(w.id)}${w.urls?.length ? ` · ${w.urls.length} address${w.urls.length > 1 ? 'es' : ''}` : ''}` : 'None set';
     const bond = (s.coins || []).find((c) => c.proof)?.proof?.bond;
-    $('off-bond').textContent = bond ? `Bond ${ctx.wadText(BigInt(bond.remaining))} ZEC until epoch ${bond.until_epoch}; ${bond.threshold} of ${bond.keys.length} keys must sign.` : '';
+    $('off-bond').textContent = bond
+      ? `Bond ${ctx.wadText(BigInt(bond.remaining))} ZEC until epoch ${bond.until_epoch}; ${bond.threshold} of ${bond.keys.length} keys must sign. The bond covers a witness key that signs twice, not the witness's own keys acting together. Use a witness whose keys are held by different people.`
+      : '';
     const coins = (s.coins || []).filter((c) => !w || c.lock.witness === w.id);
     const total = coins.reduce((t, c) => t + BigInt(c.note.amount), 0n);
     $('off-locked').textContent = `${ctx.wadText(total)} ZEC`;
