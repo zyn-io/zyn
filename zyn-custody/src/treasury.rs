@@ -164,12 +164,47 @@ pub fn sign_across(
     sign_across_with(custodians, auth.as_ref().map(|(k, _)| (k.as_ref(), chain)), public, threshold, message, request_id)
 }
 
+/// [`sign_across`] for a **treasury request** the custodians read (CU-1):
+/// each computes the payload from `request` itself and signs only that;
+/// `message` is the coordinator's own computation of the same payload, for
+/// the signing package.
+pub fn sign_across_request(
+    custodians: &[String],
+    public: &PublicKeyPackage<ZynAccount>,
+    threshold: usize,
+    request: &[u8],
+    message: &[u8],
+    request_id: u64,
+) -> Result<([u8; 32], [u8; 64]), CeremonyError> {
+    let auth = crate::custody_net::auth_from_env(crate::custody_auth::vault_id(public)).map_err(|e| {
+        eprintln!("zyn-custody: {}", e);
+        CeremonyError::Crypto
+    })?;
+    let chain = auth.as_ref().map(|(_, b)| b.chain).unwrap_or(0);
+    let r1 = crate::custody_net::encode_treasury_request_round1(request_id, request);
+    sign_rounds(custodians, auth.as_ref().map(|(k, _)| (k.as_ref(), chain)), public, threshold, &r1, message, request_id)
+}
+
 /// [`sign_across`], signing requests as `key` for `chain`.
 pub fn sign_across_with(
     custodians: &[String],
     auth: Option<(&crate::custody_auth::ClientKey, u32)>,
     public: &PublicKeyPackage<ZynAccount>,
     threshold: usize,
+    message: &[u8],
+    request_id: u64,
+) -> Result<([u8; 32], [u8; 64]), CeremonyError> {
+    let r1 = crate::custody_net::encode_treasury_round1(request_id, message);
+    sign_rounds(custodians, auth, public, threshold, &r1, message, request_id)
+}
+
+/// The two rounds, with round one's frame given.
+fn sign_rounds(
+    custodians: &[String],
+    auth: Option<(&crate::custody_auth::ClientKey, u32)>,
+    public: &PublicKeyPackage<ZynAccount>,
+    threshold: usize,
+    r1: &[u8],
     message: &[u8],
     request_id: u64,
 ) -> Result<([u8; 32], [u8; 64]), CeremonyError> {
@@ -194,11 +229,10 @@ pub fn sign_across_with(
         }
     };
 
-    let r1 = net::encode_treasury_round1(request_id, message);
     let mut commitments = BTreeMap::new();
     for addr in custodians {
         let Some(auth) = auth_for(addr) else { continue };
-        let reply = match net::ask_with(net::bare(addr), &r1, auth) {
+        let reply = match net::ask_with(net::bare(addr), r1, auth) {
             Ok(r) => r,
             Err(e) => {
                 eprintln!("zyn-custody: treasury round one: {}: {}", addr, e);

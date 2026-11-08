@@ -24,6 +24,7 @@
 //!            ‖ rho[32] ‖ rseed[32] ‖ dummy u8 (0|1) ‖ (dummy_sk[32] if dummy = 1)
 //!   output = cmx[32] ‖ ephemeral_key[32] ‖ enc_ciphertext[580]
 //!            ‖ out_ciphertext[80] ‖ recipient[43] ‖ value u64 ‖ rseed[32]
+//! evidence len u32 ‖ evidence (crate::exit_evidence::Evidence)
 //! ```
 //!
 //! There is **no place for a viewing key**: every `Spend` is parsed with
@@ -59,6 +60,8 @@ pub const MAX_TRANSPARENT_OUTPUTS: usize = 64;
 /// The longest script a request may name. Only P2PKH (25) and P2SH (23) are
 /// ever accepted; the bound is for the decoder.
 pub const MAX_SCRIPT: usize = 64;
+/// The most evidence a request may carry (attestations dominate it).
+pub const MAX_EVIDENCE: usize = 3 << 20;
 const ENC_CIPHERTEXT: usize = 580;
 const OUT_CIPHERTEXT: usize = 80;
 
@@ -80,6 +83,14 @@ impl SpendKind {
         match self {
             SpendKind::Exit => "exit",
             SpendKind::Anchor => "anchor",
+        }
+    }
+
+    /// "an exit", "an anchor": how a log line names it.
+    pub fn a(self) -> &'static str {
+        match self {
+            SpendKind::Exit => "an exit",
+            SpendKind::Anchor => "an anchor",
         }
     }
 }
@@ -115,6 +126,8 @@ pub struct SpendRequest {
     pub transparent: Vec<TransparentOut>,
     /// Parsed with `fvk = None` for every spend; see the module docs.
     pub bundle: Bundle,
+    /// What ties the outflows to exits and the anchor to its lineage.
+    pub evidence: crate::exit_evidence::Evidence,
 }
 
 impl std::fmt::Debug for SpendRequest {
@@ -167,6 +180,28 @@ pub fn tx_sighash(
     Ok(*signature_hash(&tx, &SignableInput::Shielded, &digests).as_ref())
 }
 
+/// The sighash and the txid of a payout transaction. The txid (ZIP-244)
+/// does not depend on the signatures, so a custodian knows, when it signs,
+/// exactly which transaction its share can complete.
+pub fn tx_sighash_and_id(
+    bundle: &Bundle,
+    transparent: Option<TransparentBundle<TransparentUnauthorized>>,
+    pool: ValuePool,
+    env: &Envelope,
+) -> Result<([u8; 32], [u8; 32]), String> {
+    let effects = bundle
+        .extract_effects::<ZatBalance>()
+        .map_err(|e| format!("the bundle's effects cannot be extracted: {:?}", e))?;
+    let tx = match pool {
+        ValuePool::Orchard => TransactionData::<Effects>::from_parts(TxVersion::V5, env.branch, 0, env.expiry, transparent, None, None, effects),
+        ValuePool::Ironwood => TransactionData::<Effects>::from_parts_v6(env.branch, 0, env.expiry, transparent, None, None, effects),
+    };
+    let digests = tx.digest(TxIdDigester);
+    let sighash = *signature_hash(&tx, &SignableInput::Shielded, &digests).as_ref();
+    let txid = zcash_primitives::transaction::txid::to_txid(tx.version(), env.branch, &digests);
+    Ok((sighash, *txid.as_ref()))
+}
+
 /// The address a standard script pays: P2PKH or P2SH, byte for byte the
 /// script [`TransparentAddress::script`] writes, or nothing.
 pub fn standard_address(script: &[u8]) -> Option<TransparentAddress> {
@@ -208,6 +243,11 @@ impl SpendRequest {
     /// The sighash this transaction is signed under, computed here.
     pub fn sighash(&self) -> Result<[u8; 32], String> {
         tx_sighash(&self.bundle, self.transparent_bundle()?, self.pool, &self.env)
+    }
+
+    /// The sighash and the txid (internal byte order).
+    pub fn sighash_and_txid(&self) -> Result<([u8; 32], [u8; 32]), String> {
+        tx_sighash_and_id(&self.bundle, self.transparent_bundle()?, self.pool, &self.env)
     }
 }
 
@@ -251,6 +291,8 @@ pub struct Wire {
     pub value_sum_negative: bool,
     pub anchor: [u8; 32],
     pub actions: Vec<WireAction>,
+    /// The evidence section ([`crate::exit_evidence::Evidence`]), raw.
+    pub evidence: Vec<u8>,
 }
 
 struct W(Vec<u8>);
@@ -359,6 +401,8 @@ impl Wire {
             w.raw(&a.output_rseed);
             w.raw(&a.rcv);
         }
+        w.u32(self.evidence.len() as u32);
+        w.raw(&self.evidence);
         w.0
     }
 
@@ -419,6 +463,11 @@ impl Wire {
                 rcv: r.arr("rcv")?,
             });
         }
+        let elen = r.u32("evidence length")? as usize;
+        if elen > MAX_EVIDENCE {
+            return Err(format!("{} bytes of evidence is more than the {} a request may carry", elen, MAX_EVIDENCE));
+        }
+        let evidence = r.take(elen, "the evidence")?.to_vec();
         if r.p != bytes.len() {
             return Err(format!("{} bytes follow the last action; a spend request carries nothing else", bytes.len() - r.p));
         }
@@ -435,6 +484,7 @@ impl Wire {
             value_sum_negative,
             anchor,
             actions,
+            evidence,
         })
     }
 
@@ -448,6 +498,7 @@ impl Wire {
         env: &Envelope,
         kind: SpendKind,
         network: Network,
+        evidence: &crate::exit_evidence::Evidence,
     ) -> Result<Wire, String> {
         let vout = transparent.map(|t| t.vout.as_slice()).unwrap_or(&[]);
         if vout.len() > MAX_TRANSPARENT_OUTPUTS {
@@ -511,6 +562,7 @@ impl Wire {
             value_sum_negative: matches!(sign, orchard::value::Sign::Negative),
             anchor: bundle.anchor().to_bytes(),
             actions: out,
+            evidence: evidence.encode(),
         })
     }
 
@@ -580,6 +632,7 @@ impl Wire {
         }
         let bundle = Bundle::parse(actions, self.flags, version, (self.value_sum, self.value_sum_negative), self.anchor, None, None)
             .map_err(|e| format!("bundle: {}", e))?;
+        let evidence = crate::exit_evidence::Evidence::decode(&self.evidence).map_err(|e| format!("evidence: {}", e))?;
         Ok(SpendRequest {
             network,
             kind,
@@ -588,6 +641,7 @@ impl Wire {
             version,
             transparent: self.transparent,
             bundle,
+            evidence,
         })
     }
 }
@@ -600,8 +654,9 @@ pub fn encode(
     env: &Envelope,
     kind: SpendKind,
     network: Network,
+    evidence: &crate::exit_evidence::Evidence,
 ) -> Result<Vec<u8>, String> {
-    Ok(Wire::of(bundle, transparent, pool, env, kind, network)?.write())
+    Ok(Wire::of(bundle, transparent, pool, env, kind, network, evidence)?.write())
 }
 
 /// Decode and parse a spend request.
@@ -617,8 +672,9 @@ impl crate::payout::Payout {
         env: &Envelope,
         kind: SpendKind,
         network: Network,
+        evidence: &crate::exit_evidence::Evidence,
     ) -> Result<Vec<u8>, crate::payout::PayoutError> {
-        encode(self.bundle(), self.transparent(), self.pool, env, kind, network)
+        encode(self.bundle(), self.transparent(), self.pool, env, kind, network, evidence)
             .map_err(crate::payout::PayoutError::Envelope)
     }
 }
@@ -635,7 +691,7 @@ mod tests {
             let w = Wire::read(&req).unwrap();
             assert_eq!(w.write(), req);
             let r = decode(&req).unwrap();
-            let again = encode(&r.bundle, r.transparent_bundle().unwrap().as_ref(), r.pool, &r.env, r.kind, r.network).unwrap();
+            let again = encode(&r.bundle, r.transparent_bundle().unwrap().as_ref(), r.pool, &r.env, r.kind, r.network, &r.evidence).unwrap();
             assert_eq!(again, req, "decoded and encoded again, nothing changes");
         }
     }

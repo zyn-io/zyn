@@ -143,13 +143,23 @@ fn a_mainnet_custodian_with_a_policy_starts_only_when_it_is_complete() {
     // A cap that is not a number.
     let said = refused(enforce(&[("ZYN_CUSTODY_VAULT_FVK", fvk.clone()), ("ZYN_CUSTODY_MAX_DAY_ZAT", "lots".into())]));
     assert!(said.contains("ZYN_CUSTODY_MAX_DAY_ZAT"), "{}", said);
+    // No trusted replica: no exit could be checked against the ledger.
+    let said = refused(enforce(&[("ZYN_CUSTODY_VAULT_FVK", fvk.clone()), ("ZYN_CUSTODY_LEDGER_INIT", "yes".into())]));
+    assert!(said.contains("ZYN_CUSTODY_REPLICA_KEYS"), "{}", said);
     // Complete: it starts, with the low default caps, refusing blind ops.
-    let said = starts(enforce(&[("ZYN_CUSTODY_VAULT_FVK", fvk.clone()), ("ZYN_CUSTODY_LEDGER_INIT", "yes".into())]));
+    let replica = ClientKey::from_seed([8; 32]).public_hex();
+    let said = starts(enforce(&[
+        ("ZYN_CUSTODY_VAULT_FVK", fvk.clone()),
+        ("ZYN_CUSTODY_LEDGER_INIT", "yes".into()),
+        ("ZYN_CUSTODY_REPLICA_KEYS", replica.clone()),
+    ]));
     assert!(said.contains("spend policy enforce") && said.contains("100000000 zat per transaction") && said.contains("blind requests refused"), "{}", said);
+    assert!(said.contains("attested by 1 of 1 trusted replica(s)") && said.contains("checked on Zcash"), "{}", said);
+    assert!(said.contains("no Zcash view") && said.contains("term signatures are not checked"), "{}", said);
     assert!(dir.join("outflow.jsonl").exists());
     // The ledger deleted: refused, even with init left on.
     std::fs::remove_file(dir.join("outflow.jsonl")).unwrap();
-    let said = refused(enforce(&[("ZYN_CUSTODY_VAULT_FVK", fvk), ("ZYN_CUSTODY_LEDGER_INIT", "yes".into())]));
+    let said = refused(enforce(&[("ZYN_CUSTODY_VAULT_FVK", fvk), ("ZYN_CUSTODY_LEDGER_INIT", "yes".into()), ("ZYN_CUSTODY_REPLICA_KEYS", replica)]));
     assert!(said.contains("deleted or moved"), "{}", said);
 }
 
@@ -173,4 +183,59 @@ fn approve_writes_a_single_use_file_for_the_digest() {
         let out = Command::new(BIN).env_clear().env("ZYN_CUSTODY_SHARE", &dir).args(&bad).output().unwrap();
         assert!(!out.status.success());
     }
+}
+
+/// A share of another kind (treasury, Solana) in its own directory.
+fn sol_share_dir(name: &str) -> PathBuf {
+    let dir = tmp(name).join("share");
+    let keys = zyn_custody::solana::custody::ceremony(2, 3, &mut rand::rngs::OsRng).unwrap();
+    let (id, k) = keys.into_iter().next().unwrap();
+    zyn_custody::shares::save::<zyn_custody::ceremony::Solana>(&dir, &[(id, k)]).unwrap();
+    dir
+}
+
+fn bare(chain: u32, var: &str, dir: &Path, extra: &[(&str, String)]) -> Command {
+    let mut c = Command::new(BIN);
+    c.env_clear()
+        .env(var, dir)
+        .env("ZYN_CUSTODY_LISTEN", "127.0.0.1:0")
+        .env("ZYN_CUSTODY_CHAIN", chain.to_string())
+        .env("ZYN_CUSTODY_COORDINATORS", ClientKey::from_seed([7; 32]).public_hex());
+    for (k, v) in extra {
+        c.env(k, v);
+    }
+    c
+}
+
+#[test]
+fn a_mainnet_treasury_share_without_a_policy_does_not_start() {
+    let dir = sol_share_dir("treasury");
+    let said = refused(bare(26460, "ZYN_CUSTODY_TREASURY_SHARE", &dir, &[]));
+    assert!(said.contains("treasury share") && said.contains("ZYN_CUSTODY_UNSAFE_BLIND_TREASURY_MAINNET"), "{}", said);
+    // A policy, but no replica for its view of the epoch: refused.
+    let said = refused(bare(26460, "ZYN_CUSTODY_TREASURY_SHARE", &dir, &[("ZYN_TREASURY_POLICY", "enforce".into()), ("ZYN_CUSTODY_LEDGER_INIT", "yes".into())]));
+    assert!(said.contains("ZYN_CUSTODY_REPLICA_KEYS"), "{}", said);
+    let said = starts(bare(
+        26460,
+        "ZYN_CUSTODY_TREASURY_SHARE",
+        &dir,
+        &[
+            ("ZYN_TREASURY_POLICY", "enforce".into()),
+            ("ZYN_CUSTODY_LEDGER_INIT", "yes".into()),
+            ("ZYN_CUSTODY_REPLICA_KEYS", ClientKey::from_seed([8; 32]).public_hex()),
+        ],
+    ));
+    assert!(said.contains("treasury policy enforce") && said.contains("opaque payloads refused"), "{}", said);
+    assert!(dir.join("treasury.jsonl").exists());
+}
+
+#[test]
+fn a_solana_share_does_not_start_on_mainnet_without_the_named_override() {
+    let dir = sol_share_dir("sol");
+    let said = refused(bare(26460, "ZYN_CUSTODY_SOLANA_SHARE", &dir, &[]));
+    assert!(said.contains("ZYN_CUSTODY_UNSAFE_BLIND_SOL_BTC_MAINNET"), "{}", said);
+    let said = starts(bare(26460, "ZYN_CUSTODY_SOLANA_SHARE", &dir, &[("ZYN_CUSTODY_UNSAFE_BLIND_SOL_BTC_MAINNET", "yes-sign-anything-the-coordinator-sends".into())]));
+    assert!(said.contains("WARNING"), "{}", said);
+    // Testnet is unchanged.
+    starts(bare(212, "ZYN_CUSTODY_SOLANA_SHARE", &dir, &[]));
 }

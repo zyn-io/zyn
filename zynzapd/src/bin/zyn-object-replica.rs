@@ -23,6 +23,13 @@
 //!   ZYN_FENCE_KEYS     fence keys that sign sequencer handoffs (hex, comma-
 //!                      separated); with them, an anchor past a handoff must be
 //!                      signed by that term's sequencer (unset = terms not checked)
+//!   ZYN_REPLICA_ATTEST_KEY      a key file (`zyn-standby keygen`): after every
+//!                      pass that verified, sign the unpaid ZEC exits of the
+//!                      newest verified anchor's state for the custodians
+//!                      (CU-1 round 2); written to `<ZYN_REPLICA_DIR>/chain-<id>.exits.att`
+//!   ZYN_REPLICA_ATTEST_MIRRORS  url|token,… to PUT that attestation to, as
+//!                      `chain-<id>/attest/<key>.bin` (unset = local file only)
+//!   ZYN_ZEC_ASSET      the ZEC asset id, as the node's (default XZEC)
 //! ```
 //!
 //! # A second history
@@ -139,12 +146,14 @@ fn main() -> Result<(), String> {
     );
 
     let mut follow = Follow::from_env(chain)?;
+    let attest = Attest::from_env(chain, follow.dir.clone())?;
     let mut verified_through: u64 = 0;
     // Behind: a published epoch this replica cannot get or check, for this
     // long. A replica that quietly stops verifying is a replica that agrees
     // with everything.
     let mut behind = zynzapd::alert::Stall::new(env("ZYN_REPLICA_BEHIND_SECS", "900").parse().unwrap_or(900));
     loop {
+        follow.latest = None;
         UNAVAILABLE.store(false, std::sync::atomic::Ordering::SeqCst);
         let result = pass(&agent, &mirrors, chain, verified_through, zcash.as_ref(), clock.as_ref(), &mut clock_state, &mut follow);
         if !once {
@@ -163,7 +172,12 @@ fn main() -> Result<(), String> {
                     );
                     verified_through = through;
                 }
+                if let Some(a) = &attest {
+                    a.publish(&agent, chain, &follow, zcash.is_some());
+                }
             }
+            // A disagreement attests nothing: the custodians' copy ages out
+            // and every exit waits, which is the point.
             Err(e) => eprintln!("zyn-object-replica: {e}"),
         }
         if once {
@@ -190,6 +204,9 @@ struct Follow {
     seen: zynzapd::standby::Seen,
     dir: Option<std::path::PathBuf>,
     terms: Option<zynzapd::standby::Terms>,
+    /// The newest anchor verified in the last pass, and the leaves of the
+    /// exits its state owes: what this replica attests.
+    latest: Option<(u64, [u8; 32], [u8; 32], Vec<[u8; 32]>)>,
 }
 
 impl Follow {
@@ -221,7 +238,7 @@ impl Follow {
                 seen.len()
             );
         }
-        Ok(Follow { seen, dir, terms })
+        Ok(Follow { seen, dir, terms, latest: None })
     }
 
     fn cache_root(&self) -> Option<std::path::PathBuf> {
@@ -244,6 +261,59 @@ impl Follow {
             .map(|v| format!("{} {} {} {} {}\n", v.epoch, hex(&v.root), hex(&v.anchor_id), v.txid, v.height))
             .collect();
         write_file(&root.join(zynzapd::publish::index_rel(chain)), index.as_bytes())
+    }
+}
+
+fn zec_asset() -> [u8; 32] {
+    std::env::var("ZYN_ZEC_ASSET")
+        .ok()
+        .and_then(|h| zynzapd::standby::unhex32(&h))
+        .unwrap_or(swapvm::types::XZEC)
+}
+
+/// This replica's attestations for the custodians (CU-1 round 2).
+struct Attest {
+    key: ed25519_dalek::SigningKey,
+    dir: Option<std::path::PathBuf>,
+    mirrors: Vec<zynzapd::publish::Mirror>,
+}
+
+impl Attest {
+    fn from_env(chain: u32, dir: Option<std::path::PathBuf>) -> Result<Option<Attest>, String> {
+        let Some(path) = std::env::var("ZYN_REPLICA_ATTEST_KEY").ok().filter(|s| !s.is_empty()) else {
+            return Ok(None);
+        };
+        let key = zynzapd::standby::load_key_file(std::path::Path::new(&path)).map_err(|e| format!("ZYN_REPLICA_ATTEST_KEY: {e}"))?;
+        let mirrors = zynzapd::publish::parse_mirrors(&env("ZYN_REPLICA_ATTEST_MIRRORS", ""));
+        if dir.is_none() && mirrors.is_empty() {
+            return Err("ZYN_REPLICA_ATTEST_KEY needs ZYN_REPLICA_DIR or ZYN_REPLICA_ATTEST_MIRRORS: somewhere to put the attestation".into());
+        }
+        eprintln!(
+            "zyn-object-replica: attesting chain {chain}'s unpaid exits as replica {} (give this key to the custodians in ZYN_CUSTODY_REPLICA_KEYS)",
+            hex(&key.verifying_key().to_bytes())
+        );
+        Ok(Some(Attest { key, dir, mirrors }))
+    }
+
+    fn publish(&self, agent: &ureq::Agent, chain: u32, follow: &Follow, zcash_checked: bool) {
+        let Some((epoch, root, id, leaves)) = &follow.latest else { return };
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        let a = zyn_custody::exit_evidence::Attestation::sign(chain, *epoch, *root, *id, zcash_checked, now, leaves.clone(), &self.key).encode();
+        if let Some(d) = &self.dir {
+            if let Err(e) = write_file(&zynzapd::exit_attest::local_path(d, chain), &a) {
+                eprintln!("zyn-object-replica: attestation not written: {e}");
+            }
+        }
+        let rel = zynzapd::exit_attest::attest_rel(chain, &self.key.verifying_key().to_bytes());
+        for m in &self.mirrors {
+            let mut req = agent.put(&format!("{}/{}", m.url, rel)).set("Content-Type", "application/octet-stream");
+            if let Some(t) = &m.token {
+                req = req.set("Authorization", &format!("Bearer {t}"));
+            }
+            if let Err(e) = req.send_bytes(&a) {
+                eprintln!("zyn-object-replica: attestation not published to {}: {e}", m.url);
+            }
+        }
     }
 }
 
@@ -334,6 +404,7 @@ fn pass(
             Verdict::Verified { epoch, root } => {
                 through = epoch;
                 prev_root = root;
+                follow.latest = Some((epoch, root, e.anchor_id, zynzapd::exit_attest::leaves(chain, &vm.exits, &zec_asset())));
                 verified.push(e.clone());
                 if let Err(why) = follow.keep(chain, e, &files, &verified) {
                     eprintln!("zyn-object-replica: DISAGREES at epoch {epoch}: {why}");

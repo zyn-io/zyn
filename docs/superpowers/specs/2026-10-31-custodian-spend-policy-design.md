@@ -1,7 +1,7 @@
 # Custodian spend policy — design (CU-1)
 
-Status: **built 8 Nov 2026** on branch `infra-spend-policy` (tasks 1–9 and 11; not deployed).
-Task 10 (treasury) is not built. Where the build differs from this text, see "As built" at the
+Status: **built 8 Nov 2026** on branch `infra-spend-policy` (tasks 1–11, and the round-2
+additions below; not deployed). Where the build differs from this text, see "As built" at the
 end. Audit finding CU-1 (31 Oct 2026); CU-2 (signed requests, now bound to a chain and a vault,
 over hello-proven connections) is built and is a prerequisite. Revised 31 Oct after the red
 team's review (section "Red-team review").
@@ -352,6 +352,21 @@ digest, approvals, caps, settings), `outflow.rs` (ledger), `custodian.rs` / `cus
   than being required; the values are the owner's.
 - **The node** sends spend requests only with `ZYN_CUSTODY_SPEND_OPS=on`, and keeps each exit
   batch's gross amount within its own `ZYN_CUSTODY_MAX_TX_ZAT`.
-- **Not built:** the treasury policy (task 10) and SOL/BTC policies; the `lapsed`
-  reconciliation exists (`Ledger::lapse`) but no custodian is wired to a Zcash view yet, so
-  every line counts its full 24 hours.
+- **Round 2 (8 Nov), closing what "What stays trusted" left:**
+  - *Which exits are owed* is no longer the coordinator's word. Replicas sign attestations of
+    the unpaid ZEC exits in their newest verified anchor's state (`exit_evidence::Attestation`,
+    leaves `H(chain ‖ index ‖ amount ‖ destination)`); the request carries them and one claim
+    per exit (index, gross amount, salt); the custodian matches every outflow to an attested
+    exit by destination commitment and amount less its fee share, and refuses an exit already
+    signed for in a payment that can still land unless the new one spends a note in common.
+    An exit is payable only after the anchor that records it is verified.
+  - *The fence* (standby): anchors carry their lineage and term signatures; the custodian
+    checks the memo id, the link from the newest anchor it trusts, and the terms under
+    `ZYN_FENCE_KEYS`, keeping every handoff it saw (`zynzapd::custody_fence`).
+  - *Lapses* by txid, not nullifier: the custodian computes the txid it signs (ZIP-244 txids
+    exclude signatures) and a trusted Zebra (`ZYN_CUSTODY_ZEBRA`) answering "unknown" 30 blocks
+    past expiry marks the line lapsed. A view that cannot answer marks nothing.
+  - *Treasury* (task 10) built as specified, on op 11 (`zynzapd::treasury_policy`).
+  - *SOL and BTC*: no output-reading policy; their shares refuse mainnet without
+    `ZYN_CUSTODY_UNSAFE_BLIND_SOL_BTC_MAINNET`, because no mainnet funds sit behind FROST SOL
+    or BTC custodians (the mainnet SOL vault is a Squads multisig; BTC is signet).

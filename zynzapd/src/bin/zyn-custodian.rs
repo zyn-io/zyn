@@ -134,6 +134,13 @@ fn keytool(args: &[String]) -> bool {
                 std::process::exit(1);
             }
         },
+        (Some("approve"), Some(flag)) if flag == "--treasury" => {
+            match args.get(3) {
+                Some(digest) => approve_in("ZYN_CUSTODY_TREASURY_SHARE", digest, &args[4..]),
+                None => die("usage: zyn-custodian approve --treasury <digest> [--hours N]"),
+            }
+            true
+        }
         (Some("approve"), Some(digest)) => {
             approve(digest, &args[3..]);
             true
@@ -165,6 +172,10 @@ fn share_dir() -> PathBuf {
 
 /// `approve <digest> [--hours N]`: write `<share>/approvals/<digest>`.
 fn approve(digest: &str, rest: &[String]) {
+    approve_in("ZYN_CUSTODY_SHARE", digest, rest)
+}
+
+fn approve_in(share_env: &str, digest: &str, rest: &[String]) {
     use zyn_custody::spend_policy::{unhex32, Approvals, MAX_APPROVAL_HOURS};
     let Some(d) = unhex32(digest) else { die("the digest is 64 hex characters, as the refusal logged it") };
     let hours = match rest {
@@ -175,7 +186,12 @@ fn approve(digest: &str, rest: &[String]) {
     if hours == 0 || hours > MAX_APPROVAL_HOURS {
         die(&format!("an approval lasts 1 to {} hours", MAX_APPROVAL_HOURS));
     }
-    let dir = share_dir().join("approvals");
+    let dir = std::env::var(share_env)
+        .ok()
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| die(&format!("{share_env} (the share directory) is not set")))
+        .join("approvals");
     match Approvals::new(dir).approve(&d, hours, now_secs()) {
         Ok(p) => {
             eprintln!(
@@ -242,6 +258,7 @@ fn zcash_participant(
                 Box::new(|s: &str| eprintln!("{}", s)),
             )
             .unwrap_or_else(|e| die(&e));
+            let policy = round2_wiring(policy, dir, chain);
             let sums = policy.ledger().sums(now_secs(), None);
             eprintln!(
                 "zyn-custodian: spend policy {} — caps {} zat per transaction, {} per 24 h, fees {} per 24 h; last 24 h: {} out, {} in fees; blind requests {}",
@@ -257,6 +274,92 @@ fn zcash_participant(
         }
     };
     zyn_custody::custodian::Participant::with_policy(keys, policy, settings.blind)
+}
+
+/// CU-1 round 2: the replicas whose attestations decide which exits are
+/// owed, the anchor fence, and the Zcash view for lapses.
+fn round2_wiring(policy: zyn_custody::spend_policy::SpendPolicy, dir: &std::path::Path, chain: u32) -> zyn_custody::spend_policy::SpendPolicy {
+    use zyn_custody::exit_evidence as ev;
+    use zyn_custody::spend_policy as sp;
+    let mainnet = chain == sp::MAINNET_CHAIN;
+    let get = |k: &str| std::env::var(k).ok();
+    let trust = ev::Trust::from_lookup(&get, mainnet).unwrap_or_else(|e| die(&e));
+    if trust.keys.is_empty() {
+        if mainnet {
+            die(&format!(
+                "{} is empty: with no trusted replica no exit can be checked against the ledger. Set the replicas' \
+                 attestation keys (zyn-object-replica prints its key at start)",
+                ev::ENV_REPLICA_KEYS
+            ));
+        }
+        eprintln!("zyn-custodian: no trusted replica ({} unset): every exit is refused; anchors only", ev::ENV_REPLICA_KEYS);
+    } else {
+        eprintln!(
+            "zyn-custodian: exits must be attested by {} of {} trusted replica(s), no older than {} s{}",
+            trust.quorum,
+            trust.keys.len(),
+            trust.max_age,
+            if trust.require_zcash { ", checked on Zcash" } else { "" }
+        );
+    }
+    let fence_keys = zynzapd::standby::parse_keys(&get("ZYN_FENCE_KEYS").unwrap_or_default()).unwrap_or_else(|e| die(&format!("ZYN_FENCE_KEYS: {e}")));
+    if fence_keys.is_empty() {
+        eprintln!("zyn-custodian: no ZYN_FENCE_KEYS: anchor term signatures are not checked (the memo and the lineage still are)");
+    }
+    let extra = get(zynzapd::custody_fence::ENV_TERMS_DIR).filter(|s| !s.is_empty()).map(PathBuf::from);
+    let fence = zynzapd::custody_fence::Fence::open(chain, &dir.join("fence"), fence_keys, extra.as_deref()).unwrap_or_else(|e| die(&e));
+    let mut policy = policy.with_trust(trust).with_fence(Box::new(fence));
+    match get("ZYN_CUSTODY_ZEBRA").filter(|s| !s.is_empty()) {
+        None => eprintln!("zyn-custodian: no Zcash view (ZYN_CUSTODY_ZEBRA unset): signed spends count their full 24 hours"),
+        Some(hp) => {
+            let (host, port) = hp.rsplit_once(':').unwrap_or_else(|| die("ZYN_CUSTODY_ZEBRA is host:port"));
+            let port: u16 = port.parse().unwrap_or_else(|_| die("ZYN_CUSTODY_ZEBRA's port is not a number"));
+            let user = get("ZYN_CUSTODY_ZEBRA_USER").unwrap_or_default();
+            let pass = get("ZYN_CUSTODY_ZEBRA_PASSWORD").unwrap_or_default();
+            let auth = (!user.is_empty()).then_some((user.as_str(), pass.as_str()));
+            let network = if mainnet { zyn_custody::zebra::Network::Mainnet } else { zyn_custody::zebra::Network::Testnet };
+            let zebra = zyn_custody::zebra::Zebra::connect(host, port, auth, network).unwrap_or_else(|e| die(&e.to_string()));
+            // A view of the wrong chain would mark real spends lapsed.
+            match zebra.verify_network() {
+                Err(zyn_custody::zebra::RpcError::WrongChain { want, got }) => {
+                    die(&format!("ZYN_CUSTODY_ZEBRA is on the {got} chain, not {want}"))
+                }
+                Err(e) => eprintln!("zyn-custodian: the Zcash view at {hp} does not answer yet ({e}); lines keep counting until it does"),
+                Ok(()) => eprintln!("zyn-custodian: reconciling signed spends against the Zcash view at {hp}"),
+            }
+            policy = policy.with_view(Box::new(sp::ZebraView(zebra)));
+        }
+    }
+    policy
+}
+
+/// The treasury participant, with the treasury policy its environment names.
+fn treasury_participant(dir: &PathBuf, keys: zyn_custody::ceremony::ThresholdKeys<Solana>, chain: u32) -> zyn_custody::custodian::solana::Participant {
+    use zyn_custody::spend_policy as sp;
+    let get = |k: &str| std::env::var(k).ok();
+    let settings = sp::settings_for(&get, chain, &sp::TREASURY).unwrap_or_else(|e| die(&e));
+    let policy: Option<Box<dyn zyn_custody::custodian::solana::MessagePolicy>> = match settings.policy {
+        None => {
+            if settings.unsafe_blind_mainnet {
+                eprintln!("zyn-custodian: WARNING: mainnet treasury share with NO POLICY ({} is set) — it signs any payload the coordinator sends", sp::ENV_UNSAFE_BLIND_TREASURY_MAINNET);
+            } else {
+                eprintln!("zyn-custodian: no treasury policy ({} unset): this custodian signs opaque treasury payloads", sp::ENV_TREASURY_POLICY);
+            }
+            None
+        }
+        Some(mode) => {
+            let account = zyn_custody::treasury::account_of_group(&keys.public_package).unwrap_or_else(|_| die("cannot derive the treasury account"));
+            let p = zynzapd::treasury_policy::TreasuryPolicy::from_env(mode, chain, account, dir, now_secs(), Box::new(|s: &str| eprintln!("{}", s)))
+                .unwrap_or_else(|e| die(&e));
+            eprintln!(
+                "zyn-custodian: treasury policy {} — item claims, team votes and one viewing-key registration; opaque payloads {}",
+                if mode == sp::Mode::Enforce { "enforce" } else { "observe" },
+                if settings.blind == sp::Blind::Allow { "served" } else { "refused" }
+            );
+            Some(Box::new(p))
+        }
+    };
+    zyn_custody::custodian::solana::Participant::with_policy(keys, policy, settings.blind)
 }
 
 fn main() {
@@ -313,6 +416,17 @@ fn main() {
         held.push(format!("zcash {}", id));
         custodian.zcash = Some(zcash_participant(dir, keys, gate.chain()));
     }
+    if solana_dir.is_some() || bitcoin_dir.is_some() {
+        let get = |k: &str| std::env::var(k).ok();
+        match zyn_custody::spend_policy::sol_btc_allowed(&get, gate.chain()) {
+            Err(e) => die(&e),
+            Ok(true) => eprintln!(
+                "zyn-custodian: WARNING: Solana/Bitcoin share on mainnet ({} is set) — no policy reads those transactions",
+                zyn_custody::spend_policy::ENV_UNSAFE_BLIND_SOL_BTC_MAINNET
+            ),
+            Ok(false) => {}
+        }
+    }
     if let Some(dir) = &solana_dir {
         let (id, keys) = one_share::<Solana>(dir, "solana");
         held.push(format!("solana {}", id));
@@ -326,7 +440,7 @@ fn main() {
     if let Some(dir) = &treasury_dir {
         let (id, keys) = one_share::<Solana>(dir, "treasury");
         held.push(format!("treasury {}", id));
-        custodian.treasury = Some(zyn_custody::custodian::solana::Participant::new(keys));
+        custodian.treasury = Some(treasury_participant(dir, keys, gate.chain()));
     }
 
     let listener = match std::net::TcpListener::bind(&listen) {

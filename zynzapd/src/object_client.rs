@@ -212,7 +212,7 @@ fn hexs(b: &[u8]) -> String {
 /// Sign `intent` with `key` and hand it to the holders' door. A refusal
 /// inside the receipts is an error: the frame was taken, the intent was not.
 pub fn submit(host: &str, chain: u32, key: &SigningKey, intent: Op) -> Result<String, String> {
-    submit_signed_by(host, chain, intent, |payload| {
+    submit_signed_by(host, chain, intent, |payload, _, _| {
         Ok((key.verifying_key().to_bytes(), key.sign(payload).to_bytes()))
     })
 }
@@ -229,15 +229,30 @@ pub fn submit_threshold(
     request_id: u64,
     intent: Op,
 ) -> Result<String, String> {
-    submit_signed_by(host, chain, intent, |payload| {
-        zyn_custody::treasury::sign_across(custodians, public, threshold, payload, request_id)
-            .map_err(|e| format!("threshold signing across custodians failed: {e:?}"))
+    submit_signed_by(host, chain, intent, |payload, auth, op| {
+        let signed = if zyn_custody::spend_policy::spend_ops_from_env()? {
+            // CU-1: the custodians are sent the intent and compute the
+            // payload themselves.
+            let (request, message) = crate::treasury_policy::object_request(chain, auth.valid_until_epoch, op, &crate::treasury_policy::attestations_now(chain));
+            if message != payload {
+                return Err("the treasury request does not compute the payload being signed".into());
+            }
+            zyn_custody::treasury::sign_across_request(custodians, public, threshold, &request, payload, request_id)
+        } else {
+            zyn_custody::treasury::sign_across(custodians, public, threshold, payload, request_id)
+        };
+        signed.map_err(|e| format!("threshold signing across custodians failed: {e:?}"))
     })
 }
 
 /// Sign `intent` with whatever `sign` holds — it receives the signing
 /// payload and returns the verifying key and signature — and submit it.
-fn submit_signed_by(host: &str, chain: u32, intent: Op, sign: impl FnOnce(&[u8]) -> Result<([u8; 32], [u8; 64]), String>) -> Result<String, String> {
+fn submit_signed_by(
+    host: &str,
+    chain: u32,
+    intent: Op,
+    sign: impl FnOnce(&[u8], &zyn_vm::auth::Authorization, &Op) -> Result<([u8; 32], [u8; 64]), String>,
+) -> Result<String, String> {
     let status = call(host, "zyn_status", serde_json::json!({}))?;
     if status.get("chain").and_then(|c| c.as_u64()) != Some(chain as u64) {
         return Err(format!("the ledger at {host} is not chain {chain}"));
@@ -248,7 +263,7 @@ fn submit_signed_by(host: &str, chain: u32, intent: Op, sign: impl FnOnce(&[u8])
         vm_id: zyn_vm::zvm::vm_id::<ObjectVm>(),
         valid_until_epoch: epoch + 100,
     };
-    let (key, signature) = sign(&zyn_vm::auth::signing_payload::<ObjectVm>(&auth, &intent))?;
+    let (key, signature) = sign(&zyn_vm::auth::signing_payload::<ObjectVm>(&auth, &intent), &auth, &intent)?;
     let cred = zyn_vm::verify::Credential::Ed25519 { key, signature };
     let genesis = <ObjectVm as MicrochainVm>::genesis(chain, objectvm::Limits { max_io: 16 });
     let authorized = zyn_vm::verify::authorize_intent::<ObjectVm>(&[cred], &auth, intent, &genesis)
