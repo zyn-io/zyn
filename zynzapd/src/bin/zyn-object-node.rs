@@ -372,6 +372,249 @@ fn watch_locks(node: Arc<Mutex<Node<ObjectVm>>>, journal: Arc<Mutex<Journal>>, p
     });
 }
 
+// ---------------------------------------------------------------------------
+// The fence: one sequencer per term (§32.8, docs/superpowers/specs/
+// 2026-11-08-standby-sequencer-design.md)
+// ---------------------------------------------------------------------------
+
+/// What this node knows about who may sequence.
+///
+/// Off unless `ZYN_FENCE_KEYS` is set: then the node reads the handoffs off
+/// its own DA mirrors, stops for good on one naming a later term, and — with
+/// the lease on — stops sealing while it cannot confirm that none exists.
+struct Fence {
+    enabled: bool,
+    /// The handoffs this node accepts; `current()` is its own term.
+    terms: zynzapd::standby::Terms,
+    /// Signs this term's anchors (`ZYN_SEQUENCER_KEY`). None at term 0.
+    key: Option<ed25519_dalek::SigningKey>,
+    mirrors: Vec<String>,
+    quorum: usize,
+    lease: zynzapd::standby::Lease,
+    /// A promoted node's first seal waits for the previous sequencer's
+    /// lease to run out (`chain-<id>.promoted`).
+    not_before: u64,
+    /// Set once a later term is seen; the halt file makes it permanent.
+    fenced: Option<String>,
+    /// The last reason a check could not renew the lease, said once.
+    last_unknown: Option<String>,
+}
+
+static FENCE: std::sync::OnceLock<Mutex<Fence>> = std::sync::OnceLock::new();
+
+/// Why this node may not take intents or seal right now, if it may not.
+/// `None` when fencing is off.
+fn fence_gate() -> Option<String> {
+    let f = FENCE.get()?.lock().ok()?;
+    if !f.enabled {
+        return None;
+    }
+    if let Some(why) = &f.fenced {
+        return Some(why.clone());
+    }
+    if now_secs() < f.not_before {
+        return Some(format!(
+            "promoted to term {}: waiting until unix time {} for the previous sequencer's lease to run out",
+            f.terms.current(),
+            f.not_before
+        ));
+    }
+    if !f.lease.held(std::time::Instant::now()) {
+        return Some(format!(
+            "the fence lease lapsed: fewer than {} DA mirror(s) confirmed in the last {} s that no later term exists",
+            f.quorum, f.lease.secs
+        ));
+    }
+    None
+}
+
+/// `term` and `fence` for the status document.
+fn fence_status() -> (u64, String) {
+    match FENCE.get().and_then(|f| f.lock().ok()) {
+        None => (0, "off".into()),
+        Some(f) if !f.enabled => (f.terms.current(), "off".into()),
+        Some(f) => {
+            let state = if f.fenced.is_some() {
+                "fenced".to_string()
+            } else if now_secs() < f.not_before {
+                "waiting".to_string()
+            } else if f.lease.held(std::time::Instant::now()) {
+                "held".to_string()
+            } else {
+                "lapsed".to_string()
+            };
+            (f.terms.current(), state)
+        }
+    }
+}
+
+/// Read the fence configuration and this data directory's handoffs. Exits on
+/// a configuration that cannot be right: a fence that is silently not there
+/// is the failure this exists to prevent.
+fn fence_setup(dir: &str, chain: u32) {
+    let fail = |why: String| -> ! {
+        eprintln!("zyn-object-node: {why}; refusing to start");
+        std::process::exit(2);
+    };
+    let keys = zynzapd::standby::parse_keys(&env("ZYN_FENCE_KEYS", "")).unwrap_or_else(|e| fail(format!("ZYN_FENCE_KEYS: {e}")));
+    let local = zynzapd::standby::local_terms_dir(std::path::Path::new(dir), chain);
+    let has_local = std::fs::read_dir(&local).map(|mut d| d.next().is_some()).unwrap_or(false);
+    let key = std::env::var("ZYN_SEQUENCER_KEY")
+        .ok()
+        .filter(|p| !p.is_empty())
+        .map(|p| zynzapd::standby::load_key_file(std::path::Path::new(&p)).unwrap_or_else(|e| fail(format!("ZYN_SEQUENCER_KEY: {e}"))));
+    let mut terms = zynzapd::standby::Terms::new(chain, keys.clone());
+    if keys.is_empty() {
+        if has_local || key.is_some() {
+            fail(format!("{} holds sequencer handoffs or ZYN_SEQUENCER_KEY is set, and ZYN_FENCE_KEYS is not", local.display()));
+        }
+        eprintln!("zyn-object-node: fencing OFF (no ZYN_FENCE_KEYS) — nothing stops a second sequencer of this chain");
+        let _ = FENCE.set(Mutex::new(Fence {
+            enabled: false,
+            terms,
+            key: None,
+            mirrors: Vec::new(),
+            quorum: 0,
+            lease: zynzapd::standby::Lease::new(0),
+            not_before: 0,
+            fenced: None,
+            last_unknown: None,
+        }));
+        return;
+    }
+    terms.load_dir(&local).unwrap_or_else(|e| fail(format!("the handoffs in {}: {e}", local.display())));
+    // This node's term is the latest handoff to its own key; 0 without one.
+    let own = match &key {
+        Some(k) => {
+            let pk = k.verifying_key().to_bytes();
+            match terms.handoffs().iter().rev().find(|h| h.sequencer == pk) {
+                Some(h) => h.term,
+                None if terms.current() == 0 => 0,
+                None => fail(format!("ZYN_SEQUENCER_KEY ({}) is not the sequencer of any term in {}", zynzapd::standby::hex(&pk), local.display())),
+            }
+        }
+        None => 0,
+    };
+    let mirrors: Vec<String> = zynzapd::publish::parse_mirrors(&env("ZYN_DA_MIRRORS", "")).into_iter().map(|m| m.url).collect();
+    if mirrors.is_empty() {
+        fail("fencing (ZYN_FENCE_KEYS) reads the handoffs off the DA mirrors, and ZYN_DA_MIRRORS is empty".into());
+    }
+    let quorum: usize = env("ZYN_FENCE_QUORUM", &mirrors.len().to_string()).parse().unwrap_or_else(|_| fail("ZYN_FENCE_QUORUM is not a number".into()));
+    if quorum == 0 || quorum > mirrors.len() {
+        fail(format!("ZYN_FENCE_QUORUM must be between 1 and the {} mirror(s)", mirrors.len()));
+    }
+    let lease_secs: u64 = env("ZYN_FENCE_LEASE_SECS", "120").parse().unwrap_or_else(|_| fail("ZYN_FENCE_LEASE_SECS is not a number".into()));
+    let not_before = zynzapd::standby::promoted_not_before(std::path::Path::new(dir), chain).unwrap_or(0);
+    let mut fenced = None;
+    let mut own_terms = zynzapd::standby::Terms::new(chain, keys);
+    for h in terms.handoffs().iter().take(own as usize) {
+        let _ = own_terms.accept(*h);
+    }
+    if let Some(later) = terms.handoff(own + 1) {
+        fenced = Some(fence_reason(later));
+    }
+    eprintln!(
+        "zyn-object-node: fencing ON — term {own}{}, handoffs read from {} mirror(s) (quorum {quorum}), lease {}",
+        if key.is_some() && own > 0 { ", anchors signed with ZYN_SEQUENCER_KEY" } else { "" },
+        mirrors.len(),
+        if lease_secs == 0 { "off".to_string() } else { format!("{lease_secs} s") },
+    );
+    if not_before > now_secs() {
+        eprintln!(
+            "zyn-object-node: promoted to term {own}: no intent is taken and nothing seals for {} s, while the previous sequencer's lease runs out",
+            not_before - now_secs()
+        );
+    }
+    let _ = FENCE.set(Mutex::new(Fence {
+        enabled: true,
+        terms: own_terms,
+        key: if own > 0 { key } else { None },
+        mirrors,
+        quorum,
+        lease: zynzapd::standby::Lease::new(lease_secs),
+        not_before,
+        fenced: fenced.clone(),
+        last_unknown: None,
+    }));
+    if let Some(why) = fenced {
+        stop_for_good(dir, chain, &why, None);
+    }
+}
+
+fn fence_reason(h: &zynzapd::standby::Handoff) -> String {
+    format!(
+        "fenced: term {} (sequencer key {}) took over this chain from epoch {}; this sequencer is retired and must not seal again",
+        h.term,
+        zynzapd::standby::hex(&h.sequencer),
+        h.from_epoch
+    )
+}
+
+/// One look at the mirrors: renew the lease, or stop for good on a later
+/// term. Returns whether this node is fenced.
+fn fence_check(agent: &ureq::Agent, dir: &str, chain: u32, at: Option<(u64, u64)>) -> bool {
+    let Some(lock) = FENCE.get() else { return false };
+    let (terms, mirrors, quorum) = match lock.lock() {
+        Ok(f) if f.enabled && f.fenced.is_none() => (f.terms.clone(), f.mirrors.clone(), f.quorum),
+        Ok(f) => return f.fenced.is_some(),
+        Err(_) => return false,
+    };
+    let started = std::time::Instant::now();
+    let answers = zynzapd::standby::ask_mirrors(agent, &mirrors, &zynzapd::standby::terms_rel(chain, terms.current() + 1));
+    let view = zynzapd::standby::judge(&terms, &answers, quorum);
+    let Ok(mut f) = lock.lock() else { return false };
+    match view {
+        zynzapd::standby::FenceView::Clear => {
+            f.lease.renew(started);
+            if f.last_unknown.take().is_some() {
+                eprintln!("zyn-object-node: fence check clear again; the lease is renewed");
+            }
+            false
+        }
+        zynzapd::standby::FenceView::Unknown(why) => {
+            if f.last_unknown.as_deref() != Some(why.as_str()) {
+                eprintln!("zyn-object-node: fence check could not renew the lease: {why}");
+                f.last_unknown = Some(why);
+            }
+            false
+        }
+        zynzapd::standby::FenceView::Fenced(h) => {
+            let why = fence_reason(&h);
+            f.fenced = Some(why.clone());
+            drop(f);
+            // Kept beside the state, so the record of who took over survives
+            // as long as the halt file it caused.
+            let local = zynzapd::standby::local_terms_dir(std::path::Path::new(dir), chain);
+            let _ = std::fs::create_dir_all(&local).and_then(|_| std::fs::write(local.join(format!("term-{}.bin", h.term)), h.encode()));
+            stop_for_good(dir, chain, &why, at);
+            true
+        }
+    }
+}
+
+/// The signature beside an anchor this node publishes, when it has a term.
+fn term_sig_file(chain: u32, anchor: &zyn::anchor::Anchor) -> Option<(String, Vec<u8>)> {
+    let f = FENCE.get()?.lock().ok()?;
+    let key = f.key.as_ref()?;
+    let sig = zynzapd::standby::TermSig::sign(chain, f.terms.current(), anchor.id(), key);
+    Some((zynzapd::standby::term_sig_rel(chain, anchor.checkpoint.epoch), sig.encode()))
+}
+
+/// Write the term signature beside a bundle just written and put it in the
+/// files to push, ahead of the index: a follower that finds the index line
+/// must be able to find the signature.
+fn sign_bundle(da_dir: &std::path::Path, chain: u32, anchor: &zyn::anchor::Anchor, files: &mut Vec<(String, Vec<u8>)>) -> Result<(), String> {
+    let Some((rel, bytes)) = term_sig_file(chain, anchor) else { return Ok(()) };
+    let path = da_dir.join(&rel);
+    if let Some(p) = path.parent() {
+        std::fs::create_dir_all(p).map_err(|e| e.to_string())?;
+    }
+    std::fs::write(&path, &bytes).map_err(|e| format!("{}: {e}", path.display()))?;
+    let at = files.iter().position(|(r, _)| r == &zynzapd::publish::index_rel(chain)).unwrap_or(files.len());
+    files.insert(at, (rel, bytes));
+    Ok(())
+}
+
 /// After a seal: the books must balance, or the node stops.
 fn check_books(vm: &ObjectVm) {
     if let Err(e) = vm.conserved() {
@@ -479,13 +722,7 @@ fn published_path(dir: &str, chain: u32) -> std::path::PathBuf {
 /// text format on purpose — this is the file a wallet author debugs against,
 /// and being able to read it with `cat` is worth more than the bytes it costs.
 fn save_published(dir: &str, chain: u32, p: &Published) {
-    let mut out = String::new();
-    for (c, e, x) in &p.outputs {
-        out.push_str(&format!("o {} {} {}\n", c, e, x));
-    }
-    for n in &p.nullifiers {
-        out.push_str(&format!("n {}\n", n));
-    }
+    let out = zynzapd::published_log::encode(&p.outputs, &p.nullifiers);
     let path = published_path(dir, chain);
     let tmp = path.with_extension("tmp");
     if std::fs::write(&tmp, out)
@@ -768,7 +1005,8 @@ fn status_json(
             "\"anchored_epoch\":{},\"anchored_height\":{},\"anchor_txid\":\"{}\",",
             "\"issued\":{},\"deposits_credited\":{},\"owed_zatoshi\":{},",
             "\"synced_to\":{},\"sync_target\":{},\"sync_error\":\"{}\",",
-            "\"state_root\":\"{}\",\"anchoring\":\"{}\"}}"
+            "\"state_root\":\"{}\",\"anchoring\":\"{}\",",
+            "\"term\":{},\"fence\":\"{}\"}}"
         ),
         vm.chain_id,
         vm.epoch,
@@ -813,6 +1051,8 @@ fn status_json(
         } else {
             "none — devnet, roots reach no chain"
         },
+        fence_status().0,
+        fence_status().1,
     )
 }
 
@@ -875,60 +1115,11 @@ struct Published {
 }
 
 fn record(pub_log: &mut Published, op: &Op) {
-    let mut add = |c: &[u8; 32], enc: &zyn_vm::note_enc::EncryptedNote| {
-        pub_log
-            .outputs
-            .push((hex(c), hex(&enc.epk), hex(&enc.ciphertext)));
-    };
-    match op {
-        Op::Deposit {
-            asset,
-            amount,
-            owner,
-            nonce,
-            enc,
-            ..
-        }
-        | Op::DepositWithFee {
-            asset,
-            amount,
-            owner,
-            nonce,
-            enc,
-            ..
-        } => {
-            let note = zyn_vm::object::Note {
-                asset: *asset,
-                amount: *amount,
-                owner: *owner,
-                nonce: *nonce,
-            };
-            if let Ok(c) = zyn_vm::object::commitment(&note) {
-                add(&c, enc);
-            }
-        }
-        Op::MintItem { collection, serial, owner, nonce, enc, .. } => {
-            let note = zyn_vm::object::Note {
-                asset: objectvm::market::item_asset(collection, *serial),
-                amount: objectvm::market::ITEM_UNIT,
-                owner: *owner,
-                nonce: *nonce,
-            };
-            if let Ok(c) = zyn_vm::object::commitment(&note) {
-                add(&c, enc);
-            }
-        }
-        other => {
-            for n in other.retired() {
-                pub_log.nullifiers.push(hex(&n));
-            }
-            for o in other.created() {
-                if let Ok(c) = zyn_vm::object::commitment(&o.note) {
-                    add(&c, &o.enc);
-                }
-            }
-        }
-    }
+    // One definition of what an intent publishes, shared with the standby
+    // that rebuilds this log from a journal (`zyn-standby promote`).
+    let e = zynzapd::published_log::entries(op);
+    pub_log.outputs.extend(e.outputs);
+    pub_log.nullifiers.extend(e.nullifiers);
 }
 
 /// Signed frames already applied, so the same authorization cannot run twice.
@@ -2957,6 +3148,10 @@ fn apply_authorized(
             eprintln!("zyn-object-node: refused an intent while halted ({why})");
             return vec![objectvm::Receipt::Refused("the node has stopped taking intents while the operator fixes a fault; nothing was applied")];
         }
+        if let Some(why) = fence_gate() {
+            eprintln!("zyn-object-node: refused an intent: {why}");
+            return vec![objectvm::Receipt::Refused("this sequencer may not sequence right now (fenced, or waiting on its lease); nothing was applied")];
+        }
         let op = authorized.intent().clone();
         let encoded = zyn_vm::verify::encode_authorized::<ObjectVm>(&authorized);
         let mut n = node.lock().unwrap();
@@ -3534,6 +3729,18 @@ fn main() {
     // a Zcash node to watch, a root reaches nothing and the banner below says
     // so — being loudly a devnet is better than being quietly one.
     let anchoring = build_anchoring(chain, &dir);
+    // Local anchors for a devnet (`ZYN_DEVNET_ANCHOR_EVERY` sealed epochs
+    // each): the node's own trusted-operator anchor, bundled and pushed to the
+    // DA mirrors exactly as a confirmed one is, so a replica, a standby and a
+    // promotion can be rehearsed on one machine. Never with Zcash anchoring,
+    // never on mainnet.
+    let devnet_every: u64 = env("ZYN_DEVNET_ANCHOR_EVERY", "0").parse().unwrap_or(0);
+    if devnet_every > 0
+        && (anchoring.is_some() || chain == 26460 || matches!(env("ZYN_NETWORK", "testnet").as_str(), "mainnet" | "main"))
+    {
+        eprintln!("zyn-object-node: ZYN_DEVNET_ANCHOR_EVERY is for a devnet: not with Zcash anchoring, not on mainnet; refusing to start");
+        std::process::exit(2);
+    }
 
     if std::fs::create_dir_all(&dir).is_err() {
         eprintln!("zyn-object-node: cannot use {}", dir);
@@ -3555,7 +3762,7 @@ fn main() {
                 v.seq,
                 v.live.len()
             );
-            if anchoring.is_some() {
+            if anchoring.is_some() || devnet_every > 0 {
                 restore_anchoring(&dir, chain, v, policy, now_secs())
             } else {
                 Node::resume(v, policy, Economics::flat(1), now_secs())
@@ -3619,6 +3826,27 @@ fn main() {
     // An earlier run stopped for good (Rhalt-2): stay stopped, serve reads.
     if let Some(why) = halt_file_reason(&dir, chain) {
         halt(format!("an earlier run stopped for good: {why}"));
+    }
+    // Who may sequence (§32.8): checked against the mirrors once before any
+    // intent is taken, then on a timer.
+    fence_setup(&dir, chain);
+    if FENCE.get().is_some_and(|f| f.lock().map(|f| f.enabled).unwrap_or(false)) {
+        let agent = ureq::AgentBuilder::new().timeout(std::time::Duration::from_secs(5)).build();
+        let at = node.lock().ok().map(|n| (n.state().seq(), n.state().epoch));
+        fence_check(&agent, &dir, chain, at);
+        let every: u64 = env("ZYN_FENCE_CHECK_SECS", "").parse().unwrap_or_else(|_| {
+            let lease = FENCE.get().and_then(|f| f.lock().ok().map(|f| f.lease.secs)).unwrap_or(0);
+            if lease == 0 { 20 } else { (lease / 4).clamp(1, 20) }
+        });
+        let node = Arc::clone(&node);
+        let dir = dir.clone();
+        std::thread::spawn(move || loop {
+            std::thread::sleep(std::time::Duration::from_secs(every.max(1)));
+            let at = node.lock().ok().map(|n| (n.state().seq(), n.state().epoch));
+            if fence_check(&agent, &dir, chain, at) {
+                return;
+            }
+        });
     }
     {
         let p = pub_log.lock().unwrap();
@@ -3904,6 +4132,18 @@ fn main() {
         let dir = dir.clone();
         let anchoring_on = anchoring.is_some();
         let tick_secs = epoch_secs.clamp(1, LEND_TICK_SECS);
+        let devnet_da = (devnet_every > 0).then(|| {
+            let da = std::path::PathBuf::from(env("ZYN_DA_DIR", &format!("{dir}/da")));
+            let publisher = zynzapd::publish::Publisher::new(zynzapd::publish::parse_mirrors(&env("ZYN_DA_MIRRORS", "")));
+            eprintln!(
+                "zyn-object-node: DEVNET anchors every {devnet_every} sealed epoch(s), trusted-operator, bundled to {} and {} mirror(s) — no Zcash",
+                da.display(),
+                publisher.mirrors().len()
+            );
+            (da, da_key(false), publisher)
+        });
+        let mut devnet_da = devnet_da;
+        let mut saved_pending = usize::MAX;
         std::thread::spawn(move || loop {
             std::thread::sleep(std::time::Duration::from_millis(500));
             // Rules v2: the lending clock, posted whenever nothing has moved
@@ -3938,7 +4178,7 @@ fn main() {
             // before rules v2, prices aged and auctions stepped per epoch),
             // so while anything is listed epochs keep sealing on the clock.
             let lending = !n.state().market.lend.listed.is_empty();
-            if halted().is_some() {
+            if halted().is_some() || fence_gate().is_some() {
                 continue;
             }
             let sealed = n.seal_if_due(now_secs()).is_some()
@@ -3979,6 +4219,35 @@ fn main() {
                     save_anchoring(std::path::Path::new(&dir), &n);
                 }
             }
+            if let Some((da, key, publisher)) = devnet_da.as_mut() {
+                if n.pending().len() as u64 >= devnet_every {
+                    if let Some(a) = n.anchor_now(now_secs()) {
+                        let built = zynzapd::publish::bundle_for::<ObjectVm>(&n, std::path::Path::new(&dir), chain, &a, "devnet", a.checkpoint.epoch + 1)
+                            .and_then(|b| zynzapd::publish::write_local_sealed(da, chain, &b, key.as_ref()))
+                            .and_then(|mut files| sign_bundle(da, chain, &a, &mut files).map(|_| files));
+                        match built {
+                            Ok(files) => {
+                                eprintln!(
+                                    "zyn-object-node: DEVNET anchor for epoch {} — root {}",
+                                    a.checkpoint.epoch,
+                                    hex(&a.checkpoint.state_root)
+                                );
+                                publisher.queue(files);
+                            }
+                            Err(e) => eprintln!("zyn-object-node: devnet bundle for epoch {}: {e}", a.checkpoint.epoch),
+                        }
+                    }
+                }
+                if n.pending().len() != saved_pending || sealed {
+                    save_anchoring(std::path::Path::new(&dir), &n);
+                    saved_pending = n.pending().len();
+                }
+                if publisher.pending_len() > 0 {
+                    if let Err(e) = publisher.poll_once() {
+                        eprintln!("zyn-object-node: DA mirror push failed: {e}");
+                    }
+                }
+            }
         });
     }
 
@@ -3997,7 +4266,10 @@ fn main() {
     // takes ownership of the same path below, and a reader that has to wait
     // on the settler's lock to answer "how far along are we" is a reader that
     // blocks exactly when the settler is busy.
-    let rpc_da_dir: Option<std::path::PathBuf> = anchoring.as_ref().map(|a| a.da_dir.clone());
+    let rpc_da_dir: Option<std::path::PathBuf> = anchoring
+        .as_ref()
+        .map(|a| a.da_dir.clone())
+        .or_else(|| (devnet_every > 0).then(|| std::path::PathBuf::from(env("ZYN_DA_DIR", &format!("{dir}/da")))));
     // Enough to derive a deposit address and nothing that can spend, kept for
     // the RPC because the scanner itself moves into the sync thread.
     let rpc_vault: Option<(
@@ -4102,7 +4374,9 @@ fn main() {
                 // number that is too low is exactly what the solvency gate treats
                 // as an emergency. Wait, rather than raise a false alarm.
                 if let Some(b) = bridge.as_mut() {
-                    if synced >= target {
+                    // Not while the node refuses intents: a credit it refused
+                    // would still move the cursor past its deposit.
+                    if synced >= target && halted().is_none() && fence_gate().is_none() {
                         // Passes back to back while the bridge is behind, not one
                         // per sleep. A pass reports the end of its own range as the
                         // tip, so it keeps the last `confirmations` blocks back for
@@ -4206,6 +4480,15 @@ fn main() {
         let mut last_failure: Option<String> = None;
         std::thread::spawn(move || loop {
             std::thread::sleep(std::time::Duration::from_secs(20));
+            // A fenced sequencer, or one whose lease lapsed, neither anchors
+            // nor pays: that is the vault side of a split brain (§32.8).
+            if let Some(why) = fence_gate() {
+                if last_failure.as_deref() != Some(why.as_str()) {
+                    eprintln!("zyn-object-node: anchors and exits paused: {why}");
+                    last_failure = Some(why);
+                }
+                continue;
+            }
             if let Some(floor) = BACKING_FLOOR.get() {
                 // The ledger's part under the node lock; the note stores after
                 // it is released (A162).
@@ -4289,7 +4572,8 @@ fn main() {
                                 &b,
                                 da_key.as_ref(),
                             )
-                        });
+                        })
+                        .and_then(|mut files| sign_bundle(&da_dir, chain, &c.anchor, &mut files).map(|_| files));
                     match built {
                         Ok(files) => {
                             eprintln!(
