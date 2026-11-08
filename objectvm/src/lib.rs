@@ -55,6 +55,7 @@ pub mod route;
 pub mod sale;
 pub mod dao;
 pub mod market;
+pub mod witness;
 
 use zyn_vm::commit::{merkle_root, Encoder, Hash};
 use zyn_vm::derive::Address;
@@ -752,6 +753,59 @@ pub enum Op {
         inputs: Vec<(Hash, Hash)>,
         change: Vec<Output>,
     },
+    /// Bond a witness set (`witness`): `threshold` of `keys`, in one asset,
+    /// until an epoch. Tops up an existing bond of the same operator.
+    WitnessBond {
+        operator: AccountId,
+        program: ProgramId,
+        keys: Vec<[u8; 32]>,
+        threshold: u8,
+        asset: Address,
+        amount: Fixed,
+        until_epoch: u64,
+        inputs: Vec<(Hash, Hash)>,
+        change: Vec<Output>,
+    },
+    /// After its term, the operator takes what is left of a bond.
+    ReleaseBond {
+        operator: AccountId,
+        program: ProgramId,
+        witness: Hash,
+        payout: Output,
+    },
+    /// Encumber notes to a witness until an epoch. Each `(commitment,
+    /// nullifier)` declares the one nullifier the note may be spent under.
+    /// Nothing moves.
+    Lock {
+        owner: AccountId,
+        program: ProgramId,
+        witness: Hash,
+        expires_at_epoch: u64,
+        notes: Vec<(Hash, Hash)>,
+    },
+    /// After expiry, the owner alone lifts a lock.
+    Unlock {
+        owner: AccountId,
+        program: ProgramId,
+        notes: Vec<Hash>,
+    },
+    /// Spend locked notes under the witness quorum's countersignatures. The
+    /// outputs stay locked to the same witness.
+    WitnessedSpend {
+        program: ProgramId,
+        body: witness::Body,
+        cert: Vec<witness::Cosig>,
+    },
+    /// A witnessed spend that could not apply because a witness key
+    /// countersigned one of its nullifiers for another spend: the bond pays
+    /// the claimant what it was paid there.
+    ClaimEquivocation {
+        claimant: AccountId,
+        program: ProgramId,
+        body: witness::Body,
+        cert: Vec<witness::Cosig>,
+        payout: Output,
+    },
     Seal,
 }
 
@@ -805,6 +859,12 @@ pub enum Receipt {
     /// A lending intent applied; `id` is its source (or the receipt asset,
     /// for a listing).
     Lent { id: Hash },
+    WitnessBonded { witness: Hash, bond: Fixed },
+    BondReleased { witness: Hash },
+    Locked { witness: Hash, notes: u32 },
+    Unlocked { notes: u32 },
+    WitnessSpent { spent: Vec<Hash>, created: Vec<Hash> },
+    EquivocationPaid { witness: Hash, paid: Fixed },
     Refused(&'static str),
     Sealed(Checkpoint),
 }
@@ -812,6 +872,12 @@ pub enum Receipt {
 impl Op {
     /// The nullifiers this intent publishes when it is applied.
     pub fn retired(&self) -> Vec<Hash> {
+        self.consumed().into_iter().map(|(_, n)| n).collect()
+    }
+
+    /// `(commitment, nullifier)` for every note this intent consumes, the
+    /// list `retired` publishes the second halves of.
+    pub fn consumed(&self) -> Vec<(Hash, Hash)> {
         let pairs: &[(Hash, Hash)] = match self {
             Op::Spend { inputs, .. }
             | Op::Withdraw { inputs, .. }
@@ -835,19 +901,22 @@ impl Op {
             | Op::LendAddCollateral { inputs, .. }
             | Op::LendInsure { inputs, .. }
             | Op::LendBid { inputs, .. }
+            | Op::WitnessBond { inputs, .. }
             | Op::Redeem { inputs, .. } => inputs,
+            Op::WitnessedSpend { body, .. } => &body.inputs,
             Op::TakeOffer {
+                item,
                 item_nullifier,
                 payment,
                 ..
             } => {
-                let mut v = vec![*item_nullifier];
-                v.extend(payment.iter().map(|(_, n)| *n));
+                let mut v = vec![(*item, *item_nullifier)];
+                v.extend(payment.iter().copied());
                 return v;
             }
             _ => &[],
         };
-        pairs.iter().map(|(_, n)| *n).collect()
+        pairs.to_vec()
     }
 
     /// The objects this intent creates, each with the ciphertext its owner
@@ -879,6 +948,9 @@ impl Op {
             Op::ClaimItems { change, items, .. } | Op::ClaimVoucherItems { change, items, .. } => change.iter().chain(items.iter()).collect(),
             Op::MintOpen { change, item, .. } => change.iter().chain(std::iter::once(item)).collect(),
             Op::ClaimDeposit { output, .. } => vec![output],
+            Op::WitnessBond { change, .. } => change.iter().collect(),
+            Op::WitnessedSpend { body, .. } => body.outputs.iter().map(|o| &o.output).collect(),
+            Op::ReleaseBond { payout, .. } | Op::ClaimEquivocation { payout, .. } => vec![payout],
             _ => Vec::new(),
         }
     }
@@ -889,7 +961,7 @@ fn one(r: Result<Receipt, &'static str>) -> Vec<Receipt> {
 }
 
 /// The two shapes every market intent carries: objects consumed and change.
-mod wire {
+pub(crate) mod wire {
     use super::*;
 
     pub fn inputs(e: &mut Encoder, inputs: &[(Hash, Hash)]) {
@@ -902,14 +974,31 @@ mod wire {
     pub fn outputs(e: &mut Encoder, outputs: &[Output]) {
         e.u32(outputs.len() as u32);
         for o in outputs {
-            e.bytes(&o.note.asset)
-                .fixed(o.note.amount)
-                .bytes(&o.note.owner)
-                .bytes(&o.note.nonce)
-                .bytes(&o.enc.epk)
-                .u32(o.enc.ciphertext.len() as u32)
-                .bytes(&o.enc.ciphertext);
+            output(e, o);
         }
+    }
+
+    pub fn output(e: &mut Encoder, o: &Output) {
+        e.bytes(&o.note.asset)
+            .fixed(o.note.amount)
+            .bytes(&o.note.owner)
+            .bytes(&o.note.nonce)
+            .bytes(&o.enc.epk)
+            .u32(o.enc.ciphertext.len() as u32)
+            .bytes(&o.enc.ciphertext);
+    }
+
+    pub fn read_output(d: &mut Decoder) -> Option<Output> {
+        let note = Note {
+            asset: d.hash().ok()?,
+            amount: d.fixed().ok()?,
+            owner: d.account().ok()?,
+            nonce: d.hash().ok()?,
+        };
+        let epk = d.hash().ok()?;
+        let len = d.u32().ok()? as usize;
+        let ciphertext = d.take_bytes(len).ok()?.to_vec();
+        Some(Output { note, enc: EncryptedNote { epk, ciphertext } })
     }
 
     pub fn read_inputs(d: &mut Decoder) -> Option<Vec<(Hash, Hash)>> {
@@ -1058,6 +1147,8 @@ pub struct ObjectVm {
     pub offers: BTreeMap<Hash, Offer>,
     /// Pools, this epoch's orders, what is owed, and sales (`market`).
     pub market: market::Market,
+    /// Witness bonds and locks (`witness`): offline payments.
+    pub witness: witness::Witnessed,
 }
 
 /// The epoch from which a chain's batches admit orders one at a time (most
@@ -2035,6 +2126,7 @@ impl MicrochainVm for ObjectVm {
             exits: Vec::new(),
             viewing: BTreeMap::new(),
             market: market::Market::default(),
+            witness: witness::Witnessed::default(),
         }
     }
 
@@ -2083,7 +2175,52 @@ impl MicrochainVm for ObjectVm {
         if self.hardened() && Self::carries_long_ciphertext(intent) {
             return vec![Receipt::Refused("a note's ciphertext is at most 144 bytes")];
         }
+        // A locked note leaves only through its witness or an unlock after
+        // expiry (`witness`). Nothing to check on a chain with no locks.
+        if let Some(why) = self.witness_guard(intent) {
+            return vec![Receipt::Refused(why)];
+        }
         match intent {
+            Op::WitnessBond { .. }
+            | Op::ReleaseBond { .. }
+            | Op::Lock { .. }
+            | Op::Unlock { .. }
+            | Op::WitnessedSpend { .. }
+            | Op::ClaimEquivocation { .. }
+                if !self.witness_active() =>
+            {
+                vec![Receipt::Refused("witnessed notes are not active on this chain")]
+            }
+            Op::WitnessBond { operator, program, keys, threshold, asset, amount, until_epoch, inputs, change } => one(if *program != witness::bond_program() {
+                Err("wrong program for a witness bond")
+            } else {
+                self.apply_witness_bond(operator, keys, *threshold, asset, *amount, *until_epoch, inputs, change)
+            }),
+            Op::ReleaseBond { operator, program, witness, payout } => one(if *program != witness::bond_program() {
+                Err("wrong program for a witness bond")
+            } else {
+                self.apply_release_bond(operator, witness, payout)
+            }),
+            Op::Lock { owner, program, witness, expires_at_epoch, notes } => one(if *program != witness::lock_program() {
+                Err("wrong program for a lock")
+            } else {
+                self.apply_lock(owner, witness, *expires_at_epoch, notes)
+            }),
+            Op::Unlock { owner, program, notes } => one(if *program != witness::lock_program() {
+                Err("wrong program for a lock")
+            } else {
+                self.apply_unlock(owner, notes)
+            }),
+            Op::WitnessedSpend { program, body, cert } => one(if *program != witness::spend_program() {
+                Err("wrong program for a witnessed spend")
+            } else {
+                self.apply_witnessed_spend(body, cert)
+            }),
+            Op::ClaimEquivocation { claimant, program, body, cert, payout } => one(if *program != witness::claim_program() {
+                Err("wrong program for a witness claim")
+            } else {
+                self.apply_equivocation_claim(claimant, body, cert, payout)
+            }),
             Op::Mint { .. } if !faucet_open(self.chain_id) => {
                 vec![Receipt::Refused("Mint is the devnet faucet; mainnet issues only against deposits")]
             }
@@ -2761,6 +2898,12 @@ impl MicrochainVm for ObjectVm {
                 // to, so the root this seal commits already includes them.
                 self.settle_market();
                 let state_root = self.state_root();
+                // The lock set at a snapshot seal, for offline proofs. A
+                // function of the sealed state; its hash joins the next root.
+                if !self.witness.is_empty() {
+                    let sections = self.sections();
+                    self.witness.at_seal(self.epoch, state_root, &sections);
+                }
                 let cp = Checkpoint {
                     chain_id: self.chain_id,
                     epoch: self.epoch,
@@ -2795,9 +2938,13 @@ impl MicrochainVm for ObjectVm {
             merkle_root(&self.live_commitments()),
         ];
         // Only once there is a market: a chain that never used one keeps the
-        // roots it already anchored.
-        if !self.market.is_empty() {
+        // roots it already anchored. With witness state the market leaf is
+        // always there, so the witness section's index is fixed.
+        if !self.market.is_empty() || !self.witness.is_empty() {
             s.push(self.market.leaf());
+        }
+        if !self.witness.is_empty() {
+            s.push(self.witness.leaf());
         }
         s
     }
@@ -2838,6 +2985,64 @@ impl MicrochainVm for ObjectVm {
         false
     }
 
+    /// S13 for the witness ops. Every other op keeps the default opaque
+    /// rendering byte for byte, so no signature already given changes.
+    fn typed_intent(intent: &Op) -> zyn_vm::eip712::TypedData {
+        use zyn_vm::eip712::{TypedData, Value};
+        let b32 = |h: &Hash| Value::Bytes32(*h);
+        let list = |hs: Vec<Hash>| Value::Array { elem_type: "bytes32".to_string(), items: hs.iter().map(|h| Value::Bytes32(*h)).collect() };
+        let outs = |os: Vec<&Output>| {
+            let owners: Vec<Hash> = os.iter().map(|o| o.note.owner).collect();
+            let amounts = Value::Array { elem_type: "int256".to_string(), items: os.iter().map(|o| Value::int(o.note.amount.0)).collect() };
+            (list(owners), amounts)
+        };
+        match intent {
+            Op::WitnessBond { operator, keys, threshold, asset, amount, until_epoch, .. } => TypedData::new("WitnessBond")
+                .field("operator", b32(operator))
+                .field("keys", list(keys.clone()))
+                .field("threshold", Value::uint(*threshold as u64))
+                .field("asset", b32(asset))
+                .field("amount", Value::int(amount.0))
+                .field("untilEpoch", Value::uint(*until_epoch))
+                .field("intent", b32(&zyn_vm::commit::hash_leaf(&Self::encode_intent(intent)))),
+            Op::ReleaseBond { operator, witness, payout, .. } => TypedData::new("ReleaseBond")
+                .field("operator", b32(operator))
+                .field("witness", b32(witness))
+                .field("amount", Value::int(payout.note.amount.0))
+                .field("intent", b32(&zyn_vm::commit::hash_leaf(&Self::encode_intent(intent)))),
+            Op::Lock { owner, witness, expires_at_epoch, notes, .. } => TypedData::new("Lock")
+                .field("owner", b32(owner))
+                .field("witness", b32(witness))
+                .field("expiresAtEpoch", Value::uint(*expires_at_epoch))
+                .field("notes", list(notes.iter().map(|(c, _)| *c).collect()))
+                .field("intent", b32(&zyn_vm::commit::hash_leaf(&Self::encode_intent(intent)))),
+            Op::Unlock { owner, notes, .. } => TypedData::new("Unlock")
+                .field("owner", b32(owner))
+                .field("notes", list(notes.clone())),
+            Op::WitnessedSpend { body, .. } => {
+                let (owners, amounts) = outs(body.outputs.iter().map(|o| &o.output).collect());
+                TypedData::new("WitnessedSpend")
+                    .field("spender", b32(&body.spender))
+                    .field("witness", b32(&body.witness))
+                    .field("to", owners)
+                    .field("amounts", amounts)
+                    .field("intent", b32(&zyn_vm::commit::hash_leaf(&Self::encode_intent(intent))))
+            }
+            Op::ClaimEquivocation { claimant, body, payout, .. } => TypedData::new("ClaimEquivocation")
+                .field("claimant", b32(claimant))
+                .field("witness", b32(&body.witness))
+                .field("amount", Value::int(payout.note.amount.0))
+                .field("intent", b32(&zyn_vm::commit::hash_leaf(&Self::encode_intent(intent)))),
+            _ => {
+                use sha2::{Digest, Sha256};
+                let mut h = Sha256::new();
+                h.update(Self::encode_intent(intent));
+                let digest: [u8; 32] = h.finalize().into();
+                TypedData::new("OpaqueIntent").field("intent", Value::Bytes32(digest))
+            }
+        }
+    }
+
     fn intent_authorities(intent: &Op) -> Vec<AccountId> {
         match intent {
             Op::Spend { spender, .. } => vec![*spender],
@@ -2874,6 +3079,12 @@ impl MicrochainVm for ObjectVm {
             | Op::LendRemoveCollateral { borrower, .. } => vec![*borrower],
             Op::LendBid { bidder, .. } => vec![*bidder],
             Op::LendInsure { donor, .. } => vec![*donor],
+            Op::WitnessBond { operator, .. } | Op::ReleaseBond { operator, .. } => vec![*operator],
+            Op::Lock { owner, .. } | Op::Unlock { owner, .. } => vec![*owner],
+            // The witness quorum's countersignatures are inside the intent
+            // and checked by the VM; the payer signs the frame.
+            Op::WitnessedSpend { body, .. } => vec![body.spender],
+            Op::ClaimEquivocation { claimant, .. } => vec![*claimant],
             // LendList, LendPrices, LendLimits, LendRules and LendTime stay
             // operator-only: no user signs them.
             _ => Vec::new(),
@@ -3446,6 +3657,40 @@ impl MicrochainVm for ObjectVm {
                 e.u8(51).bytes(donor).bytes(&program.0).bytes(asset).fixed(*amount);
                 wire::inputs(&mut e, inputs);
                 wire::outputs(&mut e, change);
+            }
+            Op::WitnessBond { operator, program, keys, threshold, asset, amount, until_epoch, inputs, change } => {
+                e.u8(80).bytes(operator).bytes(&program.0).u8(*threshold).u32(keys.len() as u32);
+                for k in keys {
+                    e.bytes(k);
+                }
+                e.bytes(asset).fixed(*amount).u64(*until_epoch);
+                wire::inputs(&mut e, inputs);
+                wire::outputs(&mut e, change);
+            }
+            Op::ReleaseBond { operator, program, witness, payout } => {
+                e.u8(81).bytes(operator).bytes(&program.0).bytes(witness);
+                wire::output(&mut e, payout);
+            }
+            Op::Lock { owner, program, witness, expires_at_epoch, notes } => {
+                e.u8(82).bytes(owner).bytes(&program.0).bytes(witness).u64(*expires_at_epoch);
+                wire::inputs(&mut e, notes);
+            }
+            Op::Unlock { owner, program, notes } => {
+                e.u8(83).bytes(owner).bytes(&program.0).u32(notes.len() as u32);
+                for c in notes {
+                    e.bytes(c);
+                }
+            }
+            Op::WitnessedSpend { program, body, cert } => {
+                e.u8(84).bytes(&program.0);
+                body.encode(&mut e);
+                witness::encode_cert(&mut e, cert);
+            }
+            Op::ClaimEquivocation { claimant, program, body, cert, payout } => {
+                e.u8(85).bytes(claimant).bytes(&program.0);
+                body.encode(&mut e);
+                witness::encode_cert(&mut e, cert);
+                wire::output(&mut e, payout);
             }
             Op::Seal => {
                 e.u8(0);
@@ -4111,6 +4356,65 @@ impl MicrochainVm for ObjectVm {
                 inputs: wire::read_inputs(d)?,
                 change: wire::read_outputs(d)?,
             }),
+            80 => {
+                let operator = d.account().ok()?;
+                let program = ProgramId(d.hash().ok()?);
+                let threshold = d.u8().ok()?;
+                let n = d.u32().ok()? as usize;
+                if n > witness::MAX_WITNESS_KEYS {
+                    return None;
+                }
+                let mut keys = Vec::with_capacity(n);
+                for _ in 0..n {
+                    keys.push(d.hash().ok()?);
+                }
+                Some(Op::WitnessBond {
+                    operator,
+                    program,
+                    keys,
+                    threshold,
+                    asset: d.hash().ok()?,
+                    amount: d.fixed().ok()?,
+                    until_epoch: d.u64().ok()?,
+                    inputs: wire::read_inputs(d)?,
+                    change: wire::read_outputs(d)?,
+                })
+            }
+            81 => Some(Op::ReleaseBond {
+                operator: d.account().ok()?,
+                program: ProgramId(d.hash().ok()?),
+                witness: d.hash().ok()?,
+                payout: wire::read_output(d)?,
+            }),
+            82 => Some(Op::Lock {
+                owner: d.account().ok()?,
+                program: ProgramId(d.hash().ok()?),
+                witness: d.hash().ok()?,
+                expires_at_epoch: d.u64().ok()?,
+                notes: wire::read_inputs(d)?,
+            }),
+            83 => {
+                let owner = d.account().ok()?;
+                let program = ProgramId(d.hash().ok()?);
+                let n = d.u32().ok()? as usize;
+                let mut notes = Vec::with_capacity(n.min(1024));
+                for _ in 0..n {
+                    notes.push(d.hash().ok()?);
+                }
+                Some(Op::Unlock { owner, program, notes })
+            }
+            84 => Some(Op::WitnessedSpend {
+                program: ProgramId(d.hash().ok()?),
+                body: witness::Body::decode(d)?,
+                cert: witness::decode_cert(d)?,
+            }),
+            85 => Some(Op::ClaimEquivocation {
+                claimant: d.account().ok()?,
+                program: ProgramId(d.hash().ok()?),
+                body: witness::Body::decode(d)?,
+                cert: witness::decode_cert(d)?,
+                payout: wire::read_output(d)?,
+            }),
             _ => None,
         }
     }
@@ -4175,8 +4479,11 @@ impl MicrochainVm for ObjectVm {
         }
         // Appended only when there is one, so a state saved before the market
         // existed and one that never used it encode identically.
-        if !self.market.is_empty() {
+        if !self.market.is_empty() || !self.witness.is_empty() {
             self.market.encode(&mut e);
+        }
+        if !self.witness.is_empty() {
+            self.witness.encode(&mut e);
         }
         e.finish().to_vec()
     }
@@ -4263,11 +4570,17 @@ impl MicrochainVm for ObjectVm {
         } else {
             market::Market::default()
         };
+        let witness = if d.remaining() > 0 {
+            witness::Witnessed::decode(&mut d)?
+        } else {
+            witness::Witnessed::default()
+        };
         if d.remaining() > 0 {
             return None;
         }
         Some(ObjectVm {
             market,
+            witness,
             chain_id,
             epoch,
             seq,
@@ -4327,7 +4640,13 @@ impl MicrochainVm for ObjectVm {
             return Ok(());
         }
         let live = self.held_all();
-        let market = self.market.holdings_all();
+        // What witness bonds hold counts with the market's escrow.
+        let market = self.market.holdings_all().map(|mut m| {
+            for b in self.witness.bonds.values() {
+                market::add(&mut m, &b.asset, b.remaining.0);
+            }
+            m
+        });
         for (asset, issued) in &self.issued {
             // Live objects, plus what the market holds for somebody: pool
             // reserves, orders in the batch, claims not yet redeemed, sales
@@ -4339,7 +4658,9 @@ impl MicrochainVm for ObjectVm {
                 .map(Fixed);
             debug_assert_eq!(
                 held,
-                self.held(asset).and_then(|h| h.0.checked_add(self.market.holdings(asset)?)).map(Fixed),
+                self.held(asset)
+                    .and_then(|h| h.0.checked_add(self.market.holdings(asset)?)?.checked_add(self.witness.bonded(asset)?))
+                    .map(Fixed),
                 "one pass and the per-asset sums disagree"
             );
             let held = held.ok_or("held overflow")?;
