@@ -16,7 +16,23 @@
 //!   ZYN_REPLICA_ONCE   verify once and exit             (unset = keep watching)
 //!   ZYN_DA_KEY         opens sealed journals            (unset = cannot read them)
 //!   ZYN_MAX_IO         the chain's I/O limit, part of its root (default 16, as the node)
+//!   ZYN_REPLICA_DIR    keeps what it verified: the anchors (`chain-<id>.seen`),
+//!                      the handoffs, and a copy of every verified bundle under
+//!                      `da/` — what `zyn-standby promote` starts a sequencer
+//!                      from                          (unset = memory only)
+//!   ZYN_FENCE_KEYS     fence keys that sign sequencer handoffs (hex, comma-
+//!                      separated); with them, an anchor past a handoff must be
+//!                      signed by that term's sequencer (unset = terms not checked)
 //! ```
+//!
+//! # A second history
+//!
+//! Every anchor verified is remembered, and an index that later shows a
+//! different root at one of those epochs — or skips one to go past it — is a
+//! second history: the replica stops on it, as on any disagreement. With
+//! fence keys it also follows the sequencer handoffs (§32.8): an anchor at an
+//! epoch past a handoff that is not signed by that term's sequencer is the
+//! retired sequencer still writing, and is refused.
 //!
 //! # What "verified" means here, exactly
 //!
@@ -118,9 +134,10 @@ fn main() -> Result<(), String> {
         mirrors.len()
     );
 
+    let mut follow = Follow::from_env(chain)?;
     let mut verified_through: u64 = 0;
     loop {
-        match pass(&agent, &mirrors, chain, verified_through, zcash.as_ref(), clock.as_ref(), &mut clock_state) {
+        match pass(&agent, &mirrors, chain, verified_through, zcash.as_ref(), clock.as_ref(), &mut clock_state, &mut follow) {
             Ok(through) => {
                 if through > verified_through {
                     eprintln!(
@@ -148,6 +165,80 @@ type Zcash = (
     zyn_custody::zebra::Zebra,
 );
 
+/// What this replica keeps between passes (and, with `ZYN_REPLICA_DIR`,
+/// between runs): the anchors it verified, the handoffs it accepted, and
+/// where it copies verified bundles.
+struct Follow {
+    seen: zynzapd::standby::Seen,
+    dir: Option<std::path::PathBuf>,
+    terms: Option<zynzapd::standby::Terms>,
+}
+
+impl Follow {
+    fn from_env(chain: u32) -> Result<Follow, String> {
+        let dir = std::env::var("ZYN_REPLICA_DIR").ok().filter(|d| !d.is_empty()).map(std::path::PathBuf::from);
+        let keys = zynzapd::standby::parse_keys(&env("ZYN_FENCE_KEYS", "")).map_err(|e| format!("ZYN_FENCE_KEYS: {e}"))?;
+        let seen = match &dir {
+            Some(d) => {
+                std::fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display()))?;
+                zynzapd::standby::Seen::load(&zynzapd::standby::Seen::path(d, chain))?
+            }
+            None => zynzapd::standby::Seen::default(),
+        };
+        let terms = if keys.is_empty() {
+            eprintln!("zyn-object-replica: no ZYN_FENCE_KEYS — sequencer handoffs are not followed, so anchors are not checked for who published them");
+            None
+        } else {
+            let mut t = zynzapd::standby::Terms::new(chain, keys);
+            if let Some(d) = &dir {
+                t.load_dir(&d.join("da").join(format!("chain-{chain}")).join("terms"))?;
+            }
+            eprintln!("zyn-object-replica: following sequencer handoffs; term {} held", t.current());
+            Some(t)
+        };
+        if let Some(d) = &dir {
+            eprintln!(
+                "zyn-object-replica: keeping verified anchors and bundles in {} ({} anchor(s) remembered)",
+                d.display(),
+                seen.len()
+            );
+        }
+        Ok(Follow { seen, dir, terms })
+    }
+
+    fn cache_root(&self) -> Option<std::path::PathBuf> {
+        self.dir.as_ref().map(|d| d.join("da"))
+    }
+
+    /// Remember a verified anchor and copy its files.
+    fn keep(&mut self, chain: u32, e: &zynzapd::publish::IndexEntry, files: &[(String, Vec<u8>)], verified: &[zynzapd::publish::IndexEntry]) -> Result<(), String> {
+        let new = self.seen.record(e.epoch, e.root, e.anchor_id)?;
+        let Some(dir) = self.dir.clone() else { return Ok(()) };
+        if new {
+            self.seen.save(&zynzapd::standby::Seen::path(&dir, chain))?;
+        }
+        let root = dir.join("da");
+        for (rel, bytes) in files {
+            write_file(&root.join(rel), bytes)?;
+        }
+        let index: String = verified
+            .iter()
+            .map(|v| format!("{} {} {} {} {}\n", v.epoch, hex(&v.root), hex(&v.anchor_id), v.txid, v.height))
+            .collect();
+        write_file(&root.join(zynzapd::publish::index_rel(chain)), index.as_bytes())
+    }
+}
+
+fn write_file(path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
+    let parent = path.parent().ok_or("no parent")?;
+    std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+    let tmp = parent.join(".replica.tmp");
+    std::fs::write(&tmp, bytes)
+        .and_then(|_| std::fs::rename(&tmp, path))
+        .map_err(|e| format!("{}: {e}", path.display()))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn pass(
     agent: &ureq::Agent,
     mirrors: &[String],
@@ -156,7 +247,25 @@ fn pass(
     zcash: Option<&Zcash>,
     clock: Option<&zyn_custody::zebra::Zebra>,
     clock_state: &mut zynzapd::object_verify::ClockState,
+    follow: &mut Follow,
 ) -> Result<u64, String> {
+    // Handoffs first: whose anchors to accept is decided before any anchor.
+    if let Some(terms) = follow.terms.as_mut() {
+        let new = zynzapd::standby::fetch_handoffs(agent, mirrors, terms)
+            .map_err(|e| format!("chain {chain} rejected: {e}"))?;
+        for h in new {
+            eprintln!(
+                "zyn-object-replica: term {} — sequencer {} from epoch {} (base root {})",
+                h.term,
+                hex(&h.sequencer),
+                h.from_epoch,
+                hex(&h.base_root)
+            );
+            if let Some(root) = follow.cache_root() {
+                write_file(&root.join(zynzapd::standby::terms_rel(chain, h.term)), &h.encode())?;
+            }
+        }
+    }
     let index = fetch(agent, mirrors, &zynzapd::publish::index_rel(chain))
         .map_err(|e| format!("cannot read the index: {e}"))?;
     let entries = zynzapd::publish::parse_index(
@@ -164,6 +273,11 @@ fn pass(
     );
     if entries.is_empty() {
         return Ok(from);
+    }
+    // Before anything is replayed: does this index keep what was verified?
+    if let Err(why) = follow.seen.check_index(&entries) {
+        eprintln!("zyn-object-replica: DISAGREES: {why}");
+        return Err(format!("chain {chain} rejected: a second history"));
     }
 
     // Replay is from genesis every pass. It is the honest thing: a replica
@@ -183,12 +297,27 @@ fn pass(
     // from genesis. Only the anchored epoch's root is in the index -- the
     // epochs before it are what get the state there.
     let mut next_epoch = 0u64;
+    let mut prev_root = [0u8; 32];
+    let mut verified: Vec<zynzapd::publish::IndexEntry> = Vec::new();
     for e in &entries {
+        if e.epoch < next_epoch {
+            eprintln!("zyn-object-replica: DISAGREES at epoch {}: the index is not in epoch order", e.epoch);
+            return Err(format!("chain {chain} rejected at epoch {}", e.epoch));
+        }
         let covered = next_epoch..=e.epoch;
         next_epoch = e.epoch.saturating_add(1);
-        match verify_one(agent, mirrors, chain, e, covered, key.as_ref(), &mut vm, &mut seq, zcash, clock, clock_state) {
+        let cache = follow.dir.is_some();
+        let kept = follow.cache_root().filter(|_| follow.seen.get(e.epoch) == Some(&(e.root, e.anchor_id)));
+        let (verdict, files) = verify_one(agent, mirrors, chain, e, covered, key.as_ref(), &mut vm, &mut seq, zcash, clock, clock_state, follow.terms.as_ref(), prev_root, cache, kept.as_deref());
+        match verdict {
             Verdict::Verified { epoch, root } => {
                 through = epoch;
+                prev_root = root;
+                verified.push(e.clone());
+                if let Err(why) = follow.keep(chain, e, &files, &verified) {
+                    eprintln!("zyn-object-replica: DISAGREES at epoch {epoch}: {why}");
+                    return Err(format!("chain {chain} rejected at epoch {epoch}"));
+                }
                 if epoch > from {
                     println!("epoch {epoch} root {} OK", hex(&root));
                 }
@@ -312,7 +441,30 @@ fn fetch(agent: &ureq::Agent, mirrors: &[String], rel: &str) -> Result<Vec<u8>, 
     })
 }
 
-/// Fetch one anchor's epoch and hand it to the verifier.
+/// Fetch one path, or `None` when no mirror holds it.
+fn fetch_optional(agent: &ureq::Agent, mirrors: &[String], rel: &str) -> Result<Option<Vec<u8>>, String> {
+    let mut last = String::new();
+    for m in mirrors {
+        match agent.get(&format!("{m}/{rel}")).call() {
+            Ok(r) => {
+                let mut buf = Vec::new();
+                let mut reader = std::io::Read::take(r.into_reader(), 1 << 20);
+                std::io::Read::read_to_end(&mut reader, &mut buf).map_err(|e| e.to_string())?;
+                return Ok(Some(buf));
+            }
+            Err(ureq::Error::Status(404, _)) => {}
+            Err(e) => last = e.to_string(),
+        }
+    }
+    if last.is_empty() {
+        Ok(None)
+    } else {
+        Err(last)
+    }
+}
+
+/// Fetch one anchor's epoch and hand it to the verifier. Returns the files
+/// it verified, as fetched, for a replica that keeps them.
 #[allow(clippy::too_many_arguments)]
 fn verify_one(
     agent: &ureq::Agent,
@@ -326,43 +478,157 @@ fn verify_one(
     zcash: Option<&Zcash>,
     clock: Option<&zyn_custody::zebra::Zebra>,
     clock_state: &mut zynzapd::object_verify::ClockState,
-) -> Verdict {
+    terms: Option<&zynzapd::standby::Terms>,
+    prev_root: [u8; 32],
+    keep: bool,
+    kept: Option<&std::path::Path>,
+) -> (Verdict, Vec<(String, Vec<u8>)>) {
+    let mut files = Vec::new();
+    // What this replica already verified it reads from its own copy: a
+    // mirror can be overwritten by anyone holding its token, and a verified
+    // bundle does not change (32.7: replicas re-serve what they verified).
+    let fetch = |agent: &ureq::Agent, mirrors: &[String], rel: &str| -> Result<Vec<u8>, String> {
+        if let Some(b) = kept.and_then(|k| std::fs::read(k.join(rel)).ok()) {
+            return Ok(b);
+        }
+        fetch(agent, mirrors, rel)
+    };
+    let fetch_optional = |agent: &ureq::Agent, mirrors: &[String], rel: &str| -> Result<Option<Vec<u8>>, String> {
+        if let Some(b) = kept.and_then(|k| std::fs::read(k.join(rel)).ok()) {
+            return Ok(Some(b));
+        }
+        fetch_optional(agent, mirrors, rel)
+    };
+    let unavailable = |why: String| (Verdict::Unavailable { epoch: e.epoch, why }, Vec::new());
+    let disagrees = |why: String| (Verdict::Disagrees { epoch: e.epoch, why }, Vec::new());
     // The same layout the sequencer wrote: every covered epoch's journal sits
     // under the anchored epoch's directory. A replica reading a different path
     // would be reading a different chain.
     let dir = zynzapd::publish::rel_dir(chain, e.epoch);
+    // The anchor itself: what the index line claims must be what the file
+    // hashes to, or the bundle is not the one the index (and Zcash) names.
+    let a_rel = format!("{dir}/anchor.bin");
+    let a_bytes = match fetch(agent, mirrors, &a_rel) {
+        Ok(b) => b,
+        Err(why) => return unavailable(format!("anchor.bin: {why}")),
+    };
+    match zyn::anchor::Anchor::decode(&a_bytes) {
+        Some(a) if a.id() == e.anchor_id && a.checkpoint.state_root == e.root && a.checkpoint.epoch == e.epoch && a.checkpoint.chain_id == chain => {}
+        Some(_) => return disagrees("anchor.bin is not the anchor the index lists".into()),
+        None => return disagrees("anchor.bin does not decode".into()),
+    }
+    files.push((a_rel, a_bytes));
+    // Who published it: past a handoff, the term in force must have signed.
+    let s_rel = zynzapd::standby::term_sig_rel(chain, e.epoch);
+    let sig_bytes = match fetch_optional(agent, mirrors, &s_rel) {
+        Ok(b) => b,
+        Err(why) => return unavailable(format!("sequencer.bin: {why}")),
+    };
+    if let Some(terms) = terms {
+        let sig = match sig_bytes.as_deref().map(zynzapd::standby::TermSig::decode) {
+            Some(None) => return disagrees("sequencer.bin does not decode".into()),
+            Some(Some(s)) => Some(s),
+            None => None,
+        };
+        if let Err(why) = terms.check_anchor(e.epoch, &e.anchor_id, sig.as_ref()) {
+            return disagrees(why);
+        }
+    }
+    if let Some(b) = sig_bytes {
+        files.push((s_rel, b));
+    }
+    if keep {
+        for name in ["certificate.bin", "published.bin"] {
+            let rel = format!("{dir}/{name}");
+            match fetch(agent, mirrors, &rel) {
+                Ok(b) => files.push((rel, b)),
+                Err(why) => return unavailable(format!("{name}: {why}")),
+            }
+        }
+    }
+    let first = *covered.start();
     let mut epochs = Vec::new();
     for n in covered {
         let rel = format!("{dir}/intents/epoch-{n}.intents");
         let raw = match fetch(agent, mirrors, &rel) {
             Ok(b) => b,
-            Err(why) => {
-                return Verdict::Unavailable {
-                    epoch: e.epoch,
-                    why: format!("epoch {n}: {why}"),
-                }
-            }
+            Err(why) => return unavailable(format!("epoch {n}: {why}")),
         };
-        match zynzapd::object_verify::open_journal(raw, &rel, chain, key) {
+        match zynzapd::object_verify::open_journal(raw.clone(), &rel, chain, key) {
             Ok(plain) => epochs.push(plain),
             // Not a disagreement: the chain may be fine and this verifier is
             // not one of those allowed to read it.
-            Err(why) => {
-                return Verdict::Unavailable {
-                    epoch: e.epoch,
-                    why: format!("epoch {n}: {why}"),
-                }
-            }
+            Err(why) => return unavailable(format!("epoch {n}: {why}")),
         }
+        files.push((rel, raw));
+    }
+    // A handoff's base inside this range is a root the replay must pass
+    // through on its way: the new term continues from exactly that state, or
+    // it continues from a history this replica never had.
+    let mut stops: Vec<(usize, [u8; 32], u64, u64)> = Vec::new();
+    if let Some(terms) = terms {
+        for h in terms.handoffs() {
+            let Some(base) = h.from_epoch.checked_sub(1) else { continue };
+            if base < first || base > e.epoch {
+                continue;
+            }
+            // The last anchor at or before the base is what the new term's
+            // first anchor continues: this one, or the one before it.
+            let anchored = if base == e.epoch { e.root } else { prev_root };
+            if h.anchor_root != anchored {
+                return disagrees(format!("term {} says the last anchor before it is root {}, and this history has {}", h.term, hex(&h.anchor_root), hex(&anchored)));
+            }
+            stops.push(((base - first) as usize, h.base_root, h.base_seq, h.term));
+        }
+        stops.sort();
+    }
+    let run = |slice: &[Vec<u8>], expected: &[u8; 32], vm: &mut ObjectVm, seq: &mut u64, clock_state: &mut zynzapd::object_verify::ClockState| match clock {
+        Some(z) => zynzapd::object_verify::verify_anchor_clocked(slice, expected, vm, seq, z, clock_state),
+        None => zynzapd::object_verify::verify_anchor(slice, expected, vm, seq),
+    };
+    // `(index reached, root there, seq there)`: where the replay stands.
+    let mut start = 0usize;
+    let mut reached: Option<([u8; 32], u64)> = None;
+    let mut at_end: Vec<([u8; 32], u64, u64)> = Vec::new();
+    for (at, base_root, base_seq, term) in stops {
+        if at + 1 == epochs.len() {
+            // The base is the anchored epoch: checked once the replay is there.
+            at_end.push((base_root, base_seq, term));
+            continue;
+        }
+        if at + 1 == start {
+            // A second handoff from the same base.
+            if reached != Some((base_root, base_seq)) {
+                return disagrees(format!("term {term} continues from root {} seq {base_seq}, which this replay did not reach", hex(&base_root)));
+            }
+            continue;
+        }
+        match run(&epochs[start..=at], &base_root, vm, seq, clock_state) {
+            zynzapd::object_verify::Verdict::Verified { .. } => start = at + 1,
+            zynzapd::object_verify::Verdict::Disagrees { why } => return disagrees(format!("term {term}'s base: {why}")),
+            zynzapd::object_verify::Verdict::NotYet { why } => return unavailable(why),
+        }
+        if *seq != base_seq {
+            return disagrees(format!("term {term} continues from seq {base_seq}, and the replay is at {}", *seq));
+        }
+        reached = Some((base_root, base_seq));
     }
     // With a Zcash node, every clock post the ledger accepted is held to it,
     // and a post it cannot check yet leaves this replica where it was.
-    let verdict = match clock {
-        Some(z) => zynzapd::object_verify::verify_anchor_clocked(&epochs, &e.root, vm, seq, z, clock_state),
-        None => zynzapd::object_verify::verify_anchor(&epochs, &e.root, vm, seq),
-    };
+    let verdict = run(&epochs[start..], &e.root, vm, seq, clock_state);
     match verdict {
         zynzapd::object_verify::Verdict::Verified { root } => {
+            for (base_root, base_seq, term) in at_end {
+                if base_root != root || base_seq != *seq {
+                    return disagrees(format!(
+                        "term {term} continues from root {} seq {base_seq} at epoch {}, and the anchor there is root {} seq {}",
+                        hex(&base_root),
+                        e.epoch,
+                        hex(&root),
+                        *seq
+                    ));
+                }
+            }
             // The replay agrees. Now: does Zcash say this root existed when
             // the chain says it did?
             if let Some((scanner, zebra)) = zcash {
@@ -376,27 +642,13 @@ fn verify_one(
                             );
                         }
                     }
-                    zynzapd::object_verify::OnChain::Missing { why } => {
-                        return Verdict::Disagrees {
-                            epoch: e.epoch,
-                            why,
-                        }
-                    }
+                    zynzapd::object_verify::OnChain::Missing { why } => return disagrees(why),
                 }
             }
-            Verdict::Verified {
-                epoch: e.epoch,
-                root,
-            }
+            (Verdict::Verified { epoch: e.epoch, root }, files)
         }
-        zynzapd::object_verify::Verdict::Disagrees { why } => Verdict::Disagrees {
-            epoch: e.epoch,
-            why,
-        },
-        zynzapd::object_verify::Verdict::NotYet { why } => Verdict::Unavailable {
-            epoch: e.epoch,
-            why,
-        },
+        zynzapd::object_verify::Verdict::Disagrees { why } => disagrees(why),
+        zynzapd::object_verify::Verdict::NotYet { why } => unavailable(why),
     }
 }
 

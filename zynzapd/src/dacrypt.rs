@@ -132,7 +132,18 @@ pub fn open(root: &[u8; 32], chain: u32, label: &str, bytes: &[u8]) -> Result<Ve
 /// a mistake should fall in.
 pub fn is_confidential(rel: &str) -> bool {
     let name = rel.rsplit('/').next().unwrap_or(rel);
-    !matches!(name, "anchor.bin" | "certificate.bin" | "published.bin" | "index")
+    if matches!(name, "anchor.bin" | "certificate.bin" | "published.bin" | "index" | "sequencer.bin") {
+        return false;
+    }
+    // A sequencer handoff (`chain-<id>/terms/term-<n>.bin`): keys, epochs and
+    // roots, which every follower must read to know whose anchors to accept.
+    let mut parts = rel.rsplit('/');
+    let (_, dir) = (parts.next(), parts.next());
+    !(dir == Some("terms")
+        && name
+            .strip_prefix("term-")
+            .and_then(|n| n.strip_suffix(".bin"))
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())))
 }
 
 /// Read a root key from its hex form.
@@ -242,6 +253,9 @@ mod tests {
             "chain-11/40/certificate.bin",
             "chain-11/40/published.bin",
             "chain-11/index",
+            "chain-11/40/sequencer.bin",
+            "chain-11/terms/term-1.bin",
+            "chain-11/terms/term-12.bin",
         ] {
             assert!(!is_confidential(public), "{public}");
         }
@@ -249,6 +263,10 @@ mod tests {
             "chain-11/40/intents/epoch-42.intents",
             "chain-11/base.state",
             "chain-11/40/something-invented-next-year.bin",
+            "chain-11/40/term-1.bin",
+            "chain-11/terms/term-x.bin",
+            "chain-11/terms/term-.bin",
+            "chain-11/terms/term-1.bin.tmp",
         ] {
             assert!(is_confidential(secret), "{secret}");
         }
