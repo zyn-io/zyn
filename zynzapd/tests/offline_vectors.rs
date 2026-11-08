@@ -4,7 +4,11 @@
 //! one of the two test suites. `ZYN_WRITE_VECTORS=<path>` writes it.
 //! The keys are test keys, made from repeated bytes.
 
+use curve25519_dalek::constants::ED25519_BASEPOINT_POINT as B;
+use curve25519_dalek::edwards::CompressedEdwardsY;
+use curve25519_dalek::scalar::Scalar;
 use ed25519_dalek::{Signer, SigningKey};
+use sha2::{Digest, Sha512};
 use objectvm::witness::{self, Body, Cosig, Expected, Hop, LockedOutput, Package};
 use objectvm::{ingress, Limits, ObjectVm, Op, Output};
 use serde_json::json;
@@ -25,6 +29,39 @@ fn account(k: &SigningKey) -> [u8; 32] {
 
 fn note_json(n: &Note) -> serde_json::Value {
     json!({ "asset": hex(&n.asset), "amount": n.amount.0.to_string(), "owner": hex(&n.owner), "nonce": hex(&n.nonce) })
+}
+
+/// A signature by `key` over `msg` that a cofactored (ZIP-215) check accepts
+/// and the chain's `verify_strict` refuses: R carries the order-2 point, or
+/// R is a non-canonical encoding of the identity with s = k·a (WAL-1).
+fn lenient_only(key: &SigningKey, msg: &[u8], torsion: bool) -> [u8; 64] {
+    let a = key.to_scalar();
+    let pk = key.verifying_key().to_bytes();
+    let r = Scalar::from_bytes_mod_order([0x5d; 32]);
+    let rb: [u8; 32] = if torsion {
+        let t2 = CompressedEdwardsY([0xec, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f]).decompress().unwrap();
+        (r * B + t2).compress().to_bytes()
+    } else {
+        // The identity with y = p + 1.
+        let mut b = [0xff; 32];
+        b[0] = 0xee;
+        b[31] = 0x7f;
+        b
+    };
+    let h: [u8; 64] = Sha512::new().chain_update(rb).chain_update(pk).chain_update(msg).finalize().into();
+    let k = Scalar::from_bytes_mod_order_wide(&h);
+    let s = if torsion { r + k * a } else { k * a };
+    let mut sig = [0u8; 64];
+    sig[..32].copy_from_slice(&rb);
+    sig[32..].copy_from_slice(s.as_bytes());
+    sig
+}
+
+/// `frame` with its one Ed25519 signature replaced.
+fn with_signature(frame: &[u8], sig: &[u8; 64]) -> Vec<u8> {
+    let mut f = frame.to_vec();
+    f[87..151].copy_from_slice(sig);
+    f
 }
 
 fn vectors() -> serde_json::Value {
@@ -119,6 +156,27 @@ fn vectors() -> serde_json::Value {
     };
     assert_eq!(witness::verify_request(&req, &witness::WitnessSet { keys: keys.clone(), threshold: 2 }, &roots, vm.epoch, 100, 16).map(|(_, d)| d), Ok(digest));
     let unlock = Op::Unlock { owner: alice, program: witness::lock_program(), notes: vec![c] };
+
+    // Frames a lenient check would take and the chain refuses (WAL-1): the
+    // payer's signature with a torsioned R, and with a non-canonical R.
+    let payload = signing_payload::<ObjectVm>(&auth, &intent);
+    let refused: Vec<(&str, Vec<u8>)> = [("torsioned R", true), ("non-canonical R", false)]
+        .iter()
+        .map(|(name, torsion)| {
+            let bad = lenient_only(&payer, &payload, *torsion);
+            assert!(payer.verifying_key().verify_strict(&payload, &ed25519_dalek::Signature::from_bytes(&bad)).is_err());
+            let f = with_signature(&frame, &bad);
+            assert!(
+                matches!(zyn_vm::verify::decode_authorized::<ObjectVm>(&f, &vm), Err(_)),
+                "the chain takes the {name} frame"
+            );
+            let hop = Hop { body: body.clone(), cert: cert.clone(), valid_until_epoch: valid_until, credential: Credential::Ed25519 { key: payer.verifying_key().to_bytes(), signature: bad } };
+            let pkg = Package { proofs: vec![(proof.clone(), note)], hops: vec![hop] };
+            assert!(witness::verify_package(CHAIN, &pkg, &roots, &expected, vm.epoch, 100, 16).is_err(), "the {name} package passes");
+            (*name, f)
+        })
+        .collect();
+    assert!(zyn_vm::verify::decode_authorized::<ObjectVm>(&frame, &vm).is_ok());
     json!({
         "about": "Offline payments (witnessed notes). Built by zynzapd/tests/offline_vectors.rs; test keys only.",
         "chain": CHAIN,
@@ -158,6 +216,7 @@ fn vectors() -> serde_json::Value {
         "intent": hex(&ObjectVm::encode_intent(&intent)),
         "valid_until": valid_until,
         "frame": hex(&frame),
+        "refused_frames": refused.iter().map(|(name, f)| json!({ "name": name, "frame": hex(f) })).collect::<Vec<_>>(),
         "expected": { "note": note_json(&expected.note), "nullifier": hex(&expected.nullifier) },
         "request_message": hex(&req_msg),
         "request": hex(&req.encode().unwrap()),
