@@ -79,6 +79,24 @@ carries a nonce. The VM verifies the quorum itself, deterministically
 (ed25519 `verify_strict`), before anything mutates. `intent_authorities` is
 the spender, so the payer still signs the frame under S12/S14.
 
+### What the witness checks, and what that costs
+
+A witness that countersigned any nullifier it was asked for could be
+griefed. Anyone who has seen a published nullifier asks for it, and the
+owner's note is frozen until expiry. So before it records anything, a witness
+checks a `CosignRequest` (`objectvm::witness::verify_request`):
+- the lock proof, against a snapshot root it holds;
+- the settled hops that made any note received offline;
+- the body, held to the chain's own `check_shape`;
+- the owner's signature over `request_message(chain, witness, digest)`.
+
+The price is privacy toward the witness. It sees the request: amounts,
+recipients' account ids, and the lock's owner and commitment. It stores only
+`nullifier → digest`. The other way to stop griefing is an owner signature
+over the cosign message plus the lock proof, without the body. That reveals
+the owner but not the payment, and it gives up the shape check. Which one
+to use is the user's decision; the built default is the full check.
+
 ### Why nullifiers are declared
 
 The VM cannot check that a nullifier derives from the owner's key (`zyn_vm::object`):
@@ -115,7 +133,8 @@ taken at, and the node checks that root right after sealing (S7).
 | Who | Can | Cannot |
 |---|---|---|
 | Payer | Sign two spends of one note | Get both countersigned by an honest witness quorum; spend a locked note any other way before expiry |
-| Witness (one key, honest quorum) | Refuse service | Learn amounts, owners or the recipient; sign a spend the payer did not sign |
+| Witness (one key, honest quorum) | Refuse service; read the requests it is sent (amounts, recipients' ids) | Keep more than nullifier and digest by design; sign a spend the payer did not sign |
+| Stranger near the witness | Send it requests | Get a nullifier recorded: only an owner-signed spend of a proven lock is |
 | Witness quorum (dishonest) | Countersign a nullifier twice | Do it without leaving proof: the second recipient claims the bond |
 | Recipient | Refuse or delay sync | Change the intent: the payer's signature and the certificate both cover it |
 | Operator | Read amounts (tier 2, as today); censor | Apply a spend without a valid certificate; censor without a `ZYF` refusal record |
