@@ -121,7 +121,15 @@ test('a label written to look like the badge or an id is cleaned or refused', ()
     assert.ok(!/official/i.test(text), `${name} -> ${text}`);
     assert.ok(!/[\n(),\[\]]/.test(part.name ?? ''), `${name} -> ${part.name}`);
     assert.ok((part.name ?? '').length <= 32);
+    assert.ok(part.name === null || /^[A-Za-z0-9 ._-]+$/.test(part.name), `${name} -> ${part.name}`);
   }
+  // Look-alikes: fullwidth, Greek and Cyrillic letters, combining marks, brackets from other scripts.
+  for (const name of ['ＺＥＣ ｏｆｆｉｃｉａｌ', 'ZEC \u03bffficial', 'ZEC оfficial', 'ZEC\u0301', 'ZEC \u3010official\u3011', 'ZEC \uff08x\uff09', 'ZEC\u200b', 'O.F.F.I.C.I.A.L', 'ZEC.zy-OFFICIAL']) {
+    assert.equal(safeName(name), null, JSON.stringify(name));
+  }
+  // NFKC turns a fullwidth ASCII name into the plain one, which is allowed.
+  assert.equal(safeName('ＺＥＣ'), 'ZEC');
+  assert.equal(safeName('  Cave  Coin '), 'Cave Coin');
   assert.equal(safeName('ZEC.zy'), 'ZEC.zy');
   assert.equal(safeName(`a${'0'.repeat(64)}`), null);
   assert.equal(safeName('Official Zcash'), null);

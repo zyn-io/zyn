@@ -43,7 +43,7 @@ The full statement is the top of `README.md`; an app built on Zyn inherits it.
   account, `program`, every field in wire order, amounts as `Amount { asset, amount, decimals }` (or `Units` when a
   named object fixes the asset), notes created as `Note { owner, value }`, then `intentHash`. A created note's nonce
   and sealed copy are the only parts left out; `intentHash` binds them. `typedIntent(op | bytes)` reproduces it from
-  the bytes; `describeOp(op, { me, name, official, validUntilEpoch })` turns it into structured rows for an approval screen: text parts and id parts `{ id, you, official, name }`. Draw the official badge as its own element from `official` (only exact addresses in the official set, DECISIONS §66.16), never from `name`, which anyone can choose; `name` is already cleaned by `safeName`. `rowText`/`describeText` give the text form: id and badge first, the label last and quoted;
+  the bytes; `describeOp(op, { me, name, official, validUntilEpoch })` turns it into structured rows for an approval screen: text parts and id parts `{ id, you, official, name }`. Draw the official badge as its own element from `official` (only exact addresses in the official set, DECISIONS §66.16), never from `name`, which anyone can choose; `name` has passed `safeName` (NFKC, then ASCII letters, digits, spaces and `._-` only, else no name). `rowText`/`describeText` give the text form: id and badge first, the label last and quoted;
   `client.submit(signer, op, { review })` shows them before signing. Ed25519 frames sign the encoding, so this is
   display; an EVM wallet signs the EIP-712 digest of the rendering (`evmDigest`), which on 26460 and 212 stays the
   opaque `OpaqueIntent` until the chain's activation epoch (`typedFrom`).

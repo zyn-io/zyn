@@ -134,7 +134,7 @@ export function evmDigest(chain: number, epoch: bigint | number, validUntilEpoch
 // choose (launches are permissionless, DECISIONS §66.16), and one can be
 // written to look like a badge. `rowText` is the text form for terminals and
 // logs: the id and the badge first, the label last, quoted and cleaned
-// (`safeName`).
+// (`safeName`: an ASCII allowlist after NFKC, else no label).
 
 export interface DescribeOptions {
   /// The holder's account: shown as "you".
@@ -168,20 +168,20 @@ export interface Described {
   rows: Row[];
 }
 
-const NAME_MAX = 32;
-
-/// A label cleaned for showing beside an id, or null when it must not be
-/// shown at all: control and line characters, quotes, brackets, parentheses
-/// and commas are removed, the length capped; a label holding 64 hex
-/// characters (an id of its own) or the word "official" is refused.
+/// A label fit to show beside an id, or null when only the id is shown:
+/// after NFKC it may hold only ASCII letters, digits, spaces and `._-`, at
+/// most 32 of them, and neither 64 hex characters (an id of its own) nor the
+/// word "official", however it is split.
 export function safeName(name: string | undefined | null): string | null {
   if (typeof name !== 'string') return null;
-  const clean = name.replace(/[\p{C}\p{Zl}\p{Zp}"'`()[\]{}<>,]/gu, '').replace(/\s+/g, ' ').trim();
-  // Checked on the whole label with spaces gone, so neither can be split up
-  // or hidden past the length cap.
-  const squashed = clean.replace(/\s/g, '');
+  const n = name.normalize('NFKC').trim().replace(/ +/g, ' ');
+  // An allowlist, not a denylist: anything outside it (a look-alike letter,
+  // a combining mark, a bracket from another script) and no name is shown.
+  if (!/^[A-Za-z0-9 ._-]{1,32}$/.test(n)) return null;
+  // Checked with every separator gone, so neither can be split up.
+  const squashed = n.replace(/[^A-Za-z0-9]/g, '');
   if (/official/i.test(squashed) || /[0-9a-f]{64}/i.test(squashed)) return null;
-  return clean.slice(0, NAME_MAX) || null;
+  return n;
 }
 
 /// A part as text: `you`, or `<id> [official] "<label>"`.
