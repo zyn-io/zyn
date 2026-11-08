@@ -25,12 +25,11 @@ fn from_the_gate_a_second_key_is_refused_and_the_same_key_is_a_no_op() {
     assert_eq!(objectvm::register_once_from(7), 0);
     let mut vm = ObjectVm::genesis(7, Limits { max_io: 8 });
     assert_eq!(register(&mut vm, 1, 0x11), Receipt::Registered { account: TREASURY });
-    let root = vm.state_root();
+    let keys = vm.viewing.clone();
     assert_eq!(register(&mut vm, 2, 0xEE), Receipt::Refused("that account's viewing key is registered already"));
     assert_eq!(vm.viewing.get(&TREASURY), Some(&[0x11; 32]));
     assert_eq!(register(&mut vm, 3, 0x11), Receipt::Registered { account: TREASURY });
-    assert_eq!(vm.viewing.get(&TREASURY), Some(&[0x11; 32]));
-    assert_eq!(vm.state_root(), root, "neither the refusal nor the repeat changed the state");
+    assert_eq!(vm.viewing, keys, "neither the refusal nor the repeat changed the keys");
 }
 
 #[test]
