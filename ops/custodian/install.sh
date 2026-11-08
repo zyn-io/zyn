@@ -12,6 +12,10 @@
 #                             after the ceremony: check, then start the custodian
 #                             and the primary tunnel (the standby tunnel stays off)
 #   ops/custodian/install.sh --status
+#   ops/custodian/install.sh --check-env <file>
+#                             the checks --start makes on custodian.env, alone
+#                             (no root needed): no placeholder, no unsafe
+#                             override, and on 26460 a spend policy and its key
 #
 # The host takes no inbound connection for custody: it opens the tunnels.
 set -euo pipefail
@@ -28,11 +32,32 @@ while [ $# -gt 0 ]; do
     --pin) mode=pin; pin_name=${2:?}; pin_file=${3:?}; shift 3 ;;
     --start) mode=start; shift ;;
     --status) mode=status; shift ;;
-    -h|--help) sed -n '2,18p' "$0"; exit 0 ;;
+    --check-env) mode=check-env; check_file=${2:?}; shift 2 ;;
+    -h|--help) sed -n '2,22p' "$0"; exit 0 ;;
     *) die "unknown argument: $1" ;;
   esac
 done
+# check_env <custodian.env>: refuse what would start a share unsafely. The
+# custodian's own error, when it does not start without a policy, names the
+# override that signs anything: this refuses that override wherever it is.
+check_env() {
+  local f=$1 chain
+  [ -f "$f" ] || die "no $f"
+  if grep -nE '^[^#]*<[A-Z_]+>' "$f"; then die "$f still has placeholders"; fi
+  if grep -nE '^[[:space:]]*(export[[:space:]]+)?ZYN_CUSTODY_UNSAFE_BLIND_[A-Z_]*=' "$f"; then
+    die "$f sets a ZYN_CUSTODY_UNSAFE_BLIND_* override: the custodian would sign anything the coordinator sends. Remove it; ask the team for the policy lines instead (custodian.env.example)"
+  fi
+  chain=$(sed -n 's/^ZYN_CUSTODY_CHAIN=//p' "$f" | tail -1)
+  [ -n "$chain" ] || die "$f has no ZYN_CUSTODY_CHAIN"
+  if [ "$chain" = 26460 ]; then
+    grep -qE '^ZYN_CUSTODY_POLICY=(observe|enforce)$' "$f" || die "$f: a mainnet share needs ZYN_CUSTODY_POLICY=observe or enforce"
+    grep -qE '^ZYN_CUSTODY_VAULT_FVK=/' "$f" || die "$f: a mainnet share needs ZYN_CUSTODY_VAULT_FVK (the viewing.hex beside the share)"
+    grep -qE '^ZYN_CUSTODY_REPLICA_KEYS=[0-9a-f]{64}' "$f" || die "$f: a mainnet share needs ZYN_CUSTODY_REPLICA_KEYS (the team gives them)"
+  fi
+  echo "  $f: ok"
+}
 [ ${#tunnels[@]} -gt 0 ] || tunnels=(primary standby)
+if [ "$mode" = check-env ]; then check_env "$check_file"; exit 0; fi
 [ "$(id -u)" = 0 ] || die "run as root"
 command -v systemctl >/dev/null || die "this needs systemd"
 
@@ -58,7 +83,7 @@ pin)
   exit 0 ;;
 start)
   [ -f $etc/custodian.env ] || die "run install.sh first"
-  grep -nE '^[^#]*<[A-Z_]+>' $etc/custodian.env && die "$etc/custodian.env still has placeholders"
+  check_env $etc/custodian.env
   [ "$(share_count)" = 1 ] || die "$state/share must hold exactly one share-*.bin (it holds $(share_count))"
   [ -f $state/share/public.bin ] || die "$state/share/public.bin is missing"
   for f in $state/share/share-*.bin; do p=$(stat -c %a "$f"); [ "$p" = 600 ] || die "$f is mode $p; shares are 600"; done
@@ -77,6 +102,9 @@ start)
     echo "  the standby tunnel is installed and OFF: the team asks you to start it only on a promotion"
   fi
   journalctl -u zyn-custodian -n 3 --no-pager | sed 's/^/  /'
+  if grep -q '^ZYN_CUSTODY_LEDGER_INIT=yes' $etc/custodian.env; then
+    echo "  the outflow ledger exists now: remove ZYN_CUSTODY_LEDGER_INIT=yes from $etc/custodian.env (a later start with it would forget what was signed)"
+  fi
   exit 0 ;;
 esac
 

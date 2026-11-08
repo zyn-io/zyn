@@ -168,8 +168,14 @@ mainnet.
    machine and stores it where nobody else's is (RUNBOOK §5f, DECISIONS §60).
 7. **Configure and start the custodians.** Each sets `/etc/zyn-custody/custodian.env`:
    `ZYN_CUSTODY_COORDINATORS` = the coordinator public key the team gives,
-   `ZYN_CUSTODY_CHAIN` = 26460 (or 212). Then `sudo ops/custodian/install.sh --start`
-   starts the custodian and the primary tunnel.
+   `ZYN_CUSTODY_CHAIN` = 26460 (or 212), and the spend-policy lines in
+   `custodian.env.example` (policy, viewing key, caps, replica keys, fence keys; the
+   team gives the values). A mainnet share does not start without them. Never set a
+   `ZYN_CUSTODY_UNSAFE_BLIND_*` variable, whatever an error says: `--start` refuses
+   it. Then `sudo ops/custodian/install.sh --start` checks the file
+   (`install.sh --check-env <file>` runs the same checks alone) and starts the
+   custodian and the primary tunnel. Remove `ZYN_CUSTODY_LEDGER_INIT=yes` once it
+   has started.
 8. **The coordinator side (team).** In the node's env:
    `ZYN_CUSTODIANS=127.0.0.1:8212@1,127.0.0.1:8213@2,127.0.0.1:<outside port>@3`
    (each entry pinned to its share index), `ZYN_VAULT_FVK` and the new vault's
