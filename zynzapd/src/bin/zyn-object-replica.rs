@@ -15,6 +15,9 @@
 //!   ZYN_NETWORK        mainnet | testnet                (testnet)
 //!   ZYN_REPLICA_ONCE   verify once and exit             (unset = keep watching)
 //!   ZYN_DA_KEY         opens sealed journals            (unset = cannot read them)
+//!   ZYN_DA_KEY_FILE, ZYN_VAULT_FVK_FILE
+//!                      the same, read from a file (what `zyn-verifier open-keys`
+//!                      writes); set either form, not both
 //!   ZYN_MAX_IO         the chain's I/O limit, part of its root (default 16, as the node)
 //!   ZYN_REPLICA_DIR    keeps what it verified: the anchors (`chain-<id>.seen`),
 //!                      the handoffs, and a copy of every verified bundle under
@@ -30,6 +33,10 @@
 //!   ZYN_REPLICA_ATTEST_MIRRORS  url|token,… to PUT that attestation to, as
 //!                      `chain-<id>/attest/<key>.bin` (unset = local file only)
 //!   ZYN_ZEC_ASSET      the ZEC asset id, as the node's (default XZEC)
+//!   ZYN_FENCE_TERM     <term>:<handoff id>, the latest handoff, given here so
+//!                      a mirror that lost or withholds it cannot roll this
+//!                      replica back to an earlier term (`zyn-standby promote`
+//!                      prints it)                    (unset = none)
 //! ```
 //!
 //! # A second history
@@ -83,7 +90,41 @@ enum Verdict {
     Disagrees { epoch: u64, why: String },
 }
 
+/// `NAME_FILE` names a file holding `NAME`'s value, so a secret lives in a
+/// file of its own (mode 600) rather than in an environment file or a
+/// command line: what `zyn-verifier open-keys` writes. Setting both is
+/// refused, so it is never unclear which one is in use.
+fn secret_from_file(name: &str) -> Result<(), String> {
+    let file_var = format!("{name}_FILE");
+    let Some(path) = std::env::var(&file_var).ok().filter(|p| !p.is_empty()) else { return Ok(()) };
+    if std::env::var(name).is_ok_and(|v| !v.is_empty()) {
+        return Err(format!("{name} and {file_var} are both set; set one"));
+    }
+    let value = std::fs::read_to_string(&path).map_err(|e| format!("{file_var}: cannot read {path}: {e}"))?;
+    let value = value.trim();
+    if name == "ZYN_DA_KEY" {
+        zynzapd::dacrypt::key_from_hex(value).map_err(|e| format!("{file_var} ({path}): {e}"))?;
+    }
+    // Single-threaded here, before anything else reads the environment.
+    std::env::set_var(name, value);
+    Ok(())
+}
+
+/// What the last completed pass established, beside the anchors it
+/// remembers: `zyn-verifier attest` signs from this.
+fn write_status(dir: &std::path::Path, chain: u32, through: u64, zcash: bool, terms: Option<u64>) -> Result<(), String> {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let text = format!(
+        "through {through}\nzcash {}\nterms {}\nat {now}\n",
+        if zcash { "yes" } else { "no" },
+        terms.map(|t| t.to_string()).unwrap_or_else(|| "off".into())
+    );
+    write_file(&dir.join(format!("chain-{chain}.status")), text.as_bytes())
+}
+
 fn main() -> Result<(), String> {
+    secret_from_file("ZYN_DA_KEY")?;
+    secret_from_file("ZYN_VAULT_FVK")?;
     let chain: u32 = env("ZYN_CHAIN_ID", "212").parse().map_err(|_| "ZYN_CHAIN_ID")?;
     zynzapd::alert::init(chain);
     if let Ok(l) = std::env::var("ZYN_HEALTH_LISTEN") {
@@ -166,6 +207,11 @@ fn main() -> Result<(), String> {
         }
         match result {
             Ok(through) => {
+                if let Some(dir) = follow.dir.clone() {
+                    if let Err(e) = write_status(&dir, chain, through, zcash.is_some(), follow.terms.as_ref().map(|t| t.current())) {
+                        eprintln!("zyn-object-replica: cannot write its status: {e}");
+                    }
+                }
                 if through > verified_through {
                     eprintln!(
                         "zyn-object-replica: chain {chain} verified through epoch {through}"
@@ -207,6 +253,9 @@ struct Follow {
     /// The newest anchor verified in the last pass, and the leaves of the
     /// exits its state owes: what this replica attests.
     latest: Option<(u64, [u8; 32], [u8; 32], Vec<[u8; 32]>)>,
+    /// The term this follower must hold (`ZYN_FENCE_TERM`), whatever the
+    /// mirrors serve.
+    pin: Option<zynzapd::standby::TermPin>,
 }
 
 impl Follow {
@@ -220,6 +269,10 @@ impl Follow {
             }
             None => zynzapd::standby::Seen::default(),
         };
+        let pin = zynzapd::standby::TermPin::from_env()?;
+        if pin.is_some() && keys.is_empty() {
+            return Err("ZYN_FENCE_TERM is set and ZYN_FENCE_KEYS is not: a pinned term cannot be checked without the fence keys".into());
+        }
         let terms = if keys.is_empty() {
             eprintln!("zyn-object-replica: no ZYN_FENCE_KEYS — sequencer handoffs are not followed, so anchors are not checked for who published them");
             None
@@ -238,7 +291,10 @@ impl Follow {
                 seen.len()
             );
         }
-        Ok(Follow { seen, dir, terms, latest: None })
+        if let Some(p) = &pin {
+            eprintln!("zyn-object-replica: ZYN_FENCE_TERM pins term {}; nothing is followed until that handoff is held", p.term);
+        }
+        Ok(Follow { seen, dir, terms, latest: None, pin })
     }
 
     fn cache_root(&self) -> Option<std::path::PathBuf> {
@@ -356,6 +412,12 @@ fn pass(
                 write_file(&root.join(zynzapd::standby::terms_rel(chain, h.term)), &h.encode())?;
             }
         }
+    }
+    if let (Some(pin), Some(terms)) = (follow.pin.as_ref(), follow.terms.as_ref()) {
+        pin.check(terms).map_err(|e| {
+            eprintln!("zyn-object-replica: {e}");
+            format!("chain {chain} rejected: {e}")
+        })?;
     }
     let index = fetch(agent, mirrors, &zynzapd::publish::index_rel(chain))
         .map_err(|e| format!("cannot read the index: {e}"))?;

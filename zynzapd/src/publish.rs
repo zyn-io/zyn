@@ -655,6 +655,48 @@ pub mod http {
             || crate::dacrypt::is_sealed(prefix)
     }
 
+    /// Files a mirror keeps exactly as first written: the sequencer handoffs
+    /// (`chain-<id>/terms/…`). Every other file is a cache of something
+    /// verifiable elsewhere; these are what fence a retired sequencer, and a
+    /// mirror that let one be replaced or emptied would let anyone holding
+    /// a PUT token roll followers back to an earlier term.
+    pub fn is_append_only(rel: &str) -> bool {
+        let mut parts = rel.trim_start_matches('/').split('/');
+        matches!((parts.next(), parts.next(), parts.next(), parts.next()),
+            (Some(c), Some("terms"), Some(f), None) if c.starts_with("chain-") && !f.is_empty())
+    }
+
+    enum WriteOnce {
+        Differs,
+        Io,
+    }
+
+    /// Write `bytes` at `path` unless a file is there. `Ok(true)` written,
+    /// `Ok(false)` already there with the same bytes. Atomic against a
+    /// concurrent writer: the final name is claimed with a hard link, which
+    /// never replaces.
+    fn write_once(path: &Path, bytes: &[u8]) -> Result<bool, WriteOnce> {
+        let same = |p: &Path| match std::fs::read(p) {
+            Ok(b) if b == bytes => Ok(false),
+            Ok(_) => Err(WriteOnce::Differs),
+            Err(_) => Err(WriteOnce::Io),
+        };
+        if path.exists() {
+            return same(path);
+        }
+        let parent = path.parent().ok_or(WriteOnce::Io)?;
+        std::fs::create_dir_all(parent).map_err(|_| WriteOnce::Io)?;
+        let tmp = parent.join(format!(".{}.{}.once", path.file_name().and_then(|n| n.to_str()).unwrap_or("file"), std::process::id()));
+        std::fs::write(&tmp, bytes).map_err(|_| WriteOnce::Io)?;
+        let linked = std::fs::hard_link(&tmp, path);
+        let _ = std::fs::remove_file(&tmp);
+        match linked {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => same(path),
+            Err(_) => Err(WriteOnce::Io),
+        }
+    }
+
     /// Token comparison that takes the same time wherever the two differ:
     /// both sides are hashed first, so length leaks nothing either.
     fn token_ok(given: Option<&str>, token: &str) -> bool {
@@ -750,6 +792,16 @@ pub mod http {
                 let by = Deadline::after(opts.head_deadline);
                 if !allowed(&rel_text, &body, opts) {
                     return respond(&mut s, by, 422, "Unprocessable Entity", b"this file carries ownership and is not sealed");
+                }
+                if is_append_only(&rel_text) {
+                    // A handoff, once here, stays as it is: the same bytes
+                    // again are a retry; anything else is someone rolling
+                    // the fence back with a token the old sequencer held.
+                    return match write_once(&root.join(&rel), &body) {
+                        Ok(true) | Ok(false) => respond(&mut s, by, 201, "Created", b""),
+                        Err(WriteOnce::Differs) => respond(&mut s, by, 409, "Conflict", b"handoffs are written once"),
+                        Err(WriteOnce::Io) => respond(&mut s, by, 500, "Internal Server Error", b""),
+                    };
                 }
                 match super::write_atomic(&root.join(&rel), &body) {
                     Ok(()) => respond(&mut s, by, 201, "Created", b""),
@@ -1122,6 +1174,39 @@ mod tests {
         // An empty confidential file (what a failed seal produces) is not sealed.
         fs::write(dir.join("chain-4/9/snapshot"), b"").unwrap();
         assert!(raw(port, b"GET /chain-4/9/snapshot HTTP/1.1\r\nHost: x\r\n\r\n").starts_with(b"HTTP/1.1 404"));
+    }
+
+    /// Handoffs are written once. A mirror token the retired sequencer still
+    /// holds must not be able to replace one (or blank it), which would roll
+    /// every follower that reads this mirror back to the earlier term.
+    #[test]
+    fn a_mirror_never_replaces_a_handoff() {
+        let dir = tmp("terms-once");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let d = dir.clone();
+        std::thread::spawn(move || http::serve(d, listener, Some("tok".into())));
+        let rel = "chain-4/terms/term-1.bin";
+        assert!(put_raw(port, rel, b"handoff one").starts_with(b"HTTP/1.1 201"));
+        // The same bytes again: a publisher's retry, accepted.
+        assert!(put_raw(port, rel, b"handoff one").starts_with(b"HTTP/1.1 201"));
+        // Different bytes, or none: refused, and the file is unchanged.
+        for body in [&b"handoff two"[..], &b""[..]] {
+            let got = put_raw(port, rel, body);
+            assert!(got.starts_with(b"HTTP/1.1 409"), "{}", String::from_utf8_lossy(&got));
+        }
+        assert_eq!(fs::read(dir.join(rel)).unwrap(), b"handoff one");
+        // There is no DELETE.
+        let got = raw(port, format!("DELETE /{rel} HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer tok\r\n\r\n").as_bytes());
+        assert!(got.starts_with(b"HTTP/1.1 405"), "{}", String::from_utf8_lossy(&got));
+        assert!(dir.join(rel).exists());
+        // Other files are still a cache the sequencer rewrites.
+        assert!(put_raw(port, "chain-4/index", b"a").starts_with(b"HTTP/1.1 201"));
+        assert!(put_raw(port, "chain-4/index", b"b").starts_with(b"HTTP/1.1 201"));
+        assert!(http::is_append_only("chain-26460/terms/term-7.bin"));
+        assert!(!http::is_append_only("chain-26460/7/anchor.bin"));
+        assert!(!http::is_append_only("chain-26460/terms"));
+        assert!(!http::is_append_only("other/terms/term-1.bin"));
     }
 
     /// A client sending a byte every few hundred milliseconds beats any

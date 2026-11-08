@@ -1,0 +1,118 @@
+#!/usr/bin/env bash
+# zyn-restore — bring an off-box backup into a standby (RUNBOOK §5h-ter).
+#
+#   zyn-restore stage --from <backup> --identity <offline key file> --stage <dir>
+#       fetch (a file, rclone:<remote>:<path> or scp:<user>@<host>:<path>), open
+#       with the offline key, unpack into <dir>, and check every file against
+#       the MANIFEST. Prints what the backup holds and when it was taken.
+#       <dir>/data holds the vault note trees: point ZYN_VAULT_NOTES at it for
+#       `zyn-standby check-notes` and `zyn-standby promote`.
+#
+#   zyn-restore into --stage <dir> --data-dir <promoted data dir> --chain <id> [--extras-root <dir>]
+#       after `zyn-standby promote`: copy the node's files from the stage into
+#       the new data directory. It never overwrites a file the promotion wrote,
+#       and never restores a halt file. Extras (exit reveals, attributions,
+#       bridge state) go under --extras-root at their original paths; without
+#       it they are listed for you to place.
+#
+# The offline key is needed only for `stage`. Run `stage` where the key is (or
+# bring the key to the standby for the one command), and copy the stage over.
+set -euo pipefail
+die() { echo "zyn-restore: $*" >&2; exit 1; }
+sum() { (sha256sum "$1" 2>/dev/null || shasum -a 256 "$1") | cut -d' ' -f1; }
+cmd=${1:-}; shift || true
+from="" identity="" stage="" data="" chain="" extras=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --from) from=${2:?}; shift 2 ;;
+    --identity) identity=${2:?}; shift 2 ;;
+    --stage) stage=${2:?}; shift 2 ;;
+    --data-dir) data=${2:?}; shift 2 ;;
+    --chain) chain=${2:?}; shift 2 ;;
+    --extras-root) extras=${2:?}; shift 2 ;;
+    *) die "unknown argument: $1" ;;
+  esac
+done
+seal=${ZYN_SEAL:-$(command -v zyn-seal || echo /usr/local/bin/zyn-seal)}
+umask 077
+
+check_manifest() {
+  local s=$1 bad=0 n=0
+  [ -f "$s/MANIFEST" ] || die "$s has no MANIFEST"
+  head -1 "$s/MANIFEST" | grep -qx 'zyn-backup/1' || die "$s/MANIFEST is not a zyn-backup/1 manifest"
+  while read -r tag h size path; do
+    [ "$tag" = file ] || continue
+    case "$path" in /*|*..*) die "the manifest names a path outside the backup: $path" ;; esac
+    n=$((n + 1))
+    if [ ! -f "$s/$path" ] || [ "$(sum "$s/$path")" != "$h" ] || [ "$(wc -c < "$s/$path" | tr -d ' ')" != "$size" ]; then
+      echo "  BAD $path" >&2; bad=1
+    fi
+  done < "$s/MANIFEST"
+  # Nothing unlisted either.
+  local listed actual
+  listed=$(awk '$1=="file"{print $4}' "$s/MANIFEST" | LC_ALL=C sort)
+  actual=$( (cd "$s" && find data extra -type f 2>/dev/null) | LC_ALL=C sort)
+  [ "$listed" = "$actual" ] || { echo "  files in the backup and in its manifest differ" >&2; bad=1; }
+  [ $bad = 0 ] || die "the backup does not match its manifest"
+  echo "$n"
+}
+
+case "$cmd" in
+stage)
+  [ -n "$from" ] && [ -n "$identity" ] && [ -n "$stage" ] || die "stage --from <backup> --identity <key file> --stage <dir>"
+  [ -x "$seal" ] || die "zyn-seal not found (ZYN_SEAL)"
+  [ ! -e "$stage" ] || [ -z "$(ls -A "$stage" 2>/dev/null)" ] || die "$stage exists and is not empty"
+  mkdir -p "$stage"
+  local_file=$from
+  case "$from" in
+    rclone:*) local_file="$stage.download"; rclone copyto "${from#rclone:}" "$local_file" ;;
+    scp:*) local_file="$stage.download"; scp -q -o BatchMode=yes ${ZYN_BACKUP_SSH_KEY:+-i "$ZYN_BACKUP_SSH_KEY"} \
+             ${ZYN_BACKUP_KNOWN_HOSTS:+-o StrictHostKeyChecking=yes -o UserKnownHostsFile="$ZYN_BACKUP_KNOWN_HOSTS"} "${from#scp:}" "$local_file" ;;
+  esac
+  [ -f "$local_file" ] || die "$local_file does not exist"
+  tarball="$stage.tar"
+  rm -f "$tarball"
+  "$seal" open --identity "$identity" "$local_file" "$tarball" || die "the backup does not open with that key (wrong key, or altered)"
+  # Refuse absolute paths and .. in the archive before unpacking.
+  if tar -tf "$tarball" | grep -qE '(^/|(^|/)\.\.(/|$))'; then rm -f "$tarball"; die "the archive holds a path outside it"; fi
+  tar -C "$stage" -xpf "$tarball"; rm -f "$tarball"
+  [ "$local_file" = "$from" ] || rm -f "$local_file"
+  n=$(check_manifest "$stage")
+  echo "opened and checked: $n file(s), every one matching its manifest"
+  grep -E '^(chain|host|created|node) ' "$stage/MANIFEST" | sed 's/^\([a-z]*\) /  \1: /'
+  echo "  vault note trees: $(ls "$stage/data" | grep -c '^notes-' || true) (ZYN_VAULT_NOTES=$stage/data)"
+  ;;
+into)
+  [ -n "$stage" ] && [ -n "$data" ] && [ -n "$chain" ] || die "into --stage <dir> --data-dir <dir> --chain <id> [--extras-root <dir>]"
+  [[ $chain =~ ^[0-9]+$ ]] || die "--chain is a number"
+  grep -qx "chain $chain" "$stage/MANIFEST" || die "this backup is not for chain $chain"
+  check_manifest "$stage" > /dev/null
+  [ -d "$data" ] || die "$data does not exist: run zyn-standby promote first, then restore into what it wrote"
+  [ -f "$data/chain-$chain.promoted" ] || die "$data holds no chain-$chain.promoted: restore into a promoted data directory only"
+  [ ! -e "$data/chain-$chain.halted" ] || die "$data is halted"
+  copied=0
+  for f in "$stage"/data/*; do
+    [ -f "$f" ] || continue
+    b=$(basename "$f")
+    case "$b" in *.halted|*.promoted|*.object-state|*.published|*.seen) echo "  skipped $b (never restored)"; continue ;; esac
+    case "$b" in "chain-$chain."*|"notes-$chain-"*|sale-*.json|"forced-$chain-"*) ;; *) echo "  skipped $b (not this chain's)"; continue ;; esac
+    if [ -e "$data/$b" ]; then die "$data/$b exists: the promotion wrote it, or a restore already ran. Nothing more was copied"; fi
+    cp -p "$f" "$data/$b.restore" && mv "$data/$b.restore" "$data/$b"
+    echo "  restored $b"; copied=$((copied + 1))
+  done
+  if [ -d "$stage/extra" ] && [ -n "$(cd "$stage/extra" && find . -type f | head -1)" ]; then
+    if [ -n "$extras" ]; then
+      (cd "$stage/extra" && find . -type f) | while read -r f; do
+        t="$extras/${f#./}"
+        [ ! -e "$t" ] || die "$t exists; not overwriting it"
+        mkdir -p "$(dirname "$t")"; cp -p "$stage/extra/${f#./}" "$t"; echo "  restored /${f#./} -> $t"
+      done
+    else
+      echo "  extras, to place by hand (or pass --extras-root /):"
+      (cd "$stage/extra" && find . -type f | sed 's#^\.#    /#')
+    fi
+  fi
+  echo "restored $copied file(s) into $data. Start the node: it checks the note trees' roots against Zcash and resumes from them"
+  ;;
+*) sed -n '2,22p' "$0"; exit 2 ;;
+esac

@@ -1,0 +1,34 @@
+[Unit]
+Description=Zyn outside verifier: replay and check every anchor (verify only)
+Documentation=https://github.com/zyn-io/zyn/blob/main/docs/VERIFIER.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=zyn-verifier
+Group=zyn-verifier
+EnvironmentFile=/etc/zyn-verifier/verifier.env
+ExecStart=/usr/local/bin/zyn-object-replica
+Restart=always
+RestartSec=30
+# It holds no signing key and needs nothing but its own directory and the network.
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictAddressFamilies=AF_INET AF_INET6
+CapabilityBoundingSet=
+ReadWritePaths=/var/lib/zyn-verifier/replica
+ReadOnlyPaths=/var/lib/zyn-verifier/keys
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

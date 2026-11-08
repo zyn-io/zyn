@@ -1,0 +1,28 @@
+# docker compose -f ops/verifier/compose.yml up -d
+#
+# verifier.env: the verify-only configuration (verifier.env.example). With
+# compose, ZYN_ZEBRA_HOST is your Zebra as the container sees it (host.docker.internal,
+# or a service on the same network). The state volume holds the replica's memory,
+# the keys from the handover and the verifier key; back it up.
+services:
+  replica:
+    image: zyn-verifier
+    build: { context: ../.., dockerfile: ops/verifier/Dockerfile }
+    env_file: verifier.env
+    volumes: [ "state:/var/lib/zyn-verifier" ]
+    restart: always
+    read_only: true
+    cap_drop: [ ALL ]
+    security_opt: [ "no-new-privileges:true" ]
+  attest:
+    image: zyn-verifier
+    env_file: verifier.env
+    volumes: [ "state:/var/lib/zyn-verifier" ]
+    restart: always
+    read_only: true
+    network_mode: none
+    cap_drop: [ ALL ]
+    security_opt: [ "no-new-privileges:true" ]
+    entrypoint: [ "/bin/sh", "-c", "while :; do /usr/local/bin/zyn-verifier attest --key \"$$ZYN_VERIFIER_KEY\" --replica-dir \"$$ZYN_REPLICA_DIR\" --chain \"$$ZYN_CHAIN_ID\" --out-dir \"$$ZYN_ATTEST_DIR\" || true; sleep 900; done" ]
+volumes:
+  state: {}

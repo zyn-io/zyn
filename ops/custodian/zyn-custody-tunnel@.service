@@ -1,0 +1,34 @@
+# zyn-custody-tunnel@primary.service, zyn-custody-tunnel@standby.service, …
+# Settings: /etc/zyn-custody/tunnel-%i.env (tunnel.env.example).
+[Unit]
+Description=Zyn custody tunnel to %i (outbound, reverse forward to the share only)
+After=network-online.target zyn-custodian.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=zyn-custody
+Group=zyn-custody
+EnvironmentFile=/etc/zyn-custody/tunnel-%i.env
+# -N: no command. -R: the coordinator's loopback port to this share, nothing
+# else. The host key is pinned (StrictHostKeyChecking=yes against a file of
+# one key), the key is used alone, and a forward that cannot be made ends the
+# session so systemd retries instead of holding a session with no forward.
+ExecStart=/usr/bin/ssh -N -T \
+  -o BatchMode=yes -o IdentitiesOnly=yes -o IdentityFile=${TUNNEL_KEY} \
+  -o StrictHostKeyChecking=yes -o UserKnownHostsFile=${TUNNEL_KNOWN_HOSTS} -o GlobalKnownHostsFile=/dev/null \
+  -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=3 \
+  -o ForwardAgent=no -o ForwardX11=no -o ClearAllForwardings=no -o PermitLocalCommand=no \
+  -p ${TUNNEL_SSH_PORT} \
+  -R 127.0.0.1:${TUNNEL_REMOTE_PORT}:${TUNNEL_LOCAL} \
+  ${TUNNEL_USER}@${TUNNEL_HOST}
+Restart=always
+RestartSec=30
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=multi-user.target

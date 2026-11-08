@@ -1,0 +1,123 @@
+#!/usr/bin/env bash
+# zyn-backup — seal what the DA mirror does not carry to an offline key and
+# ship it off the box (RUNBOOK §5h-ter).
+#
+#   zyn-backup --env /etc/zyn/backup-26460.env [--dry-run]
+#
+# What the mirror carries (journals, snapshots, anchors, handoffs) is not
+# copied: a standby gets it from its replica. What it does not carry is:
+#   chain-<id>.deposit-accounts   the deposit addresses handed out (issued register)
+#   chain-<id>.exits-inflight     exits broadcast and not yet seen confirmed
+#   chain-<id>.bridge, .pending   the deposit bridge's cursor and pending credits
+#   chain-<id>.bridge-reveals, .deposit-watch   watched deposit codes
+#   chain-<id>.unattributed       vault money held for a human
+#   chain-<id>.anchor-demand, .history, sale-*.json, forced-<id>-*.pending
+#   notes-<id>-orchard.tree, notes-<id>-ironwood.tree   the vault's note trees:
+#                                 a rebuild from the vault's birth takes days
+#   + ZYN_BACKUP_EXTRA            exit reveals, attributions, bridge state, public.bin
+#
+# The result is one file, zyn-backup-<chain>-<UTC time>.zsl, sealed with
+# zyn-seal to ZYN_BACKUP_TO. The secret half is offline; this box cannot open
+# its own backups. Inside: data/…, extra/<absolute path>…, MANIFEST (sha256 of
+# every file, and the node's epoch and root at the time).
+set -euo pipefail
+env_file="" dry=0
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --env) env_file=${2:?}; shift 2 ;;
+    --dry-run) dry=1; shift ;;
+    -h|--help) sed -n '2,24p' "$0"; exit 0 ;;
+    *) echo "unknown argument: $1" >&2; exit 2 ;;
+  esac
+done
+[ -n "$env_file" ] || { echo "usage: zyn-backup --env <file> [--dry-run]" >&2; exit 2; }
+perm=$(stat -c %a "$env_file" 2>/dev/null || stat -f %Lp "$env_file")
+case "$perm" in 600|400|640) ;; *) echo "$env_file is mode $perm; make it 600" >&2; exit 2 ;; esac
+# shellcheck disable=SC1090
+. "$env_file"
+die() { echo "zyn-backup: $*" >&2; exit 1; }
+: "${ZYN_BACKUP_CHAIN:?}" "${ZYN_BACKUP_DATA_DIR:?}" "${ZYN_BACKUP_TO:?}" "${ZYN_BACKUP_DEST:?}"
+case "$ZYN_BACKUP_TO$ZYN_BACKUP_DEST" in *"<"*) die "$env_file still has placeholders" ;; esac
+seal=${ZYN_SEAL:-$(command -v zyn-seal || echo /usr/local/bin/zyn-seal)}
+[ -x "$seal" ] || die "zyn-seal not found (ZYN_SEAL)"
+C=$ZYN_BACKUP_CHAIN D=$ZYN_BACKUP_DATA_DIR
+[ -d "$D" ] || die "$D is not a directory"
+work=${ZYN_BACKUP_WORK:-/var/lib/zyn/backup}
+umask 077
+mkdir -p "$work"
+stamp=$(date -u +%Y%m%dT%H%M%SZ)
+stage=$(mktemp -d "$work/.stage.XXXXXX")
+trap 'rm -rf "$stage"' EXIT
+mkdir -p "$stage/data" "$stage/extra"
+
+sum() { (sha256sum "$1" 2>/dev/null || shasum -a 256 "$1") | cut -d' ' -f1; }
+status_line="none"
+if [ -n "${ZYN_BACKUP_RPC:-}" ]; then
+  status_line=$(curl -fsS -m 10 -H 'content-type: application/json' -d '{"jsonrpc":"2.0","id":1,"method":"zyn_status"}' "$ZYN_BACKUP_RPC" 2>/dev/null \
+    | python3 -c 'import json,sys; r=json.load(sys.stdin).get("result",{}); print("epoch", r.get("epoch"), "root", r.get("state_root"), "anchored", r.get("anchored_epoch"))' 2>/dev/null || echo "unreachable")
+fi
+
+n=0
+for pat in "chain-$C.deposit-accounts" "chain-$C.exits-inflight" "chain-$C.bridge" "chain-$C.pending" \
+           "chain-$C.bridge-reveals" "chain-$C.deposit-watch" "chain-$C.unattributed" "chain-$C.anchor-demand" \
+           "chain-$C.history" "notes-$C-orchard.tree" "notes-$C-ironwood.tree" "sale-*.json" "forced-$C-*.pending"; do
+  for f in "$D"/$pat; do
+    [ -f "$f" ] || continue
+    cp -p "$f" "$stage/data/"; n=$((n + 1))
+  done
+done
+for t in orchard ironwood; do
+  [ -f "$D/notes-$C-$t.tree" ] || echo "zyn-backup: warning: $D/notes-$C-$t.tree is missing — a standby would rebuild the trees from the vault's birth" >&2
+done
+for x in ${ZYN_BACKUP_EXTRA:-}; do
+  [ -e "$x" ] || { echo "zyn-backup: warning: $x does not exist; skipped" >&2; continue; }
+  mkdir -p "$stage/extra$(dirname "$x")"
+  cp -pR "$x" "$stage/extra$x"; n=$((n + 1))
+done
+if [ "${ZYN_BACKUP_INCLUDE_ENV:-no}" = yes ]; then
+  for x in ${ZYN_BACKUP_ENV_FILES:-}; do
+    [ -f "$x" ] || die "$x does not exist"
+    mkdir -p "$stage/extra$(dirname "$x")"; cp -p "$x" "$stage/extra$x"; n=$((n + 1))
+  done
+fi
+[ "$n" -gt 0 ] || die "nothing to back up under $D: is ZYN_BACKUP_DATA_DIR the node's data directory?"
+
+{
+  echo "zyn-backup/1"
+  echo "chain $C"
+  echo "host $(hostname -s 2>/dev/null || hostname)"
+  echo "created $stamp"
+  echo "node $status_line"
+  (cd "$stage" && find data extra -type f | LC_ALL=C sort | while read -r f; do echo "file $(sum "$f") $(wc -c < "$f" | tr -d ' ') $f"; done)
+} > "$stage/MANIFEST"
+files=$(grep -c '^file ' "$stage/MANIFEST")
+
+name="zyn-backup-$C-$stamp.zsl"
+out="$work/$name"
+if [ $dry = 1 ]; then
+  echo "dry run: $files file(s) would be sealed to ${ZYN_BACKUP_TO:0:24}… and sent to $ZYN_BACKUP_DEST"
+  sed -n 's/^file [0-9a-f]* \([0-9]*\) /  \1 bytes  /p' "$stage/MANIFEST"
+  exit 0
+fi
+tar -C "$stage" -cf - MANIFEST data extra | "$seal" seal --to "$ZYN_BACKUP_TO" - "$out"
+size=$(wc -c < "$out" | tr -d ' ')
+
+case "$ZYN_BACKUP_DEST" in
+  dir:*)
+    d=${ZYN_BACKUP_DEST#dir:}; mkdir -p "$d"; cp "$out" "$d/$name.partial" && mv "$d/$name.partial" "$d/$name"
+    [ "$(wc -c < "$d/$name" | tr -d ' ')" = "$size" ] || die "the copy in $d has the wrong size" ;;
+  rclone:*)
+    r=${ZYN_BACKUP_DEST#rclone:}; rclone copyto "$out" "$r/$name"
+    [ "$(rclone size --json "$r/$name" | python3 -c 'import json,sys; print(json.load(sys.stdin)["bytes"])')" = "$size" ] || die "the upload to $r has the wrong size" ;;
+  scp:*)
+    r=${ZYN_BACKUP_DEST#scp:}
+    : "${ZYN_BACKUP_SSH_KEY:?scp needs ZYN_BACKUP_SSH_KEY}" "${ZYN_BACKUP_KNOWN_HOSTS:?scp needs ZYN_BACKUP_KNOWN_HOSTS}"
+    scp -q -o BatchMode=yes -o IdentitiesOnly=yes -i "$ZYN_BACKUP_SSH_KEY" -o StrictHostKeyChecking=yes \
+      -o UserKnownHostsFile="$ZYN_BACKUP_KNOWN_HOSTS" "$out" "$r/$name" ;;
+  *) die "ZYN_BACKUP_DEST must start with dir:, rclone: or scp:" ;;
+esac
+
+# Keep the newest few sealed copies here too; the plaintext stage is gone.
+ls -1t "$work"/zyn-backup-"$C"-*.zsl 2>/dev/null | tail -n +"$((${ZYN_BACKUP_KEEP_LOCAL:-3} + 1))" | while read -r old; do rm -f "$old"; done
+printf '%s %s %s %s\n' "$stamp" "$name" "$files" "$size" > "$work/last-ok-$C"
+echo "zyn-backup: $files file(s), $size bytes sealed, sent to $ZYN_BACKUP_DEST as $name (node: $status_line)"

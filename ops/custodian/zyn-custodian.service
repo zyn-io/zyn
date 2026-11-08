@@ -1,0 +1,38 @@
+[Unit]
+Description=Zyn custodian: one FROST share, signs on the coordinator's request
+After=network-online.target
+
+[Service]
+Type=simple
+User=zyn-custody
+Group=zyn-custody
+EnvironmentFile=/etc/zyn-custody/custodian.env
+ExecStart=/usr/local/bin/zyn-custodian
+Restart=always
+RestartSec=10
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+# Loopback only: the share answers through the tunnel and nothing else.
+RestrictAddressFamilies=AF_INET AF_INET6
+IPAddressDeny=any
+IPAddressAllow=localhost
+CapabilityBoundingSet=
+# The share directory holds the replay mark beside the share.
+ReadWritePaths=/var/lib/zyn-custody/share
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target
