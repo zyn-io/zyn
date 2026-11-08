@@ -4854,6 +4854,43 @@
     },
     {
       "eip712": {
+        "chain212": "5300c81d3a2a6e36a7b5af199d4b57012f56edf7dafd1e4b9132361f81fbe6fc",
+        "chain7": "409f8c556f3d181c25c5da19230fdc07192e107c3a7ae8caf9b417bdf660d6f5",
+        "epoch": 5,
+        "validUntilEpoch": 1000
+      },
+      "encodeType": "CloseBond(bytes32 closer,bytes32 program,bytes32 witness,bytes32 intentHash)",
+      "hex": "56a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a31bf1117563416d5aea4b85568432f26dd1c13418f440b0095592db5cc449fcae7474747474747474747474747474747474747474747474747474747474747474",
+      "op": "CloseBond",
+      "structHash": "5e67602969571c63aedcec6c9fbadef084b2d7b2d9757d7004369c615a2456ef",
+      "typed": {
+        "fields": [
+          {
+            "name": "closer",
+            "type": "bytes32",
+            "value": "a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3"
+          },
+          {
+            "name": "program",
+            "type": "bytes32",
+            "value": "1bf1117563416d5aea4b85568432f26dd1c13418f440b0095592db5cc449fcae"
+          },
+          {
+            "name": "witness",
+            "type": "bytes32",
+            "value": "7474747474747474747474747474747474747474747474747474747474747474"
+          },
+          {
+            "name": "intentHash",
+            "type": "bytes32",
+            "value": "63340fdfb4a2ff1efcbd179d7ac0a669212f84a28c2909953d504f489d346e77"
+          }
+        ],
+        "type": "CloseBond"
+      }
+    },
+    {
+      "eip712": {
         "chain212": "6616810a5328bb75e07fc0717f2e250e8b51788939c3e9e62f7e76a6f6e4c95c",
         "chain7": "7293b2114e70618e19d70e666e8818b8d6852262fb98d84c8766a92c5040a1c2",
         "epoch": 5,

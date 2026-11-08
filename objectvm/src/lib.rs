@@ -813,6 +813,13 @@ pub enum Op {
         deposit_inputs: Vec<(Hash, Hash)>,
         deposit_change: Vec<Output>,
     },
+    /// Burn what is left of a forfeit bond once its claims' collection window
+    /// has passed. Anyone (`closer`) may send it; it pays nobody.
+    CloseBond {
+        closer: AccountId,
+        program: ProgramId,
+        witness: Hash,
+    },
     Seal,
 }
 
@@ -876,6 +883,9 @@ pub enum Receipt {
     EquivocationClaimed { witness: Hash, claimed: Fixed },
     /// A settled claim's award, collected.
     EquivocationPaid { witness: Hash, paid: Fixed },
+    /// A forfeit bond closed after its collection window: `burned` left the
+    /// supply.
+    BondBurned { witness: Hash, burned: Fixed },
     Refused(&'static str),
     Sealed(Checkpoint),
 }
@@ -1279,6 +1289,7 @@ impl ObjectVm {
             | Op::Unlock { .. }
             | Op::WitnessedSpend { .. }
             | Op::ClaimEquivocation { .. }
+            | Op::CloseBond { .. }
                 if !self.witness_active() =>
             {
                 Some("witnessed notes are not active on this chain")
@@ -1288,7 +1299,7 @@ impl ObjectVm {
     }
 
     /// The op tags (first byte of `encode_intent`) the hardening build,
-    /// b8c44d8, decodes: 0 to 68. This build adds the witness ops, 80–85. A
+    /// b8c44d8, decodes: 0 to 68. This build adds the witness ops, 80–86. A
     /// record whose tag is outside this set must never be journalled before
     /// its op is active (C-2); `not_yet_active` is that rule.
     pub fn is_b8c44d8_tag(tag: u8) -> bool {
@@ -2274,6 +2285,11 @@ impl MicrochainVm for ObjectVm {
             } else {
                 self.apply_witnessed_spend(body, cert)
             }),
+            Op::CloseBond { program, witness, .. } => one(if *program != witness::bond_program() {
+                Err("wrong program for a witness bond")
+            } else {
+                self.apply_close_bond(witness)
+            }),
             Op::ClaimEquivocation { claimant, program, body, cert, payout, deposit_inputs, deposit_change } => one(if *program != witness::claim_program() {
                 Err("wrong program for a witness claim")
             } else {
@@ -3098,6 +3114,7 @@ impl MicrochainVm for ObjectVm {
             // and checked by the VM; the payer signs the frame.
             Op::WitnessedSpend { body, .. } => vec![body.spender],
             Op::ClaimEquivocation { claimant, .. } => vec![*claimant],
+            Op::CloseBond { closer, .. } => vec![*closer],
             // LendList, LendPrices, LendLimits, LendRules and LendTime stay
             // operator-only: no user signs them.
             _ => Vec::new(),
@@ -3683,6 +3700,9 @@ impl MicrochainVm for ObjectVm {
             Op::ReleaseBond { operator, program, witness, payout } => {
                 e.u8(81).bytes(operator).bytes(&program.0).bytes(witness);
                 wire::output(&mut e, payout);
+            }
+            Op::CloseBond { closer, program, witness } => {
+                e.u8(86).bytes(closer).bytes(&program.0).bytes(witness);
             }
             Op::Lock { owner, program, witness, expires_at_epoch, notes } => {
                 e.u8(82).bytes(owner).bytes(&program.0).bytes(witness).u64(*expires_at_epoch);
@@ -4401,6 +4421,7 @@ impl MicrochainVm for ObjectVm {
                 witness: d.hash().ok()?,
                 payout: wire::read_output(d)?,
             }),
+            86 => Some(Op::CloseBond { closer: d.account().ok()?, program: ProgramId(d.hash().ok()?), witness: d.hash().ok()? }),
             82 => Some(Op::Lock {
                 owner: d.account().ok()?,
                 program: ProgramId(d.hash().ok()?),

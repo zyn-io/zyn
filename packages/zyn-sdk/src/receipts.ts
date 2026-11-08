@@ -200,7 +200,7 @@ export const RECEIPT_VARIANTS = [
   'SaleClosed', 'DrawPosted', 'ItemsClaimed', 'OpenMintPosted', 'OpenTermsSet', 'VoucherCapSet',
   'VoucherPosted', 'SaleCreditFunded', 'CreditPosted', 'CreditRedeemed', 'BridgedRegistered',
   'DepositWaiting', 'Lent', 'WitnessBonded', 'BondReleased', 'Locked', 'Unlocked', 'WitnessSpent',
-  'EquivocationClaimed', 'EquivocationPaid', 'Refused', 'Sealed',
+  'EquivocationClaimed', 'EquivocationPaid', 'BondBurned', 'Refused', 'Sealed',
 ] as const;
 
 // ---- receipts_json, version 1 ----------------------------------------------
@@ -230,6 +230,7 @@ export const RECEIPT_V1: Readonly<Record<(typeof RECEIPT_VARIANTS)[number], Reco
   WitnessBonded: { witness: H, bond: A }, BondReleased: { witness: H }, Locked: { witness: H, notes: N },
   Unlocked: { notes: N }, WitnessSpent: { spent: HS, created: HS },
   EquivocationClaimed: { witness: H, claimed: A }, EquivocationPaid: { witness: H, paid: A },
+  BondBurned: { witness: H, burned: A },
   Refused: { reason: 'string' }, Sealed: { checkpoint: 'checkpoint' },
 };
 

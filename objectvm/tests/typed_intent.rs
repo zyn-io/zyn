@@ -165,6 +165,7 @@ fn sample(name: &str) -> Op {
         "Lock" => Op::Lock { owner: h(1), program: p, witness: h(2), expires_at_epoch: 5000, notes: ins(3) },
         "Unlock" => Op::Unlock { owner: h(1), program: p, notes: vec![h(2), h(3)] },
         "WitnessedSpend" => Op::WitnessedSpend { program: p, body: body(), cert: cert() },
+        "CloseBond" => Op::CloseBond { closer: h(1), program: p, witness: h(2) },
         "ClaimEquivocation" => Op::ClaimEquivocation { claimant: h(1), program: p, body: body(), cert: cert(), payout: out(10), deposit_inputs: ins(20), deposit_change: vec![out(30)] },
         "Seal" => Op::Seal,
         other => panic!("no sample for {other}: add one"),
@@ -296,7 +297,7 @@ per_op! {
     lend_remove_collateral => "LendRemoveCollateral", lend_limits => "LendLimits", lend_bid => "LendBid",
     lend_rules => "LendRules", lend_time => "LendTime", lend_insure => "LendInsure",
     witness_bond => "WitnessBond", release_bond => "ReleaseBond", lock => "Lock", unlock => "Unlock",
-    witnessed_spend => "WitnessedSpend", claim_equivocation => "ClaimEquivocation", seal => "Seal",
+    witnessed_spend => "WitnessedSpend", claim_equivocation => "ClaimEquivocation", close_bond => "CloseBond", seal => "Seal",
 }
 
 /// The variants of `enum Op`, read from the source, so a new op without a

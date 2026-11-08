@@ -746,6 +746,7 @@ pub fn readable(op: &Op) -> TypedData {
             .field("program", p(program))
             .field("witness", b32(witness))
             .field("payout", note(payout)),
+        Op::CloseBond { closer, program, witness } => t("CloseBond").field("closer", b32(closer)).field("program", p(program)).field("witness", b32(witness)),
         Op::Lock { owner, program, witness, expires_at_epoch, notes: n } => t("Lock")
             .field("owner", b32(owner))
             .field("program", p(program))

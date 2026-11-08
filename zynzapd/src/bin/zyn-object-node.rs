@@ -1707,7 +1707,7 @@ fn issues_on_its_word(op: &Op) -> bool {
         | Op::LendTime { .. } | Op::LendInsure { .. } | Op::LendBid { .. } | Op::Seal => false,
         // Witnessed notes move what exists, under a holder's signature.
         Op::WitnessBond { .. } | Op::ReleaseBond { .. } | Op::Lock { .. } | Op::Unlock { .. }
-        | Op::WitnessedSpend { .. } | Op::ClaimEquivocation { .. } => false,
+        | Op::WitnessedSpend { .. } | Op::ClaimEquivocation { .. } | Op::CloseBond { .. } => false,
     }
 }
 
@@ -5775,6 +5775,7 @@ mod signed_door {
             Op::Unlock { owner: me, program: witness::lock_program(), notes: vec![[3; 32]] },
             Op::WitnessedSpend { program: witness::spend_program(), body: body.clone(), cert: vec![] },
             Op::ClaimEquivocation { claimant: me, program: witness::claim_program(), body, cert: vec![], payout, deposit_inputs: vec![([8; 32], [9; 32])], deposit_change: vec![] },
+            Op::CloseBond { closer: me, program: witness::bond_program(), witness: [2; 32] },
         ];
         for (i, op) in ops.into_iter().enumerate() {
             let tag = <ObjectVm as MicrochainVm>::encode_intent(&op)[0];

@@ -32,7 +32,7 @@ The design reuses the ledger's existing rules:
 | Encumbrance without moving (`PlaceOffer`) | A lock is an encumbrance. The note stays in `live` and stays the owner's |
 | Forced inclusion (`ZYF` memos) | A queued intent the operator ignores can be forced in through Zcash like any other |
 
-## Rules (ops 80–85)
+## Rules (ops 80–86)
 
 1. **`WitnessBond`**: an operator account bonds a witness set `W = (keys, k)` in one
    asset, funded from its own notes. It needs `1 ≤ n ≤ 7` ed25519 keys, sorted and
@@ -75,22 +75,31 @@ The design reuses the ledger's existing rules:
      body's spender cannot claim on it.
    - **The bond is forfeit** from the first recorded claim. It is never
      released to the operator, and cannot be topped up (moving its term).
-   - **Settled, after the term**, once, for every claim on the bond together
-     (`witness::settlement`), at the first collection. Each claim is capped at
-     its own `want`. If the claims ask no more than the bond holds, each is
-     paid in full; otherwise each gets `want × bond / total asked`, rounded
-     down. A claim paid in full gets its deposit back with its award; every
-     other deposit is burned. Whatever the claims do not take from the bond
-     is **burned**, never returned to the operator.
-   - **Collected, after the term**: the same op again, with no deposit and
-     `payout` exactly the award (receipt `EquivocationPaid`).
+   - **The bond keeps running totals** (`witness::Forfeit`) from the first
+     claim: what it held then (`pot`, which nothing can change after), the
+     sum of every claim's `want` (`demand`), and the claims and deposits still
+     open.
+   - **Settled one claim per op, after the term** (S5: each op's work is
+     constant, whatever the number of claims). In the collection window
+     (`until_epoch < epoch ≤ until_epoch + CLAIM_WINDOW`) a claimant sends the
+     same op again, with no deposit and `payout` exactly its award
+     (`witness::claim_share`): `want` if `demand ≤ pot`, else
+     `want × pot / demand`, one division, last, rounded down. So the claims
+     together never take more than `pot`. A claim paid in full gets its
+     deposit back with its award; any other claim's deposit is burned in
+     that op (receipt `EquivocationPaid`).
+   - **Closed.** The last open claim settled closes the bond: what is left of
+     it is **burned**, never returned to the operator. After the collection
+     window, anyone may send **`CloseBond`** (op 86): it burns the remainder
+     and the deposits of claims never settled (receipt `BondBurned`). Those
+     claims are no longer paid.
 
    So the order claims arrive in decides nothing and a victim cannot be
    front-run into "the bond is spent".
 6. **`ReleaseBond`**: after `until_epoch`, for a bond no claim was recorded
    against, the operator takes it back. This prunes the bond's retired records,
-   so the state stays bounded. A forfeit bond is refused; its settlement prunes
-   the same records, and awards stay until collected.
+   so the state stays bounded. A forfeit bond is refused; closing it prunes the
+   same records. A claim never settled leaves its record behind.
 
 The guard: while a note is locked, the only intent that may consume it is a
 `WitnessedSpend`, and no other intent may use a declared nullifier. The guard
@@ -207,9 +216,8 @@ taken at, and the node checks that root right after sealing (S7).
      double-signed (B). C's recourse is to B, outside the chain.
    - `2k > n` stops two disjoint quorums from each signing honestly once
      without sharing state.
-   - Settlement runs over every claim on the bond in one step, so its cost
-     grows with the number of claims; each claim is a signed intent through
-     the door's per-account limits and posts a deposit.
+   - Settlement is one claim per op, against running totals, so no op's
+     cost grows with the number of claims.
 3. **Expiry races.** After `expires_at_epoch` the owner can `Unlock`. That
    needs no witness, so a payer can unlock and spend a note they already paid
    away offline. The VM accepts a witnessed spend after expiry for as long as

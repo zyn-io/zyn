@@ -18,9 +18,11 @@
 //! - `ClaimEquivocation`: two certificates over one nullifier and two
 //!   different spends prove a witness key signed twice. A claim made in the
 //!   bond's term is recorded and posts a deposit; the bond is then forfeit.
-//!   After the term every recorded claim settles at once, pro rata, what is
-//!   left of the bond is burned, and each claimant collects its award with
-//!   the same op.
+//!   After the term each claimant settles its own claim with the same op,
+//!   pro rata against totals kept as claims arrived (one claim per op, S5).
+//! - `CloseBond`: anyone, once the collection window after the term has
+//!   passed, burns what is left of a forfeit bond. The last claim settled
+//!   closes it too.
 //! - `ReleaseBond`: after the bond's term, the operator takes it back, unless
 //!   a claim was recorded against it: then it is forfeit.
 //!
@@ -67,7 +69,7 @@ pub const MAX_LOCK_EPOCHS: u64 = 241_920;
 /// A claim's deposit, in basis points of what it asks: posted when the claim
 /// is recorded, paid back with the award only if the claim is paid in full,
 /// burned otherwise. What makes a claim the witness operator files against
-/// its own bond to dilute a victim cost it money (see [`settlement`]). A user
+/// its own bond to dilute a victim cost it money (see [`claim_share`]). A user
 /// decision; 10% by default.
 pub const CLAIM_DEPOSIT_BPS: u32 = 1_000;
 
@@ -212,14 +214,37 @@ pub struct Claim {
     pub deposit: Fixed,
 }
 
-/// A settled claim's share of the bond, held for its claimant until they
-/// collect it. Counted with the bonds for conservation.
+/// A forfeit bond's running totals (C-1, S5), kept as claims are recorded so
+/// that each claim settles by its own op in O(1), never all at once.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct Award {
-    pub witness: Hash,
-    pub claimant: AccountId,
-    pub asset: Address,
-    pub amount: Fixed,
+pub struct Forfeit {
+    /// What the bond held when its first claim was recorded. Nothing changes
+    /// it after: top-ups and release are refused, and spends do not touch it.
+    pub pot: Fixed,
+    /// The sum of every recorded claim's `want`.
+    pub demand: Fixed,
+    /// Claims recorded and not yet settled, and the deposits they posted.
+    pub open: u64,
+    pub deposits_open: Fixed,
+}
+
+/// What a claim asking `want` is paid from a forfeit bond: all of it when the
+/// claims together ask no more than the bond held, else `want × pot /
+/// demand`, one multiplication and one division last, rounded down. So the
+/// claims together are paid at most `pot`, in any order.
+pub fn claim_share(f: &Forfeit, want: Fixed) -> Fixed {
+    let (w, pot, demand) = (want.0.max(0), f.pot.0.max(0), f.demand.0.max(0));
+    if demand <= pot {
+        Fixed(w)
+    } else {
+        Fixed(zyn_vm::fixed::mul_div(w, pot, demand).unwrap_or(0))
+    }
+}
+
+/// The last epoch a claim on a forfeit bond can be collected: a claim window
+/// after the bond's term. After it, `CloseBond` burns the rest.
+pub fn collect_until(b: &Bond) -> u64 {
+    b.until_epoch.saturating_add(CLAIM_WINDOW)
 }
 
 /// The witness section at one snapshot seal, kept so the node can serve lock
@@ -371,8 +396,9 @@ pub struct Witnessed {
     /// `H(digest ‖ claimant)` → a claim recorded in its bond's term, until
     /// the bond settles.
     pub claims: BTreeMap<Hash, Claim>,
-    /// `H(digest ‖ claimant)` → a settled claim's award, until collected.
-    pub awards: BTreeMap<Hash, Award>,
+    /// Witness → a forfeit bond's running totals, from its first claim until
+    /// it closes.
+    pub forfeits: BTreeMap<Hash, Forfeit>,
     pub snapshot: Option<Snapshot>,
     /// `(epoch, root)` of recent snapshot seals, oldest first.
     pub roots: Vec<(u64, Hash)>,
@@ -422,9 +448,9 @@ fn claim_leaf(k: &Hash, c: &Claim) -> Hash {
     e.leaf()
 }
 
-fn award_leaf(k: &Hash, a: &Award) -> Hash {
+fn forfeit_leaf(w: &Hash, f: &Forfeit) -> Hash {
     let mut e = Encoder::new();
-    e.bytes(b"objectvm.witness.award.v1").bytes(k).bytes(&a.witness).bytes(&a.claimant).bytes(&a.asset).fixed(a.amount);
+    e.bytes(b"objectvm.witness.forfeit.v1").bytes(w).fixed(f.pot).fixed(f.demand).u64(f.open).fixed(f.deposits_open);
     e.leaf()
 }
 
@@ -451,7 +477,7 @@ impl Witnessed {
             && self.locks.is_empty()
             && self.retired.is_empty()
             && self.claims.is_empty()
-            && self.awards.is_empty()
+            && self.forfeits.is_empty()
             && self.snapshot.is_none()
             && self.roots.is_empty()
     }
@@ -465,7 +491,7 @@ impl Witnessed {
     }
 
     fn idle(&self) -> bool {
-        self.bonds.is_empty() && self.locks.is_empty() && self.retired.is_empty() && self.claims.is_empty() && self.awards.is_empty()
+        self.bonds.is_empty() && self.locks.is_empty() && self.retired.is_empty() && self.claims.is_empty() && self.forfeits.is_empty()
     }
 
     /// The locked note that declared `n`, if any.
@@ -496,10 +522,10 @@ impl Witnessed {
         merkle_root(&self.retired.iter().map(|(n, r)| retired_leaf(n, r)).collect::<Vec<_>>())
     }
 
-    /// The claims still to settle, then the awards still to collect.
+    /// The claims still to settle, then the forfeit bonds' totals.
     fn claimed_root(&self) -> Hash {
         let mut leaves: Vec<Hash> = self.claims.iter().map(|(k, c)| claim_leaf(k, c)).collect();
-        leaves.extend(self.awards.iter().map(|(k, a)| award_leaf(k, a)));
+        leaves.extend(self.forfeits.iter().map(|(w, f)| forfeit_leaf(w, f)));
         merkle_root(&leaves)
     }
 
@@ -513,7 +539,7 @@ impl Witnessed {
     }
 
     /// What the bonds hold, per asset, for the conservation check: what is
-    /// left in each bond and the awards not yet collected.
+    /// left in each bond and the deposits its open claims posted.
     pub fn bonded(&self, asset: &Address) -> Option<i128> {
         let mut t: i128 = 0;
         for (a, v) in self.held() {
@@ -525,19 +551,16 @@ impl Witnessed {
     }
 
     /// Every amount the witness state holds, with its asset: each bond's
-    /// remainder, each claim's deposit and each award not yet collected.
+    /// remainder and each forfeit bond's open deposits.
     pub fn held(&self) -> impl Iterator<Item = (Address, i128)> + '_ {
-        let deposit = |c: &Claim| self.bonds.get(&c.witness).map(|b| (b.asset, c.deposit.0));
-        self.bonds
-            .values()
-            .map(|b| (b.asset, b.remaining.0))
-            .chain(self.claims.values().filter_map(deposit))
-            .chain(self.awards.values().map(|a| (a.asset, a.amount.0)))
+        let deposits = |(w, f): (&Hash, &Forfeit)| self.bonds.get(w).map(|b| (b.asset, f.deposits_open.0));
+        self.bonds.values().map(|b| (b.asset, b.remaining.0)).chain(self.forfeits.iter().filter_map(deposits))
     }
 
-    /// Whether claims are recorded against `witness` and not yet settled.
-    pub fn has_claims(&self, witness: &Hash) -> bool {
-        self.claims.values().any(|c| &c.witness == witness)
+    /// Whether a claim was recorded against `witness`: then its bond is
+    /// forfeit.
+    pub fn is_forfeit(&self, witness: &Hash) -> bool {
+        self.forfeits.contains_key(witness)
     }
 
     /// At a seal whose root is `root`: keep the lock set if this is a
@@ -587,9 +610,9 @@ impl Witnessed {
                 e.bytes(n);
             }
         }
-        e.u32(self.awards.len() as u32);
-        for (k, a) in &self.awards {
-            e.bytes(k).bytes(&a.witness).bytes(&a.claimant).bytes(&a.asset).fixed(a.amount);
+        e.u32(self.forfeits.len() as u32);
+        for (w, f) in &self.forfeits {
+            e.bytes(w).fixed(f.pot).fixed(f.demand).u64(f.open).fixed(f.deposits_open);
         }
         match &self.snapshot {
             None => {
@@ -653,8 +676,8 @@ impl Witnessed {
         }
         for _ in 0..d.u32().ok()? {
             let k = d.hash().ok()?;
-            let a = Award { witness: d.hash().ok()?, claimant: d.account().ok()?, asset: d.hash().ok()?, amount: d.fixed().ok()? };
-            w.awards.insert(k, a);
+            let f = Forfeit { pot: d.fixed().ok()?, demand: d.fixed().ok()?, open: d.u64().ok()?, deposits_open: d.fixed().ok()? };
+            w.forfeits.insert(k, f);
         }
         w.snapshot = match d.u8().ok()? {
             0 => None,
@@ -809,7 +832,7 @@ impl ObjectVm {
             }
             // A top-up that moved the term would move the settlement with it,
             // and keep recorded claims from ever settling.
-            if self.witness.has_claims(&id) {
+            if self.witness.is_forfeit(&id) {
                 return Err("that witness has claims recorded against it; it can be topped up once they settle");
             }
             if &b.asset != asset {
@@ -841,7 +864,7 @@ impl ObjectVm {
         if self.epoch <= b.until_epoch {
             return Err("a bond is released only after its term");
         }
-        if self.witness.has_claims(witness) {
+        if self.witness.is_forfeit(witness) {
             return Err("that bond is forfeit: an equivocation was proven against it, so its claims are paid from it and the rest is burned");
         }
         let out = self.check_payout(payout, operator, &b.asset, b.remaining)?;
@@ -851,20 +874,35 @@ impl ObjectVm {
         Ok(Receipt::BondReleased { witness: *witness })
     }
 
-    /// Settle a forfeit bond: its claims become `awards`, `burned` leaves the
-    /// supply, and the bond and its records are gone.
-    fn settle(&mut self, witness: &Hash, awards: Vec<(Hash, Award)>, burned: i128) -> Result<(), &'static str> {
-        let asset = self.witness.bonds.get(witness).ok_or("no such witness bond")?.asset;
+    /// Close a forfeit bond: what is left of it and the deposits of claims
+    /// never settled are burned, and the bond and its records go. Run once
+    /// per bond, by the last claim settled or by `CloseBond`.
+    fn close_forfeit(&mut self, witness: &Hash) -> Result<Fixed, &'static str> {
+        let b = self.witness.bonds.get(witness).ok_or("no such witness bond")?;
+        let f = self.witness.forfeits.get(witness).ok_or("that bond is not forfeit")?;
+        let (asset, burned) = (b.asset, b.remaining.0.checked_add(f.deposits_open.0).ok_or("overflow")?);
         if burned > 0 {
             self.burn(asset, Fixed(burned))?;
         }
-        self.witness.claims.retain(|_, c| &c.witness != witness);
-        for (k, a) in awards {
-            self.witness.awards.insert(k, a);
-        }
         self.witness.bonds.remove(witness);
+        self.witness.forfeits.remove(witness);
         self.witness.retired.retain(|_, r| &r.witness != witness);
-        Ok(())
+        Ok(Fixed(burned))
+    }
+
+    /// `CloseBond`: anyone, after a forfeit bond's collection window, burns
+    /// the rest. Claims not settled by then are not paid; their records
+    /// stay and are refused.
+    pub(crate) fn apply_close_bond(&mut self, witness: &Hash) -> Result<Receipt, &'static str> {
+        let b = self.witness.bonds.get(witness).ok_or("no such witness bond")?;
+        if !self.witness.is_forfeit(witness) {
+            return Err("that bond is not forfeit; its operator releases it after its term");
+        }
+        if self.epoch <= collect_until(b) {
+            return Err("a forfeit bond closes only after its claims' collection window");
+        }
+        let burned = self.close_forfeit(witness)?;
+        Ok(Receipt::BondBurned { witness: *witness, burned })
     }
 
     pub(crate) fn apply_lock(&mut self, owner: &AccountId, witness: &Hash, expires_at_epoch: u64, notes: &[(Hash, Hash)]) -> Result<Receipt, &'static str> {
@@ -1014,7 +1052,7 @@ impl ObjectVm {
     /// what the body paid the claimant, capped at what the conflicting
     /// nullifiers held; the claim posts its deposit ([`claim_deposit`]) and the
     /// bond is forfeit. After the term every claim on the bond settles at once
-    /// ([`settlement`]), the rest of the bond is burned, and the same op, with
+    /// ([`claim_share`]), the rest of the bond is burned, and the same op, with
     /// no deposit, collects the claimant's award: then `payout` must be
     /// exactly the award, and it is paid.
     #[allow(clippy::too_many_arguments)]
@@ -1094,41 +1132,63 @@ impl ObjectVm {
         if owed == 0 {
             return Err("that spend paid the claimant nothing");
         }
-        if self.witness.claims.contains_key(&key) || self.witness.awards.contains_key(&key) {
+        if self.witness.claims.contains_key(&key) {
             return Err("that claim is already recorded");
         }
         let want = owed.min(lost);
         // The claim names what it asks; the note is made only at collection.
         self.check_payout(payout, claimant, &asset, Fixed(want))?;
         let deposit = claim_deposit(Fixed(want)).ok_or("overflow")?;
+        let mut f = self.witness.forfeits.get(&body.witness).copied().unwrap_or(Forfeit { pot: b.remaining, demand: Fixed::ZERO, open: 0, deposits_open: Fixed::ZERO });
+        f.demand = Fixed(f.demand.0.checked_add(want).ok_or("overflow")?);
+        f.deposits_open = Fixed(f.deposits_open.0.checked_add(deposit.0).ok_or("overflow")?);
+        f.open = f.open.checked_add(1).ok_or("overflow")?;
         let plan = self.plan_funding(claimant, deposit_inputs, deposit_change, &[(asset, deposit)])?;
         self.apply_funding(claimant, deposit_inputs, plan);
+        self.witness.forfeits.insert(body.witness, f);
         self.witness.claims.insert(key, Claim { witness: body.witness, claimant: *claimant, want: Fixed(want), nullifiers: conflicting, deposit });
         Ok(Receipt::EquivocationClaimed { witness: body.witness, claimed: Fixed(want) })
     }
 
-    /// After the term: settle the bond if it has not yet, then pay the
-    /// claimant's award.
+    /// After the term, in the collection window: settle this one claim, in
+    /// O(1) (S5). Its share against the bond's running totals
+    /// ([`claim_share`]), with its deposit back if that is all it asked;
+    /// otherwise the deposit is burned. The last claim settled closes the
+    /// bond.
     fn collect_award(&mut self, claimant: &AccountId, witness: &Hash, key: &Hash, payout: &Output) -> Result<Receipt, &'static str> {
-        let settling = self.witness.bonds.get(witness).filter(|_| self.witness.has_claims(witness)).map(|b| settlement(&self.witness, witness, b.remaining.0));
-        let award = match &settling {
-            Some((awards, _)) => awards.iter().find(|(k, _)| k == key).map(|(_, a)| *a),
-            None => None,
-        }
-        .or_else(|| self.witness.awards.get(key).copied());
-        let Some(award) = award else {
-            return Err("that witness's claim window has closed: after it only a claim recorded in the term is paid (a share can round to nothing)");
+        const CLOSED: &str = "that witness's claim window has closed: after it only a claim recorded in the term is paid, until its collection window ends";
+        let (Some(b), Some(f), Some(c)) = (self.witness.bonds.get(witness), self.witness.forfeits.get(witness), self.witness.claims.get(key)) else {
+            return Err(CLOSED);
         };
-        if &award.claimant != claimant {
-            return Err("not this claimant's award");
+        if self.epoch > collect_until(b) {
+            return Err(CLOSED);
         }
-        let out = self.check_payout(payout, claimant, &award.asset, award.amount)?;
-        if let Some((awards, burned)) = settling {
-            self.settle(witness, awards, burned)?;
+        if &c.claimant != claimant || &c.witness != witness {
+            return Err("not this claimant's claim");
         }
-        self.witness.awards.remove(key);
+        let (asset, deposit) = (b.asset, c.deposit);
+        let paid = claim_share(f, c.want);
+        let full = paid == c.want;
+        let amount = if full { paid.0.checked_add(deposit.0).ok_or("overflow")? } else { paid.0 };
+        if amount <= 0 {
+            return Err("that claim's share rounds to nothing; it is burned when the bond closes");
+        }
+        let out = self.check_payout(payout, claimant, &asset, Fixed(amount))?;
+        if !full && deposit.0 > 0 {
+            self.burn(asset, deposit)?;
+        }
+        let b = self.witness.bonds.get_mut(witness).ok_or("no such witness bond")?;
+        b.remaining = Fixed(b.remaining.0 - paid.0);
+        let f = self.witness.forfeits.get_mut(witness).ok_or("that bond is not forfeit")?;
+        f.open -= 1;
+        f.deposits_open = Fixed(f.deposits_open.0 - deposit.0);
+        let last = f.open == 0;
+        self.witness.claims.remove(key);
         self.create_note(out, payout.note);
-        Ok(Receipt::EquivocationPaid { witness: *witness, paid: award.amount })
+        if last {
+            self.close_forfeit(witness)?;
+        }
+        Ok(Receipt::EquivocationPaid { witness: *witness, paid: Fixed(amount) })
     }
 
     /// A payout the VM computed, as the claimant wrote it: it must be exactly
@@ -1208,58 +1268,6 @@ pub fn check_shape(body: &Body, max_io: u32, in_amount: i128, asset: &Address) -
         return Err("value not conserved");
     }
     Ok(created)
-}
-
-/// How a forfeit bond holding `remaining` settles the claims recorded
-/// against `witness` (C-1, as ruled after review): each claim's award, and
-/// what is burned.
-///
-/// - The whole bond is forfeit once any claim is recorded. Nothing goes back
-///   to the operator.
-/// - A claim asks `want`: what its body paid the claimant, at most what the
-///   nullifiers another body retired held. Each claim is capped at its own
-///   `want`, not shared with other claims on the same nullifier.
-/// - If the claims ask no more than the bond holds, each is paid in full;
-///   otherwise each gets its share of the bond, `want * remaining / total`,
-///   rounded down.
-/// - A claim paid in full gets its deposit back with its award; any other
-///   claim's deposit is burned.
-/// - What the claims do not take from the bond is burned, with the burned
-///   deposits.
-///
-/// So the order claims arrive in decides nothing, and a claim the operator
-/// files against its own bond gets back only its share, and loses its
-/// deposit whenever it dilutes anyone. Never panics: an overflowing total
-/// falls back to an equal split, which keeps every cap.
-pub fn settlement(w: &Witnessed, witness: &Hash, remaining: i128) -> (Vec<(Hash, Award)>, i128) {
-    use zyn_vm::fixed::mul_div;
-    let claims: Vec<(&Hash, &Claim)> = w.claims.iter().filter(|(_, c)| &c.witness == witness).collect();
-    let Some(asset) = w.bonds.get(witness).map(|b| b.asset) else {
-        return (Vec::new(), 0);
-    };
-    let pot = remaining.max(0);
-    let total: Option<i128> = claims.iter().try_fold(0i128, |a, (_, c)| a.checked_add(c.want.0.max(0)));
-    let mut out = Vec::new();
-    let mut paid_from_bond: i128 = 0;
-    let mut burned_deposits: i128 = 0;
-    for (k, c) in &claims {
-        let want = c.want.0.max(0);
-        let paid = match total {
-            Some(t) if t <= pot => want,
-            Some(t) => mul_div(want, pot, t).unwrap_or(0),
-            None => want.min(pot / claims.len().max(1) as i128),
-        };
-        paid_from_bond += paid;
-        let refund = if paid == want { c.deposit.0.max(0) } else {
-            burned_deposits = burned_deposits.saturating_add(c.deposit.0.max(0));
-            0
-        };
-        let amount = paid.saturating_add(refund);
-        if amount > 0 {
-            out.push((**k, Award { witness: *witness, claimant: c.claimant, asset, amount: Fixed(amount) }));
-        }
-    }
-    (out, (pot - paid_from_bond).saturating_add(burned_deposits))
 }
 
 /// A note's lock, proven against a snapshot root.

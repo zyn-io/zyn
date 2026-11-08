@@ -323,6 +323,7 @@ fn describe(op: &Op, receipts: &[Receipt]) -> (&'static str, bool, Value) {
         Op::Unlock { notes, .. } => ("Unlocked", false, json!({ "notes": notes.len() })),
         Op::WitnessedSpend { body, .. } => ("Offline payment", false, json!({ "witness": hex(&body.witness) })),
         Op::ClaimEquivocation { body, .. } => ("Witness bond claim", false, json!({ "witness": hex(&body.witness) })),
+        Op::CloseBond { witness, .. } => ("Witness bond burned", false, json!({ "witness": hex(witness) })),
         Op::Seal => ("Seal", true, Value::Null),
     }
 }
