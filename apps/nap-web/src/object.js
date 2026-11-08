@@ -232,6 +232,7 @@ export function registerIntent(account, viewing) {
 
 import * as ed from '@noble/ed25519';
 import { verifyStrict } from './ed25519-strict.js';
+import { checkedUrl } from './secure-url.js';
 
 const AUTH_DOMAIN = te.encode('zyn.auth.v1');
 const ACCOUNT_DOMAIN = te.encode('zyn.account.v1');
@@ -310,6 +311,7 @@ export async function signedFrame(secretKey, chain, validUntilEpoch, intentBytes
 const BUSY = new Set([429, 503]);
 const WRITES = /submit|put|delete|mint|relay|reveal/i;
 export async function rpcPost(url, payload, { timeout = 15000, attempts = 6 } = {}) {
+  checkedUrl(url, 'The chain\'s address');
   for (let attempt = 1; ; attempt++) {
     let response;
     try {

@@ -7,6 +7,7 @@ import {
 } from './object.js';
 import { generateMnemonic, mnemonicToSeedSync, validateMnemonic } from '@scure/bip39';
 import { wordlist } from '@scure/bip39/wordlists/english.js';
+import { checkedUrl } from './secure-url.js';
 
 ed.hashes.sha512 = sha512;
 
@@ -322,6 +323,7 @@ export function signedFrame(identity, chain, epoch, intent) {
 }
 
 export async function rpc(url, method, params = []) {
+  checkedUrl(url, 'The chain\'s address');
   const id = crypto.randomUUID();
   const response = await fetch(url, {
     // text/plain: no CORS preflight (see object.js rpcPost).

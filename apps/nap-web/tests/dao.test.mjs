@@ -12,7 +12,7 @@ const { deriveIdentity } = await import('../src/core.js');
 
 const CONFIG = JSON.parse(readFileSync(new URL('../public/config.json', import.meta.url), 'utf8'));
 const testnet = CONFIG.networks.find((n) => n.id === 'testnet');
-const ctx = { config: { ...testnet, rpcUrl: 'http://chain.test/' }, identity: deriveIdentity('abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon art') };
+const ctx = { config: { ...testnet, rpcUrl: 'https://chain.test/' }, identity: deriveIdentity('abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon art') };
 const CAVE_Z = '024277b607ce4edbf78fe2855aba562096d00264729168bd0ddea71bdf5b5f1e';
 
 let dao = null;

@@ -42,7 +42,7 @@ const [U1] = v.exit_zcash_u1.split(' '); // a real mainnet unified address
 
 const identity = deriveIdentity('abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon art');
 const ZEC = '0e212262cb35bf6e88bc7d0a52b60a5cc70c2859b65966a2557229d2ea469201';
-const config = { chain: 26460, zcash: 'ZEC mainnet', zcashPrefix: 'u1', rpcUrl: 'http://chain.test/', zecAsset: ZEC };
+const config = { chain: 26460, zcash: 'ZEC mainnet', zcashPrefix: 'u1', rpcUrl: 'https://chain.test/', zecAsset: ZEC };
 
 const WAD = 10n ** 18n;
 const amount = 1n * WAD;        // withdraw 1.0 ZEC.zy

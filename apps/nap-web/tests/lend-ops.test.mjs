@@ -14,7 +14,7 @@ const W = (n) => (BigInt(Math.round(n * 1e6)) * 10n ** 12n).toString();
 const ZEC = '0e212262cb35bf6e88bc7d0a52b60a5cc70c2859b65966a2557229d2ea469201';
 const ETH = '56737e143259c754d165074ad15058139bc0b116f5a22b2f3d50129a2a7a24a6';
 const SOL = '9204324e0511b4d1a90d0ff36242f044e894e1b71489d47abd824df273092ad1';
-const config = { id: 'testnet', chain: 212, rpcUrl: 'http://chain.test/', zecAsset: ZEC, collections: [], bridges: {} };
+const config = { id: 'testnet', chain: 212, rpcUrl: 'https://chain.test/', zecAsset: ZEC, collections: [], bridges: {} };
 const identity = deriveIdentity('abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon art');
 const ctx = { config, identity };
 store.set(`nap.market.n.${config.chain}.${identity.accountHex}`, '1');

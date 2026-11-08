@@ -66,7 +66,7 @@ test('the chain\'s BOLD row is named BOLD.zy; ETH stays ETH.zy', () => {
 // ------------------------------------------------------------- Nap Connect
 
 const identity = deriveIdentity('abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon art');
-const config = { ...testnet, rpcUrl: 'http://chain.test/' };
+const config = { ...testnet, rpcUrl: 'https://chain.test/' };
 const ctx = { config, identity };
 store.set(`nap.market.n.${config.chain}.${identity.accountHex}`, '1');
 let bridged = [];

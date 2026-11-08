@@ -46,7 +46,7 @@ test('an address the vault cannot pay on this network is refused, not committed 
 // ---- withdrawZec against a node that answers with someone else's commitment ----
 
 const identity = deriveIdentity('abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon art');
-const config = { chain: 26460, zcashPrefix: 'u1', rpcUrl: 'http://chain.test/', zecAsset: '11'.repeat(32) };
+const config = { chain: 26460, zcashPrefix: 'u1', rpcUrl: 'https://chain.test/', zecAsset: '11'.repeat(32) };
 let commitmentReply = null; // (address, salt) -> what zyn_exitCommitment answers
 const asked = [];
 globalThis.fetch = async (url, init) => {

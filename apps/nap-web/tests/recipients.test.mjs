@@ -36,7 +36,7 @@ const [T1] = v.exit_zcash_t1.split(' ');
 const [UTEST] = v.exit_zcash_utest.split(' ');
 
 const identity = deriveIdentity('abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon art');
-const config = { chain: 26460, zcash: 'ZEC mainnet', zcashPrefix: 'u1', rpcUrl: 'http://chain.test/' };
+const config = { chain: 26460, zcash: 'ZEC mainnet', zcashPrefix: 'u1', rpcUrl: 'https://chain.test/' };
 
 let deposit = U1;
 let resolves = null;
