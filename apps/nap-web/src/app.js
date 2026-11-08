@@ -5,7 +5,7 @@ import { submitIntent } from './ledger.js';
 import { activity, bridgesOf, claimDeposits, collectOwed, depositAddress, loadPocket, loadPrices, logActivity, payOnZyn, resolveRecipient, revealBridgeExits, revealExits, usdText, withdrawZec, zecWithdrawQuote } from './pocket.js';
 import { artOn, caveLink, fillArt, forgetArt, setArtOn } from './items.js';
 import { appsFor } from './apps.js';
-import { checkedEpoch, deriveCollectionAccount, deriveIdentity, forgetIdentity, hex, newMnemonic, openSealedWallet, parseAmount, rpc, sealWallet, unhex, WAD } from './core.js';
+import { checkedEpoch, clockedEpoch, deriveCollectionAccount, deriveIdentity, forgetIdentity, hex, newMnemonic, openSealedWallet, parseAmount, rpc, sealWallet, unhex, WAD } from './core.js';
 import { deriveZecKeys, stopZec, ZecAccount } from './zec/client.js';
 import { parsePaymentRequest } from './zip321.js';
 import { endpoint, IN_APP, IN_EXTENSION, IN_POPUP } from './origin.js';
@@ -567,7 +567,7 @@ function wallet(message = '') {
   offline = bindOffline({
     config, identity, root, storage: localStorage, note, freshHeld, parseAmount, wadText,
     copy: copyText,
-    status: async () => ({ epoch: checkedEpoch(await rpc(config.rpcUrl, 'zyn_status'), config.chain) }),
+    status: async () => ({ epoch: clockedEpoch(await rpc(config.rpcUrl, 'zyn_status'), config.chain) }),
     submitIntent: (bytes) => submitIntent(config, identity, bytes),
   });
   root.querySelector('#claim')?.addEventListener('click', claimGift);

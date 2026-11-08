@@ -5,7 +5,7 @@
 // derivation or the nonce counter would drift, and a drift here is money the
 // wallet can no longer find — so there is one.
 
-import { checkedEpoch } from './core.js';
+import { clockedEpoch } from './core.js';
 import { hex, rpcPost, scan, signedFrame, submitSigned, unhex } from './object.js';
 import * as mk from './market.js';
 import { officialSet, unverifiedBridged } from './official.js';
@@ -567,7 +567,9 @@ export function refusalOf(result) {
 /// receipts is an error too — the frame was accepted, the intent was not.
 export async function submitIntent(config, identity, intent) {
   const status = await call(config, 'zyn_status');
-  const epoch = checkedEpoch(status, config.chain);
+  // Bounded by this device's clock: a node cannot push a frame's expiry far
+  // ahead (WAL-8).
+  const epoch = clockedEpoch(status, config.chain);
   if (reviewer) await reviewer(intent, epoch + VALIDITY);
   const frame = await signedFrame(identity.secretKey, config.chain, epoch + VALIDITY, intent);
   let result;

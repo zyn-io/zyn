@@ -348,6 +348,47 @@ export function checkedEpoch(status, chain) {
   return epoch;
 }
 
+// The chain's epoch, bounded by this device's clock (WAL-8). A frame is
+// signed valid until `epoch + VALIDITY`; a node that reports an epoch far
+// ahead would get frames a relay could hold and land later. So an epoch is
+// trusted only up to the first reading this device took for the chain plus
+// the time since, at the fastest an epoch can seal (the node's floor,
+// zynzapd::epoch_floor), plus a little slack.
+const FLOOR_MS = 1_000;
+const EPOCH_SLACK = 360n;
+/// A reading older than this is replaced by the next one inside the bound,
+/// so the bound tracks the chain rather than drifting from an old anchor.
+const ANCHOR_MAX_AGE_MS = 3_600_000;
+const anchors = new Map();
+const anchorStore = {
+  get(chain) {
+    try { const v = JSON.parse(globalThis.localStorage?.getItem(`nap.epoch.${chain}`) || 'null'); if (v && Number.isSafeInteger(v.epoch) && Number.isFinite(v.at)) return v; } catch { /* memory only */ }
+    return anchors.get(chain) || null;
+  },
+  set(chain, v) {
+    anchors.set(chain, v);
+    try { globalThis.localStorage?.setItem(`nap.epoch.${chain}`, JSON.stringify(v)); } catch { /* memory only */ }
+  },
+};
+
+/// `checkedEpoch`, and no later than this device's clock allows. Throws a
+/// plain sentence when the node reports an epoch the clock cannot account
+/// for; nothing should be signed against it.
+export function clockedEpoch(status, chain, { now = Date.now(), store = anchorStore } = {}) {
+  const epoch = checkedEpoch(status, chain);
+  const anchor = store.get(chain);
+  if (!anchor || now < anchor.at) {
+    store.set(chain, { epoch: Number(epoch), at: now });
+    return epoch;
+  }
+  const ceiling = BigInt(anchor.epoch) + BigInt(Math.ceil((now - anchor.at) / FLOOR_MS)) + EPOCH_SLACK;
+  if (epoch > ceiling) {
+    throw new Error(`The chain reports epoch ${epoch}, later than this device's clock allows (${ceiling}). Nothing was signed. Check the device's date and time, or try again later.`);
+  }
+  if (now - anchor.at > ANCHOR_MAX_AGE_MS) store.set(chain, { epoch: Number(epoch), at: now });
+  return epoch;
+}
+
 export function forgetIdentity(identity) {
   identity?.secretKey?.fill(0);
   identity?.zec?.mainnet?.fill(0);
