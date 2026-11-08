@@ -146,20 +146,47 @@ fn a_mainnet_custodian_with_a_policy_starts_only_when_it_is_complete() {
     // No trusted replica: no exit could be checked against the ledger.
     let said = refused(enforce(&[("ZYN_CUSTODY_VAULT_FVK", fvk.clone()), ("ZYN_CUSTODY_LEDGER_INIT", "yes".into())]));
     assert!(said.contains("ZYN_CUSTODY_REPLICA_KEYS"), "{}", said);
-    // Complete: it starts, with the low default caps, refusing blind ops.
+    // Review H3: one trusted replica on mainnet is refused, unless named.
     let replica = ClientKey::from_seed([8; 32]).public_hex();
-    let said = starts(enforce(&[
+    let replica2 = ClientKey::from_seed([9; 32]).public_hex();
+    let fence = ClientKey::from_seed([10; 32]).public_hex();
+    let one = |more: &[(&str, String)]| {
+        let mut v = vec![("ZYN_CUSTODY_VAULT_FVK", fvk.clone()), ("ZYN_CUSTODY_LEDGER_INIT", "yes".into()), ("ZYN_FENCE_KEYS", fence.clone())];
+        v.extend(more.iter().cloned());
+        enforce(&v)
+    };
+    let said = refused(one(&[("ZYN_CUSTODY_REPLICA_KEYS", replica.clone())]));
+    assert!(said.contains("ZYN_CUSTODY_UNSAFE_SINGLE_REPLICA"), "{}", said);
+    let said = refused(one(&[("ZYN_CUSTODY_REPLICA_KEYS", format!("{replica},{replica2}"))]));
+    assert!(said.contains("ZYN_CUSTODY_REPLICA_QUORUM=1"), "a quorum of one is one replica: {}", said);
+    let said = starts(one(&[("ZYN_CUSTODY_REPLICA_KEYS", replica.clone()), ("ZYN_CUSTODY_UNSAFE_SINGLE_REPLICA", "yes-one-replica-can-invent-exits".into())]));
+    assert!(said.contains("WARNING: ZYN_CUSTODY_UNSAFE_SINGLE_REPLICA is set"), "{}", said);
+    // Review L2: no fence keys on mainnet is refused.
+    let said = refused(enforce(&[
         ("ZYN_CUSTODY_VAULT_FVK", fvk.clone()),
-        ("ZYN_CUSTODY_LEDGER_INIT", "yes".into()),
-        ("ZYN_CUSTODY_REPLICA_KEYS", replica.clone()),
+        ("ZYN_CUSTODY_REPLICA_KEYS", format!("{replica},{replica2}")),
+        ("ZYN_CUSTODY_REPLICA_QUORUM", "2".into()),
     ]));
+    assert!(said.contains("ZYN_FENCE_KEYS is empty"), "{}", said);
+    // Complete: it starts, with the low default caps, refusing blind ops.
+    let complete = vec![
+        ("ZYN_CUSTODY_VAULT_FVK", fvk.clone()),
+        ("ZYN_CUSTODY_REPLICA_KEYS", format!("{replica},{replica2}")),
+        ("ZYN_CUSTODY_REPLICA_QUORUM", "2".into()),
+        ("ZYN_FENCE_KEYS", fence.clone()),
+    ];
+    let said = starts(enforce(&complete));
     assert!(said.contains("spend policy enforce") && said.contains("100000000 zat per transaction") && said.contains("blind requests refused"), "{}", said);
-    assert!(said.contains("attested by 1 of 1 trusted replica(s)") && said.contains("checked on Zcash"), "{}", said);
-    assert!(said.contains("no Zcash view") && said.contains("term signatures are not checked"), "{}", said);
+    assert!(said.contains("anchor fees 5000000 per 24 h"), "{}", said);
+    assert!(said.contains("attested by 2 of 2 trusted replica(s)") && said.contains("checked on Zcash"), "{}", said);
+    assert!(said.contains("signed by every custodian of the vault"), "{}", said);
+    assert!(said.contains("no Zcash view") && !said.contains("term signatures are not checked"), "{}", said);
     assert!(dir.join("outflow.jsonl").exists());
     // The ledger deleted: refused, even with init left on.
     std::fs::remove_file(dir.join("outflow.jsonl")).unwrap();
-    let said = refused(enforce(&[("ZYN_CUSTODY_VAULT_FVK", fvk), ("ZYN_CUSTODY_LEDGER_INIT", "yes".into()), ("ZYN_CUSTODY_REPLICA_KEYS", replica)]));
+    let mut again = complete.clone();
+    again.push(("ZYN_CUSTODY_LEDGER_INIT", "yes".into()));
+    let said = refused(enforce(&again));
     assert!(said.contains("deleted or moved"), "{}", said);
 }
 

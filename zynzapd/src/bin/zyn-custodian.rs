@@ -261,11 +261,12 @@ fn zcash_participant(
             let policy = round2_wiring(policy, dir, chain);
             let sums = policy.ledger().sums(now_secs(), None);
             eprintln!(
-                "zyn-custodian: spend policy {} — caps {} zat per transaction, {} per 24 h, fees {} per 24 h; last 24 h: {} out, {} in fees; blind requests {}",
+                "zyn-custodian: spend policy {} — caps {} zat per transaction, {} per 24 h, fees {} per 24 h, anchor fees {} per 24 h; last 24 h: {} out, {} in fees; blind requests {}",
                 if mode == Mode::Enforce { "enforce" } else { "observe (signs what it would refuse, and logs it)" },
                 caps.max_tx_zat,
                 caps.max_day_zat,
                 caps.max_fee_day_zat,
+                caps.max_anchor_fee_day_zat,
                 sums.outflow,
                 sums.fee,
                 if settings.blind == sp::Blind::Allow { "served" } else { "refused" }
@@ -302,13 +303,36 @@ fn round2_wiring(policy: zyn_custody::spend_policy::SpendPolicy, dir: &std::path
             if trust.require_zcash { ", checked on Zcash" } else { "" }
         );
     }
+    // Review H3: on mainnet, one replica (or a quorum of one) lets that
+    // replica's host and the coordinator invent exits up to the caps.
+    if !trust.keys.is_empty() && ev::check_mainnet_quorum(&trust, &get, mainnet).unwrap_or_else(|e| die(&e)) {
+        eprintln!(
+            "zyn-custodian: WARNING: {} is set — this mainnet custodian trusts {} replica key(s) with quorum {}: that replica's host and the coordinator together can invent exits up to the caps",
+            ev::ENV_UNSAFE_SINGLE_REPLICA,
+            trust.keys.len(),
+            trust.quorum
+        );
+    }
+    let signers = sp::exit_signers(&get).unwrap_or_else(|e| die(&e));
+    match signers {
+        sp::ExitSigners::All => eprintln!("zyn-custodian: an exit payment is signed by every custodian of the vault ({}=all)", sp::ENV_EXIT_SIGNERS),
+        sp::ExitSigners::Threshold => eprintln!(
+            "zyn-custodian: WARNING: {}=threshold — an exit payment needs only the threshold, so each exit can be paid once per honest custodian (inside the caps)",
+            sp::ENV_EXIT_SIGNERS
+        ),
+    }
     let fence_keys = zynzapd::standby::parse_keys(&get("ZYN_FENCE_KEYS").unwrap_or_default()).unwrap_or_else(|e| die(&format!("ZYN_FENCE_KEYS: {e}")));
     if fence_keys.is_empty() {
+        // Review L2: without fence keys only the lineage links are checked,
+        // which a sequencer can fabricate; a retired one is not fenced.
+        if mainnet {
+            die("ZYN_FENCE_KEYS is empty on a mainnet custodian: anchor term signatures would not be checked, so a retired sequencer is not fenced. Set the fence keys (zyn-standby pubkey)");
+        }
         eprintln!("zyn-custodian: no ZYN_FENCE_KEYS: anchor term signatures are not checked (the memo and the lineage still are)");
     }
     let extra = get(zynzapd::custody_fence::ENV_TERMS_DIR).filter(|s| !s.is_empty()).map(PathBuf::from);
     let fence = zynzapd::custody_fence::Fence::open(chain, &dir.join("fence"), fence_keys, extra.as_deref()).unwrap_or_else(|e| die(&e));
-    let mut policy = policy.with_trust(trust).with_fence(Box::new(fence));
+    let mut policy = policy.with_trust(trust).with_fence(Box::new(fence)).with_exit_signers(signers);
     match get("ZYN_CUSTODY_ZEBRA").filter(|s| !s.is_empty()) {
         None => eprintln!("zyn-custodian: no Zcash view (ZYN_CUSTODY_ZEBRA unset): signed spends count their full 24 hours"),
         Some(hp) => {
