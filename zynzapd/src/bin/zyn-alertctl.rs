@@ -20,6 +20,10 @@ use std::io::BufRead;
 
 /// What a line has to contain to be worth a message. Case-insensitive.
 pub const DEFAULT_PATTERNS: &[&str] = &[
+    // zyn-custodian's own wording for every refusal and every observe-mode
+    // would-refuse (the CU-1 spend policy, treasury policy, anchor fence).
+    "zyn-custodian: refused ",
+    "zyn-custodian: observe mode",
     "spend-policy",
     "spend policy",
     "policy refus",
@@ -104,6 +108,9 @@ mod tests {
             "zyn-custodian: Spend-Policy refusal: over the daily limit",
             "zyn-sol-bridge: ALERT exit 3 cannot be paid",
             "thread 'main' panicked at src/x.rs:1",
+            // The exact CU-1 wording (spend-policy report, "Alert wording").
+            "zyn-custodian: refused spend round 7: output 1 matches no attested exit",
+            "zyn-custodian: observe mode — would refuse spend round 8: over the daily outflow cap",
         ] {
             assert!(matches(hit, &p), "{hit}");
         }
