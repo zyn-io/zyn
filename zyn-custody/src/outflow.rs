@@ -204,7 +204,8 @@ impl Entry {
 
 /// The sentinel beside a ledger that says one was created here.
 fn created_marker(path: &Path) -> PathBuf {
-    path.with_file_name("outflow.created")
+    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("outflow");
+    path.with_file_name(format!("{stem}.created"))
 }
 
 impl Ledger {

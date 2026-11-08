@@ -51,6 +51,10 @@ pub const OP_BTC_ROUND2: u8 = 8;
 /// before it releases a share.
 pub const OP_SPEND_ROUND1: u8 = 9;
 pub const OP_SPEND_ROUND2: u8 = 10;
+/// Round one of a **treasury request** the custodian reads (CU-1 task 10):
+/// the intent and its authorization, from which the custodian computes the
+/// payload itself. Round two is [`OP_TREASURY_ROUND2`], over that payload.
+pub const OP_TREASURY_REQUEST_ROUND1: u8 = 11;
 pub const STATUS_OK: u8 = 0;
 pub const STATUS_ERR: u8 = 1;
 const MAX_FRAME: usize = 4 << 20;
@@ -321,8 +325,8 @@ fn solana_op(
             let package = SolPackage::deserialize(r.bytes().ok_or("package")?)
                 .map_err(|_| "package".to_string())?;
             let share = participant
-                .round2(request_id, &package)
-                .map_err(|e| format!("{:?}", e))?;
+                .round2_at(request_id, &package, now)
+                .map_err(|e| e.to_string())?;
             let mut out = Vec::new();
             put_bytes(&mut out, sol_id_bytes(participant.id()).as_slice());
             put_bytes(&mut out, &share.serialize());
@@ -373,6 +377,23 @@ impl Custodian {
                 let p = self.bitcoin.as_mut().ok_or("no bitcoin share here")?;
                 bitcoin_op(p, op, &mut r, now)
             }
+            OP_TREASURY_REQUEST_ROUND1 => {
+                let p = self.treasury.as_mut().ok_or("no treasury share here")?;
+                let request_id = r.u64().ok_or("request id")?;
+                let request = message(&mut r)?;
+                let c = p
+                    .policy_round1(request_id, request, now, &mut rand::rngs::OsRng)
+                    .map_err(|e| {
+                        if !matches!(e, crate::custodian::CustodyError::Refused(_)) {
+                            eprintln!("zyn-custodian: refused treasury round one: {}", e);
+                        }
+                        e.to_string()
+                    })?;
+                let mut out = Vec::new();
+                put_bytes(&mut out, sol_id_bytes(p.id()).as_slice());
+                put_bytes(&mut out, &c.serialize().map_err(|_| "commitments".to_string())?);
+                Ok(out)
+            }
             OP_TREASURY_ROUND1 | OP_TREASURY_ROUND2 => {
                 let p = self.treasury.as_mut().ok_or("no treasury share here")?;
                 // Same rounds, different key. The op code is what keeps a
@@ -393,7 +414,7 @@ impl Custodian {
             }
             OP_SOL_ROUND1 | OP_SOL_ROUND2 => self.solana.as_ref().map(|p| (p.vault_id(), audience_of(&p.id()))),
             OP_BTC_ROUND1 | OP_BTC_ROUND2 => self.bitcoin.as_ref().map(|p| (p.vault_id(), audience_of(&p.id()))),
-            OP_TREASURY_ROUND1 | OP_TREASURY_ROUND2 => {
+            OP_TREASURY_ROUND1 | OP_TREASURY_ROUND2 | OP_TREASURY_REQUEST_ROUND1 => {
                 self.treasury.as_ref().map(|p| (p.vault_id(), audience_of(&p.id())))
             }
             _ => None,
@@ -562,6 +583,14 @@ pub fn encode_treasury_round1(request_id: u64, message: &[u8]) -> Vec<u8> {
     let mut out = vec![OP_TREASURY_ROUND1];
     out.extend_from_slice(&request_id.to_be_bytes());
     put_bytes(&mut out, message);
+    out
+}
+
+/// `OP_TREASURY_REQUEST_ROUND1 ‖ request_id ‖ request`
+pub fn encode_treasury_request_round1(request_id: u64, request: &[u8]) -> Vec<u8> {
+    let mut out = vec![OP_TREASURY_REQUEST_ROUND1];
+    out.extend_from_slice(&request_id.to_be_bytes());
+    put_bytes(&mut out, request);
     out
 }
 

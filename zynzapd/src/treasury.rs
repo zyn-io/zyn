@@ -83,9 +83,17 @@ pub fn frame_submission_across(
 ) -> Result<Vec<u8>, String> {
     let (auth, payload_bytes) = payload(chain, now_epoch, intent);
 
-    let (group_key, sig_bytes) =
+    let signed = if zyn_custody::spend_policy::spend_ops_from_env()? {
+        // CU-1: the custodians are sent the intent and compute the payload.
+        let (request, message) = crate::treasury_policy::swap_request(chain, auth.valid_until_epoch, intent);
+        if message != payload_bytes {
+            return Err("the treasury request does not compute the payload being signed".into());
+        }
+        zyn_custody::treasury::sign_across_request(custodians, public, threshold, &request, &payload_bytes, request_id)
+    } else {
         zyn_custody::treasury::sign_across(custodians, public, threshold, &payload_bytes, request_id)
-            .map_err(|e| format!("threshold signing across custodians failed: {:?}", e))?;
+    };
+    let (group_key, sig_bytes) = signed.map_err(|e| format!("threshold signing across custodians failed: {:?}", e))?;
 
     let mut e = Encoder::new();
     e.bytes(&auth.vm_id)

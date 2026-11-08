@@ -145,14 +145,70 @@ pub struct Settings {
 /// install that forgot the policy must not quietly sign whatever the
 /// coordinator sends. The rollout decides, by name.
 pub fn settings(get: &dyn Fn(&str) -> Option<String>, chain: u32) -> Result<Settings, String> {
+    settings_for(get, chain, &ZCASH)
+}
+
+/// The environment names one kind of share is configured by.
+pub struct Names {
+    pub what: &'static str,
+    pub policy: &'static str,
+    pub blind: &'static str,
+    pub unsafe_mainnet: &'static str,
+    /// What the policy needs, for the mainnet refusal's sentence.
+    pub needs: &'static str,
+}
+
+pub const ZCASH: Names = Names {
+    what: "Zcash vault",
+    policy: ENV_POLICY,
+    blind: ENV_BLIND,
+    unsafe_mainnet: ENV_UNSAFE_BLIND_MAINNET,
+    needs: "ZYN_CUSTODY_VAULT_FVK, ZYN_CUSTODY_REPLICA_KEYS, ZYN_CUSTODY_MAX_TX_ZAT, ZYN_CUSTODY_MAX_DAY_ZAT and ZYN_CUSTODY_MAX_FEE_DAY_ZAT",
+};
+
+pub const ENV_TREASURY_POLICY: &str = "ZYN_TREASURY_POLICY";
+pub const ENV_TREASURY_BLIND: &str = "ZYN_TREASURY_BLIND";
+pub const ENV_UNSAFE_BLIND_TREASURY_MAINNET: &str = "ZYN_CUSTODY_UNSAFE_BLIND_TREASURY_MAINNET";
+pub const TREASURY: Names = Names {
+    what: "treasury",
+    policy: ENV_TREASURY_POLICY,
+    blind: ENV_TREASURY_BLIND,
+    unsafe_mainnet: ENV_UNSAFE_BLIND_TREASURY_MAINNET,
+    needs: "ZYN_TREASURY_COLLECTIONS and ZYN_TREASURY_MAX_ITEMS_DAY",
+};
+
+/// SOL and BTC custodians on mainnet: no policy reads their transactions,
+/// and no mainnet funds sit behind them (the mainnet SOL vault is the
+/// owners' Squads multisig, BTC is signet only), so a share of either does
+/// not start on mainnet unless this says so, exactly.
+pub const ENV_UNSAFE_BLIND_SOL_BTC_MAINNET: &str = "ZYN_CUSTODY_UNSAFE_BLIND_SOL_BTC_MAINNET";
+
+/// Whether a SOL or BTC share may run on `chain`.
+pub fn sol_btc_allowed(get: &dyn Fn(&str) -> Option<String>, chain: u32) -> Result<bool, String> {
+    let v = get(ENV_UNSAFE_BLIND_SOL_BTC_MAINNET).filter(|v| !v.trim().is_empty());
+    match v.as_deref().map(str::trim) {
+        Some(UNSAFE_BLIND_MAINNET_YES) => Ok(true),
+        Some(_) => Err(format!("{} is set but not to {:?}; unset it, or set it exactly", ENV_UNSAFE_BLIND_SOL_BTC_MAINNET, UNSAFE_BLIND_MAINNET_YES)),
+        None if chain == MAINNET_CHAIN => Err(format!(
+            "this is a mainnet custodian (chain {}) holding a Solana or Bitcoin share: no policy reads those transactions, so it \
+             would sign whatever the coordinator sends, and no mainnet funds are meant to be behind them. Remove the share, \
+             or set {}={}",
+            MAINNET_CHAIN, ENV_UNSAFE_BLIND_SOL_BTC_MAINNET, UNSAFE_BLIND_MAINNET_YES
+        )),
+        None => Ok(false),
+    }
+}
+
+/// [`settings`] for one kind of share.
+pub fn settings_for(get: &dyn Fn(&str) -> Option<String>, chain: u32, n: &Names) -> Result<Settings, String> {
     let val = |k: &str| get(k).map(|v| v.trim().to_ascii_lowercase()).filter(|v| !v.is_empty());
-    let policy = match val(ENV_POLICY).as_deref() {
+    let policy = match val(n.policy).as_deref() {
         None | Some("off") => None,
         Some("observe") => Some(Mode::Observe),
         Some("enforce") => Some(Mode::Enforce),
-        Some(other) => return Err(format!("{} must be off, observe or enforce, not {:?}", ENV_POLICY, other)),
+        Some(other) => return Err(format!("{} must be off, observe or enforce, not {:?}", n.policy, other)),
     };
-    let blind = match val(ENV_BLIND).as_deref() {
+    let blind = match val(n.blind).as_deref() {
         None => {
             if policy == Some(Mode::Enforce) {
                 Blind::Refuse
@@ -162,45 +218,38 @@ pub fn settings(get: &dyn Fn(&str) -> Option<String>, chain: u32) -> Result<Sett
         }
         Some("allow") => Blind::Allow,
         Some("refuse") => Blind::Refuse,
-        Some(other) => return Err(format!("{} must be allow or refuse, not {:?}", ENV_BLIND, other)),
+        Some(other) => return Err(format!("{} must be allow or refuse, not {:?}", n.blind, other)),
     };
     if policy.is_none() && blind == Blind::Refuse {
         return Err(format!(
             "{}=refuse with no {}: this custodian could sign nothing; set {}=observe or enforce",
-            ENV_BLIND, ENV_POLICY, ENV_POLICY
+            n.blind, n.policy, n.policy
         ));
     }
-    let unsafe_raw = get(ENV_UNSAFE_BLIND_MAINNET).filter(|v| !v.trim().is_empty());
+    let unsafe_raw = get(n.unsafe_mainnet).filter(|v| !v.trim().is_empty());
     let unsafe_blind_mainnet = match unsafe_raw.as_deref().map(str::trim) {
         None => false,
         Some(UNSAFE_BLIND_MAINNET_YES) => true,
         Some(_) => {
             return Err(format!(
                 "{} is set but not to {:?}; unset it, or set it exactly",
-                ENV_UNSAFE_BLIND_MAINNET, UNSAFE_BLIND_MAINNET_YES
+                n.unsafe_mainnet, UNSAFE_BLIND_MAINNET_YES
             ))
         }
     };
     if chain == MAINNET_CHAIN && policy.is_none() && !unsafe_blind_mainnet {
         return Err(format!(
-            "this is a mainnet custodian (chain {}) with no spend policy: it would sign any transaction the \
-             coordinator sends. Set {}=observe or enforce with {}, {}, {} and {} — or, to run without one \
-             anyway, {}={}",
-            MAINNET_CHAIN,
-            ENV_POLICY,
-            ENV_VAULT_FVK,
-            ENV_MAX_TX,
-            ENV_MAX_DAY,
-            ENV_MAX_FEE_DAY,
-            ENV_UNSAFE_BLIND_MAINNET,
-            UNSAFE_BLIND_MAINNET_YES
+            "this is a mainnet custodian (chain {}) with no spend policy for its {} share: it would sign any request the coordinator sends. \
+             Set {}=observe or enforce with {} — or, to run without one anyway, {}={}",
+            MAINNET_CHAIN, n.what, n.policy, n.needs, n.unsafe_mainnet, UNSAFE_BLIND_MAINNET_YES
         ));
     }
     Ok(Settings { policy, blind, unsafe_blind_mainnet: unsafe_blind_mainnet && chain == MAINNET_CHAIN })
 }
 
 /// The coordinator's switch: `ZYN_CUSTODY_SPEND_OPS=on` sends spend requests
-/// (ops 9/10) for anchors and exits; unset or `off`, the blind ops as before.
+/// (ops 9/10, and 11 for the treasury) with their evidence; unset or `off`,
+/// the blind ops as before.
 pub const ENV_SPEND_OPS: &str = "ZYN_CUSTODY_SPEND_OPS";
 
 pub fn spend_ops_from_env() -> Result<bool, String> {

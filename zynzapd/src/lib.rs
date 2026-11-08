@@ -53,4 +53,5 @@ pub mod squads;
 pub mod tickets;
 pub mod settle;
 pub mod treasury;
+pub mod treasury_policy;
 pub mod wallet;
