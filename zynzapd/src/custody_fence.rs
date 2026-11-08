@@ -380,6 +380,29 @@ mod tests {
     }
 
     #[test]
+    fn the_coordinators_lineage_from_its_da_copy_is_what_the_fence_accepts() {
+        let da = tmp("da");
+        let c = chain_of(4);
+        let mut index = String::new();
+        for a in &c[..3] {
+            let d = da.join(format!("chain-{CHAIN}/{}", a.checkpoint.epoch));
+            std::fs::create_dir_all(&d).unwrap();
+            std::fs::write(d.join("anchor.bin"), a.encode()).unwrap();
+            index.push_str(&format!("{} {} {} txid 1\n", a.checkpoint.epoch, hex(&a.checkpoint.state_root), hex(&a.id())));
+        }
+        let rel = crate::publish::index_rel(CHAIN);
+        std::fs::create_dir_all(da.join(&rel).parent().unwrap()).unwrap();
+        std::fs::write(da.join(&rel), index).unwrap();
+        let ev = lineage_from_da(&da, CHAIN, 256, &c[3], None);
+        assert_eq!(ev.lineage.len(), 4);
+        assert_eq!(ev.lineage[3].0, c[3].encode());
+        let mut f = Fence::open(CHAIN, &tmp("dafence"), vec![], None).unwrap();
+        assert!(f.check(&memo_of(&c[3]), Some(&ev), &[point(&c[1])], 0).is_ok());
+        // Capped to the newest lines.
+        assert_eq!(lineage_from_da(&da, CHAIN, 1, &c[3], None).lineage.len(), 2);
+    }
+
+    #[test]
     fn damaged_fence_state_is_refused() {
         let d = tmp("damaged");
         std::fs::write(d.join("anchors.seen"), b"junk").unwrap();
