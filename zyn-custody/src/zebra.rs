@@ -472,6 +472,26 @@ impl Zebra {
         Ok(out)
     }
 
+    /// Where a transaction is: `None` if the node knows no such transaction
+    /// (neither mined nor in its mempool), `Some(None)` in the mempool,
+    /// `Some(Some(height))` mined. Any other answer is an error, never a
+    /// "not found" (CU-1: a lapse is marked only on a clear not-found).
+    pub fn transaction_height(&self, txid: &str) -> Result<Option<Option<u64>>, RpcError> {
+        match self.call("getrawtransaction", serde_json::json!([txid, 1])) {
+            Ok(v) => {
+                let h = v.get("height").and_then(Value::as_i64);
+                let conf = v.get("confirmations").and_then(Value::as_u64).unwrap_or(0);
+                Ok(Some(match h {
+                    Some(h) if h >= 0 => Some(h as u64),
+                    _ if conf > 0 => Some(0),
+                    _ => None,
+                }))
+            }
+            Err(RpcError::Node(e)) if e.contains("-5") || e.contains("No such mempool or main chain transaction") => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
     /// One transaction's raw bytes, for shielded scanning.
     ///
     /// Verbose 0 rather than 1: a shielded deposit is not visible in the JSON

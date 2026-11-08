@@ -45,8 +45,10 @@ use std::path::{Path, PathBuf};
 
 /// The rolling window the caps are over.
 pub const WINDOW_SECS: u64 = 86_400;
-/// Lines older than this are dropped at start.
-pub const KEEP_SECS: u64 = 7 * 86_400;
+/// Lines older than this are dropped at start. Long, because a line also
+/// remembers which exits were signed for (no exit is paid twice), and an exit
+/// stays unsettled on the ledger at most until its payment confirms.
+pub const KEEP_SECS: u64 = 90 * 86_400;
 /// No clock that reads earlier than this (1 Jan 2026) is set: refuse rather
 /// than count a window from 1970.
 pub const MIN_SANE_TIME: u64 = 1_767_225_600;
@@ -68,7 +70,14 @@ pub struct Entry {
     pub expiry: u32,
     pub approved: bool,
     pub lapsed: bool,
+    /// The ledger exits this spend pays (by index).
+    pub exits: Vec<u32>,
+    /// The transaction these signatures complete (internal byte order).
+    pub txid: Option<[u8; 32]>,
 }
+
+/// The kinds of line a ledger holds: vault spends, and treasury actions.
+pub const KINDS: [&str; 5] = ["exit", "anchor", "item", "register", "approved"];
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Sums {
@@ -111,6 +120,12 @@ impl Entry {
         if self.lapsed {
             v["lapsed"] = serde_json::Value::Bool(true);
         }
+        if !self.exits.is_empty() {
+            v["exits"] = serde_json::json!(self.exits);
+        }
+        if let Some(t) = &self.txid {
+            v["txid"] = serde_json::Value::String(hex(t));
+        }
         v.to_string()
     }
 
@@ -118,15 +133,15 @@ impl Entry {
     pub fn from_line(line: &str) -> Result<Entry, String> {
         let v: serde_json::Value = serde_json::from_str(line).map_err(|e| format!("not JSON: {}", e))?;
         let o = v.as_object().ok_or("not an object")?;
-        const FIELDS: [&str; 9] = ["t", "kind", "nullifiers", "outflow", "fee", "digest", "expiry", "approved", "lapsed"];
+        const FIELDS: [&str; 11] = ["t", "kind", "nullifiers", "outflow", "fee", "digest", "expiry", "approved", "lapsed", "exits", "txid"];
         if let Some(k) = o.keys().find(|k| !FIELDS.contains(&k.as_str())) {
             return Err(format!("unknown field {:?}", k));
         }
         let u = |k: &str| o.get(k).and_then(|x| x.as_u64()).ok_or_else(|| format!("{} is missing or not a whole number", k));
         let b = |k: &str| o.get(k).and_then(|x| x.as_bool()).ok_or_else(|| format!("{} is missing or not true/false", k));
         let kind = o.get("kind").and_then(|x| x.as_str()).ok_or("kind is missing")?.to_string();
-        if kind != "exit" && kind != "anchor" {
-            return Err(format!("kind {:?} is neither exit nor anchor", kind));
+        if !KINDS.contains(&kind.as_str()) {
+            return Err(format!("kind {:?} is not one of {:?}", kind, KINDS));
         }
         let nullifiers = o
             .get("nullifiers")
@@ -141,6 +156,19 @@ impl Entry {
             None => false,
             Some(x) => x.as_bool().ok_or("lapsed is not true/false")?,
         };
+        let exits = match o.get("exits") {
+            None => Vec::new(),
+            Some(x) => x
+                .as_array()
+                .ok_or("exits is not a list")?
+                .iter()
+                .map(|n| n.as_u64().and_then(|n| u32::try_from(n).ok()).ok_or_else(|| "an exit index is not a whole number".to_string()))
+                .collect::<Result<Vec<_>, _>>()?,
+        };
+        let txid = match o.get("txid") {
+            None => None,
+            Some(x) => Some(x.as_str().and_then(unhex32).ok_or("txid is not 64 hex characters")?),
+        };
         Ok(Entry {
             t: u("t")?,
             kind,
@@ -151,6 +179,8 @@ impl Entry {
             expiry,
             approved: b("approved")?,
             lapsed,
+            exits,
+            txid,
         })
     }
 
@@ -303,32 +333,42 @@ impl Ledger {
         Ok(())
     }
 
-    /// Reconcile against a Zcash view: a line whose expiry height is behind
-    /// `tip` with none of its notes spent on chain never moved money, and is
-    /// marked lapsed. Returns how many were marked.
-    pub fn lapse(&mut self, tip: u32, spent_on_chain: impl Fn(&[u8; 32]) -> Result<bool, String>) -> Result<usize, String> {
-        let mut marked = 0;
-        for e in &mut self.entries {
-            if e.lapsed || e.expiry == 0 || e.expiry >= tip || e.nullifiers.is_empty() {
+    /// Reconcile against a Zcash view: a line whose transaction is not
+    /// mined (nor waiting to be), with the chain `depth` blocks past its
+    /// expiry height, never moved money, and is marked lapsed. Only lines
+    /// that name their txid can lapse. Returns how many were marked.
+    ///
+    /// `where_is(txid)` is the view's answer: `None` not known, `Some(None)`
+    /// in the mempool, `Some(Some(h))` mined. A view that cannot answer
+    /// (`Err`) marks nothing.
+    pub fn lapse(
+        &mut self,
+        tip: u32,
+        depth: u32,
+        where_is: impl Fn(&[u8; 32]) -> Result<Option<Option<u64>>, String>,
+    ) -> Result<usize, String> {
+        let mut marks = Vec::new();
+        for (i, e) in self.entries.iter().enumerate() {
+            let Some(txid) = &e.txid else { continue };
+            if e.lapsed || e.expiry == 0 || u64::from(e.expiry) + u64::from(depth) >= u64::from(tip) {
                 continue;
             }
-            let mut any = false;
-            for n in &e.nullifiers {
-                // A view that cannot answer leaves the line counting.
-                if spent_on_chain(n)? {
-                    any = true;
-                    break;
-                }
-            }
-            if !any {
-                e.lapsed = true;
-                marked += 1;
+            if where_is(txid)?.is_none() {
+                marks.push(i);
             }
         }
-        if marked > 0 {
+        for i in &marks {
+            self.entries[*i].lapsed = true;
+        }
+        if !marks.is_empty() {
             self.rewrite()?;
         }
-        Ok(marked)
+        Ok(marks.len())
+    }
+
+    /// The non-lapsed lines that pay exit `index`.
+    pub fn paying(&self, index: u32) -> impl Iterator<Item = &Entry> {
+        self.entries.iter().filter(move |e| !e.lapsed && e.exits.contains(&index))
     }
 
     /// Replace the file with the entries in memory: write beside it, fsync,
@@ -383,6 +423,8 @@ mod tests {
             expiry: 3_600_000,
             approved: false,
             lapsed: false,
+            exits: Vec::new(),
+            txid: Some([digest; 32]),
         }
     }
 
@@ -509,21 +551,45 @@ mod tests {
         let mut l = Ledger::open(&p, true, T0).unwrap();
         l.record(entry(T0, &[1], 500, 1)).unwrap();
         l.record(entry(T0, &[2], 300, 2)).unwrap();
-        // Before the expiry nothing lapses.
-        assert_eq!(l.lapse(3_600_000, |_| Ok(false)).unwrap(), 0);
-        // Past it: note 2 was spent on chain (that one moved money), note 1 was not.
-        assert_eq!(l.lapse(3_600_001, |n| Ok(n == &[2u8; 32])).unwrap(), 1);
+        // Within the depth past expiry nothing lapses.
+        assert_eq!(l.lapse(3_600_010, 10, |_| Ok(None)).unwrap(), 0);
+        // Past it: tx 2 was mined (that one moved money); tx 1 is unknown.
+        assert_eq!(l.lapse(3_600_011, 10, |t| Ok((t == &[2u8; 32]).then_some(Some(3_599_990)))).unwrap(), 1);
         assert_eq!(l.sums(T0 + 1, None).outflow, 300);
         // Kept on disk.
         drop(l);
-        let l = Ledger::open(&p, false, T0 + 2).unwrap();
+        let mut l = Ledger::open(&p, false, T0 + 2).unwrap();
         assert_eq!(l.sums(T0 + 2, None).outflow, 300);
+        // Still in a mempool past its expiry is not mined either… but a
+        // line that is waiting there is not marked while it could land.
+        assert_eq!(l.lapse(3_600_011, 10, |_| Ok(Some(None))).unwrap(), 0);
         // A view that cannot answer marks nothing.
         let p2 = tmp("lapsed-err");
         let mut l2 = Ledger::open(&p2, true, T0).unwrap();
         l2.record(entry(T0, &[1], 500, 1)).unwrap();
-        assert!(l2.lapse(3_600_001, |_| Err("no view".into())).is_err());
+        assert!(l2.lapse(3_600_100, 10, |_| Err("no view".into())).is_err());
         assert_eq!(l2.sums(T0, None).outflow, 500);
+        // A line that names no txid never lapses.
+        let p3 = tmp("lapsed-notxid");
+        let mut l3 = Ledger::open(&p3, true, T0).unwrap();
+        let mut e = entry(T0, &[3], 200, 3);
+        e.txid = None;
+        l3.record(e).unwrap();
+        assert_eq!(l3.lapse(3_600_100, 10, |_| Ok(None)).unwrap(), 0);
+        assert_eq!(l3.sums(T0, None).outflow, 200);
+    }
+
+    #[test]
+    fn exits_and_txids_are_kept_in_the_line() {
+        let mut e = entry(T0, &[1], 500, 1);
+        e.exits = vec![3, 9];
+        let back = Entry::from_line(&e.to_line()).unwrap();
+        assert_eq!(back, e);
+        let p = tmp("exits");
+        let mut l = Ledger::open(&p, true, T0).unwrap();
+        l.record(e).unwrap();
+        assert_eq!(l.paying(9).count(), 1);
+        assert_eq!(l.paying(4).count(), 0);
     }
 
     #[test]

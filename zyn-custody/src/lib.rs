@@ -46,6 +46,7 @@ pub mod custody_auth;
 pub mod custody_net;
 pub mod dkg_net;
 pub mod evm;
+pub mod exit_evidence;
 pub mod lightd;
 pub mod memo;
 pub mod notes;
