@@ -567,7 +567,7 @@ function wallet(message = '') {
   offline = bindOffline({
     config, identity, root, storage: localStorage, note, freshHeld, parseAmount, wadText,
     copy: copyText,
-    status: async () => ({ epoch: clockedEpoch(await rpc(config.rpcUrl, 'zyn_status'), config.chain) }),
+    status: async () => ({ epoch: clockedEpoch(await rpc(config.rpcUrl, 'zyn_status'), config.chain, config.epochCheckpoint ? { checkpoint: config.epochCheckpoint } : {}) }),
     submitIntent: (bytes) => submitIntent(config, identity, bytes),
   });
   root.querySelector('#claim')?.addEventListener('click', claimGift);

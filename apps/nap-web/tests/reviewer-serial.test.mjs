@@ -7,7 +7,7 @@ import { submitIntent, withReviewer } from '../src/ledger.js';
 import { hex, registerIntent } from '../src/object.js';
 
 const identity = deriveIdentity('abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about');
-const config = { id: 't', chain: 7, rpcUrl: 'https://chain.test/rpc', zecAsset: 'e0'.repeat(32) };
+const config = { id: 't', chain: 7, rpcUrl: 'https://chain.test/rpc', zecAsset: 'e0'.repeat(32), epochCheckpoint: { epoch: '0', at: Date.now() - 3_600_000 } };
 const signed = [];
 globalThis.fetch = async (_u, init) => {
   const body = JSON.parse(init.body);

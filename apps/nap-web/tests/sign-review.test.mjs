@@ -14,7 +14,7 @@ const WORDS = 'abandon abandon abandon abandon abandon abandon abandon abandon a
 const identity = deriveIdentity(WORDS);
 const ZEC = 'e0'.repeat(32);
 const FAKE = 'e1'.repeat(32);
-const config = { id: 'test', chain: 7, rpcUrl: 'http://127.0.0.1:1/rpc', zecAsset: ZEC };
+const config = { id: 'test', chain: 7, rpcUrl: 'http://127.0.0.1:1/rpc', zecAsset: ZEC, epochCheckpoint: { epoch: '0', at: Date.now() - 3_600_000 } };
 
 let submitted = 0;
 globalThis.fetch = async (_url, init) => {

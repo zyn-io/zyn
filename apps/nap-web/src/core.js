@@ -350,42 +350,47 @@ export function checkedEpoch(status, chain) {
 
 // The chain's epoch, bounded by this device's clock (WAL-8). A frame is
 // signed valid until `epoch + VALIDITY`; a node that reports an epoch far
-// ahead would get frames a relay could hold and land later. So an epoch is
-// trusted only up to the first reading this device took for the chain plus
-// the time since, at the fastest an epoch can seal (the node's floor,
-// zynzapd::epoch_floor), plus a little slack.
-const FLOOR_MS = 1_000;
-const EPOCH_SLACK = 360n;
-/// A reading older than this is replaced by the next one inside the bound,
-/// so the bound tracks the chain rather than drifting from an old anchor.
-const ANCHOR_MAX_AGE_MS = 3_600_000;
-const anchors = new Map();
-const anchorStore = {
-  get(chain) {
-    try { const v = JSON.parse(globalThis.localStorage?.getItem(`nap.epoch.${chain}`) || 'null'); if (v && Number.isSafeInteger(v.epoch) && Number.isFinite(v.at)) return v; } catch { /* memory only */ }
-    return anchors.get(chain) || null;
-  },
-  set(chain, v) {
-    anchors.set(chain, v);
-    try { globalThis.localStorage?.setItem(`nap.epoch.${chain}`, JSON.stringify(v)); } catch { /* memory only */ }
-  },
-};
+// ahead would get frames a relay could hold and land later. So the epoch is
+// trusted only up to a checkpoint shipped with Nap plus the time since, at
+// the fastest an epoch can seal (the node's floor, zynzapd::epoch_floor;
+// MIN_EPOCH_MS in offline.js) and at most DRIFT epochs beyond the nominal
+// 10 s rate. Nothing the node says ever moves the bound, and nothing is kept
+// on the device to be corrupted or reset.
 
-/// `checkedEpoch`, and no later than this device's clock allows. Throws a
-/// plain sentence when the node reports an epoch the clock cannot account
-/// for; nothing should be signed against it.
-export function clockedEpoch(status, chain, { now = Date.now(), store = anchorStore } = {}) {
+/// Per chain: an epoch the chain had not passed at `at` (unix ms). Epoch 0
+/// before each chain's genesis is always true; `ops/epoch-checkpoint.sh`
+/// prints a recent one to ship instead (a tighter bound).
+export const EPOCH_CHECKPOINTS = Object.freeze({
+  26460: Object.freeze({ epoch: '0', at: Date.UTC(2026, 7, 1) }),
+  212: Object.freeze({ epoch: '0', at: Date.UTC(2026, 7, 1) }),
+});
+const FLOOR_MS = 1_000; // zynzapd::epoch_floor::min_epoch_ms
+const NOMINAL_MS = 10_000;
+/// The most a chain may run ahead of the nominal rate since the checkpoint.
+const DRIFT = 8_640n;
+const EPOCH_SLACK = 360n;
+
+/// The latest epoch the chain can be at, at `now`, from `checkpoint`
+/// (`{ epoch: decimal string, at: unix ms }`). Throws when there is none.
+export function epochCeiling(checkpoint, now = Date.now()) {
+  if (!checkpoint || typeof checkpoint.epoch !== 'string' || !/^(0|[1-9]\d{0,19})$/.test(checkpoint.epoch) || !Number.isSafeInteger(checkpoint.at)) {
+    throw new Error('Nap has no trusted epoch for this chain, so it cannot judge the chain\'s clock. Nothing was signed.');
+  }
+  const elapsed = Math.max(0, now - checkpoint.at);
+  const fastest = BigInt(Math.ceil(elapsed / FLOOR_MS));
+  const nominal = BigInt(Math.floor(elapsed / NOMINAL_MS)) + DRIFT;
+  return BigInt(checkpoint.epoch) + (fastest < nominal ? fastest : nominal) + EPOCH_SLACK;
+}
+
+/// `checkedEpoch`, and no later than the shipped checkpoint and this
+/// device's clock allow. `checkpoint` defaults to the shipped one for
+/// `chain` (or the config's own, for a chain Nap does not ship).
+export function clockedEpoch(status, chain, { now = Date.now(), checkpoint = EPOCH_CHECKPOINTS[chain] } = {}) {
   const epoch = checkedEpoch(status, chain);
-  const anchor = store.get(chain);
-  if (!anchor || now < anchor.at) {
-    store.set(chain, { epoch: Number(epoch), at: now });
-    return epoch;
-  }
-  const ceiling = BigInt(anchor.epoch) + BigInt(Math.ceil((now - anchor.at) / FLOOR_MS)) + EPOCH_SLACK;
+  const ceiling = epochCeiling(checkpoint, now);
   if (epoch > ceiling) {
-    throw new Error(`The chain reports epoch ${epoch}, later than this device's clock allows (${ceiling}). Nothing was signed. Check the device's date and time, or try again later.`);
+    throw new Error(`The chain reports epoch ${epoch}, later than this device's clock allows (${ceiling}). Nothing was signed. Check the device's date and time, or update Nap.`);
   }
-  if (now - anchor.at > ANCHOR_MAX_AGE_MS) store.set(chain, { epoch: Number(epoch), at: now });
   return epoch;
 }
 

@@ -586,7 +586,7 @@ export async function submitIntent(config, identity, intent) {
   const status = await call(config, 'zyn_status');
   // Bounded by this device's clock: a node cannot push a frame's expiry far
   // ahead (WAL-8).
-  const epoch = clockedEpoch(status, config.chain);
+  const epoch = clockedEpoch(status, config.chain, config.epochCheckpoint ? { checkpoint: config.epochCheckpoint } : {});
   if (reviewer) await reviewer(intent, epoch + VALIDITY);
   const frame = await signedFrame(identity.secretKey, config.chain, epoch + VALIDITY, intent);
   let result;
