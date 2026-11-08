@@ -4591,3 +4591,43 @@ Contabo goes down, both go. Nothing reads from it yet.
   pulling the new `zakuracore/zakura:<version>` and recreating the container
   with the same arguments.
 - Disk: ~270 GB, beside Zebra's 262 GB, on the 968 GB disk.
+
+## Alerts: relay, watchers, and what to do when one fires
+
+Set up with `ops/alerts-setup.sh` (install, fill in the placeholders on the host, start, test). Each host runs
+`zyn-alertd` (loopback relay to one Telegram chat), `zyn-watchdog` (checks the other host through
+`zyn-watch-tunnel`), and every `zyn-*` unit posts to its own host's relay (`ZYN_ALERT_URL`, `ZYN_ALERT_SECRET`,
+`ZYN_ALERT_SOURCE` from `/etc/zyn/alerts.env`).
+
+**Setup facts.** The bot token and chat id live only in `/etc/zyn/alerts.env` and `/etc/zyn/watchdog.env` (mode 600),
+never in the repo. The tunnel needs a restricted key per host at `/etc/zyn/watch-tunnel.key`: create it with
+`ssh-keygen -t ed25519 -N '' -f /etc/zyn/watch-tunnel.key` and authorise the public half on the peer with
+`restrict,port-forwarding,permitopen="127.0.0.1:8399",permitopen="127.0.0.1:8090",permitopen="127.0.0.1:8498",permitopen="127.0.0.1:8496",permitopen="127.0.0.1:9101",permitopen="127.0.0.1:9102",permitopen="127.0.0.1:9103",permitopen="127.0.0.1:9104",permitopen="127.0.0.1:9105"`
+(and pin the peer's host key in `known_hosts`). Restart a unit after `install` for its drop-in to apply.
+Relay limits: the same alert inside 10 minutes is counted, then sent once as "repeated N more time(s)"; at most 10
+messages at once and 10 a minute; anything held back is one "N more alert(s)" note. `curl 127.0.0.1:8498/health` shows
+delivered and failed counts.
+
+**If nothing arrives.** Run `ops/alerts-setup.sh test <host>`. A `failed` count rising on `/health` means Telegram
+rejects the relay (token or chat id wrong, bot blocked). A 401 in the poster's journal means its `ZYN_ALERT_SECRET`
+differs from the relay's `ZYN_ALERTD_SECRET`. The watchdog falls back to Telegram directly when the relay is down; if
+it logs "not delivered", `ZYN_WATCH_TG_TOKEN` is unset.
+
+| Alert (component) | Means | First look | Fix |
+|---|---|---|---|
+| `sequencer HALT` | The node refuses intents and seals; reads still work. Reason in the message and in `chain-<id>.halted`. | `journalctl -u zyn-object-node`; the halt file | Fix the cause, compare journal and state, delete the halt file, restart. |
+| `vault scan HELD` | A deposit could not be credited to anyone; listed in `chain-<id>.unattributed`. The scan moved on. | The file: `<txid> <height> <action> <zatoshi> <why>` | Refund, or attribute with the attribution file. Do not guess an owner. |
+| `vault scan DOWN` | The Zcash tip is unreadable, catch-up stopped, or a bridge pass failed 3 times. | Zebra health, `sync_error` in `zyn_status` | Restore Zebra; the scan resumes by itself. |
+| `seal DOWN` | Accepted intents waiting and the epoch has not moved for 5 min. | Journal for a journaling or lock error | Restart if the node is wedged; a halt alert will say if it chose to stop. |
+| `anchor pass DOWN` / `anchor lag DOWN` | Anchors cannot be sent (no spendable vault note, Zcash down) or sealed epochs wait over an hour. | The `anchor pass failed:` line | Restore Zebra or fund the vault note; RUNBOOK §50.6 for a fork. |
+| `zcash exits`, `da mirrors`, `DA bundle` | Exit payment failing; a bundle did not reach a mirror; a bundle could not be written. A `SETTLEMENT REFUSED` means Zcash paid and the ledger still shows the debt. | Journal | Fix the mirror; for a refused settlement, stop and read the receipt before anything else is paid. |
+| `replica ROOT MISMATCH` | A replica refuses the operator's root. Treat as an incident. | `zyn-object-replica` journal | Do not restart over it; compare roots with ZynScan and the DA bundle. |
+| `replica behind` | A published epoch cannot be fetched or checked for 15 min. | Mirror reachability | Fix the mirror path. |
+| `sol bridge`, `eth bridge`, `btc bridge` | Pass failing 3 times; `ALERT ... cannot be paid` (an exit set aside); `SETTLEMENT REFUSED`. | The unit's journal; `stuck` and `refused-deposits.jsonl` files | Per bridge section; a set-aside exit needs a human. |
+| `lightd zebra` / `lightd tip` | Zebra stopped answering or its tip has not moved for 30 min. | Zebra | Restart Zebra. |
+| `zyn-custodian` lines (via tail) | The custodian refused a request: unsigned, wrong chain or vault, or a spend-policy refusal. | `journalctl -u zyn-custodian` | A stranger probing is noise (de-duplicated). A refusal of a real spend is the policy working: read why before overriding anything. |
+| `<unit> FAILED` | systemd gave up restarting a unit. | `systemctl status`, `journalctl -u` | Fix and `systemctl reset-failed`. |
+| Watchdog `<host> node/zynscan/<bridge>/relay/peer watcher DOWN` | The other host, or something on it, stopped answering or went stale; ZynScan disagrees; a bridge pass is older than 10 min. | From a third place: ping, ssh, `curl` the public gateway | Hetzner and Contabo each watch the other. If both die together, only `ZYN_WATCH_PING_URL` (an external dead-man ping) will notice; set it. |
+
+A watcher that says its **peer watcher** is down while the node and scan checks are fine means the watcher or its tunnel
+died, not the chain: restart `zyn-watchdog` and `zyn-watch-tunnel` on that host.
