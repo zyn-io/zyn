@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import {
-  build, encodeOp, hex, unhex, PROGRAM, PROGRAM_NAMES, signFrame, signingPayload, RawKeySigner, typedIntent, opaqueIntent, hashStruct, describeOp, itemAsset,
+  build, encodeOp, hex, unhex, PROGRAM, PROGRAM_NAMES, signFrame, signingPayload, RawKeySigner, typedIntent, opaqueIntent, hashStruct, describeOp, describeText, itemAsset,
   type Output,
 } from '../src/index.ts';
 import { here, fill, rustVectors as V } from './helpers.ts';
@@ -45,10 +45,10 @@ test('a signed swap: payload, frame, typed rendering and opaque digest equal Rus
 
 test('rerouting a swap or loosening its floor changes what is shown and signed', () => {
   const op = build.Swap({ trader: fill(1), pool: fill(2), sellA: true, amountIn: 5n * W, minOut: 4n * W + W / 2n, nonce: fill(3), inputs: [], change: [] });
-  const rows = Object.fromEntries(describeOp(op).rows);
+  const rows = Object.fromEntries(describeText(describeOp(op)));
   assert.equal(rows['min out'], '4.5 (in the asset the named object fixes)');
   for (const other of [{ ...op, pool: fill(9) }, { ...op, minOut: 4n * W }]) {
-    assert.notDeepEqual(describeOp(other).rows, describeOp(op).rows);
+    assert.notDeepEqual(describeText(describeOp(other)), describeText(describeOp(op)));
     assert.notEqual(hex(hashStruct(typedIntent(other))), hex(hashStruct(typedIntent(op))));
   }
   assert.notEqual(itemAsset(fill(1), 1).join(), itemAsset(fill(1), 2).join());

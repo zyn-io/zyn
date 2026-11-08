@@ -4,7 +4,7 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import {
   decodeOp, describeOp, encodeOp, encodeType, evmDigest, hashStruct, hex, OP_NAMES, opaqueIntent, signedRendering, typedIntent, unhex,
-  ZynInputError, build, PROGRAM,
+  ZynInputError, build, PROGRAM, describeText, safeName, type Row,
 } from '../src/index.ts';
 import { here, fill } from './helpers.ts';
 
@@ -59,46 +59,70 @@ test('describeOp shows every field, the holder as you, assets by name, ids in fu
   });
   const d = describeOp(op, { me, name: (h) => (h === hex(zec) ? 'ZEC.zy' : undefined), validUntilEpoch: 4242 });
   assert.equal(d.title, 'Swap');
-  const rows = Object.fromEntries(d.rows);
+  const rows = Object.fromEntries(describeText(d));
   assert.equal(rows.trader, 'you');
   assert.equal(rows.rule, 'amm-swap');
   assert.equal(rows.pool, hex(pool));
   assert.equal(rows['sell a'], 'yes');
   assert.match(rows['amount in'], /^5 /);
   assert.match(rows['min out'], /^4\.5 /);
-  assert.equal(rows.change, `1 ZEC.zy (${hex(zec)}) to you`);
+  assert.equal(rows.change, `1 ${hex(zec)} "ZEC.zy" to you`);
   assert.equal(rows.inputs, `note ${hex(fill(4))}`);
   assert.equal(rows['valid until epoch'], '4242');
   assert.equal(rows['intent hash'].length, 64);
   // Rerouting the trade or loosening the floor changes what is shown.
   const rerouted = describeOp({ ...op, pool: fill(9) }, { me });
-  assert.notDeepEqual(rerouted.rows, describeOp(op, { me }).rows);
+  assert.notDeepEqual(describeText(rerouted), describeText(describeOp(op, { me })));
   // A program the SDK does not know is named as such.
   const odd = describeOp({ ...op, program: fill(0x99) });
-  assert.match(Object.fromEntries(odd.rows).rule, /^unknown program /);
+  assert.match(Object.fromEntries(describeText(odd)).rule, /^unknown program /);
 });
 
 test('a withdrawal shows the address the app hashed, beside the commitment', () => {
   const W = 10n ** 18n;
   const dest = fill(0x44);
   const op = build.Withdraw({ holder: fill(1), asset: fill(0x0e), amount: W, destination: dest, inputs: [], outputs: [] });
-  const rows = Object.fromEntries(describeOp(op, { destinations: { [hex(dest)]: 't1example' } }).rows);
+  const rows = Object.fromEntries(describeText(describeOp(op, { destinations: { [hex(dest)]: 't1example' } })));
   assert.equal(rows.destination, `t1example (commitment ${hex(dest)})`);
   assert.equal(rows.amount, `1 ${hex(fill(0x0e))}`);
-  assert.equal(Object.fromEntries(describeOp(op).rows).destination, hex(dest));
+  assert.equal(Object.fromEntries(describeText(describeOp(op))).destination, hex(dest));
 });
 
-test('a look-alike asset with the official name is told apart from the official one by its address and badge', () => {
+const textOf = (r: Row[], label: string) => describeText({ title: '', rows: r }).find(([l]) => l === label)![1];
+const partsOf = (r: Row[], label: string) => r.find((x) => x.label === label)!.parts;
+
+test('a look-alike asset with the official name is told apart by its address and a badge it cannot write', () => {
   const W = 10n ** 18n;
   const zec = fill(0x0e), fake = fill(0x0f);
   const names = (h: string) => (h === hex(zec) || h === hex(fake) ? 'ZEC.zy' : undefined);
   const official = (h: string) => h === hex(zec);
-  const offer = (asset: Uint8Array) => build.PlaceOffer({ seller: fill(1), item: fill(2), priceAsset: asset, priceAmount: 2n * W, expiresAtEpoch: 9 });
-  const real = Object.fromEntries(describeOp(offer(zec), { name: names, official }).rows)['price amount'];
-  const look = Object.fromEntries(describeOp(offer(fake), { name: names, official }).rows)['price amount'];
-  assert.equal(real, `2 ZEC.zy (${hex(zec)}, official)`);
-  assert.equal(look, `2 ZEC.zy (${hex(fake)})`);
-  assert.notEqual(real, look);
-  // With no official set, nothing is badged, and the address still shows.
-  assert.equal(Object.fromEntries(describeOp(offer(fake), { name: names }).rows)['price amount'], `2 ZEC.zy (${hex(fake)})`);
+  const offer = (asset: Uint8Array, name = names) => describeOp(build.PlaceOffer({ seller: fill(1), item: fill(2), priceAsset: asset, priceAmount: 2n * W, expiresAtEpoch: 9 }), { name, official }).rows;
+  // Structured: the badge is its own field, set only by the official set.
+  assert.deepEqual(partsOf(offer(zec), 'price amount')[1], { id: hex(zec), you: false, official: true, name: 'ZEC.zy' });
+  assert.deepEqual(partsOf(offer(fake), 'price amount')[1], { id: hex(fake), you: false, official: false, name: 'ZEC.zy' });
+  // As text: id and badge first, the label last and quoted.
+  assert.equal(textOf(offer(zec), 'price amount'), `2 ${hex(zec)} [official] "ZEC.zy"`);
+  assert.equal(textOf(offer(fake), 'price amount'), `2 ${hex(fake)} "ZEC.zy"`);
+});
+
+test('a label written to look like the badge or an id is cleaned or refused', () => {
+  const W = 10n ** 18n;
+  const zec = fill(0x0e), fake = fill(0x0f);
+  const crafted = [
+    `ZEC (${hex(zec).slice(0, 4)}…, official`, 'ZEC.zy" [official] "ZEC.zy', 'ZEC [OFFICIAL]', 'ZEC\n2 ZEC.zy', `ZEC ${hex(zec)}`,
+    `ZEC ${hex(zec).slice(0, 32)} ${hex(zec).slice(32)}`, 'ZEC o f f i c i a l', 'x'.repeat(200),
+  ];
+  for (const name of crafted) {
+    const rows = describeOp(build.PlaceOffer({ seller: fill(1), item: fill(2), priceAsset: fake, priceAmount: 2n * W, expiresAtEpoch: 9 }), { name: () => name, official: (h) => h === hex(zec) }).rows;
+    const part = partsOf(rows, 'price amount')[1] as { official: boolean; name: string | null };
+    assert.equal(part.official, false, name);
+    const text = textOf(rows, 'price amount');
+    assert.ok(text.startsWith(`2 ${hex(fake)}`), text);
+    assert.ok(!/official/i.test(text), `${name} -> ${text}`);
+    assert.ok(!/[\n(),\[\]]/.test(part.name ?? ''), `${name} -> ${part.name}`);
+    assert.ok((part.name ?? '').length <= 32);
+  }
+  assert.equal(safeName('ZEC.zy'), 'ZEC.zy');
+  assert.equal(safeName(`a${'0'.repeat(64)}`), null);
+  assert.equal(safeName('Official Zcash'), null);
 });

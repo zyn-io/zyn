@@ -4,7 +4,7 @@ import { createServer, type IncomingMessage, type ServerResponse } from 'node:ht
 import type { AddressInfo } from 'node:net';
 import {
   ZynClient, ZynRpcError, ZynProtocolError, ZynTransportError, ZynRejected, ZynInputError, RawKeySigner, build, hex, unhex,
-  signFrame, encodeOp,
+  signFrame, encodeOp, describeText,
 } from '../src/index.ts';
 
 type Handler = (req: { method: string; body: Record<string, unknown>; raw: string }, res: ServerResponse, http: IncomingMessage) => void;
@@ -271,7 +271,7 @@ test('submit reads receipts_json when the node sends it, and shows the typed fie
   try {
     const c = new ZynClient({ chain: 212, url: n.url });
     let seen: [string, string][] = [];
-    const r = await c.submit(signer, op, { review: (shown) => { seen = shown.rows; return true; } });
+    const r = await c.submit(signer, op, { review: (shown) => { seen = describeText(shown); return true; } });
     assert.deepEqual(r.receipts, [{ variant: 'Registered', fields: { account: acct } }]);
     const rows = Object.fromEntries(seen);
     assert.equal(rows.account, 'you');

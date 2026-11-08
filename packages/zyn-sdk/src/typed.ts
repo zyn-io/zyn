@@ -126,16 +126,24 @@ export function evmDigest(chain: number, epoch: bigint | number, validUntilEpoch
 }
 
 // ---- showing it -----------------------------------------------------------
+//
+// `describe` returns structured rows: plain text parts, and id parts that
+// carry the id, whether it is the holder, whether it is an exact official
+// address, and the label an app knows for it. A UI draws the badge as its own
+// element from `official`, never from the label: a label is anyone's to
+// choose (launches are permissionless, DECISIONS §66.16), and one can be
+// written to look like a badge. `rowText` is the text form for terminals and
+// logs: the id and the badge first, the label last, quoted and cleaned
+// (`safeName`).
 
 export interface DescribeOptions {
   /// The holder's account: shown as "you".
   me?: Bytes32Like;
-  /// A name for an asset or object id (hex), if the app knows one. A name
-  /// is a label anyone can take (launches are permissionless), so it is
-  /// always shown beside the full id, never instead of it (DECISIONS §66.16).
+  /// A label for an asset or object id (hex), if the app knows one. Shown
+  /// after the full id, never instead of it.
   name?: (idHex: string) => string | undefined;
   /// Whether an id is in the protocol's official address set. Only an exact
-  /// match is badged "official"; a name never earns the badge.
+  /// match is badged; a label never earns the badge.
   official?: (idHex: string) => boolean;
   /// The frame's last valid epoch, shown with the fields.
   validUntilEpoch?: bigint | number;
@@ -145,65 +153,93 @@ export interface DescribeOptions {
   destinations?: Record<string, string>;
 }
 
+/// One piece of a row: text the SDK wrote, or an id.
+export type Part =
+  | { text: string }
+  | { id: string; you: boolean; official: boolean; name: string | null };
+
+export interface Row { label: string; parts: Part[] }
+
 export interface Described {
   /// The op's name: `Swap`, `LendOpen`.
   title: string;
   /// One row per field, in the rendering's order, lists one row per item
   /// (`change 1`, `change 2`).
-  rows: [label: string, value: string][];
+  rows: Row[];
 }
+
+const NAME_MAX = 32;
+
+/// A label cleaned for showing beside an id, or null when it must not be
+/// shown at all: control and line characters, quotes, brackets, parentheses
+/// and commas are removed, the length capped; a label holding 64 hex
+/// characters (an id of its own) or the word "official" is refused.
+export function safeName(name: string | undefined | null): string | null {
+  if (typeof name !== 'string') return null;
+  const clean = name.replace(/[\p{C}\p{Zl}\p{Zp}"'`()[\]{}<>,]/gu, '').replace(/\s+/g, ' ').trim();
+  // Checked on the whole label with spaces gone, so neither can be split up
+  // or hidden past the length cap.
+  const squashed = clean.replace(/\s/g, '');
+  if (/official/i.test(squashed) || /[0-9a-f]{64}/i.test(squashed)) return null;
+  return clean.slice(0, NAME_MAX) || null;
+}
+
+/// A part as text: `you`, or `<id> [official] "<label>"`.
+export function partText(p: Part): string {
+  if ('text' in p) return p.text;
+  if (p.you) return 'you';
+  return [p.id, p.official ? '[official]' : '', p.name ? `"${p.name}"` : ''].filter(Boolean).join(' ');
+}
+
+/// A row as one line of text.
+export const rowText = (r: Row): string => r.parts.map(partText).join('');
+
+/// `[label, text]` for every row.
+export const describeText = (d: Described): [string, string][] => d.rows.map((r) => [r.label, rowText(r)]);
 
 const words = (s: string) => s.replace(/([A-Z])/g, ' $1').toLowerCase().trim();
 const PROGRAM_BY_ID: Record<string, string> = Object.fromEntries(Object.entries(PROGRAM).map(([n, id]) => [id, n]));
 
-/// Every field of a rendering as label and text, for an approval screen.
-/// Ids, assets included, are shown in full (a shortened id can be ground to
-/// look like another), with a name beside them when `name` knows one and the
-/// official badge only for an exact address `official` names.
+/// Every field of a rendering, for an approval screen. Ids, assets included,
+/// appear in full (a shortened id can be ground to look like another).
 export function describe(rendering: TypedStruct, opts: DescribeOptions = {}): Described {
   const me = opts.me === undefined ? null : hex(h32(opts.me));
-  const id = (h: string) => {
-    if (me && h === me) return 'you';
-    const n = opts.name?.(h);
-    const badge = opts.official?.(h) === true ? ', official' : '';
-    return n ? `${n} (${h}${badge})` : badge ? `${h} (official)` : h;
-  };
+  const id = (h: string): Part => ({ id: h, you: !!me && h === me, official: opts.official?.(h) === true, name: safeName(opts.name?.(h)) });
+  const t = (text: string): Part => ({ text });
   const get = (fs: TypedField[], n: string) => fs.find((f) => f.name === n)?.value;
-  const money = (fs: TypedField[]) => {
-    const a = get(fs, 'asset') as string;
-    return `${formatAmount(BigInt(get(fs, 'amount') as string))} ${id(a)}`;
-  };
-  const text = (v: TypedValue): string => {
+  const money = (fs: TypedField[]): Part[] => [t(`${formatAmount(BigInt(get(fs, 'amount') as string))} `), id(get(fs, 'asset') as string)];
+  const parts = (v: TypedValue): Part[] => {
     const fs = v.value as TypedField[];
     switch (v.type) {
-      case 'bytes32': return id(v.value as string);
+      case 'bytes32': return [id(v.value as string)];
       case 'Amount': return money(fs);
-      case 'Units': return `${formatAmount(BigInt(get(fs, 'amount') as string))} (in the asset the named object fixes)`;
-      case 'Note': return `${money(get(fs, 'value') as TypedField[])} to ${id(get(fs, 'owner') as string)}`;
-      case 'Input': return `note ${get(fs, 'commitment')}`;
-      case 'Hop': return `${get(fs, 'venue')} ${id(get(fs, 'id') as string)}${get(fs, 'venue') === 'pool' ? (get(fs, 'sellA') ? ', selling A' : ', selling B') : ''}`;
-      case 'Payment': return `${money(get(fs, 'value') as TypedField[])} to ${id(get(fs, 'to') as string)}`;
-      case 'ProofStep': return `${get(fs, 'sibling')} (${get(fs, 'nodeIsRight') ? 'right' : 'left'})`;
-      case 'bool': return v.value ? 'yes' : 'no';
-      default: return String(v.value);
+      case 'Units': return [t(`${formatAmount(BigInt(get(fs, 'amount') as string))} (in the asset the named object fixes)`)];
+      case 'Note': return [...money(get(fs, 'value') as TypedField[]), t(' to '), id(get(fs, 'owner') as string)];
+      case 'Input': return [t(`note ${get(fs, 'commitment')}`)];
+      case 'Hop': return [t(`${get(fs, 'venue')} `), id(get(fs, 'id') as string), t(get(fs, 'venue') === 'pool' ? (get(fs, 'sellA') ? ', selling A' : ', selling B') : '')];
+      case 'Payment': return [...money(get(fs, 'value') as TypedField[]), t(' to '), id(get(fs, 'to') as string)];
+      case 'ProofStep': return [t(`${get(fs, 'sibling')} (${get(fs, 'nodeIsRight') ? 'right' : 'left'})`)];
+      case 'bool': return [t(v.value ? 'yes' : 'no')];
+      default: return [t(String(v.value))];
     }
   };
-  const rows: [string, string][] = [];
+  const rows: Row[] = [];
+  const row = (label: string, p: Part[]) => rows.push({ label, parts: p.filter((x) => !('text' in x) || x.text !== '') });
   for (const f of rendering.fields) {
     const label = words(f.name);
     if (f.name === 'program') {
-      rows.push(['rule', PROGRAM_BY_ID[f.value as string] ?? `unknown program ${f.value}`]);
+      row('rule', [t(PROGRAM_BY_ID[f.value as string] ?? `unknown program ${f.value}`)]);
     } else if (f.type.endsWith('[]')) {
       const items = f.value as TypedValue[];
-      if (!items.length) rows.push([label, 'none']);
-      items.forEach((it, i) => rows.push([items.length > 1 ? `${label} ${i + 1}` : label, text(it)]));
+      if (!items.length) row(label, [t('none')]);
+      items.forEach((it, i) => row(items.length > 1 ? `${label} ${i + 1}` : label, parts(it)));
     } else if (f.name === 'destination' && opts.destinations?.[f.value as string]) {
-      rows.push([label, `${opts.destinations[f.value as string]} (commitment ${f.value})`]);
+      row(label, [t(`${opts.destinations[f.value as string]} (commitment ${f.value})`)]);
     } else {
-      rows.push([label, text(f)]);
+      row(label, parts(f));
     }
   }
-  if (opts.validUntilEpoch !== undefined) rows.push(['valid until epoch', String(opts.validUntilEpoch)]);
+  if (opts.validUntilEpoch !== undefined) row('valid until epoch', [t(String(opts.validUntilEpoch))]);
   return { title: rendering.type, rows };
 }
 
