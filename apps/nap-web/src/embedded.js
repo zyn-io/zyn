@@ -24,6 +24,7 @@ import { sha256 } from '@noble/hashes/sha2.js';
 import { x25519 } from '@noble/curves/ed25519.js';
 import { xchacha20poly1305 } from '@noble/ciphers/chacha.js';
 import * as ed from '@noble/ed25519';
+import { verifyStrict } from './ed25519-strict.js';
 import { entropyToMnemonic, mnemonicToEntropy } from '@scure/bip39';
 import { wordlist } from '@scure/bip39/wordlists/english.js';
 import { deriveIdentity, forgetIdentity, WAD } from './core.js';
@@ -38,7 +39,8 @@ import { SIGN_IN, checksumAddress, signInText, solanaKeyText, solanaSignInInput,
 const te = new TextEncoder();
 
 /// An ed25519 signature over `message` by `publicKey`.
-export const verifyEd25519 = (signature, message, publicKey) => ed.verifyAsync(signature, message, publicKey).catch(() => false);
+/// The chain's own check (verify_strict), not noble's ZIP-215 default (WAL-1).
+export const verifyEd25519 = async (signature, message, publicKey) => verifyStrict(signature, message, publicKey);
 
 export { SIGN_IN, checksumAddress, signInText, solanaKeyText, solanaSignInInput, solanaSignInOk, evmSignature };
 

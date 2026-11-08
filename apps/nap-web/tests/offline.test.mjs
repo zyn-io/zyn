@@ -189,3 +189,33 @@ test('the view says plainly what a holder must know before acting, inline', asyn
   assert.match(risk, /witness/);
   assert.ok(!html.includes('data-tip'), 'nothing a holder must know is hidden in a tip');
 });
+
+test('WAL-1: a payer frame the chain refuses (torsioned or non-canonical R) is not "received"', async () => {
+  // Built by the Rust side, which checks decode_authorized refuses each.
+  assert.equal(v.refused_frames.length, 2);
+  for (const { name, frame } of v.refused_frames) {
+    const p = pkg(); p.hops[0].frame = frame;
+    const r = await check(p);
+    assert.equal(r.ok, false, `${name} was accepted`);
+    assert.match(r.why, /signature does not verify/);
+  }
+  // The reviewer's PoC, built here from the payer's seed: R + T, T of order 2.
+  const L = 2n ** 252n + 27742317777372353535851937790883648493n;
+  const le = (b) => { let x = 0n; for (let i = b.length - 1; i >= 0; i--) x = (x << 8n) | BigInt(b[i]); return x; };
+  const le32 = (x) => { const o = new Uint8Array(32); for (let i = 0; i < 32; i++) { o[i] = Number(x & 0xffn); x >>= 8n; } return o; };
+  const { sha512 } = await import('@noble/hashes/sha2.js');
+  const { signingPayload } = await import('../src/object.js');
+  const e = await ed.utils.getExtendedPublicKeyAsync(unhex(v.payer.seed));
+  const T = ed.Point.fromHex('ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f', true);
+  const msg = signingPayload(v.chain, BigInt(v.valid_until), unhex(v.intent));
+  const r = 123456789n;
+  const Rb = ed.Point.BASE.multiply(r).add(T).toBytes();
+  const k = le(sha512(new Uint8Array([...Rb, ...e.pointBytes, ...msg]))) % L;
+  const sig = new Uint8Array([...Rb, ...le32((r + k * e.scalar) % L)]);
+  assert.equal(await ed.verifyAsync(sig, msg, e.pointBytes), true, 'noble\'s default takes it');
+  const frame = v.frame.slice(0, 87 * 2) + hex(sig) + v.frame.slice(151 * 2);
+  const p = pkg(); p.hops[0].frame = frame;
+  assert.equal((await check(p)).ok, false);
+  // The honest frame still passes.
+  assert.equal((await check(pkg())).ok, true);
+});

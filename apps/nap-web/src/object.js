@@ -231,6 +231,7 @@ export function registerIntent(account, viewing) {
 // ---------------------------------------------------------------------------
 
 import * as ed from '@noble/ed25519';
+import { verifyStrict } from './ed25519-strict.js';
 
 const AUTH_DOMAIN = te.encode('zyn.auth.v1');
 const ACCOUNT_DOMAIN = te.encode('zyn.account.v1');
@@ -486,5 +487,5 @@ export async function verifyContentProof(token, hash, proof, chain) {
   // A v2 proof must name the chain it is checked for; a v1 proof names none.
   if (proof.v === 2 && proof.chain !== chain) return false;
   const message = contentMessage(token, hash, proof.v === 2 ? proof.chain : null);
-  try { return await ed.verifyAsync(signature, message, publicKey); } catch { return false; }
+  return verifyStrict(signature, message, publicKey);
 }

@@ -16,6 +16,7 @@ import {
   accountOf, commitment, concatBytes, hex, i128Bytes, leaf, nullifierOf, objectCall,
   openNote, sealNote, signingPayload, submitSigned, u32be, u64be, vmId,
 } from './object.js';
+import { verifyStrict } from './ed25519-strict.js';
 
 const te = new TextEncoder();
 const MAX_NOTE_CIPHERTEXT = 144;
@@ -185,7 +186,8 @@ export async function quorum(keys, threshold, cert, msg) {
     if (seen.has(c.index)) return 'one witness key countersigned twice in one certificate';
     seen.add(c.index);
     let ok = false;
-    try { ok = await ed.verifyAsync(unhexStrict(c.signature), msg, h32(keys[c.index])); } catch { ok = false; }
+    // The chain's check (verify_strict), not noble's ZIP-215 default (WAL-1).
+    try { ok = verifyStrict(unhexStrict(c.signature), msg, h32(keys[c.index])); } catch { ok = false; }
     if (!ok) return 'a countersignature does not verify';
   }
   return seen.size >= threshold ? null : 'too few witness countersignatures';
@@ -274,12 +276,10 @@ async function walk({ chain, proofs, steps, roots, now, margin, maxIo, expected 
       const bad = await quorum(set.keys, set.threshold, hop.cert, cosignMessage(chain, set.id, body.inputs.map(([, n]) => n), digest));
       if (bad) throw new Error(`The witness countersignature does not hold: ${bad}`);
       if (!eq(f.intent, witnessedSpendIntent(body, hop.cert))) throw new Error('The payer signed a different payment');
-      let ok = false;
-      try { ok = await ed.verifyAsync(f.signature, signingPayload(chain, f.validUntil, f.intent), f.key); } catch { ok = false; }
+      const ok = verifyStrict(f.signature, signingPayload(chain, f.validUntil, f.intent), f.key);
       if (!ok || hex(accountOf(f.key)) !== body.spender) throw new Error('The payer\'s signature does not verify');
     } else if (request) {
-      let ok = false;
-      try { ok = await ed.verifyAsync(request.signature, requestMessage(chain, set.id, digest), request.key); } catch { ok = false; }
+      const ok = verifyStrict(request.signature, requestMessage(chain, set.id, digest), request.key);
       if (!ok || hex(accountOf(request.key)) !== body.spender) throw new Error('The request is not signed by the note\'s owner');
     }
     body.inputs.forEach(([c]) => avail.delete(c));
