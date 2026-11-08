@@ -34,13 +34,19 @@ The full statement is the top of `README.md`; an app built on Zyn inherits it.
   seal. What you are owed arrives as a **claim** whose id derives from a nonce only you hold
   (`claimId(orderId(account, nonce), k)`). The nonce is the receipt: derive it from your key and a counter
   (`deriveNonce`) so a restored wallet can find its claims. Redeem claims with `Claim`.
-- **Receipts.** The node returns a transition's receipts as the Rust `Debug` text of `Vec<Receipt>`; there is no
-  structured form on the wire yet. `parseReceipts` reads it strictly. A frame can be accepted while the VM refuses the
-  intent: that is a `Refused("...")` receipt, thrown as `ZynRejected` by `client.submit`.
-- **typed_intent (S13).** objectvm does not override it, so a wallet is shown the default `OpaqueIntent` with one field:
-  the SHA-256 of the encoding. `typedIntent(op)` reproduces it. `describeOp(op)` is the SDK's readable summary of the
-  same fields for your own UI; a wallet does not sign it. EIP-712 and Solana-message accounts exist in the VM and
-  are not implemented in the SDK.
+- **Receipts.** The node answers a transition with `receipts_json` (`{ version: 1, items }`: each item's `type` is
+  the receipt variant, its keys the Rust field names, ids hex, amounts raw WAD integers as decimal strings) and, for
+  older clients, `receipts`, the deprecated Rust `Debug` text of the same list. `receiptsOf(result)` reads the JSON and
+  falls back to the text. A frame can be accepted while the VM refuses the intent: that is a `Refused` receipt, thrown
+  as `ZynRejected` by `client.submit`.
+- **typed_intent (S13).** objectvm renders every op as named, typed fields (`objectvm/src/typed.rs`): the signing
+  account, `program`, every field in wire order, amounts as `Amount { asset, amount, decimals }` (or `Units` when a
+  named object fixes the asset), notes created as `Note { owner, value }`, then `intentHash`. A created note's nonce
+  and sealed copy are the only parts left out; `intentHash` binds them. `typedIntent(op | bytes)` reproduces it from
+  the bytes; `describeOp(op, { me, name, validUntilEpoch })` turns it into rows for an approval screen;
+  `client.submit(signer, op, { review })` shows them before signing. Ed25519 frames sign the encoding, so this is
+  display; an EVM wallet signs the EIP-712 digest of the rendering (`evmDigest`), which on 26460 and 212 stays the
+  opaque `OpaqueIntent` until the chain's activation epoch (`typedFrom`).
 
 ## The SDK: `packages/zyn-sdk`
 
@@ -95,8 +101,16 @@ a payload it built cannot have it today.
 
 ### Receipts
 
-`parseReceipts(text)` returns `{ variant, fields }[]`: a list of exactly 32 bytes is a hex string, a decimal like `3.0` a
-`bigint` in WAD units. `refusals(receipts)`, `assertAccepted(receipts)`, `RECEIPT_VARIANTS`.
+`receiptsOf(result)` returns `{ variant, fields }[]` from `receipts_json` (`parseReceiptsJson`), or from the deprecated
+`Debug` text (`parseReceipts`) when a node sends no JSON. Both give the same objects: ids as hex strings, amounts as
+`bigint` WAD, `Refused`'s reason and `Sealed`'s checkpoint as field `0`. `refusals(receipts)`, `assertAccepted(receipts)`,
+`RECEIPT_VARIANTS`, `RECEIPT_V1` (each variant's keys).
+
+### What the holder approves
+
+`typedIntent`, `describe`, `describeOp`, `opaqueIntent`, `signedRendering(chain, epoch, op)`, `evmDigest`,
+`encodeType`, `hashStruct`. Field names are part of signatures already given: they change only with a new rendering
+version and activation epoch.
 
 ### Safety rules the client enforces
 

@@ -60,6 +60,8 @@ These are inclusion rules, not consensus. `doorProblem` and the client check the
 | [`zyn_lendMarkets`](#zyn_lendmarkets) | public |  |
 | [`zyn_lendPositions`](#zyn_lendpositions) | public |  |
 | [`zyn_market`](#zyn_market) | public | `client.market()` |
+| [`zyn_witnessProof`](#zyn_witnessproof) | public |  |
+| [`zyn_witnessRoots`](#zyn_witnessroots) | public |  |
 | [`zyn_viewingKey`](#zyn_viewingkey) | public | `client.viewingKey(account)` |
 | [`zyn_saleAllow`](#zyn_saleallow) | public |  |
 | [`zyn_saleCredit`](#zyn_salecredit) | public |  |
@@ -145,7 +147,7 @@ Door: operator token, not for apps.
 | `owner` | 32-byte hex account. |
 | `serial` | Decimal serial. |
 
-Result: Object `{ receipts }` (the `Debug` string; see receipts).
+Result: Object `{ receipts, receipts_json }` (see `zyn_submitSigned`).
 
 ### zyn_history
 
@@ -201,6 +203,31 @@ Door: public.
 No request fields.
 
 Result: Object; fields include `pools`, `fees` (`fees.bridge_bps`). The shape is the node's and grows.
+
+### zyn_witnessProof
+
+A lock proof for a witness-locked note, from the last snapshot. Answers only a caller who names the note's full opening.
+
+Door: public.
+
+| Field | Meaning |
+|---|---|
+| `asset` | 32-byte hex. |
+| `owner` | 32-byte hex account. |
+| `nonce` | The note's nonce, 32-byte hex. |
+| `amount` | Base units, decimal string. |
+
+Result: The lock proof object (Nap's offline payments read it).
+
+### zyn_witnessRoots
+
+The recent snapshot roots, oldest first: what a recipient holds to check a lock proof offline.
+
+Door: public.
+
+No request fields.
+
+Result: `{ epoch, active, roots: [{ epoch, root }] }`. `active` is false where witnessed notes are not on.
 
 ### zyn_viewingKey
 
@@ -486,7 +513,7 @@ Door: operator token, not for apps.
 | `token` | The operator token. |
 | `intent` | The intent as `encodeOp` / `encode_intent` produced it, hex. |
 
-Result: Object `{ receipts }`.
+Result: Object `{ receipts, receipts_json }` (see `zyn_submitSigned`).
 
 ### zyn_depositAddress
 
@@ -548,4 +575,4 @@ Door: holder (signed frame).
 |---|---|
 | `frame` | The signed frame, hex (`signFrame`). |
 
-Result: `{ receipts }`: the `Debug` rendering of the transition's receipts (`parseReceipts`). The frame can be accepted and the intent refused: look for `Refused(..)`.
+Result: `{ receipts_json, receipts }`. `receipts_json` is `{ version: 1, items }`: each item's `type` is the receipt variant, its other keys the Rust field names (ids as hex, amounts as raw WAD integers in decimal strings; `Refused` has `reason`, `Sealed` has `checkpoint`); read it with `receiptsOf`. `receipts` is the deprecated `Debug` text of the same receipts (`parseReceipts`), kept for older clients. The frame can be accepted and the intent refused: look for a `Refused` item.

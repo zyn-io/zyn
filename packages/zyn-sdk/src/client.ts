@@ -5,12 +5,13 @@
 // from `params`; `call` sends them that way. See docs/RPC.md.
 
 import { hex, h32, ZynInputError, type Bytes32Like } from './bytes.ts';
-import { signFrame, type Signer } from './auth.ts';
-import { ZynProtocolError, ZynRpcError, ZynTransportError } from './errors.ts';
+import { accountOfSigner, signFrame, type Signer } from './auth.ts';
+import { ZynProtocolError, ZynRejected, ZynRpcError, ZynTransportError } from './errors.ts';
 import { DOOR_LIMITS, doorProblem, encodeOp, type Op } from './ops.ts';
-import { assertAccepted, parseReceipts, type Receipt } from './receipts.ts';
+import { assertAccepted, receiptsOf, type Receipt } from './receipts.ts';
 import { claimId, orderId } from './ids.ts';
 import type { Published } from './notes.ts';
+import { describe, typedIntent, type Described, type TypedStruct } from './typed.ts';
 
 export type FetchLike = (url: string, init: { method: string; headers: Record<string, string>; body: string; signal: AbortSignal; cache?: string; credentials?: string; referrerPolicy?: string }) => Promise<{ ok: boolean; status: number; headers: { get(n: string): string | null }; text(): Promise<string> }>;
 
@@ -240,7 +241,16 @@ export class ZynClient {
   /// by the VM throws `ZynRejected`; pass `{ throwOnRefusal: false }` to get
   /// the receipts instead. The chain id signed is the one you configured; the
   /// window counts from the highest epoch seen; `validUntilEpoch` overrides it.
-  async submit(signer: Signer, intent: Op, o: { throwOnRefusal?: boolean; validUntilEpoch?: bigint | number } = {}): Promise<SubmitResult> {
+  ///
+  /// `review`, if given, is shown the intent's typed fields (S13: `typedIntent`,
+  /// every field that changes the outcome, and the frame's expiry) just
+  /// before signing; anything but `true` stops it with `ZynRejected` and
+  /// nothing is signed.
+  async submit(
+    signer: Signer,
+    intent: Op,
+    o: { throwOnRefusal?: boolean; validUntilEpoch?: bigint | number; review?: (shown: Described, typed: TypedStruct) => boolean | Promise<boolean> } = {},
+  ): Promise<SubmitResult> {
     const problem = doorProblem(intent);
     if (problem) throw new ZynInputError(`the node would refuse this: ${problem}`);
     const status = await this.status();
@@ -253,6 +263,11 @@ export class ZynClient {
     if (validUntilEpoch < BigInt(status.epoch) || validUntilEpoch > latest) {
       throw new ZynInputError(`validUntilEpoch must be between ${status.epoch} and ${latest}`);
     }
+    if (o.review) {
+      const typed = typedIntent(intent);
+      const shown = describe(typed, { me: await accountOfSigner(signer), validUntilEpoch });
+      if ((await o.review(shown, typed)) !== true) throw new ZynRejected('the holder did not approve the intent; nothing was signed');
+    }
     const frame = await signFrame(signer, { chain: this.chain, validUntilEpoch }, intent);
     const result = await this.submitFrame(frame);
     if (o.throwOnRefusal !== false) assertAccepted(result);
@@ -264,7 +279,7 @@ export class ZynClient {
   async submitFrame(frame: Uint8Array): Promise<Receipt[]> {
     const r = await this.call<unknown>('zyn_submitSigned', { frame: hex(frame) }, { write: true });
     if (!isObj(r)) throw new ZynProtocolError('zyn_submitSigned: the result is not an object');
-    return parseReceipts(r.receipts);
+    return receiptsOf(r);
   }
 
   /// Poll `zyn_claims` until every id exists (an order's proceeds appear when
