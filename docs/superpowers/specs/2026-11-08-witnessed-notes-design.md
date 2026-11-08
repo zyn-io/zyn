@@ -106,8 +106,9 @@ keeps a copy of the lock leaves. The node serves proofs from that copy, and it
 serves the last 168 snapshot roots (`zyn_witnessRoots`). A lock proven at any
 snapshot after it was made stays valid until expiry: a locked note leaves only
 through the witness or through `Unlock` after expiry. So an old snapshot is
-enough. The copy is a function of sealed state, and its hash is committed in
-the witness section (S5).
+enough. The copy is not committed. It is a copy of sealed state and affects no
+transition. Committing it would also move the root of the very seal it was
+taken at, and the node checks that root right after sealing (S7).
 
 ## Threat model
 

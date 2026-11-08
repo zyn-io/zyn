@@ -2898,8 +2898,9 @@ impl MicrochainVm for ObjectVm {
                 // to, so the root this seal commits already includes them.
                 self.settle_market();
                 let state_root = self.state_root();
-                // The lock set at a snapshot seal, for offline proofs. A
-                // function of the sealed state; its hash joins the next root.
+                // The lock set at a snapshot seal, for offline proofs: a copy
+                // of sealed state, not committed, so the root just taken is
+                // still the root of the state as it stands (S7).
                 if !self.witness.is_empty() {
                     let sections = self.sections();
                     self.witness.at_seal(self.epoch, state_root, &sections);
@@ -2940,10 +2941,10 @@ impl MicrochainVm for ObjectVm {
         // Only once there is a market: a chain that never used one keeps the
         // roots it already anchored. With witness state the market leaf is
         // always there, so the witness section's index is fixed.
-        if !self.market.is_empty() || !self.witness.is_empty() {
+        if !self.market.is_empty() || self.witness.has_state() {
             s.push(self.market.leaf());
         }
-        if !self.witness.is_empty() {
+        if self.witness.has_state() {
             s.push(self.witness.leaf());
         }
         s

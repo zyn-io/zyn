@@ -829,19 +829,50 @@ fn a_recipient_refuses_a_package_that_does_not_hold_up() {
     assert!(witness::prove_lock(&c.vm, &fresh).is_none());
 }
 
+/// S7: a seal's root is the root of the state just after it, whatever the
+/// seal did to the proof cache. The node asks exactly this after every seal.
 #[test]
-fn the_snapshot_cache_is_committed_and_keeps_a_week_of_roots() {
-    let (mut c, _, _) = Chain::alice_locked(10_000, 200_000);
-    let before = c.vm.state_root();
+fn the_proof_cache_is_outside_the_root_so_every_sealed_view_is_recoverable() {
+    let (mut c, note_c, _) = Chain::alice_locked(500, witness::CLAIM_WINDOW + 600);
+    let root = c.vm.state_root();
     let mut tampered = c.vm.clone();
     tampered.witness.roots[0].1 = [1; 32];
-    assert_ne!(tampered.state_root(), before, "the cache is in the root");
-    for _ in 0..3 {
-        c.seal_to_snapshot();
-    }
-    assert_eq!(c.vm.witness.roots.len(), 4);
+    assert_eq!(tampered.state_root(), root, "the cache is not in the root");
+    let sealed = |c: &mut Chain| {
+        c.seq += 1;
+        let r = c.vm.apply(c.seq, &Op::Seal);
+        let cp = ObjectVm::sealed(&r).expect("a checkpoint");
+        assert!(c.vm.as_sealed(&cp).is_some(), "epoch {}: the sealed view is not recoverable", cp.epoch);
+    };
+    // Ordinary seals, a snapshot seal, and the seal that drops the cache.
+    sealed(&mut c);
+    c.seal_until(witness::SNAPSHOT_EVERY);
+    sealed(&mut c);
+    assert_eq!(c.vm.witness.roots.len(), 2);
     assert!(c.vm.witness.roots.windows(2).all(|w| w[1].0 == w[0].0 + witness::SNAPSHOT_EVERY));
+    c.seal_until(501);
+    let a = c.a();
+    c.ok(Op::Unlock { owner: a, program: witness::lock_program(), notes: vec![note_c] });
+    c.seal_until(witness::CLAIM_WINDOW + 601);
+    let w = c.witness();
+    let payout = c.out(OPERATOR, ZEC, z(50));
+    c.ok(Op::ReleaseBond { operator: OPERATOR, program: witness::bond_program(), witness: w, payout });
+    assert!(!c.vm.witness.has_state() && !c.vm.witness.is_empty(), "only the cache is left");
+    sealed(&mut c);
+    assert!(c.vm.witness.is_empty());
     assert!(witness::RECENT_SNAPSHOTS * witness::SNAPSHOT_EVERY as usize >= 7 * 8_640);
+}
+
+/// The specification's own suite, on a chain holding bonds, locks and a
+/// proof cache, with a witnessed spend as the accepted intent.
+#[test]
+fn a_chain_with_witnessed_notes_conforms() {
+    let (mut c, note_c, _) = Chain::alice_locked(10_000, 20_000);
+    let (a, b) = (c.a(), c.b());
+    let body = c.body(a, &[note_c], &[(b, 3), (a, 7)]);
+    let accepted = c.spend(&body, &[0, 1]);
+    let rejected = c.spend(&body, &[0]);
+    zyn_vm::conformance::assert_conforms(zyn_vm::conformance::Fixture { state: c.vm.clone(), accepted, rejected, sequence: vec![] });
 }
 
 #[test]

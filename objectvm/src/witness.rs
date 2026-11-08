@@ -183,7 +183,6 @@ pub struct Snapshot {
     pub bonds: Vec<(Hash, Bond)>,
     pub retired_root: Hash,
     pub claimed_root: Hash,
-    pub cache_hash: Hash,
 }
 
 /// A created note that stays locked, with the nullifier its owner declared.
@@ -368,14 +367,13 @@ pub fn claim_key(digest: &Hash, claimant: &AccountId) -> Hash {
 }
 
 /// The witness section's leaf, from its parts.
-pub fn section_leaf(locks_root: &Hash, bonds_root: &Hash, retired_root: &Hash, claimed_root: &Hash, cache_hash: &Hash) -> Hash {
+pub fn section_leaf(locks_root: &Hash, bonds_root: &Hash, retired_root: &Hash, claimed_root: &Hash) -> Hash {
     let mut e = Encoder::new();
     e.bytes(b"objectvm.witness.v1")
         .bytes(locks_root)
         .bytes(bonds_root)
         .bytes(retired_root)
-        .bytes(claimed_root)
-        .bytes(cache_hash);
+        .bytes(claimed_root);
     e.leaf()
 }
 
@@ -389,7 +387,14 @@ impl Witnessed {
             && self.roots.is_empty()
     }
 
-    /// Nothing but the proof cache is left.
+    /// Whether there is anything the state root commits: bonds, locks, or
+    /// their records. The proof cache (`snapshot`, `roots`) is not
+    /// committed: it is a copy of sealed state and affects no transition,
+    /// and committing it would move the root of a seal it was taken at (S7).
+    pub fn has_state(&self) -> bool {
+        !self.idle()
+    }
+
     fn idle(&self) -> bool {
         self.bonds.is_empty() && self.locks.is_empty() && self.retired.is_empty() && self.claimed.is_empty()
     }
@@ -426,27 +431,12 @@ impl Witnessed {
         merkle_root(&self.claimed.iter().map(|(k, w)| claimed_leaf(k, w)).collect::<Vec<_>>())
     }
 
-    fn cache_hash(&self) -> Hash {
-        let mut e = Encoder::new();
-        e.bytes(b"objectvm.witness.cache.v1");
-        match &self.snapshot {
-            Some(s) => e.u64(s.epoch).bytes(&s.root),
-            None => e.u64(0).bytes(&[0u8; 32]),
-        };
-        e.u32(self.roots.len() as u32);
-        for (ep, r) in &self.roots {
-            e.u64(*ep).bytes(r);
-        }
-        e.leaf()
-    }
-
     pub fn leaf(&self) -> Hash {
         section_leaf(
             &merkle_root(&self.lock_leaves()),
             &merkle_root(&self.bond_leaves()),
             &self.retired_root(),
             &self.claimed_root(),
-            &self.cache_hash(),
         )
     }
 
@@ -472,7 +462,6 @@ impl Witnessed {
         if epoch % SNAPSHOT_EVERY != 0 {
             return;
         }
-        let cache_hash = self.cache_hash();
         self.snapshot = Some(Snapshot {
             epoch,
             root,
@@ -481,7 +470,6 @@ impl Witnessed {
             bonds: self.bonds.iter().map(|(i, b)| (*i, b.clone())).collect(),
             retired_root: self.retired_root(),
             claimed_root: self.claimed_root(),
-            cache_hash,
         });
         self.roots.push((epoch, root));
         if self.roots.len() > RECENT_SNAPSHOTS {
@@ -524,7 +512,7 @@ impl Witnessed {
                 for (id, b) in &s.bonds {
                     encode_bond(e, id, b);
                 }
-                e.bytes(&s.retired_root).bytes(&s.claimed_root).bytes(&s.cache_hash);
+                e.bytes(&s.retired_root).bytes(&s.claimed_root);
             }
         }
         e.u32(self.roots.len() as u32);
@@ -584,7 +572,6 @@ impl Witnessed {
                     bonds,
                     retired_root: d.hash().ok()?,
                     claimed_root: d.hash().ok()?,
-                    cache_hash: d.hash().ok()?,
                 })
             }
             _ => return None,
@@ -1025,7 +1012,6 @@ pub struct LockProof {
     pub locks_root: Hash,
     pub retired_root: Hash,
     pub claimed_root: Hash,
-    pub cache_hash: Hash,
 }
 
 impl LockProof {
@@ -1041,7 +1027,7 @@ impl LockProof {
             return Err("the lock is not in the snapshot");
         }
         let bonds_root = fold(bond_leaf(&self.lock.witness, &self.bond), &self.bond_path);
-        let leaf = section_leaf(&self.locks_root, &bonds_root, &self.retired_root, &self.claimed_root, &self.cache_hash);
+        let leaf = section_leaf(&self.locks_root, &bonds_root, &self.retired_root, &self.claimed_root);
         if leaf != self.sections[SECTION_WITNESS] {
             return Err("the witness section does not open");
         }
@@ -1081,7 +1067,6 @@ pub fn prove_lock(vm: &ObjectVm, c: &Hash) -> Option<LockProof> {
         locks_root: merkle_root(&leaves),
         retired_root: s.retired_root,
         claimed_root: s.claimed_root,
-        cache_hash: s.cache_hash,
     })
 }
 
