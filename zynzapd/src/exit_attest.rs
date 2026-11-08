@@ -11,7 +11,7 @@
 use std::path::Path;
 
 use objectvm::PendingExit;
-use zyn_custody::exit_evidence::{commitment, leaf, Attested, Claim, Trust};
+use zyn_custody::exit_evidence::{commitment, leaf, Attested, Claim, Leaves, Trust};
 use zyn_custody::spend_policy::To;
 
 use crate::object_exit::{Payable, Reveal};
@@ -38,9 +38,20 @@ pub fn attest_rel(chain: u32, key: &[u8; 32]) -> String {
     format!("chain-{chain}/attest/{}.bin", crate::standby::hex(key))
 }
 
+/// Where a replica publishes the leaves its attestation's root commits to.
+pub fn leaves_rel(chain: u32, key: &[u8; 32]) -> String {
+    format!("chain-{chain}/attest/{}.leaves", crate::standby::hex(key))
+}
+
 /// The local file a replica writes beside its verified copy.
 pub fn local_path(dir: &Path, chain: u32) -> std::path::PathBuf {
     dir.join(format!("chain-{chain}.exits.att"))
+}
+
+/// The local leaves file beside it (what a custodian reads with
+/// `ZYN_CUSTODY_ATTESTATIONS`, as `<file>.leaves`).
+pub fn local_leaves_path(dir: &Path, chain: u32) -> std::path::PathBuf {
+    local_path(dir, chain).with_extension("leaves")
 }
 
 pub fn to_of(d: &ZcashDestination) -> To {
@@ -50,29 +61,39 @@ pub fn to_of(d: &ZcashDestination) -> To {
     }
 }
 
-/// Fetch every trusted replica's attestation from the mirrors (each key's
-/// file from each mirror; the custodian keeps the newest per key), plus the
-/// local files named.
-pub fn gather(agent: &ureq::Agent, mirrors: &[String], chain: u32, trust: &Trust) -> Vec<Vec<u8>> {
-    let mut out = Vec::new();
+/// Fetch every trusted replica's attestation and leaves from the mirrors
+/// (each key's files from each mirror; the custodian keeps every fresh one),
+/// plus the local files named. Bounded: an attestation is fixed-size, a
+/// leaves file at most `MAX_LEAVES` leaves.
+pub fn gather(agent: &ureq::Agent, mirrors: &[String], chain: u32, trust: &Trust) -> (Vec<Vec<u8>>, Vec<Leaves>) {
+    let get = |url: &str, max: usize| -> Option<Vec<u8>> {
+        let r = agent.get(url).call().ok()?;
+        let mut b = Vec::new();
+        std::io::Read::read_to_end(&mut r.into_reader().take(max as u64 + 1), &mut b).ok()?;
+        (b.len() <= max).then_some(b)
+    };
+    let mut atts = Vec::new();
+    let mut leaves = Vec::new();
     for key in &trust.keys {
-        let rel = attest_rel(chain, key);
         for m in mirrors {
-            let url = format!("{}/{}", m.trim_end_matches('/'), rel);
-            if let Ok(r) = agent.get(&url).call() {
-                let mut b = Vec::new();
-                if std::io::Read::read_to_end(&mut r.into_reader().take(4 << 20), &mut b).is_ok() {
-                    out.push(b);
-                }
+            let base = m.trim_end_matches('/');
+            if let Some(b) = get(&format!("{base}/{}", attest_rel(chain, key)), zyn_custody::exit_evidence::ATTEST_LEN) {
+                atts.push(b);
+            }
+            if let Some(l) = get(&format!("{base}/{}", leaves_rel(chain, key)), zyn_custody::exit_evidence::MAX_LEAVES * 32).and_then(|b| Leaves::decode(&b).ok()) {
+                leaves.push(l);
             }
         }
     }
     for p in &trust.local {
         if let Ok(b) = std::fs::read(p) {
-            out.push(b);
+            atts.push(b);
+        }
+        if let Some(l) = std::fs::read(p.with_extension("leaves")).ok().and_then(|b| Leaves::decode(&b).ok()) {
+            leaves.push(l);
         }
     }
-    out
+    (atts, leaves)
 }
 
 /// The claim for one payable exit: its gross amount and the salt of the
@@ -161,9 +182,10 @@ impl Source {
         Ok(Some(Source::new(chain, trust, mirrors)))
     }
 
-    /// Every attestation found, and what they attest now.
+    /// Every attestation found, and what they attest now (with the leaves
+    /// that match their roots, for proofs).
     pub fn now(&self, now: u64) -> (Vec<Vec<u8>>, Attested) {
-        let raw = gather(&self.agent, &self.mirrors, self.chain, &self.trust);
+        let (raw, leaves) = gather(&self.agent, &self.mirrors, self.chain, &self.trust);
         // Local files are read by the custodians themselves; carry only what
         // came off the mirrors, deduplicated.
         let mut carried: Vec<Vec<u8>> = Vec::new();
@@ -172,7 +194,10 @@ impl Source {
                 carried.push(r);
             }
         }
-        let attested = self.trust.admit(self.chain, &carried, now);
+        let mut attested = self.trust.admit(self.chain, &carried, now);
+        for l in leaves {
+            attested = attested.knowing(l);
+        }
         (carried, attested)
     }
 }

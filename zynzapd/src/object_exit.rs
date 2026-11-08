@@ -131,6 +131,96 @@ pub fn owed(vm: &ObjectVm, asset: &Hash) -> u64 {
         .sum()
 }
 
+/// Whether `to` is one of the vault's own addresses: an exit there can never
+/// be paid (its payment is change), so its reveal is refused at the door and
+/// it is never offered to a payment (review H1).
+pub fn pays_the_vault(fvk: &orchard::keys::FullViewingKey, to: &Destination) -> bool {
+    matches!(to, Destination::Shielded(a) if fvk.scope_for_address(a).is_some())
+}
+
+/// An exit set aside after the custodians refused it: not offered again until
+/// `until`, so one bad exit never holds up an anchor or the exits beside it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Parked {
+    pub until: u64,
+    pub reason: String,
+    /// The next wait, doubling to a day.
+    pub backoff: u64,
+}
+
+/// Exits the custodians refused, and those to try alone (review H1).
+#[derive(Clone, Debug, Default)]
+pub struct Parking {
+    pub parked: BTreeMap<u32, Parked>,
+    /// Exits refused together with others, the culprit unknown: each is
+    /// tried alone, never as a rider, until it goes through or is parked.
+    pub suspects: std::collections::BTreeSet<u32>,
+}
+
+impl Parking {
+    /// The custodians refused a payment of the exits `offered` (index and
+    /// destination; riding an anchor, or alone), saying `reason`.
+    ///
+    /// What a custodian says is one custodian's claim, so it only ever buys a
+    /// time-limited backoff of the exit its structured tag names
+    /// (`spend_policy::refusal_tags`), with an alert. An exit is set aside
+    /// for good only when this node checks the claim itself: the one case is
+    /// an exit to the vault's own address, which `offerable` also excludes.
+    /// With no tag, a single exit backs off and several become suspects,
+    /// each then tried alone.
+    pub fn refused(&mut self, fvk: &orchard::keys::FullViewingKey, offered: &[(u32, Destination)], reason: &str, now: u64) {
+        let indices: Vec<u32> = offered.iter().map(|(i, _)| *i).collect();
+        let tagged: Vec<(zyn_custody::spend_policy::RefusalCode, u32)> =
+            zyn_custody::spend_policy::refusal_tags(reason).into_iter().filter(|(_, i)| indices.contains(i)).collect();
+        let park: Vec<(u32, bool)> = if !tagged.is_empty() {
+            tagged
+                .iter()
+                .map(|(code, i)| {
+                    let checked = *code == zyn_custody::spend_policy::RefusalCode::ExitToVault
+                        && offered.iter().any(|(j, to)| j == i && pays_the_vault(fvk, to));
+                    (*i, checked)
+                })
+                .collect()
+        } else if indices.len() == 1 {
+            vec![(indices[0], false)]
+        } else {
+            for i in &indices {
+                self.suspects.insert(*i);
+            }
+            eprintln!("zyn-object-node: a payment of exits {indices:?} was refused ({reason}); each is tried alone");
+            Vec::new()
+        };
+        for (i, forever) in park {
+            self.suspects.remove(&i);
+            let backoff = self.parked.get(&i).map(|p| (p.backoff * 2).min(PARK_MAX_SECS)).unwrap_or(PARK_SECS);
+            let until = if forever { u64::MAX } else { now.saturating_add(backoff) };
+            let why = format!(
+                "exit {i} is set aside {}: {reason}",
+                if forever { "for good (it pays the vault's own address, checked here)".to_string() } else { format!("for {backoff} s") }
+            );
+            eprintln!("zyn-object-node: {why}");
+            crate::alert::raise("zcash exits", &why);
+            self.parked.insert(i, Parked { until, reason: reason.to_string(), backoff });
+        }
+    }
+
+    /// Whether exit `i` is held back now (as a rider, suspects are too).
+    pub fn held(&self, i: u32, now: u64, riding: bool) -> bool {
+        self.parked.get(&i).is_some_and(|p| p.until > now) || (riding && self.suspects.contains(&i))
+    }
+
+    /// A payment of `i` went through: forget its refusals.
+    pub fn cleared(&mut self, i: u32) {
+        self.suspects.remove(&i);
+        self.parked.remove(&i);
+    }
+}
+
+/// The first wait for a refused exit.
+pub const PARK_SECS: u64 = 600;
+/// The longest.
+pub const PARK_MAX_SECS: u64 = 86_400;
+
 /// The intent that records a payment on the ledger.
 pub fn settled(index: u32, txid: Hash) -> objectvm::Op {
     objectvm::Op::SettleExit {
@@ -254,7 +344,7 @@ pub struct Sent {
 }
 
 /// `<txid> <index>,<index>,… [<expiry> <raw hex>]` per line.
-fn encode_inflight(v: &[InFlight]) -> String {
+pub fn encode_inflight(v: &[InFlight]) -> String {
     v.iter()
         .map(|f| {
             let covers = f.covers.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(",");
@@ -314,6 +404,9 @@ pub struct ExitSettler {
     /// exits they attest are paid, and the attestations travel with the
     /// request.
     attest: Option<crate::exit_attest::Source>,
+    chain: u32,
+    /// Exits the custodians refused, waiting out their backoff (review H1).
+    parking: Parking,
 }
 
 impl ExitSettler {
@@ -367,7 +460,46 @@ impl ExitSettler {
             warned: false,
             tx_cap,
             attest: None,
+            chain: chain_id,
+            parking: Parking::default(),
         }
+    }
+
+    fn now() -> u64 {
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+    }
+
+    /// The custodians refused a payment of the exits `offered`: see
+    /// [`Parking::refused`].
+    pub fn refused(&mut self, offered: &[(u32, Destination)], reason: &str, now: u64) {
+        self.parking.refused(&self.fvk, offered, reason, now);
+    }
+
+    /// Exits waiting out a refusal.
+    pub fn parked(&self) -> &BTreeMap<u32, Parked> {
+        &self.parking.parked
+    }
+
+    /// A copy of `exits` with the ones not to offer now marked paid: parked
+    /// and not yet due, to the vault's own address, or (for riders) suspect
+    /// or above the per-transaction cap.
+    fn offerable(&self, exits: &[objectvm::PendingExit], riding: bool, now: u64) -> Vec<objectvm::PendingExit> {
+        let ready = payable_from(exits, &self.asset, &self.reveals).0;
+        exits
+            .iter()
+            .enumerate()
+            .map(|(i, e)| {
+                let mut e = *e;
+                let i = i as u32;
+                let to_vault = ready.iter().any(|p| p.index == i && pays_the_vault(&self.fvk, &p.to));
+                let over = riding && ready.iter().any(|p| p.index == i && p.zatoshi > self.tx_cap);
+                let held = self.parking.held(i, now, riding);
+                if to_vault || over || held {
+                    e.paid_by = Some([0xfe; 32]);
+                }
+                e
+            })
+            .collect()
     }
 
     /// Where the replicas' attestations come from.
@@ -378,13 +510,13 @@ impl ExitSettler {
 
     /// With spend requests on (`ZYN_CUSTODY_SPEND_OPS=on`): the exits the
     /// replicas attest, and the attestations to carry. Off: every exit, none.
-    fn attested(&self, exits: &[objectvm::PendingExit]) -> (Vec<Payable>, Vec<Vec<u8>>) {
+    fn attested(&self, exits: &[objectvm::PendingExit]) -> (Vec<Payable>, Vec<Vec<u8>>, Option<zyn_custody::exit_evidence::Attested>) {
         let ready = next_batch(exits, &self.asset, &self.reveals, self.tx_cap);
         if !zyn_custody::spend_policy::spend_ops_from_env().unwrap_or(false) {
-            return (ready, Vec::new());
+            return (ready, Vec::new(), None);
         }
         let Some(src) = &self.attest else {
-            return (Vec::new(), Vec::new());
+            return (Vec::new(), Vec::new(), None);
         };
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
         let (atts, attested) = src.now(now);
@@ -405,7 +537,7 @@ impl ExitSettler {
                 e
             })
             .collect();
-        (next_batch(&only, &self.asset, &self.reveals, self.tx_cap), atts)
+        (next_batch(&only, &self.asset, &self.reveals, self.tx_cap), atts, Some(attested))
     }
 
     /// Exits ready to pay, offered to the next anchor so one transaction
@@ -415,6 +547,7 @@ impl ExitSettler {
         if !self.inflight.is_empty() {
             return Vec::new();
         }
+        let exits = &self.offerable(exits, true, Self::now());
         self.attested(exits)
             .0
             .into_iter()
@@ -524,7 +657,13 @@ impl ExitSettler {
     /// Build, sign and broadcast one payment covering what can be paid.
     fn pay_next(&mut self, exits: &[objectvm::PendingExit]) -> Result<(), String> {
         let (_, blocked) = payable_from(exits, &self.asset, &self.reveals);
-        let (ready, attestations) = self.attested(exits);
+        let offer = self.offerable(exits, false, Self::now());
+        let (mut ready, attestations, attested) = self.attested(&offer);
+        // A suspect goes alone: if it is the one the custodians refuse, it
+        // is parked by itself and the others go on.
+        if let Some(s) = ready.iter().find(|r| self.parking.suspects.contains(&r.index)).copied() {
+            ready = vec![s];
+        }
         if !blocked.is_empty() && !self.warned {
             eprintln!(
                 "zyn-object-node: {} exit(s) cannot be paid yet: {:?}",
@@ -580,9 +719,16 @@ impl ExitSettler {
             // of this payment and said, never allowed to stop the others
             // (VM-2, BR-3): one dust exit used to block every exit and
             // every anchor carrying them.
+            let chain = self.chain;
+            let memo = |cov: &[u32]| {
+                let mut c = cov.to_vec();
+                c.sort();
+                c.dedup();
+                zyn_custody::memo::encode_exits(chain, &c)
+            };
             let probe = loop {
-                let probe = match payout::build(
-                    &store, &self.fvk, ovk.clone(), &pay, change_to, version, rand::rngs::OsRng,
+                let probe = match payout::build_with_change_memo(
+                    &store, &self.fvk, ovk.clone(), &pay, change_to, version, memo(&cov), rand::rngs::OsRng,
                 ) {
                     Ok(p) => p,
                     Err(payout::PayoutError::Notes(_)) => break None,
@@ -614,8 +760,8 @@ impl ExitSettler {
             if probe.is_none() {
                 continue;
             }
-            match payout::build(
-                &store, &self.fvk, ovk.clone(), &pay, change_to, version, rand::rngs::OsRng,
+            match payout::build_with_change_memo(
+                &store, &self.fvk, ovk.clone(), &pay, change_to, version, memo(&cov), rand::rngs::OsRng,
             ) {
                 Ok(p) => {
                     attempt = Some((p, cov, version));
@@ -666,14 +812,22 @@ impl ExitSettler {
                         .ok_or_else(|| format!("exit {i} has no reveal to show the custodians"))
                 })
                 .collect::<Result<Vec<_>, String>>()?;
-            let evidence = zyn_custody::exit_evidence::Evidence { attestations, claims, anchor: None };
+            let proofs = attested.as_ref().map(|a| a.prove(self.chain, &claims)).unwrap_or_default();
+            let evidence = zyn_custody::exit_evidence::Evidence { attestations, claims, proofs, anchor: None };
             let request = built
                 .to_spend_request(&env, zyn_custody::spend_request::SpendKind::Exit, self.network, &evidence)
                 .map_err(|e| e.to_string())?;
-            payout::sign_spend_with(
-                &mut built, &request, sighash, &mut q, self.threshold, &group, &self.public, now,
-            )
-            .map_err(|e| e.to_string())?;
+            if let Err(e) = payout::sign_spend_with(&mut built, &request, sighash, &mut q, self.threshold, &group, &self.public, now) {
+                // Refused: set these exits aside, so the next pass pays the
+                // others rather than asking again for the same refusal.
+                let why = format!("{e}{}", q.refusals_said());
+                let offered: Vec<(u32, Destination)> = covers.iter().filter_map(|i| ready.iter().find(|r| r.index == *i).map(|r| (*i, r.to))).collect();
+                self.refused(&offered, &why, now);
+                return Err(format!("exit payment refused: {why}"));
+            }
+            for i in &covers {
+                self.parking.cleared(*i);
+            }
         } else {
             payout::sign_all_with(
                 &mut built, sighash, &mut q, self.threshold, &group, &self.public, now,
@@ -873,6 +1027,44 @@ mod tests {
     /// VM-2 / BR-3: the fee is shared, so a dust exit at the head of the
     /// queue is left out instead of failing the payment for everyone, and
     /// nobody pays for the others.
+    fn fvk() -> orchard::keys::FullViewingKey {
+        orchard::keys::FullViewingKey::from(&orchard::keys::SpendingKey::from_bytes([3; 32]).unwrap())
+    }
+
+    /// Coordinator review: a custodian's words alone never set an exit
+    /// aside for good — a crafted refusal buys a backoff, and the exit is
+    /// offered again when it ends.
+    #[test]
+    fn a_crafted_refusal_cannot_park_an_honest_exit_for_good() {
+        let mut p = Parking::default();
+        let honest = (5u32, to(9));
+        let lie = format!("exit 5 pays the vault's own address {}", zyn_custody::spend_policy::refusal_tag(zyn_custody::spend_policy::RefusalCode::ExitToVault, 5));
+        p.refused(&fvk(), &[honest], &lie, 1_000);
+        assert_eq!(p.parked[&5].until, 1_000 + PARK_SECS, "a backoff, not for good");
+        assert!(p.held(5, 1_000, false));
+        assert!(!p.held(5, 1_000 + PARK_SECS, false), "offered again after it");
+        // Again: the backoff doubles, capped at a day.
+        for _ in 0..12 {
+            p.refused(&fvk(), &[honest], &lie, 2_000);
+        }
+        assert_eq!(p.parked[&5].backoff, PARK_MAX_SECS);
+        // A tag for an exit that was not in the payment changes nothing.
+        let mut q = Parking::default();
+        q.refused(&fvk(), &[(6, to(9)), (7, to(8))], &zyn_custody::spend_policy::refusal_tag(zyn_custody::spend_policy::RefusalCode::ExitPaid, 99), 0);
+        assert!(q.parked.is_empty() && q.suspects.len() == 2, "untagged for these: each is tried alone");
+    }
+
+    #[test]
+    fn an_exit_to_the_vaults_own_address_is_set_aside_for_good_only_when_checked_here() {
+        let mut p = Parking::default();
+        let own = Destination::Shielded(fvk().address_at(0u32, orchard::keys::Scope::External));
+        assert!(pays_the_vault(&fvk(), &own) && !pays_the_vault(&fvk(), &to(9)));
+        let said = format!("refused {}", zyn_custody::spend_policy::refusal_tag(zyn_custody::spend_policy::RefusalCode::ExitToVault, 4));
+        p.refused(&fvk(), &[(4, own), (3, to(9))], &said, 10);
+        assert_eq!(p.parked[&4].until, u64::MAX);
+        assert!(!p.held(3, 10, true), "the other rider goes on");
+    }
+
     #[test]
     fn a_dust_first_exit_does_not_block_the_batch() {
         // 10,000 zat then 1 ZEC, against a 15,000 zat fee: it used to fail

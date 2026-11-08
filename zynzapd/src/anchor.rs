@@ -386,6 +386,15 @@ impl Builder for ZcashBuilder {
             self.reserve()?;
         }
         self.tree_matches_node(pool)?;
+        let chain = anchor.checkpoint.chain_id;
+        // A transaction that pays exits names them on its change (ZYX), so
+        // every payment of an exit can be found on Zcash.
+        let memo_for = |riders: &[Rider]| {
+            let mut ix: Vec<u32> = riders.iter().map(|r| r.index).collect();
+            ix.sort();
+            ix.dedup();
+            zyn_custody::memo::encode_exits(chain, &ix)
+        };
         let mut payout = loop {
             let mut payments: Vec<Payment> = riders.iter().map(|r| Payment::new(r.to, r.zatoshi)).collect();
             payments.push(payment);
@@ -399,7 +408,7 @@ impl Builder for ZcashBuilder {
                 // so what leaves the vault is what the ledger burned. A rider
                 // that cannot cover its share stays behind, said; it no longer
                 // stops the anchor and every other exit with it (VM-2, BR-3).
-                let probe = payout::build(&store, &self.fvk, ovk.clone(), &payments, to, version, rand::rngs::OsRng)
+                let probe = payout::build_with_change_memo(&store, &self.fvk, ovk.clone(), &payments, to, version, memo_for(&riders), rand::rngs::OsRng)
                     .map_err(|e| format!("cannot build the anchor with its exits: {e}"))?;
                 let amounts: Vec<u64> = payments[..riders.len()].iter().map(|p| p.zatoshi).collect();
                 match crate::object_exit::share_fee(&amounts, probe.fee) {
@@ -426,7 +435,7 @@ impl Builder for ZcashBuilder {
                     }
                 }
             }
-            match payout::build(&store, &self.fvk, ovk.clone(), &payments, to, version, rand::rngs::OsRng) {
+            match payout::build_with_change_memo(&store, &self.fvk, ovk.clone(), &payments, to, version, memo_for(&riders), rand::rngs::OsRng) {
                 Ok(p) => break p,
                 Err(payout::PayoutError::Notes(_)) => {
                     return Err("waiting for a spendable Ironwood note (the last anchor's change is still confirming, or the vault needs a top-up)".into())
@@ -471,21 +480,26 @@ impl Builder for ZcashBuilder {
                     };
                     // The evidence: each rider's exit, the attestations that
                     // vouch for it, and the lineage this anchor extends.
-                    let attestations = match &self.attest {
-                        Some(src) => src.now(now_secs()).0,
-                        None => Vec::new(),
+                    let (attestations, attested) = match &self.attest {
+                        Some(src) => {
+                            let (a, b) = src.now(now_secs());
+                            (a, Some(b))
+                        }
+                        None => (Vec::new(), None),
                     };
+                    let claims: Vec<_> = riders
+                        .iter()
+                        .map(|r| zyn_custody::exit_evidence::Claim {
+                            index: r.index,
+                            amount: r.zatoshi,
+                            salt: r.salt,
+                            to: crate::exit_attest::to_of(&r.to),
+                        })
+                        .collect();
                     let evidence = zyn_custody::exit_evidence::Evidence {
                         attestations,
-                        claims: riders
-                            .iter()
-                            .map(|r| zyn_custody::exit_evidence::Claim {
-                                index: r.index,
-                                amount: r.zatoshi,
-                                salt: r.salt,
-                                to: crate::exit_attest::to_of(&r.to),
-                            })
-                            .collect(),
+                        proofs: attested.as_ref().map(|a| a.prove(chain, &claims)).unwrap_or_default(),
+                        claims,
                         anchor: self.lineage.as_ref().map(|l| l(anchor)),
                     };
                     let request = payout
@@ -501,7 +515,7 @@ impl Builder for ZcashBuilder {
                         &self.public,
                         now_secs(),
                     )
-                    .map_err(|e| e.to_string())?;
+                    .map_err(|e| format!("{e}{}", q.refusals_said()))?;
                 } else {
                     payout::sign_all_with(
                         &mut payout,
@@ -678,6 +692,8 @@ pub struct AnchorSettler<C: Chain, B: Builder> {
     /// Anchor transactions that can no longer land (any exits they carried
     /// are payable again).
     dropped: Vec<String>,
+    /// Riders the custodians refused this pass, and what they said.
+    refused: Option<(Vec<Rider>, String)>,
     /// Send nothing new this pass: another payment from the same vault is
     /// confirming, and its spent notes are still in the store.
     hold: bool,
@@ -711,6 +727,7 @@ impl<C: Chain, B: Builder> AnchorSettler<C, B> {
             riders: Vec::new(),
             carried: None,
             dropped: Vec::new(),
+            refused: None,
             hold: false,
         })
     }
@@ -741,6 +758,12 @@ impl<C: Chain, B: Builder> AnchorSettler<C, B> {
     /// it as its own payment.
     pub fn take_carried(&mut self) -> Option<(String, Vec<u32>)> {
         self.carried.take()
+    }
+
+    /// Riders the custodians refused this pass, and why: the exit settler
+    /// sets them aside (`ExitSettler::refused`).
+    pub fn take_refused(&mut self) -> Option<(Vec<Rider>, String)> {
+        self.refused.take()
     }
 
     /// Anchor transactions abandoned this pass: any exits one carried are
@@ -1176,11 +1199,33 @@ impl<C: Chain, B: Builder> AnchorSettler<C, B> {
         let tip = self.chain.tip()?;
         let built = match self.builder.build(&anchor, tip, &riders) {
             Ok(b) => b,
-            // The exits go alone this pass rather than wait on an anchor that
-            // cannot carry them.
+            // One bad rider must never stall anchoring (review H1): the
+            // riders are handed back as refused (the exit settler parks the
+            // one named, or tries each alone), and the anchor goes alone, now.
             Err(e) if !riders.is_empty() => {
-                eprintln!("zynzapd: anchor for epoch {} cannot carry {} exit(s): {e}; they are paid alone", anchor.checkpoint.epoch, riders.len());
-                return Ok(());
+                eprintln!(
+                    "zynzapd: anchor for epoch {} cannot carry {} exit(s): {e}; they are set aside and the anchor goes alone",
+                    anchor.checkpoint.epoch,
+                    riders.len()
+                );
+                self.refused = Some((riders.clone(), e));
+                if let Err(e) = self.builder.reserve() {
+                    if !self.reserve_short {
+                        eprintln!("zynzapd: anchoring waits for the fee reserve: {e}");
+                        self.reserve_short = true;
+                    }
+                    return Ok(());
+                }
+                match self.builder.build(&anchor, tip, &[]) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        if !self.warned_unfunded {
+                            eprintln!("zynzapd: cannot send anchor for epoch {}: {}; waiting", anchor.checkpoint.epoch, e);
+                            self.warned_unfunded = true;
+                        }
+                        return Err(e);
+                    }
+                }
             }
             Err(e) => {
                 if !self.warned_unfunded {
@@ -1307,6 +1352,8 @@ mod tests {
     struct FakeBuilder {
         builds: u32,
         fail: bool,
+        /// Custodians refuse any transaction carrying this exit.
+        hostile: Option<u32>,
         /// The fee reserve cannot pay a standalone anchor.
         short: bool,
         settled: Vec<(ValuePool, Vec<u64>)>,
@@ -1321,6 +1368,12 @@ mod tests {
         fn build(&mut self, anchor: &Anchor, tip: u64, riders: &[Rider]) -> Result<Built, String> {
             if self.fail {
                 return Err("unfunded".into());
+            }
+            if let Some(h) = self.hostile.filter(|h| riders.iter().any(|r| r.index == *h)) {
+                return Err(format!(
+                    "too few signers (custodians: refused an exit spend: exit {h} pays the vault's own address {})",
+                    zyn_custody::spend_policy::refusal_tag(zyn_custody::spend_policy::RefusalCode::ExitToVault, h)
+                ));
             }
             self.builds += 1;
             Ok(Built {
@@ -1443,6 +1496,40 @@ mod tests {
         s3.hold_sends(true);
         s3.poll_once(&idle_node(), 3_700).unwrap();
         assert!(chain3.0.borrow().broadcasts.is_empty(), "held: the vault's last payment is still confirming");
+    }
+
+    /// Review H1: one hostile exit (the custodians refuse any transaction it
+    /// rides in) cannot stop the next anchor. The refused riders are handed
+    /// back to be set aside and the anchor goes alone, in the same pass; the
+    /// next pass, without the hostile exit, carries the others.
+    #[test]
+    fn a_hostile_exit_cannot_stop_the_next_anchor() {
+        let dir = tmp("hostile");
+        let chain = FakeChain::default();
+        let n = idle_node();
+        let mut s = AnchorSettler::new(chain.clone(), FakeBuilder { hostile: Some(4), ..FakeBuilder::default() }, 3, &dir, 1).unwrap().on_demand();
+        s.offer_riders(vec![rider(3), rider(4), rider(5)]);
+        s.poll_once(&n, 20).unwrap();
+        assert_eq!(chain.0.borrow().broadcasts.len(), 1, "the anchor went out alone");
+        assert!(s.take_carried().is_none(), "carrying nothing");
+        let (refused, why) = s.take_refused().expect("the riders are handed back");
+        assert_eq!(refused.iter().map(|r| r.index).collect::<Vec<_>>(), vec![3, 4, 5]);
+        assert_eq!(zyn_custody::spend_policy::refusal_tags(&why), vec![(zyn_custody::spend_policy::RefusalCode::ExitToVault, 4)]);
+        // The exit settler sets exit 4 aside (a backoff: the claim is the
+        // custodians', not checked here); 3 and 5 ride the next anchor.
+        let mut parking = crate::object_exit::Parking::default();
+        let fvk = orchard::keys::FullViewingKey::from(&orchard::keys::SpendingKey::from_bytes([3; 32]).unwrap());
+        parking.refused(&fvk, &refused.iter().map(|r| (r.index, r.to)).collect::<Vec<_>>(), &why, 20);
+        assert!(parking.held(4, 20, true) && !parking.held(3, 20, true) && !parking.held(5, 20, true));
+        let entry = s.in_flight().unwrap().clone();
+        chain.0.borrow_mut().depth.insert(entry.id.clone(), 3);
+        let _ = s.poll_once(&n, 30);
+        seal_another(&n);
+        s.offer_riders(vec![rider(3), rider(5)]);
+        s.poll_once(&n, 40).unwrap();
+        let (_, covers) = s.take_carried().expect("the next anchor carries the others");
+        assert_eq!(covers, vec![3, 5]);
+        assert!(chain.0.borrow().broadcasts.len() >= 2);
     }
 
     /// An anchor that can no longer land is reported, so exits it carried are
