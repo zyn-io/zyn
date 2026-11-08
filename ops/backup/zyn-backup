@@ -20,13 +20,18 @@
 # zyn-seal to ZYN_BACKUP_TO. The secret half is offline; this box cannot open
 # its own backups. Inside: data/…, extra/<absolute path>…, MANIFEST (sha256 of
 # every file, and the node's epoch and root at the time).
+#
+# Beside it, <name>.sig: this box's signature over the sealed file and its
+# name, with ZYN_BACKUP_SIGN_KEY (zyn-seal signer-keygen). Anyone holding the
+# public seal key can seal a file; only this key signs it, and zyn-restore
+# opens nothing whose signature does not verify under a pinned signer.
 set -euo pipefail
 env_file="" dry=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --env) env_file=${2:?}; shift 2 ;;
     --dry-run) dry=1; shift ;;
-    -h|--help) sed -n '2,24p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,29p' "$0"; exit 0 ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
   esac
 done
@@ -37,7 +42,9 @@ case "$perm" in 600|400|640) ;; *) echo "$env_file is mode $perm; make it 600" >
 . "$env_file"
 die() { echo "zyn-backup: $*" >&2; exit 1; }
 : "${ZYN_BACKUP_CHAIN:?}" "${ZYN_BACKUP_DATA_DIR:?}" "${ZYN_BACKUP_TO:?}" "${ZYN_BACKUP_DEST:?}"
-case "$ZYN_BACKUP_TO$ZYN_BACKUP_DEST" in *"<"*) die "$env_file still has placeholders" ;; esac
+: "${ZYN_BACKUP_SIGN_KEY:?ZYN_BACKUP_SIGN_KEY is the backup signing key of this box, from zyn-seal signer-keygen: a backup nobody signed is not restored}"
+case "$ZYN_BACKUP_TO$ZYN_BACKUP_DEST$ZYN_BACKUP_SIGN_KEY" in *"<"*) die "$env_file still has placeholders" ;; esac
+[ -f "$ZYN_BACKUP_SIGN_KEY" ] || die "ZYN_BACKUP_SIGN_KEY: $ZYN_BACKUP_SIGN_KEY does not exist"
 seal=${ZYN_SEAL:-$(command -v zyn-seal || echo /usr/local/bin/zyn-seal)}
 [ -x "$seal" ] || die "zyn-seal not found (ZYN_SEAL)"
 C=$ZYN_BACKUP_CHAIN D=$ZYN_BACKUP_DATA_DIR
@@ -46,6 +53,8 @@ work=${ZYN_BACKUP_WORK:-/var/lib/zyn/backup}
 umask 077
 mkdir -p "$work"
 stamp=$(date -u +%Y%m%dT%H%M%SZ)
+# A stage left by a run that was killed holds plaintext: gone first (S-12).
+find "$work" -maxdepth 1 -name '.stage.*' -type d -mmin +120 -exec rm -rf {} + 2>/dev/null || true
 stage=$(mktemp -d "$work/.stage.XXXXXX")
 trap 'rm -rf "$stage"' EXIT
 mkdir -p "$stage/data" "$stage/extra"
@@ -100,24 +109,32 @@ if [ $dry = 1 ]; then
   exit 0
 fi
 tar -C "$stage" -cf - MANIFEST data extra | "$seal" seal --to "$ZYN_BACKUP_TO" - "$out"
+"$seal" sign --key "$ZYN_BACKUP_SIGN_KEY" "$out" || die "the backup could not be signed"
 size=$(wc -c < "$out" | tr -d ' ')
 
-case "$ZYN_BACKUP_DEST" in
-  dir:*)
-    d=${ZYN_BACKUP_DEST#dir:}; mkdir -p "$d"; cp "$out" "$d/$name.partial" && mv "$d/$name.partial" "$d/$name"
-    [ "$(wc -c < "$d/$name" | tr -d ' ')" = "$size" ] || die "the copy in $d has the wrong size" ;;
-  rclone:*)
-    r=${ZYN_BACKUP_DEST#rclone:}; rclone copyto "$out" "$r/$name"
-    [ "$(rclone size --json "$r/$name" | python3 -c 'import json,sys; print(json.load(sys.stdin)["bytes"])')" = "$size" ] || die "the upload to $r has the wrong size" ;;
-  scp:*)
-    r=${ZYN_BACKUP_DEST#scp:}
-    : "${ZYN_BACKUP_SSH_KEY:?scp needs ZYN_BACKUP_SSH_KEY}" "${ZYN_BACKUP_KNOWN_HOSTS:?scp needs ZYN_BACKUP_KNOWN_HOSTS}"
-    scp -q -o BatchMode=yes -o IdentitiesOnly=yes -i "$ZYN_BACKUP_SSH_KEY" -o StrictHostKeyChecking=yes \
-      -o UserKnownHostsFile="$ZYN_BACKUP_KNOWN_HOSTS" "$out" "$r/$name" ;;
-  *) die "ZYN_BACKUP_DEST must start with dir:, rclone: or scp:" ;;
-esac
+ship() {
+  local f=$1 n; n=$(basename "$f")
+  case "$ZYN_BACKUP_DEST" in
+    dir:*)
+      d=${ZYN_BACKUP_DEST#dir:}; mkdir -p "$d"; cp "$f" "$d/$n.partial" && mv "$d/$n.partial" "$d/$n"
+      [ "$(wc -c < "$d/$n" | tr -d ' ')" = "$(wc -c < "$f" | tr -d ' ')" ] || die "the copy in $d has the wrong size" ;;
+    rclone:*)
+      r=${ZYN_BACKUP_DEST#rclone:}; rclone copyto "$f" "$r/$n"
+      [ "$(rclone size --json "$r/$n" | python3 -c 'import json,sys; print(json.load(sys.stdin)["bytes"])')" = "$(wc -c < "$f" | tr -d ' ')" ] || die "the upload to $r has the wrong size" ;;
+    scp:*)
+      r=${ZYN_BACKUP_DEST#scp:}
+      : "${ZYN_BACKUP_SSH_KEY:?scp needs ZYN_BACKUP_SSH_KEY}" "${ZYN_BACKUP_KNOWN_HOSTS:?scp needs ZYN_BACKUP_KNOWN_HOSTS}"
+      scp -q -o BatchMode=yes -o IdentitiesOnly=yes -i "$ZYN_BACKUP_SSH_KEY" -o StrictHostKeyChecking=yes \
+        -o UserKnownHostsFile="$ZYN_BACKUP_KNOWN_HOSTS" "$f" "$r/$n" ;;
+    *) die "ZYN_BACKUP_DEST must start with dir:, rclone: or scp:" ;;
+  esac
+}
+# The signature first: a backup that arrives without one is not restored,
+# one whose signature is already there is.
+ship "$out.sig"
+ship "$out"
 
 # Keep the newest few sealed copies here too; the plaintext stage is gone.
-ls -1t "$work"/zyn-backup-"$C"-*.zsl 2>/dev/null | tail -n +"$((${ZYN_BACKUP_KEEP_LOCAL:-3} + 1))" | while read -r old; do rm -f "$old"; done
+ls -1t "$work"/zyn-backup-"$C"-*.zsl 2>/dev/null | tail -n +"$((${ZYN_BACKUP_KEEP_LOCAL:-3} + 1))" | while read -r old; do rm -f "$old" "$old.sig"; done
 printf '%s %s %s %s\n' "$stamp" "$name" "$files" "$size" > "$work/last-ok-$C"
 echo "zyn-backup: $files file(s), $size bytes sealed, sent to $ZYN_BACKUP_DEST as $name (node: $status_line)"

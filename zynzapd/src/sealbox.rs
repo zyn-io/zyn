@@ -251,6 +251,88 @@ pub fn open(identity: &Identity, sealed: &[u8]) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
+// ---------------------------------------------------------------------------
+// Who made a backup (review S-3)
+// ---------------------------------------------------------------------------
+
+/// What a backup signature signs: a domain, the file's name (so an old
+/// backup cannot be renamed to pass for a newer one) and its SHA-256.
+pub const BACKUP_SIG_DOMAIN: &[u8] = b"zyn.backup.sig.v1";
+pub const SIG_PREFIX: &str = "zynsig1";
+
+fn backup_message(name: &str, digest: &[u8; 32]) -> Vec<u8> {
+    let mut m = BACKUP_SIG_DOMAIN.to_vec();
+    m.extend_from_slice(&(name.len() as u32).to_be_bytes());
+    m.extend_from_slice(name.as_bytes());
+    m.extend_from_slice(digest);
+    m
+}
+
+/// SHA-256 of a whole stream.
+pub fn digest_stream<R: Read + ?Sized>(r: &mut R) -> Result<[u8; 32], String> {
+    use sha2::Digest;
+    let mut h = sha2::Sha256::new();
+    let mut buf = vec![0u8; 64 << 10];
+    loop {
+        let n = r.read(&mut buf).map_err(|e| e.to_string())?;
+        if n == 0 {
+            break;
+        }
+        h.update(&buf[..n]);
+    }
+    Ok(h.finalize().into())
+}
+
+/// The signature line for a sealed backup called `name` with `digest`:
+/// `zynsig1 <signer public key hex> <signature hex>`.
+pub fn sign_backup(key: &ed25519_dalek::SigningKey, name: &str, digest: &[u8; 32]) -> String {
+    use ed25519_dalek::Signer;
+    let sig = key.sign(&backup_message(name, digest));
+    format!("{SIG_PREFIX} {} {}\n", hex(&key.verifying_key().to_bytes()), hex(&sig.to_bytes()))
+}
+
+/// Check a signature line against the pinned signers. `Ok` names the signer.
+pub fn verify_backup(line: &str, pinned: &[[u8; 32]], name: &str, digest: &[u8; 32]) -> Result<[u8; 32], String> {
+    use ed25519_dalek::Verifier;
+    let f: Vec<&str> = line.split_whitespace().collect();
+    if f.len() != 3 || f[0] != SIG_PREFIX {
+        return Err("not a backup signature".into());
+    }
+    let unhex = |s: &str| -> Option<Vec<u8>> { (0..s.len() / 2).map(|i| u8::from_str_radix(s.get(i * 2..i * 2 + 2)?, 16).ok()).collect() };
+    let signer: [u8; 32] = unhex(f[1]).and_then(|b| b.try_into().ok()).ok_or("the signer is not 32 bytes of hex")?;
+    let sig: [u8; 64] = unhex(f[2]).and_then(|b| b.try_into().ok()).ok_or("the signature is not 64 bytes of hex")?;
+    if !pinned.contains(&signer) {
+        return Err(format!("signed by {}…, which is not a pinned backup signer", &f[1][..16.min(f[1].len())]));
+    }
+    let key = ed25519_dalek::VerifyingKey::from_bytes(&signer).map_err(|_| "the signer is not an Ed25519 key")?;
+    key.verify(&backup_message(name, digest), &ed25519_dalek::Signature::from_bytes(&sig))
+        .map_err(|_| format!("the signature does not verify for {name}: the file was replaced, altered or renamed"))?;
+    Ok(signer)
+}
+
+#[cfg(test)]
+mod backup_sig_tests {
+    use super::*;
+
+    #[test]
+    fn a_backup_signature_binds_the_signer_the_name_and_the_bytes() {
+        let k = ed25519_dalek::SigningKey::from_bytes(&[4; 32]);
+        let pk = k.verifying_key().to_bytes();
+        let d = digest_stream(&mut &b"sealed bytes"[..]).unwrap();
+        let line = sign_backup(&k, "zyn-backup-26460-1.zsl", &d);
+        assert_eq!(verify_backup(&line, &[pk], "zyn-backup-26460-1.zsl", &d), Ok(pk));
+        // Another signer (a forger with the public seal key), another name
+        // (an old backup renamed newer), other bytes: refused.
+        let other = ed25519_dalek::SigningKey::from_bytes(&[5; 32]);
+        assert!(verify_backup(&sign_backup(&other, "zyn-backup-26460-1.zsl", &d), &[pk], "zyn-backup-26460-1.zsl", &d).unwrap_err().contains("not a pinned"));
+        assert!(verify_backup(&line, &[pk], "zyn-backup-26460-2.zsl", &d).is_err());
+        assert!(verify_backup(&line, &[pk], "zyn-backup-26460-1.zsl", &[0; 32]).is_err());
+        for junk in ["", "zynsig1", "zynsig1 zz zz", "zynsig2 00 00", &line.replace("zynsig1", "x")] {
+            assert!(verify_backup(junk, &[pk], "n", &d).is_err());
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

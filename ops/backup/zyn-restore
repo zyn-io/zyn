@@ -1,10 +1,13 @@
 #!/usr/bin/env bash
 # zyn-restore — bring an off-box backup into a standby (RUNBOOK §5h-ter).
 #
-#   zyn-restore stage --from <backup> --identity <offline key file> --stage <dir>
-#       fetch (a file, rclone:<remote>:<path> or scp:<user>@<host>:<path>), open
-#       with the offline key, unpack into <dir>, and check every file against
-#       the MANIFEST. Prints what the backup holds and when it was taken.
+#   zyn-restore stage --from <backup> --signer <hex> --identity <offline key file> --stage <dir>
+#       fetch (a file, rclone:<remote>:<path> or scp:<user>@<host>:<path>) and
+#       its <backup>.sig, check the signature against the pinned signer(s)
+#       (--signer or ZYN_RESTORE_SIGNER: the backing-up box's key, from
+#       `zyn-seal signer-pubkey`) BEFORE opening anything, then open with the
+#       offline key, unpack into <dir>, and check every file against the
+#       MANIFEST. Prints what the backup holds and when it was taken.
 #       <dir>/data holds the vault note trees: point ZYN_VAULT_NOTES at it for
 #       `zyn-standby check-notes` and `zyn-standby promote`.
 #
@@ -14,6 +17,12 @@
 #       and never restores a halt file. Extras (exit reveals, attributions,
 #       bridge state) go under --extras-root at their original paths; without
 #       it they are listed for you to place.
+#       The deposit bridge's cursor (chain-<id>.bridge) is never moved past
+#       what the promoted ledger has credited: the promotion writes its own
+#       from the base anchor's height, and the lower of the two is kept. With
+#       no cursor from the promotion the backup's is not restored (pass
+#       --bridge-cursor <height> to set one); replaying deposits is safe, the
+#       ledger credits each transaction once.
 #
 # The offline key is needed only for `stage`. Run `stage` where the key is (or
 # bring the key to the standby for the one command), and copy the stage over.
@@ -21,7 +30,7 @@ set -euo pipefail
 die() { echo "zyn-restore: $*" >&2; exit 1; }
 sum() { (sha256sum "$1" 2>/dev/null || shasum -a 256 "$1") | cut -d' ' -f1; }
 cmd=${1:-}; shift || true
-from="" identity="" stage="" data="" chain="" extras=""
+from="" identity="" stage="" data="" chain="" extras="" signer=${ZYN_RESTORE_SIGNER:-} cursor=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --from) from=${2:?}; shift 2 ;;
@@ -30,6 +39,8 @@ while [ $# -gt 0 ]; do
     --data-dir) data=${2:?}; shift 2 ;;
     --chain) chain=${2:?}; shift 2 ;;
     --extras-root) extras=${2:?}; shift 2 ;;
+    --signer) signer=${2:?}; shift 2 ;;
+    --bridge-cursor) cursor=${2:?}; shift 2 ;;
     *) die "unknown argument: $1" ;;
   esac
 done
@@ -59,17 +70,29 @@ check_manifest() {
 
 case "$cmd" in
 stage)
-  [ -n "$from" ] && [ -n "$identity" ] && [ -n "$stage" ] || die "stage --from <backup> --identity <key file> --stage <dir>"
+  [ -n "$from" ] && [ -n "$identity" ] && [ -n "$stage" ] || die "stage --from <backup> --signer <hex> --identity <key file> --stage <dir>"
+  [ -n "$signer" ] || die "no pinned backup signer (--signer or ZYN_RESTORE_SIGNER): a backup is opened only if the box that made it signed it"
   [ -x "$seal" ] || die "zyn-seal not found (ZYN_SEAL)"
   [ ! -e "$stage" ] || [ -z "$(ls -A "$stage" 2>/dev/null)" ] || die "$stage exists and is not empty"
   mkdir -p "$stage"
   local_file=$from
+  name=$(basename "${from#*:}")
+  fetched=""
+  trap '[ -z "$fetched" ] || rm -rf "$fetched"' EXIT
   case "$from" in
-    rclone:*) local_file="$stage.download"; rclone copyto "${from#rclone:}" "$local_file" ;;
-    scp:*) local_file="$stage.download"; scp -q -o BatchMode=yes ${ZYN_BACKUP_SSH_KEY:+-i "$ZYN_BACKUP_SSH_KEY"} \
-             ${ZYN_BACKUP_KNOWN_HOSTS:+-o StrictHostKeyChecking=yes -o UserKnownHostsFile="$ZYN_BACKUP_KNOWN_HOSTS"} "${from#scp:}" "$local_file" ;;
+    rclone:*|scp:*)
+      fetched="$stage.download"; mkdir -p "$fetched"; local_file="$fetched/$name"
+      for f in "$name.sig" "$name"; do
+        case "$from" in
+          rclone:*) rclone copyto "${from#rclone:}${f#"$name"}" "$fetched/$f" ;;
+          scp:*) scp -q -o BatchMode=yes ${ZYN_BACKUP_SSH_KEY:+-i "$ZYN_BACKUP_SSH_KEY"} \
+                   ${ZYN_BACKUP_KNOWN_HOSTS:+-o StrictHostKeyChecking=yes -o UserKnownHostsFile="$ZYN_BACKUP_KNOWN_HOSTS"} "${from#scp:}${f#"$name"}" "$fetched/$f" ;;
+        esac
+      done ;;
   esac
   [ -f "$local_file" ] || die "$local_file does not exist"
+  # Who made it, before anything is opened (review S-3).
+  "$seal" verify --signer "$signer" "$local_file" "$local_file.sig" || die "the backup is not signed by a pinned signer (forged, replaced or renamed); nothing was opened"
   tarball="$stage.tar"
   rm -f "$tarball"
   "$seal" open --identity "$identity" "$local_file" "$tarball" || die "the backup does not open with that key (wrong key, or altered)"
@@ -90,11 +113,26 @@ into)
   [ -d "$data" ] || die "$data does not exist: run zyn-standby promote first, then restore into what it wrote"
   [ -f "$data/chain-$chain.promoted" ] || die "$data holds no chain-$chain.promoted: restore into a promoted data directory only"
   [ ! -e "$data/chain-$chain.halted" ] || die "$data is halted"
+  [ -z "$cursor" ] || [[ $cursor =~ ^[0-9]+$ ]] || die "--bridge-cursor is a height"
   copied=0
   for f in "$stage"/data/*; do
     [ -f "$f" ] || continue
     b=$(basename "$f")
     case "$b" in *.halted|*.promoted|*.object-state|*.published|*.seen) echo "  skipped $b (never restored)"; continue ;; esac
+    if [ "$b" = "chain-$chain.bridge" ]; then
+      # Never past what the promoted ledger credited (review S-3): the
+      # lower of the promotion's cursor (or --bridge-cursor) and the backup's.
+      theirs=$(tr -d ' \n' < "$f")
+      ours=$cursor
+      [ -n "$ours" ] || ours=$( [ -f "$data/$b" ] && tr -d ' \n' < "$data/$b" || true)
+      if [ -z "$ours" ]; then echo "  skipped $b (no cursor from the promotion: the bridge replays from its floor; or pass --bridge-cursor)"; continue; fi
+      [[ $ours =~ ^[0-9]+$ ]] || die "the promotion's $b is not a height"
+      keep=$ours
+      if [[ $theirs =~ ^[0-9]+$ ]] && [ "$theirs" -lt "$ours" ]; then keep=$theirs; fi
+      printf '%s\n' "$keep" > "$data/$b.restore" && mv "$data/$b.restore" "$data/$b"
+      echo "  bridge cursor $keep (promotion ${ours}, backup ${theirs:-none}): deposits after it are scanned again, each credited once"
+      copied=$((copied + 1)); continue
+    fi
     case "$b" in "chain-$chain."*|"notes-$chain-"*|sale-*.json|"forced-$chain-"*) ;; *) echo "  skipped $b (not this chain's)"; continue ;; esac
     if [ -e "$data/$b" ]; then die "$data/$b exists: the promotion wrote it, or a restore already ran. Nothing more was copied"; fi
     cp -p "$f" "$data/$b.restore" && mv "$data/$b.restore" "$data/$b"

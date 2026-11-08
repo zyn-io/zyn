@@ -11,7 +11,16 @@
 //!   zyn-seal seal --to <zynseal1:…> [<in> [<out>]]     stdin/stdout by default
 //!   zyn-seal open --identity <file> [<in> [<out>]]     writes <out> only if it all opens
 //!   zyn-seal recipient <sealed file>       which public key a file is sealed to
+//!   zyn-seal signer-keygen <key file>      a backup signing key (0600); prints its public half
+//!   zyn-seal signer-pubkey <key file>      the public half of a signing key
+//!   zyn-seal sign --key <key file> <file>  writes <file>.sig
+//!   zyn-seal verify --signer <hex>[,<hex>] <file> [<sig file>]   exit 0 only if a pinned signer signed it
 //! ```
+//!
+//! Anyone holding the public half can seal, so a sealed backup says nothing
+//! about who made it. The box that makes backups signs each one with its own
+//! key; a restore pins that key and verifies before it opens anything
+//! (review S-3).
 
 use std::io::{Read, Write};
 use std::path::Path;
@@ -112,6 +121,52 @@ fn run(args: &[String]) -> Result<(), String> {
             eprintln!("zyn-seal: opened {n} byte(s)");
             Ok(())
         }
-        _ => Err("usage: zyn-seal keygen <file> | pubkey <file> | seal --to <pub> [in [out]] | open --identity <file> [in [out]] | recipient <file>".into()),
+        Some("signer-keygen") => {
+            let f = args.get(1).ok_or("signer-keygen <key file>")?;
+            let pk = zynzapd::standby::write_key_file(Path::new(f))?;
+            eprintln!("zyn-seal: signing key written to {f} (mode 600). Pin its public half where backups are restored:");
+            println!("{}", zynzapd::standby::hex(&pk));
+            Ok(())
+        }
+        Some("signer-pubkey") => {
+            let f = args.get(1).ok_or("signer-pubkey <key file>")?;
+            println!("{}", zynzapd::standby::hex(&zynzapd::standby::load_key_file(Path::new(f))?.verifying_key().to_bytes()));
+            Ok(())
+        }
+        Some("sign") => {
+            if args.get(1).map(String::as_str) != Some("--key") {
+                return Err("sign --key <key file> <file>".into());
+            }
+            let key = zynzapd::standby::load_key_file(Path::new(args.get(2).ok_or("--key needs a file")?))?;
+            let f = args.get(3).ok_or("sign --key <key file> <file>")?;
+            let name = Path::new(f).file_name().and_then(|n| n.to_str()).ok_or("the file has no name")?.to_string();
+            let d = sealbox::digest_stream(&mut std::fs::File::open(f).map_err(|e| format!("{f}: {e}"))?)?;
+            let out = format!("{f}.sig");
+            write_out(Some(&out), 0o644, |w| {
+                let line = sealbox::sign_backup(&key, &name, &d);
+                w.write_all(line.as_bytes()).map_err(|e| e.to_string())?;
+                Ok(line.len() as u64)
+            })?;
+            eprintln!("zyn-seal: signed {name} as {}", zynzapd::standby::hex(&key.verifying_key().to_bytes()));
+            Ok(())
+        }
+        Some("verify") => {
+            if args.get(1).map(String::as_str) != Some("--signer") {
+                return Err("verify --signer <hex>[,<hex>] <file> [<sig file>]".into());
+            }
+            let pinned = zynzapd::standby::parse_keys(args.get(2).ok_or("--signer needs a key")?)?;
+            if pinned.is_empty() {
+                return Err("--signer names no key".into());
+            }
+            let f = args.get(3).ok_or("verify --signer <hex> <file> [<sig file>]")?;
+            let sig = args.get(4).cloned().unwrap_or_else(|| format!("{f}.sig"));
+            let line = std::fs::read_to_string(&sig).map_err(|e| format!("{sig}: {e} — an unsigned backup is not restored"))?;
+            let name = Path::new(f).file_name().and_then(|n| n.to_str()).ok_or("the file has no name")?.to_string();
+            let d = sealbox::digest_stream(&mut std::fs::File::open(f).map_err(|e| format!("{f}: {e}"))?)?;
+            let who = sealbox::verify_backup(&line, &pinned, &name, &d)?;
+            eprintln!("zyn-seal: {name} is signed by the pinned backup signer {}", zynzapd::standby::hex(&who));
+            Ok(())
+        }
+        _ => Err("usage: zyn-seal keygen <file> | pubkey <file> | seal --to <pub> [in [out]] | open --identity <file> [in [out]] | recipient <file> | signer-keygen <file> | signer-pubkey <file> | sign --key <file> <file> | verify --signer <hex> <file> [<sig>]".into()),
     }
 }
