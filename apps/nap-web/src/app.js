@@ -11,6 +11,7 @@ import { parsePaymentRequest } from './zip321.js';
 import { endpoint, IN_APP, IN_EXTENSION, IN_POPUP } from './origin.js';
 import { endSession, hasSession, loadSession, peekSession, saveSession, touchSession } from './session.js';
 import { installTips, tip } from './tip.js';
+import { bindOffline, offlineSection } from './offline-view.js';
 import './styles.css';
 import './moved-banner.js';
 
@@ -434,7 +435,9 @@ async function openKept(password) {
 
 /// The wallet's views. One shows at a time; the rail switches them (a wallet,
 /// not one long page of everything — 9 Oct 2026).
-const VIEWS = [['home', 'Home'], ['zec', 'Zcash'], ['apps', 'Apps'], ['activity', 'Activity'], ['settings', 'Settings']];
+const VIEWS = [['home', 'Home'], ['zec', 'Zcash'], ['apps', 'Apps'], ['offline', 'Offline payments'], ['activity', 'Activity'], ['settings', 'Settings']];
+/// The Offline payments view, once bound: which notes are locked to a witness.
+let offline = null;
 let currentView = 'home';
 
 function wallet(message = '') {
@@ -465,6 +468,7 @@ function wallet(message = '') {
         <section class="activity"><div class="section-title"><h2>Take ZEC out of apps</h2></div><form class="account-card" id="withdraw-form"><div><span>Back to a Zcash address</span><label class="visually-hidden" for="withdraw-to">Zcash address</label><input id="withdraw-to" class="withdraw-input" autocomplete="off" spellcheck="false" placeholder="${escapeHtml(config.zcashPrefix)}… or t…"><button class="quiet" type="button" id="withdraw-mine">To my Zcash wallet</button><label class="visually-hidden" for="withdraw-amount">Amount</label><input id="withdraw-amount" class="withdraw-input" inputmode="decimal" autocomplete="off" placeholder="0.0 ZEC"><p class="muted">Fees${tip('The chain records only a commitment to the address. The vault pays it once two custodians sign. The Zcash network fee comes out of the amount; any bridge fee is added on top.')}</p></div><div><button class="primary" type="submit" id="withdraw-go">Withdraw <span>→</span></button></div></form></section>
         <section class="activity" id="account"><div class="section-title"><h2>Your account ID</h2></div><div class="account-card"><div><span>For coins and items from another Nap</span><code>${account}</code><p class="muted">Not a Zcash address.${tip('ZEC sent here is lost. To bring ZEC in, use the deposit address above.')}</p></div><canvas id="qr" width="164" height="164"></canvas></div></section>
       </div>
+      <div data-view="offline" hidden>${offlineSection()}</div>
       <div data-view="activity" hidden>
         <section class="activity" id="activity"><div class="section-title"><h2>Activity</h2><span>this device</span></div><ul class="log" id="log"></ul></section>
       </div>
@@ -560,6 +564,12 @@ function wallet(message = '') {
   };
   renderActivity();
   bindZec();
+  offline = bindOffline({
+    config, identity, root, storage: localStorage, note, freshHeld, parseAmount, wadText,
+    copy: copyText,
+    status: async () => ({ epoch: checkedEpoch(await rpc(config.rpcUrl, 'zyn_status'), config.chain) }),
+    submitIntent: (bytes) => submitIntent(config, identity, bytes),
+  });
   root.querySelector('#claim')?.addEventListener('click', claimGift);
   root.querySelector('#attend')?.addEventListener('click', collectCertificate);
 }
@@ -1010,7 +1020,10 @@ async function freshHeld() {
     renderCoins(); renderItems(); renderWorth();
   }
   if (!pocket?.held) throw new Error('Still reading your balances; try again in a moment.');
-  return pocket.held;
+  // A note locked to a witness moves only through it: an ordinary send
+  // would be refused by the chain.
+  const locked = offline?.lockedCommitments() || new Set();
+  return pocket.held.filter((h) => !locked.has(h.commitment));
 }
 
 async function refresh(announce = true) {

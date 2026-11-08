@@ -178,3 +178,14 @@ test('a frame parses to its chain, expiry, key and intent', () => {
   assert.equal(hex(f.intent), v.intent);
   assert.equal(parseFrame(v.frame.slice(0, 100)), null);
 });
+
+test('the view says plainly what a holder must know before acting, inline', async () => {
+  const { offlineSection } = await import('../src/offline-view.js');
+  const html = offlineSection();
+  for (const label of ['Offline payments', '>Pay <', '<span>Receive</span>', '<h2>Queued</h2>', '>Lock <', '>Sync<']) assert.ok(html.includes(label), label);
+  // Finality and the witness are on the view itself, not behind a tip.
+  const risk = /<p class="notice show" id="off-risk">([^<]*)<\/p>/.exec(html)?.[1] || '';
+  assert.match(risk, /final only once synced/);
+  assert.match(risk, /witness/);
+  assert.ok(!html.includes('data-tip'), 'nothing a holder must know is hidden in a tip');
+});

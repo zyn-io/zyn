@@ -165,7 +165,9 @@ export function scan(published, { secret, nkey, owner }) {
     }
 
     const asset = hex(note.asset);
-    held.push({ commitment: hex(commit), asset, amount: note.amount });
+    // The nonce is the note's opening: an offline payment hands it to the
+    // recipient, and the node's lock proof is asked with it.
+    held.push({ commitment: hex(commit), asset, amount: note.amount, nonce: hex(note.nonce) });
     byAsset.set(asset, (byAsset.get(asset) || 0n) + note.amount);
   }
   return { held, balances: byAsset, gone };

@@ -144,6 +144,8 @@ export function verifyLockProof(p) {
 
 const noteOf = (n) => ({ asset: h32(n.asset), amount: big(n.amount), nonce: h32(n.nonce) });
 const commitOf = (n) => hex(commitment(noteOf(n), h32(n.owner)));
+/// A note's commitment, as hex, from its opening.
+export const noteCommitment = commitOf;
 
 /// `witness::check_shape`, line for line: what the chain refuses for a
 /// body's shape, a recipient refuses too. Returns the output commitments.
