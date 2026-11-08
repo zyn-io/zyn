@@ -16,11 +16,12 @@
 //!   ZYN_WITNESS_KEY_FILE    this key's secret, hex                 (serve)
 //!   ZYN_WITNESS_STATE       the nullifier log                      (serve; default ./witness.log)
 //!   ZYN_WITNESS_LISTEN      where to listen                        (serve; default 127.0.0.1:8740)
-//!   ZYN_WITNESS_ROOTS       file of `epoch root` lines: snapshot roots it accepts (serve; required)
+//!   ZYN_WITNESS_ROOTS       file of `epoch root` lines: snapshot roots it accepts, and a
+//!                           `now <chain epoch> <unix secs>` line (serve; required; ops/witness-roots.sh)
 //!   ZYN_WITNESS_MARGIN      epochs of lock a payment must have left (serve; default 100)
 //!   ZYN_WITNESS_MAX_IO      the chain's notes per intent           (serve; default 16)
 //!   ZYN_WITNESS_EPOCH_SECS  seconds per epoch                      (serve; default 10)
-//!   ZYN_WITNESS_MAX_ROOTS_AGE  seconds the roots file may go unrefreshed before
+//!   ZYN_WITNESS_MAX_ROOTS_AGE  seconds since the roots were fetched before
 //!                           the witness refuses to countersign     (serve; default 86400)
 //!   ZYN_WITNESS_ORIGINS     browser origins allowed, comma-separated (serve; default none)
 //!   ZYN_WITNESS_PEERS       peer base URLs, comma-separated        (cosign)

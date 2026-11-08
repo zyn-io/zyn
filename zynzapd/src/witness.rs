@@ -209,8 +209,9 @@ impl Store {
     }
 }
 
-/// The snapshot roots a witness accepts proofs against, and the latest
-/// epoch it knows of. Read from a file of `epoch root` lines that the
+/// The snapshot roots a witness accepts proofs against, and the chain's
+/// epoch when they were fetched. Read from a file of `epoch root` lines and
+/// one `now <epoch> <unix secs>` line that the
 /// operator refreshes whenever the witness is online (from the node's
 /// `zyn_witnessRoots`), so a witness that has been offline keeps working
 /// from the roots it last saw.
@@ -221,10 +222,17 @@ pub struct Roots {
 }
 
 impl Roots {
-    /// When the roots file was last refreshed: its modification time. None
-    /// for roots fixed in code, which carry no time.
-    pub fn refreshed(&self) -> Option<std::time::SystemTime> {
-        self.file.as_ref().and_then(|f| std::fs::metadata(f).ok()?.modified().ok())
+    /// The chain's own epoch when the roots were fetched, and when (unix
+    /// seconds, this machine's clock): the file's `now <epoch> <secs>` line,
+    /// which `ops/witness-roots.sh` writes from `zyn_witnessRoots`. None for
+    /// roots fixed in code, or a file without the line.
+    pub fn clock(&self) -> Option<(u64, u64)> {
+        let text = std::fs::read_to_string(self.file.as_ref()?).ok()?;
+        text.lines().find_map(|line| {
+            let mut it = line.split_whitespace();
+            (it.next()? == "now").then_some(())?;
+            Some((it.next()?.parse().ok()?, it.next()?.parse().ok()?))
+        })
     }
 
     pub fn load(&self) -> Vec<(u64, Hash)> {
@@ -255,7 +263,7 @@ pub struct Witness {
     pub margin: u64,
     /// The chain's notes-per-intent limit.
     pub max_io: u32,
-    /// Seconds per epoch, to count the epochs since the roots were refreshed.
+    /// Seconds per epoch, to count the epochs since the roots were fetched.
     pub epoch_secs: u64,
     /// Roots refreshed longer ago than this are too old to judge a lock's
     /// expiry by: the witness refuses until they are refreshed.
@@ -277,23 +285,28 @@ impl Witness {
         self.set.id()
     }
 
-    /// The epoch to judge expiries by (WAL-5): the newest root's epoch plus
-    /// the epochs this machine's clock says have passed since the roots file
-    /// was refreshed. Roots the clock says are too old, or a clock behind the
-    /// file, refuse: an old "now" would countersign for a lock that has
-    /// already ended. Roots fixed in code carry no time and are taken as now.
+    /// The epoch to judge expiries by (WAL-5): the chain's epoch when the
+    /// roots were fetched (not the newest root's, which lags a snapshot),
+    /// plus the epochs this machine's clock says have passed since. A roots
+    /// file without that reading, one older than `max_roots_age_secs`, or a
+    /// clock behind the fetch, refuses: an old "now" would countersign for a
+    /// lock that has already ended. Roots fixed in code carry no time and
+    /// are taken as now.
     pub fn now(&self, known: &[(u64, Hash)]) -> Result<u64, String> {
-        let newest = known.iter().map(|(e, _)| *e).max().unwrap_or(0);
-        let Some(at) = self.roots.refreshed() else {
-            return Ok(newest);
-        };
-        let Ok(age) = std::time::SystemTime::now().duration_since(at) else {
-            return Err("this machine's clock is behind its roots file; check the clock, then refresh the roots".into());
-        };
-        if age.as_secs() > self.max_roots_age_secs {
-            return Err(format!("this witness's snapshot roots are {} hours old; refresh them from the node first", age.as_secs() / 3600));
+        if self.roots.file.is_none() {
+            return Ok(known.iter().map(|(e, _)| *e).max().unwrap_or(0));
         }
-        Ok(newest.saturating_add(age.as_secs() / self.epoch_secs.max(1)))
+        let Some((epoch, at)) = self.roots.clock() else {
+            return Err("the roots file does not say the chain's epoch when it was fetched; refresh it with ops/witness-roots.sh".into());
+        };
+        let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        let Some(age) = secs.checked_sub(at) else {
+            return Err("this machine's clock is behind the time its roots were fetched; check the clock, then refresh the roots".into());
+        };
+        if age > self.max_roots_age_secs {
+            return Err(format!("this witness's snapshot roots are {} hours old; refresh them from the node first", age / 3600));
+        }
+        Ok(epoch.saturating_add(age / self.epoch_secs.max(1)))
     }
 
     pub fn public(&self) -> [u8; 32] {

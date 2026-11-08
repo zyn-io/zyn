@@ -18,13 +18,18 @@ trap 'rm -f "$tmp"' EXIT
 curl -fsS --max-time 20 -H 'content-type: text/plain' \
   --data '{"jsonrpc":"2.0","id":1,"method":"zyn_witnessRoots"}' "$rpc" |
   python3 -c '
-import json, re, sys
+import json, re, sys, time
 r = json.load(sys.stdin)["result"]
 if not r.get("active"):
     sys.exit("offline payments are not active on this chain")
 rows = [(int(x["epoch"]), x["root"]) for x in r["roots"]]
 if not rows or not all(re.fullmatch("[0-9a-f]{64}", h) for _, h in rows):
     sys.exit("no well-formed roots in the answer")
+if not isinstance(r.get("epoch"), int) or r["epoch"] < 0:
+    sys.exit("no current epoch in the answer")
+# The chain'"'"'s epoch now, and this machine'"'"'s time: the witness counts
+# from these, not from the newest root, which lags a snapshot.
+print("now", r["epoch"], int(time.time()))
 for e, h in rows:
     print(e, h)
 ' > "$tmp"
