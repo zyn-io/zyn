@@ -145,7 +145,26 @@ m_custodian_start() {
         cust_die "$h" "$u" "$dir/outflow.jsonl: no outflow ledger; refusing to start an empty one without ZYN_CUSTODY_LEDGER_INIT=yes"; return 0
       fi
     fi
-    if [ "$chain" = 26460 ] && [ -z "$(uenv "$h" "$u" ZYN_CUSTODY_REPLICA_KEYS)" ]; then cust_die "$h" "$u" "ZYN_CUSTODY_REPLICA_KEYS is empty"; return 0; fi
+    if [ "$chain" = 26460 ]; then
+      # infra-fix-engine: observe (or enforce with blind allowed) on 26460 needs
+      # the blind override; two replica keys at quorum two, or the single-replica
+      # override; and the fence keys.
+      if { [ "$pol" = observe ] || [ "$(uenv "$h" "$u" ZYN_CUSTODY_BLIND)" = allow ]; } && [ "$(uenv "$h" "$u" ZYN_CUSTODY_UNSAFE_BLIND_MAINNET)" != yes-sign-anything-the-coordinator-sends ]; then
+        cust_die "$h" "$u" "observe on chain 26460 signs what it would refuse: it does not start without ZYN_CUSTODY_UNSAFE_BLIND_MAINNET=yes-sign-anything-the-coordinator-sends"; return 0
+      fi
+      local nk q
+      nk=$(uenv "$h" "$u" ZYN_CUSTODY_REPLICA_KEYS | tr ',' '\n' | grep -c . || true) q=$(uenv "$h" "$u" ZYN_CUSTODY_REPLICA_QUORUM)
+      if [ "$nk" -lt 1 ]; then cust_die "$h" "$u" "ZYN_CUSTODY_REPLICA_KEYS is empty"; return 0; fi
+      if [ "$nk" -lt 2 ] || [ "${q:-1}" -lt 2 ]; then
+        if [ "$(uenv "$h" "$u" ZYN_CUSTODY_UNSAFE_SINGLE_REPLICA)" = yes-one-replica-can-invent-exits ]; then
+          jlog "$h" "$u" "zyn-custodian: WARNING: ZYN_CUSTODY_UNSAFE_SINGLE_REPLICA is set — this mainnet custodian trusts $nk replica key(s) with quorum ${q:-1}: that replica's host and the coordinator together can invent exits up to the caps"
+        else
+          cust_die "$h" "$u" "a mainnet custodian needs 2 replica keys at quorum 2 (or ZYN_CUSTODY_UNSAFE_SINGLE_REPLICA): it does not start"; return 0
+        fi
+      fi
+      [ -n "$(uenv "$h" "$u" ZYN_FENCE_KEYS)" ] || { cust_die "$h" "$u" "ZYN_FENCE_KEYS is empty: a mainnet custodian does not start without the fence keys"; return 0; }
+    fi
+    [ "$(uenv "$h" "$u" ZYN_CUSTODY_EXIT_SIGNERS)" != threshold ] || jlog "$h" "$u" "zyn-custodian: WARNING: ZYN_CUSTODY_EXIT_SIGNERS=threshold — an exit payment needs only the threshold"
     if [ "$pol" = enforce ] && [ "${FAIL_ENFORCE:-}" = "$h:$u" ]; then cust_die "$h" "$u" "cannot read the attestation file (FAIL_ENFORCE)"; return 0; fi
     blind=$(uenv "$h" "$u" ZYN_CUSTODY_BLIND)
     [ -n "$blind" ] || { [ "$pol" = enforce ] && blind=refuse || blind=allow; }
@@ -226,6 +245,9 @@ m_node_start() {
   local h=$1 u=$2 exe cust n thr
   exe=$(ust "$h" "$u" exec)
   if is_new "$exe" && [ "${FAIL_UNIT:-}" = "$u" ]; then jlog "$h" "$u" "zyn-object-node: HALT (FAIL_UNIT)"; fh_dies "$h" "$u"; return 0; fi
+  if is_new "$exe" && [ "$(udef "$h" "$u" chain)" = 26460 ] && [ "$(uenv "$h" "$u" ZYN_FENCE_LEASE_SECS)" -gt 600 ] 2>/dev/null; then
+    jlog "$h" "$u" "zyn-object-node: ZYN_FENCE_LEASE_SECS over 600 on 26460: refusing to start"; fh_dies "$h" "$u"; return 0
+  fi
   cust=$(uenv "$h" "$u" ZYN_CUSTODIANS) thr=$(uenv "$h" "$u" ZYN_CUSTODY_THRESHOLD)
   n=$(tr ',' '\n' <<<"$cust" | grep -c . || true)
   [ -z "$cust" ] || jlog "$h" "$u" "zynzapd: anchors signed by $n custodian(s), threshold ${thr:-2} — this box holds no share"

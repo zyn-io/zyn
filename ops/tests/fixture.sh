@@ -7,6 +7,7 @@
 #   SOL_SHARE=1        the mainnet custodians also hold a Solana share
 #   SOL_TESTNET=1      Hetzner's testnet custodian also holds a Solana share
 #   NO_ATTEST_MIRRORS=1  the replicas' env files lack ZYN_REPLICA_ATTEST_MIRRORS
+#   NO_MIRROR_ATTEST_TOKEN=1  the mirror's env file lacks ZYN_MIRROR_ATTEST_TOKEN
 #   HOSTILE_DATA, HOSTILE_ADDR  values a hostile host prints
 
 # fx_addr_owner <chain> <address>: which custodian the coordinator of that
@@ -91,11 +92,13 @@ fx_seed_host() { # <name>: the host as it is before the rollout
       zynscan zynscan 212 "$H/var/lib/zyn/zyn-object-node"
       oldbin zyn-mirror
       unit zyn-mirror kind=mirror "exec=$H/usr/local/bin/zyn-mirror" "envfile=$H/etc/zyn/zyn-mirror.env" user=root
-      envfile zyn-mirror "ZYN_MIRROR_DIR=$H/var/lib/zyn/mirror"
+      if [ -n "${NO_MIRROR_ATTEST_TOKEN:-}" ]; then envfile zyn-mirror "ZYN_MIRROR_DIR=$H/var/lib/zyn/mirror"
+      else envfile zyn-mirror "ZYN_MIRROR_DIR=$H/var/lib/zyn/mirror" "ZYN_MIRROR_ATTEST_TOKEN=<attest-token>"; fi
       custodian zyn-custodian 212 8210 a1
       custodian zyn-custodian-main 26460 8212 d4
       # The backup env phase 3b needs, filled in as the user would.
-      envfile backup-212 ZYN_BACKUP_CHAIN=212 "ZYN_BACKUP_DATA_DIR=$H/var/lib/zyn/zyn-object-node" "ZYN_BACKUP_TO=zynseal1:offline" "ZYN_BACKUP_DEST=dir:/backups" "ZYN_BACKUP_WORK=$H/var/lib/zyn/backup" ;;
+      printf 'secret\n' > "$H/etc/zyn/backup-sign.key"; chmod 600 "$H/etc/zyn/backup-sign.key"
+      envfile backup-212 ZYN_BACKUP_CHAIN=212 "ZYN_BACKUP_DATA_DIR=$H/var/lib/zyn/zyn-object-node" "ZYN_BACKUP_TO=zynseal1:offline" "ZYN_BACKUP_DEST=dir:/backups" "ZYN_BACKUP_WORK=$H/var/lib/zyn/backup" "ZYN_BACKUP_SIGN_KEY=$H/etc/zyn/backup-sign.key" ;;
     contabo)
       node zyn-object-mainnet 26460 8599 127.0.0.1:8212,127.0.0.1:8211,127.0.0.1:8213
       unit zebra kind=zebra port=8232

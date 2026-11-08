@@ -74,7 +74,7 @@ pin)
   [[ $pin_name =~ ^[a-z0-9-]+$ ]] || die "tunnel names are a-z 0-9 -"
   n=$(grep -cvE '^\s*(#|$)' "$pin_file" || true)
   [ "$n" -ge 1 ] || die "$pin_file holds no host key line"
-  grep -vE '^\s*(#|$)' "$pin_file" | while read -r h kt blob; do
+  grep -vE '^\s*(#|$)' "$pin_file" | while read -r _ kt _; do
     case "$kt" in ssh-ed25519|ecdsa-sha2-nistp256|ssh-rsa) ;; *) die "$pin_file: '$kt' is not a host key type" ;; esac
   done
   install -o root -g $user -m 640 "$pin_file" "$etc/known_hosts_$pin_name"

@@ -76,6 +76,7 @@ case $cmd in
   enable|disable)
     mkdir -p "$H/.timers"
     for u in "${args[@]:1}"; do
+      u=$(name "$u")
       if [ "$cmd" = enable ]; then echo active > "$H/.timers/$u"; else echo inactive > "$H/.timers/$u"; fi
     done ;;
   list-units)

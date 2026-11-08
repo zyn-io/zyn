@@ -53,9 +53,10 @@ summary() { # ZynScan on this port, or the preflight's transient one
     [ "$(udef "$h" "$u" kind)" = zynscan ] && [ "$(udef "$h" "$u" port)" = "$port" ] && is_active "$h" "$u" && ok=1
   done
   if [ $ok = 1 ] && [ -z "${SCAN_DISAGREES:-}" ]; then body='{"agrees": true, "epoch": 1}'; return; fi
-  for u in $(ls "$(hroot "$h")/.transient" 2>/dev/null); do
-    [ "$(sed -n 's/^active=//p' "$(hroot "$h")/.transient/$u")" = active ] || continue
-    grep -qx "ZYN_SCAN_LISTEN=127.0.0.1:$port" "$(hroot "$h")/.transient/$u.env" 2>/dev/null || continue
+  for u in "$(hroot "$h")"/.transient/*.env; do
+    [ -f "$u" ] || continue
+    [ "$(sed -n 's/^active=//p' "${u%.env}")" = active ] || continue
+    grep -qx "ZYN_SCAN_LISTEN=127.0.0.1:$port" "$u" || continue
     if [ -z "${PREFLIGHT_DISAGREES:-}" ]; then body='{"agrees": true, "epoch": 1}'; else body='{"agrees": false, "epoch": 1}'; fi
     return
   done

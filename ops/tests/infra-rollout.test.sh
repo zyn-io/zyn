@@ -184,6 +184,8 @@ fi
 # shellcheck source=/dev/null
 . "$under/ops/lib/infra-rollout-lib.sh"
 DRY=0
+# An older checkout (ROLLOUT_UNDER_TEST) may lack some remote scripts: they are empty, and their tests fail.
+for v in R_HOST_NOW R_ANCHOR_WAIT R_CUSTODIAN_LOG R_BLIND_WATCH_ON R_BLIND_WATCH_OFF R_PUT_FILE R_RM_FILE R_DETACH_START R_DETACH_CHECK R_APPLY_POLL; do eval ": \"\${$v:=}\""; done
 
 section "the remote scripts, run for real on a fake host (the review's PoCs)"
 kv() { awk -v k="$1=" 'index($0, k) == 1 { print substr($0, length(k) + 1); exit }' <<<"$2"; }
@@ -252,7 +254,7 @@ for net in testnet mainnet; do
   for ph in 0 1 2 2air 2e 3 3b 4 5 5c; do
     [ "$net" = testnet ] && [ "$ph" = 2air ] && continue
     fresh "dry-$net-$ph"; fence "$net"
-    if [ "$ph" = 5 ]; then printf 'format=1\nchain=%s\nverdict=clean\nassumed_epoch_secs=2\n%s_HARDENING_FROM=900000\n%s_EXIT_RULES_FROM=900000\n%s_WITNESS_FROM=18446744073709551615\n' \
+    if [ "$ph" = 5 ]; then printf 'format=1\nchain=%s\nverdict=clean\nassumed_epoch_secs=2\n%s_HARDENING_FROM=900000\n%s_EXIT_RULES_FROM=900000\n%s_WITNESS_FROM=18446744073709551615\nprobe_from=0\n' \
       "$([ $net = testnet ] && echo 212 || echo 26460)" "$(echo $net | tr a-z A-Z)" "$(echo $net | tr a-z A-Z)" "$(echo $net | tr a-z A-Z)" > "$ZYN_ROLLOUT_STATE/proposal-$net.txt"; fi
     run "$ph" "$net"
     bad=$(tags | mutating_tags | sort -u | tr '\n' ' ')
@@ -295,6 +297,7 @@ expect "phase 1: the mirror before the replica" "[ \"\$(rc)\" = 0 ] && [ \"\$(or
 expect "phase 1: the replica gets ZYN_REPLICA_DIR, the fence keys and an attest key made on its host" "calls_with env-stage | grep -q 'ZYN_REPLICA_DIR=/var/lib/zyn/replica-212 ZYN_FENCE_KEYS=f0f0.* ZYN_REPLICA_ATTEST_KEY=/etc/zyn/replica-attest-212-zyn-object-replica.key' && calls_with keygen | grep -q '^root@95.111.240.24.*zyn-standby'"
 expect "phase 1: the attestation must reach the mirror, and the replica's key is recorded" "calls_with mirror-file | grep -q 'chain-212/attest/0123' && grep -q 'testnet 1 passed .*replica_keys=0123456789abcdef' \"\$ZYN_ROLLOUT_STATE/state.log\""
 expect "R-1 phase 1: the replica gate reads its log from before the restart on" "calls_with replica-gate | grep -q '5400 [0-9]'"
+expect "phase 1 (engine): the mirror gets the fence keys, so it writes handoffs" "envf hetzner zyn-mirror | grep -q '^ZYN_FENCE_KEYS=f0f0'"
 save_as tn1
 : > "$FAKE_DIR/log"; : > "$FAKE_DIR/scp.log"
 run 2 testnet --execute --yes
@@ -304,7 +307,7 @@ order=$(grep "$(printf '\t')apply-start$(printf '\t')" "$FAKE_DIR/log")
 expect "phase 2: hetzner, contabo, wsl, then the node" "[ \"\$(cut -f1 <<<\"\$order\" | tr '\n' ' ')\" = 'root@168.119.53.39 root@95.111.240.24 wsl:tobia@192.168.1.21 root@168.119.53.39 ' ]" "$order"
 expect "phase 2: the WSL upload goes to the user's profile and is taken by name" "grep -q 'tobia@192.168.1.21:zyn-rollout-upload.bin' \"\$FAKE_DIR/scp.log\" && calls_with wsl-take | grep -q '^wsl:tobia@192.168.1.21'"
 expect "R-11 phase 2: the apply on WSL outlives wsl.exe returning (a transient unit): share 03 runs the new build under the policy" "envf wsl zyn-custodian | grep -qx 'ZYN_CUSTODY_POLICY=observe' && journal wsl zyn-custodian | grep -q 'spend policy observe'"
-expect "phase 2: each custodian's share files go to 0600 first" "[ \"\$(calls_with chmod-shares | wc -l | tr -d ' ')\" = 3 ] && [ \"\$(/usr/bin/stat -f %Lp \"\$(H contabo)/var/zyn/zyn-custodian-testnet/share-1.bin\" 2>/dev/null || /usr/bin/stat -c %a \"\$(H contabo)/var/zyn/zyn-custodian-testnet/share-1.bin\")\" = 600 ]"
+expect "phase 2: each custodian's share files go to 0600 first" "[ \"\$(calls_with chmod-shares | wc -l | tr -d ' ')\" = 3 ] && [ \"\$(/usr/bin/stat -c %a \"\$(H contabo)/var/zyn/zyn-custodian-testnet/share-1.bin\" 2>/dev/null || /usr/bin/stat -f %Lp \"\$(H contabo)/var/zyn/zyn-custodian-testnet/share-1.bin\")\" = 600 ]"
 pin=$(printf 'a1%.0s' $(seq 32)); pin2=$(printf 'b2%.0s' $(seq 32)); pin3=$(printf 'c3%.0s' $(seq 32))
 pins="127.0.0.1:8210@$pin,127.0.0.1:8311@$pin2,127.0.0.1:8411@$pin3"
 expect "phase 2: every address pinned to the share that answers there" "calls_with env-stage | tr -d '\\\\' | grep -q \"ZYN_CUSTODIANS=$pins\""
@@ -312,7 +315,7 @@ expect "R-2 phase 2: the coordinator came back with the three pinned entries (co
 expect "phase 2: custodians trust the recorded replica key, all of them, and check the fence" "[ \"\$(calls_with env-stage | grep 'ZYN_CUSTODY_POLICY=observe' | grep -c 'ZYN_CUSTODY_REPLICA_KEYS=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef ZYN_CUSTODY_REPLICA_QUORUM=1 ZYN_FENCE_KEYS=f0f0')\" = 3 ]"
 expect "phase 2: the custodian beside the replica reads its attestation file" "calls_with env-stage | grep '^root@95.111.240.24' | grep -q 'ZYN_CUSTODY_ATTESTATIONS=/var/lib/zyn/replica-212/chain-212.exits.att' && ! calls_with env-stage | grep '^root@168.119.53.39' | grep -q ATTESTATIONS"
 expect "phase 2: the node trusts the same replica keys" "calls_with env-stage | grep 'ZYN_CUSTODY_CLIENT_KEY' | grep -q 'ZYN_CUSTODY_REPLICA_KEYS=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef ZYN_CUSTODY_REPLICA_QUORUM=1'"
-expect "R-13 phase 2: the coordinator key is made for the user the node runs as" "calls_with keygen | grep 'custody-client.key' | grep -q ' zyn\$'" "$(calls_with keygen)"
+expect "R-13 phase 2: the coordinator key is made for the user the node runs as" "calls_with keygen | grep 'custody-client.key' | grep -q ' zyn '" "$(calls_with keygen)"
 expect "phase 2: the round-one check runs as the coordinator, and its window is recorded" "calls_with custody-check | grep -v -- --who | grep -q 'zyn-object-node' && grep -q 'testnet check ran .*window=[0-9]*-[0-9]*' \"\$ZYN_ROLLOUT_STATE/state.log\""
 expect "R-1 phase 2: the anchor gate reads the coordinator's log from before its restart on, and an anchor signed" "calls_with anchor-wait | grep -q 'zyn-object-node [0-9]' && grep -q 'testnet 2 passed .*node_up=[0-9]* anchor=[0-9]' \"\$ZYN_ROLLOUT_STATE/state.log\""
 expect "phase 2: LEDGER_INIT is unset after the first start" "[ \"\$(calls_with env-edit | grep -c -- '-ZYN_CUSTODY_LEDGER_INIT')\" = 3 ] && [ -f \"\$(H hetzner)/var/zyn/zyn-custodian/outflow.created\" ]"
@@ -322,7 +325,7 @@ expect "phase 2: the mainnet custodian beside a testnet one keeps its binary (sp
 save_as tn2
 run 3 testnet --execute --yes
 expect "R-3 phase 3: ZynScan replays first and agrees, then the node gets fencing, then ZynScan" "[ \"\$(rc)\" = 0 ] && calls_with env-stage | grep -q 'ZYN_FENCE_KEYS=f0f0.* ZYN_FENCE_LEASE_SECS=120' && grep -q 'OK the new ZynScan agrees' \"\$FAKE_DIR/out\"" "$(out | tail -12)"
-expect "phase 3: the node's health is read after its restart" "calls_with seq-health | grep -q '212 [0-9][0-9]*\$'"
+expect "phase 3: the node's health is read after its restart" "calls_with seq-health | grep -qE '212 [0-9]+ '"
 
 : > "$FAKE_DIR/log"
 chmod 644 "$(H hetzner)/etc/zyn/backup-212.env"
@@ -332,10 +335,12 @@ expect "phase 3b refuses without a filled, owner-only backup env on the host" "[
 run 3b testnet --execute --yes
 expect "phase 3b without the offline key: installs, takes a backup, but does not pass" "[ \"\$(rc)\" != 0 ] && grep -q 'testnet 3b installed' \"\$ZYN_ROLLOUT_STATE/state.log\" && ! grep -q 'testnet 3b passed' \"\$ZYN_ROLLOUT_STATE/state.log\"" "$(out | tail -8)"
 echo key > "$work/offline.key"
-RESTORE_FAILS=1 run 3b testnet --execute --yes --backup-from scp:me@nas:/b --backup-identity "$work/offline.key"
+RESTORE_FAILS=1 run 3b testnet --execute --yes --backup-from scp:me@nas:/b --backup-identity "$work/offline.key" --backup-signer "$P"
 expect "phase 3b: a backup that does not open is a failure" "[ \"\$(rc)\" != 0 ] && grep -q 'testnet 3b failed' \"\$ZYN_ROLLOUT_STATE/state.log\""
-run 3b testnet --execute --yes --backup-from scp:me@nas:/b --backup-identity "$work/offline.key"
-expect "phase 3b: the backup the host sent opens here with the offline key" "[ \"\$(rc)\" = 0 ] && grep -q -- '--from scp:me@nas:/b/zyn-backup-212-20261108T120000Z.zsl --identity' \"\$FAKE_DIR/restore.log\" && grep -q 'testnet 3b passed' \"\$ZYN_ROLLOUT_STATE/state.log\"" "$(out | tail -5)"
+run 3b testnet --execute --yes --backup-from scp:me@nas:/b --backup-identity "$work/offline.key" --backup-signer "$(printf 'ee%.0s' $(seq 32))"
+expect "phase 3b (engine): a backup signer other than the host's is refused, nothing fetched" "[ \"\$(rc)\" != 0 ] && grep -q 'not the --backup-signer you gave' \"\$FAKE_DIR/out\" && ! grep -q 'scp:me@nas:/b/zyn-backup-212-20261108T120000Z.zsl.*ee' \"\$FAKE_DIR/restore.log\""
+run 3b testnet --execute --yes --backup-from scp:me@nas:/b --backup-identity "$work/offline.key" --backup-signer "$P"
+expect "phase 3b: the backup the host sent opens here with the offline key" "[ \"\$(rc)\" = 0 ] && grep -q -- \"--from scp:me@nas:/b/zyn-backup-212-20261108T120000Z.zsl --signer $P --identity\" \"\$FAKE_DIR/restore.log\" && grep -q 'testnet 3b passed' \"\$ZYN_ROLLOUT_STATE/state.log\"" "$(out | tail -5)"
 save_as tn3
 
 section "the spend policy to enforce (2e), testnet"
@@ -350,7 +355,7 @@ run 2e testnet --execute --yes
 o=$(out)
 expect "R-1 2e passes: enforce on every custodian, the init switch always unset, never set" "[ \"\$(rc)\" = 0 ] && [ \"\$(calls_with env-stage | grep -c 'ZYN_CUSTODY_POLICY=enforce.*-ZYN_CUSTODY_BLIND -ZYN_CUSTODY_LEDGER_INIT')\" = 3 ] && ! calls_with env-stage | grep -q 'LEDGER_INIT=yes' && grep -q 'testnet 2e passed' \"\$ZYN_ROLLOUT_STATE/state.log\"" "$(tail -25 <<<"$o")"
 expect "R-1 2e: a share the coordinator picks co-signs a real anchor under enforce, after its switch" "grep -q 'ok    hetzner:zyn-custodian co-signed anchor [0-9]* under enforce' <<<\"\$o\" && grep -q 'ok    contabo:zyn-custodian-testnet co-signed anchor' <<<\"\$o\"" "$(grep -E 'ok|--' <<<"$o" | tail -20)"
-expect "R-1 2e: the share it never picks for round two is proven by the spend round one of two real anchors" "grep -q 'ok    wsl:zyn-custodian answered the spend round one of anchors [0-9]* [0-9]* under enforce' <<<\"\$o\"" "$(grep wsl <<<"$o")"
+expect "R-1 2e: the share it never picks for round two is proven by the spend round one of two real anchors" "grep -q 'ok    wsl:zyn-custodian answered the spend round one of anchors [0-9]* [0-9][ 0-9]* under enforce' <<<\"\$o\"" "$(grep wsl <<<"$o")"
 seq_tags=$(cut -f2 "$FAKE_DIR/log" | grep -E '^(apply-start|anchor-wait|custodian-log)$' | uniq | tr '\n' ' ')
 expect "R-1 2e: each switch is proven (an anchor, then its own log) before the next starts" "grep -q 'apply-start anchor-wait custodian-log .*apply-start anchor-wait custodian-log .*apply-start anchor-wait custodian-log' <<<\"\$seq_tags\"" "$seq_tags"
 expect "R-1 2e: before each switch, the other shares answer round one (one at a time, threshold 1)" "[ \"\$(calls_with custody-check | grep -c -- \"--all 127.0.0.1:[0-9]*@[0-9a-f]* 1\")\" -ge 3 ]" "$(calls_with custody-check)"
@@ -364,9 +369,9 @@ REFUSE_ENFORCE=hetzner:zyn-custodian run 2e testnet --execute --yes
 expect "R-1 2e: a share that refuses anchors under enforce fails at once and is put back to observe" "[ \"\$(rc)\" != 0 ] && grep -q 'refused an anchor spend' \"\$FAKE_DIR/out\" && envf hetzner zyn-custodian | grep -qx 'ZYN_CUSTODY_POLICY=observe' && [ \"\$(grep -c \"\$(printf '\t')apply-start\" \"\$FAKE_DIR/log\")\" = 1 ]" "$(out | tail -8)"
 fresh enf-start enf0
 FAIL_ENFORCE=contabo:zyn-custodian-testnet run 2e testnet --execute --yes
-expect "2e: a share that does not start under enforce is restored, and the one before it" "[ \"\$(rc)\" != 0 ] && [ \"\$(calls_with restore-unit | awk -F'\t' '{print \$1}' | tr '\n' ' ')\" = 'root@168.119.53.39 ' ] && envf hetzner zyn-custodian | grep -qx 'ZYN_CUSTODY_POLICY=observe' && envf contabo zyn-custodian-testnet | grep -qx 'ZYN_CUSTODY_POLICY=observe'" "$(out | tail -8)"
+expect "2e: a share that does not start under enforce is put back by its host; the one proven before it stays on enforce" "[ \"\$(rc)\" != 0 ] && ! calls_with restore-unit | grep -q . && envf hetzner zyn-custodian | grep -qx 'ZYN_CUSTODY_POLICY=enforce' && envf contabo zyn-custodian-testnet | grep -qx 'ZYN_CUSTODY_POLICY=observe'" "$(out | tail -8)"
 fresh enf-two enf0
-printf 'active=no\npid=0\n' >> "$(H wsl)/.state/zyn-custodian"
+perl -pi -e 's/^active=.*/active=no/; s/^pid=.*/pid=0/' "$(H wsl)/.state/zyn-custodian"
 run 2e testnet --execute --yes
 expect "R-1 2e: with one other share down, it switches nothing (never fewer than two signing)" "[ \"\$(rc)\" != 0 ] && grep -q 'only 1 of the other shares answer' \"\$FAKE_DIR/out\" && ! tags | grep -q apply-start && grep -q 'testnet 2e stopped' \"\$ZYN_ROLLOUT_STATE/state.log\"" "$(out | tail -8)"
 fresh enf-rot enf0
@@ -394,7 +399,7 @@ fresh hostile tn3
 statedrop ' testnet 3b '
 for evil in '../../.ssh/authorized_keys' 'zyn-backup-212-20261108T120000Z.zsl/../../x' 'zyn-backup-26460-20261108T120000Z.zsl' '/etc/passwd'; do
   rm -f "$FAKE_DIR/restore.log"; : > "$FAKE_DIR/log"
-  HOSTILE_NAME=$evil run 3b testnet --execute --yes --backup-from scp:me@nas:/b --backup-identity "$work/offline.key"
+  HOSTILE_NAME=$evil run 3b testnet --execute --yes --backup-from scp:me@nas:/b --backup-identity "$work/offline.key" --backup-signer "$P"
   expect "a backup named '$evil' by the host: refused, nothing fetched, the timer off" "[ \"\$(rc)\" != 0 ] && [ ! -s \"\$FAKE_DIR/restore.log\" ] && grep -q 'not zyn-backup' \"\$FAKE_DIR/out\" && tags | grep -q backup-off" "$(out | tail -4)"
 done
 expect "no hostile name reached the state file" "! grep -q 'ssh\\|passwd\\|\\.\\./' \"\$ZYN_ROLLOUT_STATE/state.log\""
@@ -437,7 +442,7 @@ $restored
 $(out | tail -6)"
   [ "$scen" != lost ] || expect "R-11 an apply that ended without a result is restored with the phase" "grep -q 'ended without a result' \"\$FAKE_DIR/out\""
 done
-expect "after the failed phases the custodians run their old env again" "! envf hetzner zyn-custodian | grep -q ZYN_CUSTODY_POLICY"
+expect "after the failed phases the custodians run their old env again" "! grep -q ZYN_CUSTODY_POLICY '$work/fake-fail-who/hosts/hetzner/etc/zyn/zyn-custodian.env' && ! grep -q ZYN_CUSTODY_POLICY '$work/fake-fail-coordinator/hosts/wsl/etc/zyn/zyn-custodian.env'"
 
 section "a custodian that holds a second share (R-9)"
 fresh r9; cp "$work/state-tn1/"* "$ZYN_ROLLOUT_STATE/"
@@ -448,14 +453,23 @@ section "mainnet phase 2 after testnet: the Air by hand, two shares by script"
 fresh mn tn3; fence mainnet
 sed 's/ testnet / mainnet /' "$work/state-tn3/state.log" | grep ' mainnet [01] ' >> "$ZYN_ROLLOUT_STATE/state.log"
 run 2 mainnet --execute --yes
+expect "engine: mainnet phase 2 with one replica and no --single-replica-mainnet: refused before anything changes" "[ \"\$(rc)\" != 0 ] && grep -q 'need two replica keys at quorum two' \"\$FAKE_DIR/out\" && ! tags | grep -qE 'apply-start|env-stage'" "$(out | tail -4)"
+: > "$FAKE_DIR/log"
+run 2 mainnet --execute --yes --single-replica-mainnet
 o=$(out)
 expect "R-4 mainnet phase 2 passes with the Air still on its old binary (it fails every round; that is not a gate)" "[ \"\$(rc)\" = 0 ] && grep -q 'mainnet 2 passed .*air=pending' \"\$ZYN_ROLLOUT_STATE/state.log\" && journal contabo zyn-object-mainnet | grep -q 'spend round one: 127.0.0.1:8213: unknown op'" "$(tail -14 <<<"$o")"
 expect "mainnet phase 2: Hetzner 01, then Windows 03, then the coordinator on Contabo" "[ \"\$(grep \"\$(printf '\t')apply-start\" \"\$FAKE_DIR/log\" | cut -f1 | tr '\n' ' ')\" = 'root@168.119.53.39 wsl:tobia@192.168.1.21 root@95.111.240.24 ' ]"
 expect "mainnet phase 2: the Air is pinned to share 2 and its steps are printed" "calls_with env-stage | grep -q '127.0.0.1:8213@2' && grep -q 'The Air (share 02' <<<\"\$o\" && grep -q 'ZYN_CUSTODY_CHAIN=26460' <<<\"\$o\""
 expect "mainnet phase 2: the custodians' chain is 26460" "[ \"\$(calls_with env-stage | grep -c 'ZYN_CUSTODY_CHAIN=26460')\" = 3 ]"
 expect "mainnet phase 2: only WSL's custodian gets the Zcash view and its replica's attestations" "calls_with env-stage | grep '^wsl:' | grep 'ZYN_CUSTODY_POLICY' | grep -q 'ZYN_CUSTODY_ZEBRA=127.0.0.1:8232 ZYN_CUSTODY_ATTESTATIONS=/var/lib/zyn/replica-26460/chain-26460.exits.att' && ! calls_with env-stage | grep '^root@168' | grep -q ZYN_CUSTODY_ZEBRA"
-expect "mainnet phase 2: one replica beside a share is flagged" "grep -q 'Add a replica on another share host' <<<\"\$o\""
-expect "mainnet phase 2: never the unsafe override, never a round two from the check" "! grep -q 'UNSAFE_BLIND_MAINNET=' \"\$FAKE_DIR/log\" && ! grep -rq 'round2\|OP_ROUND2' \"\$FAKE_DIR/calls\""
+expect "mainnet phase 2: one replica beside a share is flagged" "grep -q 'Add a replica on another host' <<<\"\$o\""
+expect "mainnet phase 2: never the treasury or SOL/BTC override, never a round two from the check" "! grep -qE 'UNSAFE_BLIND_(TREASURY|SOL_BTC)_MAINNET=' \"\$FAKE_DIR/log\" && ! grep -rq 'round2\|OP_ROUND2' \"\$FAKE_DIR/calls\""
+expect "engine: the observe week on 26460 runs with ZYN_CUSTODY_UNSAFE_BLIND_MAINNET (and the chosen single-replica override), with an hourly alert per custodian" "for u in zyn-custodian-main; do envf hetzner \$u | grep -qx 'ZYN_CUSTODY_UNSAFE_BLIND_MAINNET=yes-sign-anything-the-coordinator-sends' && envf wsl \$u | grep -qx 'ZYN_CUSTODY_UNSAFE_SINGLE_REPLICA=yes-one-replica-can-invent-exits' && grep -qx active \"\$(H hetzner)/.timers/zyn-blind-watch@\$u\" && grep -qx active \"\$(H wsl)/.timers/zyn-blind-watch@\$u\"; done && grep -q 'WARN: --single-replica-mainnet' \"\$FAKE_DIR/out\""
+expect "engine: custodians and node get the same exit signers, and the anchors' own fee allowance" "[ \"\$(calls_with env-stage | grep -c 'ZYN_CUSTODY_EXIT_SIGNERS=all')\" = 3 ] && calls_with env-stage | grep 'ZYN_CUSTODY_POLICY' | grep -q 'ZYN_CUSTODY_MAX_ANCHOR_FEE_DAY_ZAT=5000000'"
+expect "engine: the testnet custodians never get the mainnet overrides" "! grep -rq 'UNSAFE' \"\$(H hetzner)/etc/zyn/zyn-custodian.env\" \"\$(H contabo)/etc/zyn/zyn-custodian-testnet.env\""
+run 0 mainnet
+expect "engine: phase 0 during the observe week takes the override as expected, and says so" "grep -q 'ok    hetzner:zyn-custodian-main: no unsafe override' \"\$FAKE_DIR/out\" && grep -q 'runs with ZYN_CUSTODY_UNSAFE_BLIND_MAINNET (the observe week)' \"\$FAKE_DIR/out\"" "$(grep -i unsafe "$FAKE_DIR/out")"
+expect "phase 2 proves the switch is gone on each custodian it set it on (mainnet: two by script)" "[ \"\$(tags | grep -c '^env-has$')\" = 2 ] && [ \"\$(tags | grep -c '^env-edit$')\" = 2 ]"
 expect "mainnet phase 2: the testnet custodian beside it was left on its own build" "journal hetzner zyn-custodian | grep -q 'spend policy observe' && journal hetzner zyn-custodian-main | grep -q 'spend policy observe'"
 save_as mn2
 grep -h ' testnet 2e passed ' "$work/state-enf/state.log" >> "$ZYN_ROLLOUT_STATE/state.log" 2>/dev/null
@@ -479,24 +493,44 @@ run 3 mainnet --execute --yes
 expect "R-6 a phase 2 after 2air needs the Air again" "[ \"\$(rc)\" != 0 ] && grep -q 'the Air is not done on mainnet' \"\$FAKE_DIR/out\""
 fresh mn-enf mn2air; age 691200
 run 2e mainnet --execute --yes
+expect "engine: mainnet 2e with one replica needs --single-replica-mainnet again" "[ \"\$(rc)\" != 0 ] && grep -q 'need two replica keys at quorum two' \"\$FAKE_DIR/out\" && ! tags | grep -q apply-start"
+: > "$FAKE_DIR/log"
+run 2e mainnet --execute --yes --single-replica-mainnet
 o=$(out)
 expect "mainnet 2e: Hetzner 01 then WSL 03 to enforce, each co-signing a real anchor under it; the Air stays by hand" "[ \"\$(rc)\" = 0 ] && grep -q 'ok    hetzner:zyn-custodian-main co-signed anchor' <<<\"\$o\" && grep -q 'ok    wsl:zyn-custodian-main co-signed anchor' <<<\"\$o\" && grep -q 'the Air: set ZYN_CUSTODY_POLICY=enforce there' <<<\"\$o\"" "$(tail -20 <<<"$o")"
 expect "mainnet 2e: the Air is asked round one before each switch" "[ \"\$(calls_with custody-check | grep -c '127.0.0.1:8213@2 1')\" = 2 ]" "$(calls_with custody-check)"
+expect "engine: at enforce the blind override is gone from the files and the processes, and the alerts are off" "! envf hetzner zyn-custodian-main | grep -q UNSAFE_BLIND && ! envf wsl zyn-custodian-main | grep -q UNSAFE_BLIND && ! tr '\\0' '\\n' < \"\$(H wsl)/proc/\$(sed -n 's/^pid=//p' \"\$(H wsl)/.state/zyn-custodian-main\")/environ\" | grep -q UNSAFE_BLIND && grep -qx inactive \"\$(H wsl)/.timers/zyn-blind-watch@zyn-custodian-main\" && [ \"\$(grep -c 'runs without ZYN_CUSTODY_UNSAFE_BLIND_MAINNET (file and process)' <<<\"\$o\")\" = 2 ]"
+fresh mn-fail2 mn2air; age 691200
+echo inactive > "$(H wsl)/.timers/zyn-blind-watch@zyn-custodian-main"
+FAIL_ENFORCE=wsl:zyn-custodian-main run 2e mainnet --execute --yes --single-replica-mainnet
+expect "security: a 2e failure after share 1 is proven leaves share 1 on enforce, and the share back on observe gets its blind alert again" "[ \"\$(rc)\" != 0 ] && envf hetzner zyn-custodian-main | grep -qx 'ZYN_CUSTODY_POLICY=enforce' && ! envf hetzner zyn-custodian-main | grep -q UNSAFE_BLIND && envf wsl zyn-custodian-main | grep -qx 'ZYN_CUSTODY_POLICY=observe' && envf wsl zyn-custodian-main | grep -q '^ZYN_CUSTODY_UNSAFE_BLIND_MAINNET=' && grep -qx active \"\$(H wsl)/.timers/zyn-blind-watch@zyn-custodian-main\" && grep -qx inactive \"\$(H hetzner)/.timers/zyn-blind-watch@zyn-custodian-main\" && calls_with blind-watch-on | grep -q '^wsl:'" "$(out | tail -10)"
+fresh mn-oldnode mn2air; age 691200
+perl -pi -e 's/ node_sha=[0-9a-f]*//' "$ZYN_ROLLOUT_STATE/state.log"
+run 2e mainnet --execute --yes --single-replica-mainnet
+expect "engine: 2e refuses while the coordinator runs no build of this rollout (custodians would refuse its exits)" "[ \"\$(rc)\" != 0 ] && grep -q 'no build this rollout installed' \"\$FAKE_DIR/out\" && ! tags | grep -q apply-start" "$(out | tail -4)"
+fresh mn-signers mn2air; age 691200
+pidf=$(H contabo)/proc/$(sed -n 's/^pid=//p' "$(H contabo)/.state/zyn-object-mainnet")/environ
+tr '\0' '\n' < "$pidf" | sed 's/^ZYN_CUSTODY_EXIT_SIGNERS=.*/ZYN_CUSTODY_EXIT_SIGNERS=threshold/' | tr '\n' '\0' > "$pidf.t" && mv "$pidf.t" "$pidf"
+run 2e mainnet --execute --yes --single-replica-mainnet
+expect "engine: 2e refuses when the node's exit signers differ from the custodians'" "[ \"\$(rc)\" != 0 ] && grep -q 'ZYN_CUSTODY_EXIT_SIGNERS=threshold, the custodians get all' \"\$FAKE_DIR/out\" && ! tags | grep -q apply-start" "$(out | tail -4)"
 unset AIR_STATE
 
 section "round 2: what the rollout refuses to start"
 fresh sol; cp "$work/state-mn2/"* "$ZYN_ROLLOUT_STATE/"
 statedrop ' mainnet 2 '
-SOL_SHARE=1 run 2 mainnet --execute --yes
+SOL_SHARE=1 run 2 mainnet --execute --yes --single-replica-mainnet
 expect "a mainnet custodian that also holds a SOL share: refused before anything changes" "[ \"\$(rc)\" != 0 ] && grep -q 'also holds a SOL or BTC share' \"\$FAKE_DIR/out\" && ! tags | grep -qE 'apply-start|env-stage|chmod-shares'" "$(out | tail -4)"
 SOL_SHARE=1 run 0 mainnet
 expect "and phase 0 says so" "grep -q 'FAIL  hetzner:zyn-custodian-main also holds' \"\$FAKE_DIR/out\""
 fresh noatt; grep ' testnet 0 ' "$work/state-tn1/state.log" > "$ZYN_ROLLOUT_STATE/state.log"; cp "$work/state-tn1/fence-testnet.pub" "$ZYN_ROLLOUT_STATE/"
 NO_ATTEST_MIRRORS=1 run 1 testnet --execute --yes
 expect "a replica with nowhere to publish attestations: phase 1 refuses" "[ \"\$(rc)\" != 0 ] && grep -q 'has no ZYN_REPLICA_ATTEST_MIRRORS' \"\$FAKE_DIR/out\" && ! tags | grep -q apply-start" "$(out | tail -4)"
+fresh nomat; grep ' testnet 0 ' "$work/state-tn1/state.log" > "$ZYN_ROLLOUT_STATE/state.log"; cp "$work/state-tn1/fence-testnet.pub" "$ZYN_ROLLOUT_STATE/"
+NO_MIRROR_ATTEST_TOKEN=1 run 1 testnet --execute --yes
+expect "engine: a mirror without its own attestation token: phase 1 refuses" "[ \"\$(rc)\" != 0 ] && grep -q 'has no ZYN_MIRROR_ATTEST_TOKEN' \"\$FAKE_DIR/out\" && ! tags | grep -q apply-start" "$(out | tail -4)"
 
 section "phase 5: every constant against the proposal, the height against the live cursor, the epoch far"
-prop() { printf 'format=1\nchain=212\nverdict=%s\nassumed_epoch_secs=2\nTESTNET_HARDENING_FROM=%s\nTESTNET_EXIT_RULES_FROM=%s\nTESTNET_WITNESS_FROM=18446744073709551615\n%s' "$1" "$2" "$2" "${3-TESTNET_OUTPUT_REFS_FROM=3700000
+prop() { printf 'format=1\nchain=212\nverdict=%s\nprobe_from=0\nassumed_epoch_secs=2\nTESTNET_HARDENING_FROM=%s\nTESTNET_EXIT_RULES_FROM=%s\nTESTNET_WITNESS_FROM=18446744073709551615\n%s' "$1" "$2" "$2" "${3-TESTNET_OUTPUT_REFS_FROM=3700000
 }" > "$ZYN_ROLLOUT_STATE/proposal-testnet.txt"; }
 fresh p5 tn3
 p5() { : > "$FAKE_DIR/log"; run 5 testnet --execute --yes; }
@@ -507,6 +541,10 @@ prop clean 5100; CONSTS_E=5100 CONSTS_H=3700000 p5
 expect "an epoch too near is refused" "[ \"\$(rc)\" != 0 ] && grep -q 'under 12 h' \"\$FAKE_DIR/out\" && noapply" "$(out | tail -4)"
 prop review 900000; CONSTS_E=900000 CONSTS_H=3700000 p5
 expect "a proposal with findings needs --findings-reviewed" "[ \"\$(rc)\" != 0 ] && grep -q 'findings-reviewed' \"\$FAKE_DIR/out\""
+prop partial 900000; : > "$FAKE_DIR/log"; CONSTS_E=900000 CONSTS_H=3700000 run 5 testnet --execute --yes --findings-reviewed
+expect "consensus: a partial scan is refused, even with --findings-reviewed" "[ \"\$(rc)\" != 0 ] && grep -q 'verdict is partial' \"\$FAKE_DIR/out\" && noapply" "$(out | tail -3)"
+prop clean 900000; perl -pi -e 's/^probe_from=0/probe_from=4000/' "$ZYN_ROLLOUT_STATE/proposal-testnet.txt"; CONSTS_E=900000 CONSTS_H=3700000 p5
+expect "consensus: a scan that did not probe from genesis is refused" "[ \"\$(rc)\" != 0 ] && grep -q 'probe_from=4000' \"\$FAKE_DIR/out\" && noapply" "$(out | tail -3)"
 prop clean 900000; echo 'TESTNET_TYPED_FROM=900000' >> "$ZYN_ROLLOUT_STATE/proposal-testnet.txt"; CONSTS_E=900000 CONSTS_H=3700000 p5
 expect "a build without the typed-rendering epoch the proposal names is refused" "[ \"\$(rc)\" != 0 ] && grep -q 'TESTNET_TYPED_FROM' \"\$FAKE_DIR/out\" && noapply"
 prop clean 900000 ''; CONSTS_E=900000 CONSTS_H=1 p5
@@ -528,10 +566,17 @@ ZCASH_TIP=none CONSTS_E=900000 CONSTS_H=3700000 p5
 expect "R-5 no Zcash tip to read: refused" "[ \"\$(rc)\" != 0 ] && grep -q 'cannot read the Zcash tip' \"\$FAKE_DIR/out\" && noapply" "$(out | tail -4)"
 prop clean 900000; echo 'TESTNET_TYPED_FROM=900000' >> "$ZYN_ROLLOUT_STATE/proposal-testnet.txt"
 export CONSTS_T=900000
-CONSTS_E=900000 CONSTS_H=3700000 p5
-expect "a matching build installs: replicas, ZynScan, the sequencer last" "[ \"\$(rc)\" = 0 ] && [ \"\$(order_of_applies)\" = 'zyn-object-replica zynscan zyn-object-node ' ] && grep -q \"testnet 5 installed commit=$commit epoch=900000 TESTNET_HARDENING_FROM=900000 .*TESTNET_OUTPUT_REFS_FROM=3700000 .*TESTNET_TYPED_FROM=900000\" \"\$ZYN_ROLLOUT_STATE/state.log\"" "$(out | tail -10)
+CONSTS_E=900000 CONSTS_H=3700000 BUILD_TAG=5 p5
+expect "a matching build installs: replicas, ZynScan, the sequencer last" "[ \"\$(rc)\" = 0 ] && [ \"\$(order_of_applies)\" = 'zyn-object-replica zynscan zyn-object-node ' ] && grep -q \"testnet 5 installed commit=$commit epoch=900000 node_sha=[0-9a-f]* TESTNET_HARDENING_FROM=900000 .*TESTNET_OUTPUT_REFS_FROM=3700000 .*TESTNET_TYPED_FROM=900000\" \"\$ZYN_ROLLOUT_STATE/state.log\"" "$(out | tail -10)
 $(order_of_applies)"
+hold_calls=$(cut -f2 "$FAKE_DIR/log" | grep -nE '^(put-file|apply-start|rm-file)$' | cut -d: -f2 | tr '\n' ' ')
+expect "consensus: the activation hold goes on the sequencer before any follower, and comes off once the new sequencer is up" "[ \"\$hold_calls\" = 'put-file apply-start apply-start apply-start rm-file ' ] && [ ! -e \"\$(H hetzner)/var/lib/zyn/zyn-object-node/activation-proposal-212.txt\" ] && calls_with put-file | grep -q '/var/lib/zyn/zyn-object-node/activation-proposal-212.txt'" "$hold_calls"
 expect "R-5 the cursor is read again just before the sequencer" "[ \"\$(calls_with zcash-facts | wc -l | tr -d ' ')\" -ge 2 ] && grep -q 'still above the live tip' \"\$FAKE_DIR/out\""
+save_as p5ok
+fresh p5hold p5ok; statedrop ' testnet 5 '
+FAIL_UNIT=zyn-object-node CONSTS_E=900000 CONSTS_H=3700000 CONSTS_T=900000 BUILD_TAG=6 p5
+expect "consensus: a phase 5 that fails takes the activation hold out again with the restore" "[ \"\$(rc)\" != 0 ] && calls_with rm-file | grep -q 'activation-proposal-212.txt' && [ ! -e \"\$(H hetzner)/var/lib/zyn/zyn-object-node/activation-proposal-212.txt\" ] && grep -q 'testnet 5 restored' \"\$ZYN_ROLLOUT_STATE/state.log\"" "$(out | tail -6)"
+fresh p5 p5ok
 unset CONSTS_T
 TIP_EPOCH=5000 run 5c testnet --execute --yes
 expect "5c before the epoch: not yet, nothing recorded" "[ \"\$(rc)\" = 3 ] && ! grep -q 'testnet 5c' \"\$ZYN_ROLLOUT_STATE/state.log\""
@@ -577,8 +622,23 @@ expect "env-stage refuses the unsafe override" "grep -q 'FAIL refusing' <<<\"\$o
 o=$(bash -c "set -- $(qargs "$ef" S4 'ZYN_X=a b;rm')"'; '"$R_ENV_STAGE")
 expect "env-stage refuses a value a shell could read twice" "grep -q 'FAIL bad value' <<<\"\$o\""
 printf 'ZYN_CUSTODY_UNSAFE_BLIND_MAINNET=yes-sign-anything-the-coordinator-sends\n' >> "$ef"
-o=$(bash -c "set -- $(qargs "$ef" S5 ZYN_CUSTODY_POLICY=observe)"'; '"$R_ENV_STAGE")
-expect "env-stage refuses a file that already runs blind" "grep -q 'FAIL .*sets ZYN_CUSTODY_UNSAFE_BLIND_MAINNET' <<<\"\$o\""
+o=$(bash -c "set -- $(qargs "$ef" S5 ZYN_X=1)"'; '"$R_ENV_STAGE")
+expect "env-stage refuses a file that already runs blind (outside the observe week)" "grep -q 'FAIL .*sets ZYN_CUSTODY_UNSAFE_BLIND_MAINNET outside the observe week' <<<\"\$o\""
+printf 'ZYN_CUSTODY_UNSAFE_BLIND_TREASURY_MAINNET=yes-sign-anything-the-coordinator-sends\n' > "$work/z.env"
+o=$(bash -c "set -- $(qargs "$work/z.env" S5 ZYN_CUSTODY_POLICY=observe)"'; '"$R_ENV_STAGE")
+expect "env-stage refuses a file with the treasury override, whatever the change" "grep -q 'FAIL .*sets ZYN_CUSTODY_UNSAFE_BLIND_TREASURY_MAINNET' <<<\"\$o\""
+printf 'ZYN_A=1\n' > "$work/y0.env"
+o=$(bash -c "set -- $(qargs "$work/y0.env" S7 ZYN_CUSTODY_POLICY=observe ZYN_CUSTODY_UNSAFE_BLIND_MAINNET=yes-sign-anything-the-coordinator-sends)"'; '"$R_ENV_STAGE" 2>&1)
+expect "engine env-stage: the blind override goes in only with observe, at its exact value" "grep -q '^SET ZYN_CUSTODY_UNSAFE_BLIND_MAINNET=' <<<\"\$o\"" "$o"
+o=$(bash -c "set -- $(qargs "$work/y0.env" S8 ZYN_CUSTODY_POLICY=enforce ZYN_CUSTODY_UNSAFE_BLIND_MAINNET=yes-sign-anything-the-coordinator-sends)"'; '"$R_ENV_STAGE" 2>&1)
+expect "engine env-stage: never with enforce" "grep -q 'FAIL refusing to set ZYN_CUSTODY_UNSAFE_BLIND_MAINNET' <<<\"\$o\"" "$o"
+o=$(bash -c "set -- $(qargs "$work/y0.env" S9 ZYN_CUSTODY_POLICY=observe ZYN_CUSTODY_UNSAFE_BLIND_MAINNET=yes)"'; '"$R_ENV_STAGE" 2>&1)
+expect "engine env-stage: never another value" "grep -q 'FAIL refusing' <<<\"\$o\"" "$o"
+printf 'ZYN_CUSTODY_UNSAFE_BLIND_MAINNET=yes-sign-anything-the-coordinator-sends\n' >> "$work/y0.env"
+o=$(bash -c "set -- $(qargs "$work/y0.env" S10 ZYN_X=1)"'; '"$R_ENV_STAGE" 2>&1)
+expect "engine env-stage: a file holding it is refused, unless the change keeps observe or takes it out" "grep -q 'outside the observe week' <<<\"\$o\"" "$o"
+o=$(bash -c "set -- $(qargs "$work/y0.env" S11 ZYN_CUSTODY_POLICY=enforce -ZYN_CUSTODY_UNSAFE_BLIND_MAINNET)"'; '"$R_ENV_STAGE" 2>&1)
+expect "engine env-stage: taking it out at enforce works" "grep -q '^UNSET ZYN_CUSTODY_UNSAFE_BLIND_MAINNET' <<<\"\$o\" && ! grep -q UNSAFE '$work/y0.env.new-S11'" "$o"
 printf 'ZYN_A=1\n' > "$work/y.env"
 for k in ZYN_CUSTODY_UNSAFE_BLIND_TREASURY_MAINNET ZYN_CUSTODY_UNSAFE_BLIND_SOL_BTC_MAINNET; do
   o=$(bash -c "set -- $(qargs "$work/y.env" S6 "$k=yes-sign-anything-the-coordinator-sends")"'; '"$R_ENV_STAGE" 2>&1)
@@ -601,7 +661,6 @@ o=$(bash "$sb/ops/custodian/install.sh" --check-env "$sb/ops/custodian/custodian
 expect "R-12 the example carries the policy lines, as placeholders the check refuses until filled" "[ $r != 0 ] && grep -q placeholders <<<\"\$o\" && grep -q '^ZYN_CUSTODY_POLICY=' '$sb/ops/custodian/custodian.env.example' && grep -q '^ZYN_CUSTODY_VAULT_FVK=' '$sb/ops/custodian/custodian.env.example' && grep -q '^ZYN_CUSTODY_REPLICA_KEYS=' '$sb/ops/custodian/custodian.env.example'" "$o"
 
 expect "no unit keeps ZYN_CUSTODY_LEDGER_INIT after any phase, passed or stopped" "[ -z \"\$INIT_LEFT\" ]" "$INIT_LEFT"
-expect "phase 2 proves the switch is gone on each custodian it set it on (mainnet: two by script)" "[ \"\$(cut -f2 \"\$work/fake-mn/log\" | grep -c '^env-has$')\" = 2 ] && [ \"\$(cut -f2 \"\$work/fake-mn/log\" | grep -c '^env-edit$')\" = 2 ]"
 
 echo
 echo "$pass passed, $failn failed"

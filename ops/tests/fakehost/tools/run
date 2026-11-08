@@ -29,6 +29,10 @@ case $bin in
   zyn-custody-check)
     mode=${1:-}
     chain=${ZYN_CUSTODY_CHAIN:-} entries=${ZYN_CUSTODIANS:-}
+    # --who runs before the node has ZYN_CUSTODY_CHAIN: the chain is its node's.
+    if [ -z "$chain" ]; then
+      while read -r hh uu kk; do [ "$hh" = "$FAKE_HOST" ] && [ "$kk" = node ] && chain=$(udef "$hh" "$uu" chain); done < "$FAKE_DIR/world/index"
+    fi
     [ -n "$entries" ] || { echo "zyn-custody-check: ZYN_CUSTODIANS is not set" >&2; exit 1; }
     if [ "$mode" = --who ]; then
       bad=0
@@ -72,9 +76,11 @@ case $bin in
         while [ $# -gt 0 ]; do [ "$1" = --out ] && out=$2; shift; done
         printf '%s\n' "$*" > /dev/null
         echo "chain 212: 99 records replayed from genesis"; echo "Verdict: clean."
-        printf 'format=1\nchain=212\nverdict=clean\nproposed_epoch=40000\nassumed_epoch_secs=2\nTESTNET_HARDENING_FROM=40000\nTESTNET_EXIT_RULES_FROM=40000\nTESTNET_WITNESS_FROM=18446744073709551615\nTESTNET_OUTPUT_REFS_FROM=3611000\n' > "$out" ;;
+        printf 'format=1\nchain=212\nverdict=clean\nproposed_epoch=40000\nassumed_epoch_secs=2\nTESTNET_HARDENING_FROM=40000\nTESTNET_EXIT_RULES_FROM=40000\nTESTNET_WITNESS_FROM=18446744073709551615\nTESTNET_OUTPUT_REFS_FROM=3611000\nprobe_from=0\n' > "$out" ;;
       *) exit 2 ;;
     esac ;;
+  zyn-seal)
+    case ${1:-} in signer-pubkey) [ -f "${2:-}" ] && echo "$P" ;; *) exit 0 ;; esac ;;
   zynscan) exec /bin/sleep 30 ;;
   *) exit 0 ;;
 esac

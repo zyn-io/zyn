@@ -80,9 +80,13 @@ block if you decide otherwise.
    all of them.
    - On mainnet that is the WSL replica alone. It runs beside share 03, so WSL plus
      Contabo could forge an attestation and sign with share 03.
-   - Before mainnet phase 2, add a second mainnet replica on another host that holds
-     a share (topology `REPLICAS`), so the quorum is 2.
-   - The script warns until you do.
+   - A mainnet custodian now starts only with two replica keys at quorum two, or with
+     `ZYN_CUSTODY_UNSAFE_SINGLE_REPLICA` set. Before mainnet phase 2, add a second
+     mainnet replica on another host (topology `REPLICAS`), so the quorum is 2.
+   - Until you do, mainnet phases 2 and 2e refuse. To go on with the one replica, pass
+     `--single-replica-mainnet` on each of those runs: the custodians then get
+     `ZYN_CUSTODY_UNSAFE_SINGLE_REPLICA` and log a WARNING at each start. Its meaning:
+     that replica's host plus Contabo can invent exits up to the caps.
 5. **The new mainnet vault (CU-5).** The vault made by the DKG has a viewing key with
    nk = rivk = 0, so `public.bin` is the full viewing key. If you will move to a new
    vault, do it while the vault is empty and before mainnet phase 2, so the outflow
@@ -102,18 +106,33 @@ block if you decide otherwise.
 9. **The backup destination and the offline backup key.** Run `zyn-seal keygen` on a
    machine that is not a server.
 10. **The alert bot token and chat id**, which you put on each host.
+11. **Who signs an exit payment** (`POLICY_EXIT_SIGNERS`, set the same on the custodians
+    and the node).
+    - `all`, the default: every custodian signs each exit payment. An exit is then paid
+      once even with Contabo and one custodian host taken. Exits wait while any
+      custodian is down, the Air asleep included. Anchors are not affected.
+    - `threshold`: the old 2-of-3. Exits keep flowing with one custodian down, but each
+      exit can then be paid once per honest custodian (inside the caps).
+12. **The anchors' own fee allowance** (`POLICY_MAX_ANCHOR_FEE_DAY_ZAT`, 0.05 ZEC per
+    24 h). Anchor fees count only against it.
+13. **The backup signing key** on the sequencer host (`zyn-seal signer-keygen <file>`,
+    mode 600, named in `ZYN_BACKUP_SIGN_KEY`). Note its public half
+    (`zyn-seal signer-pubkey <file>`) where you keep the offline key: phase 3b and a
+    restore need it as `--backup-signer`.
+14. **Not set by this script:** `ZYN_TREASURY_VIEWING_KEY` (a treasury share; unset means
+    every Register needs an approval) and the `register_once_from` epoch.
 
 ## The order
 
 | Phase | What | Downtime | Watch |
 |---|---|---|---|
 | `0` preflight | Checks binaries, sealing, books, ZynScan, replicas, mirrors, custodian files, clocks (within 30 s) and free disk (5 GB). `--execute` also takes owner-only backups under `/root` on every host (never a key share), and proves on each host that a transient unit started from an ended ssh session runs to its end. | none | every line `ok` |
-| `1` followers | The mirror first (new public `attest/` files, write-once `terms/`), then each replica, with `ZYN_REPLICA_DIR`, `ZYN_FENCE_KEYS` and an attest key generated on its host. | a few seconds per unit; anchors retry | `verified through epoch`, the attestation on the mirror, no `DISAGREES` |
+| `1` followers | The mirror first, with `ZYN_FENCE_KEYS` (without them it writes no handoff); it refuses until you have put `ZYN_MIRROR_ATTEST_TOKEN` (a new secret, not the write token) in its env file by hand. Then each replica, with `ZYN_REPLICA_DIR`, `ZYN_FENCE_KEYS` and an attest key generated on its host; its `ZYN_REPLICA_ATTEST_MIRRORS` should carry the attest token. | a few seconds per unit; anchors retry | `verified through epoch`, the attestation on the mirror, no `DISAGREES` |
 | `2` custody | Each custodian in turn (CU-2 env, shares to 0600, the observe policy, replica keys, fence keys, WSL's Zcash view), then the coordinator (pinned `ZYN_CUSTODIANS`, `SPEND_OPS=on`, the coordinator key owned by the node's user, the same replica keys). The ledger init switch is removed right after each first start, and the removal is checked. | **anchors and exits pause** from the second custodian until the coordinator is back, about 5 to 15 min; the node restarts in about a minute | `share zcash … serving on`, `answering only chain …`, the round-one check, an `anchor for epoch … broadcast` after the restart with no upgraded custodian failing a round (on mainnet the Air's failures are expected and ignored) |
 | `2air` | Mainnet only: after you have done the Air by hand. A round-one check that all three custodians answer, then a real anchor in which none of the three fails a round. Changes nothing. | none | `3 of 3 committed`, then the anchor |
 | `2e` enforce | At least 7 days after phase 2, on each custodian's own journal back to its observe start: no would-refuse line, no refusal, no blind signing outside this rollout's own checks, and anchors signed since phase 2. Then one custodian at a time: only while the threshold of the others answers, and each proven to sign a real anchor under enforce before the next. Each custodian must already have an outflow ledger; this phase never creates one. | each custodian restarts in a few seconds | `co-signed anchor … under enforce` (or, for the share the coordinator never picks for round two, two anchors whose spend round one it answered) |
 | `3` sequencer | The new ZynScan replays on a spare port and must agree first. Then fencing on the node (term 0; `ZYN_FENCE_TERM` stays unset at term 0), then ZynScan. | node about 1 min; ZynScan page shows stale data while it replays | `fencing ON — term 0`, `zyn_status` term 0 with the fence held, ZynScan `agrees` |
-| `3b` backup | `zyn-backup` plus its hourly timer on the sequencer host. One backup is taken, then opened here with the offline key. | none | `zyn-backup: … sealed, sent to …`, the round trip |
+| `3b` backup | `zyn-backup` plus its hourly timer on the sequencer host; its env needs `ZYN_BACKUP_SIGN_KEY`. One backup is taken, then opened here with the offline key, only if the host's signing key signed it (`--backup-signer`). | none | `zyn-backup: … sealed, sent to …`, the round trip |
 | `4` alerts | `ops/alerts-setup.sh` for the net's host: `install`, `start`, `test`, `verify`. | none; the drop-ins take effect when you restart the units | a test message arrives |
 | `5` activate | The consensus build: every replica first, then ZynScan (replayed first), then the sequencer. | node about 1 min | build constants match the proposal; replicas and ZynScan agree |
 | `5c` confirm | Once the activation epoch has passed and an anchor exists past it: ZynScan and every replica still agree. | none | `agrees`, `verified through` past the epoch |
@@ -161,6 +180,35 @@ The vault never runs on fewer than two working shares.
   `2air`: round one from all three, then a real anchor in which none fails a round.
   If the chain has nothing to anchor, `2air` stops and changes nothing; make a small
   deposit or wait, and run it again.
+
+### The order the builds must go in
+
+- **Mirrors first** (phase 1): they validate attestation files and serve the new
+  `.leaves` files.
+- **Then the replicas** (phase 1): attestations are now fixed-size v2, which old
+  custodians and nodes cannot read.
+- **Then the custodians and the node together** (phase 2, one window). They must all
+  run this release before exits are paid with spend ops.
+- **The node before any custodian enforces** (2e checks the node runs a build this
+  rollout installed). Under enforce a custodian refuses an exit payment without its
+  `ZYX` memo, which an older node never writes.
+- `ZYN_CUSTODY_EXIT_SIGNERS` is the same on both sides (2e checks). If the node ran
+  `threshold` against `all` custodians, every exit would be refused.
+
+### The observe week on mainnet
+
+On 26460 a custodian starts under observe only with
+`ZYN_CUSTODY_UNSAFE_BLIND_MAINNET=yes-sign-anything-the-coordinator-sends`. Observe
+signs what it would refuse, which is no weaker than the blind signing it replaces, so
+phase 2 sets it on the two mainnet custodians, and nowhere else. While it is set:
+- an hourly timer on each host (`zyn-blind-watch@<unit>.timer`) logs an ALERT line,
+  and sends it through `zyn-alertctl` once phase 4 has installed the alerts;
+- phase 0 reports it as expected, and says so; any other unsafe override still fails.
+
+Phase 2e takes it out with the switch to enforce, then proves it is gone from the env
+file and from the running process, and stops the timer (which also stops by itself
+once the line is gone). Set it the same way on the Air for its observe week, and take
+it out when you set the Air to enforce.
 
 ### Phase 2e: enforce, one proven share at a time
 
@@ -278,6 +326,19 @@ The constants are compiled in, so activation is a rebuild:
      both, or is under 12 h above the tip. It reads the cursor again just before the
      sequencer takes the build.
 
+**The activation hold.** Before the first follower takes the build, the script puts the
+proposal into the sequencer's data directory as `activation-proposal-<chain>.txt` and
+checks its bytes there. A sequencer whose build lacks the proposal's constants (the
+old one, or a wrong one) then seals nothing from epoch E−1 on, however fast epochs
+run. The file comes out once the new sequencer is up, and with any restore of phase 5.
+A proposal whose verdict is `partial` (the scan skipped history or did not reach the
+node's epoch) is refused, `--findings-reviewed` or not, and so is one that was not
+probed from genesis (`probe_from` other than 0).
+
+**Epochs are never faster than 1 s.** The node now keeps a seal floor
+(`zynzapd::epoch_floor`, 2 s of its own clock, at least 1 s of real time between
+seals), so the scan's fastest-epoch estimate cannot be undercut.
+
 **One activation commit for both nets.** Mainnet's phase 5 and 5c need testnet's 5c of
 the same commit, so nothing reaches mainnet that testnet did not run first. Scan
 mainnet first with a lead long enough for the whole testnet activation (for example
@@ -323,10 +384,12 @@ These are later steps, and optional:
   chain checks.
 - **The witness daemon (`zyn-witness`) and `ops/witness-roots.sh`.** Offline payments
   stay off (`*_WITNESS_FROM` = `u64::MAX`) until you decide who runs witnesses and who
-  bonds them.
+  bonds them. Witness devices need the updated `ops/witness-roots.sh`, which writes the
+  `now <epoch> <secs>` line they read the chain's epoch from.
 - **The standby's own tunnels (`ops/standby-tunnels.sh`) and the standby box.** This
   rollout makes promotion possible: fencing, attest keys and the backup. Promotion
-  itself is RUNBOOK §5h-bis.
+  itself is RUNBOOK §5h-bis. On 26460 it now needs `ZYN_STANDBY_ROTATED_AT`, and waits
+  at least the 600 s lease cap (the node refuses a longer `ZYN_FENCE_LEASE_SECS`).
 - **The outside verifier (`ops/verifier/`) and the independent custodian package
   (`ops/custodian/`).**
 - **Other custodian units on the same hosts**, such as the treasury custodian and the
