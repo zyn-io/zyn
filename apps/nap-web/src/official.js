@@ -9,6 +9,7 @@
 
 import { hex, unhex } from './object.js';
 import { lendAsset } from './market.js';
+import { safeName } from './typed-intent.js';
 
 const ZEC = '0e212262cb35bf6e88bc7d0a52b60a5cc70c2859b65966a2557229d2ea469201';
 
@@ -50,29 +51,32 @@ export function officialLabels(chain) {
 
 const short = (a) => `${String(a).slice(0, 8)}…`;
 
-/// Whether a name someone else chose could pass for an official coin: a
-/// `.zy` ticker, or an official name or lending receipt name (with or without
-/// `.zy`), after NFKC, spaces dropped, in any case.
-const fold = (s) => s.normalize('NFKC').trim().replace(/\s+/g, '').toLowerCase();
+// Only plain ASCII names are compared, and only after the one allowlist both
+// Nap and the SDK use (`safeName`: NFKC, then [A-Za-z0-9 ._-], at most 32).
+// A name outside it (a zero-width joiner, a Cyrillic or Greek look-alike) is
+// no name at all, so a look-alike can never be compared past.
+const fold = (s) => s.replace(/[ ._-]/g, '').toLowerCase();
 /// Every official name on every chain, lending receipts included, with and
-/// without `.zy`, normalised as `looksOfficial` reads a name.
+/// without `.zy`, folded as `looksOfficial` folds a name.
 let lookalikes = null;
 const officialNames = () => {
   if (!lookalikes) {
     lookalikes = new Set();
-    for (const chain of Object.keys(OFFICIAL)) {
-      for (const n of officialSet(Number(chain)).values()) { lookalikes.add(fold(n)); lookalikes.add(fold(n).replace(/\.zy$/, '')); }
-    }
-    for (const n of officialSet(-1).values()) { lookalikes.add(fold(n)); lookalikes.add(fold(n).replace(/\.zy$/, '')); }
+    const add = (n) => { lookalikes.add(fold(n)); lookalikes.add(fold(n.replace(/\.zy$/, ''))); };
+    for (const chain of Object.keys(OFFICIAL)) for (const n of officialSet(Number(chain)).values()) add(n);
+    for (const n of officialSet(-1).values()) add(n);
   }
   return lookalikes;
 };
 
+/// Whether a name someone else chose must not be shown: it is not a plain
+/// ASCII name (`safeName`), or it is a `.zy` ticker, or it folds to an
+/// official name or lending receipt name, with or without `.zy`.
 export function looksOfficial(name) {
-  if (typeof name !== 'string') return false;
-  const n = fold(name);
-  if (/\.zy$/.test(n)) return true;
-  return officialNames().has(n);
+  const n = safeName(name);
+  if (n === null) return true;
+  if (/\.\s*zy$/i.test(n)) return true;
+  return officialNames().has(fold(n));
 }
 
 /// The name Nap shows for `asset` (WAL-6): the shipped set's when it is
@@ -82,7 +86,7 @@ export function displayName(chain, asset, offered, { zecAsset } = {}) {
   if (zecAsset && asset === zecAsset) return 'ZEC.zy';
   const set = officialSet(chain);
   if (set.has(asset)) return set.get(asset);
-  if (typeof offered === 'string' && offered && !looksOfficial(offered)) return offered;
+  if (typeof offered === 'string' && offered && !looksOfficial(offered)) return safeName(offered);
   return offered ? `${short(asset)} (unverified)` : undefined;
 }
 

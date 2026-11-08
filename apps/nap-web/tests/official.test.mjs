@@ -104,3 +104,18 @@ test('every official name and lending receipt name reads as look-alike, with or 
   for (const t of ['lZEC', 'LZEC', 'lzec.zy', 'lETH', 'lSOL', 'lBOLD', 'lBTC', 'lTESTZ', 'ｌＺＥＣ']) assert.ok(looksOfficial(t), t);
   for (const t of ['lCAVE', 'ZEC2', 'ETHER', 'CAVE']) assert.ok(!looksOfficial(t), t);
 });
+
+test('a name is compared only as plain ASCII: zero-width, Cyrillic and Greek look-alikes show no name', async () => {
+  const { safeName } = await import('../src/typed-intent.js');
+  const shared = JSON.parse(readFileSync(join(here, 'safe-name-vectors.json'), 'utf8'));
+  const sdk = join(here, '../../../packages/zyn-sdk/test/fixtures/safe-name-vectors.json');
+  const { existsSync } = await import('node:fs');
+  if (existsSync(sdk)) assert.equal(readFileSync(sdk, 'utf8'), readFileSync(join(here, 'safe-name-vectors.json'), 'utf8'));
+  for (const c of shared.cases) assert.equal(safeName(c.name), c.safe, JSON.stringify(c.name));
+  for (const t of ['E‍TH', 'E‍TH.zy', 'ЕТН', 'ЕТН.zy', 'BΟLD', 'SοL', 'lZЕC']) {
+    assert.ok(looksOfficial(t), JSON.stringify(t));
+    assert.equal(displayName(26460, ATTACKER, t), `${ATTACKER.slice(0, 8)}… (unverified)`, JSON.stringify(t));
+  }
+  assert.ok(looksOfficial('e.t.h'), 'separators fold away');
+  assert.equal(displayName(26460, ATTACKER, ' CAVE '), 'CAVE', 'a plain name is shown cleaned');
+});
