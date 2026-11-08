@@ -23,7 +23,7 @@
 //! control rather than the balance. See `zyn_bridge::vault::Binding`.
 
 use crate::auth::{
-    account_of, delegation_bytes_as, signed_bytes_as, AuthError, Authorization, Scheme, Signed,
+    account_of, delegation_bytes_as, signed_bytes_as, signed_bytes_at, AuthError, Authorization, Scheme, Signed,
 };
 use crate::commit::Encoder;
 use crate::eip712::keccak;
@@ -102,13 +102,30 @@ impl From<AuthError> for VerifyError {
 }
 
 /// The account that signed this intent under this envelope.
+///
+/// Checks an EVM signature against the VM's current rendering. A chain
+/// applying the intent uses [`signer_at`], which checks the rendering in force
+/// at its epoch.
 pub fn signer_of<V: MicrochainVm>(
     cred: &Credential,
     auth: &Authorization,
     intent: &V::Intent,
 ) -> Result<AccountId, VerifyError> {
+    signer_from::<V>(cred, signed_bytes_as::<V>(cred.scheme(), auth, intent))
+}
+
+/// [`signer_of`] as a chain checks it when it applies the intent at `epoch`.
+pub fn signer_at<V: MicrochainVm>(
+    cred: &Credential,
+    auth: &Authorization,
+    epoch: u64,
+    intent: &V::Intent,
+) -> Result<AccountId, VerifyError> {
+    signer_from::<V>(cred, signed_bytes_at::<V>(cred.scheme(), auth, epoch, intent))
+}
+
+fn signer_from<V: MicrochainVm>(cred: &Credential, signed: Signed) -> Result<AccountId, VerifyError> {
     let scheme = cred.scheme();
-    let signed = signed_bytes_as::<V>(scheme, auth, intent);
     match cred {
         Credential::Ed25519 { key, signature } | Credential::Solana { key, signature } => {
             let Signed::Message(msg) = signed else {
@@ -140,7 +157,7 @@ pub fn authorize<V: MicrochainVm>(
     state: &V,
 ) -> Result<AccountId, VerifyError> {
     auth.is_live(state)?;
-    signer_of::<V>(cred, auth, intent)
+    signer_at::<V>(cred, auth, state.epoch(), intent)
 }
 
 fn verify_ed25519(key: &[u8; 32], signature: &[u8; 64], msg: &[u8]) -> Result<(), VerifyError> {
@@ -462,7 +479,7 @@ pub fn authorize_intent<V: MicrochainVm>(
 
     let mut signers = Vec::with_capacity(creds.len());
     for c in creds {
-        signers.push(signer_of::<V>(c, auth, &intent)?);
+        signers.push(signer_at::<V>(c, auth, state.epoch(), &intent)?);
     }
     for account in &required {
         if !signers.contains(account) {
@@ -919,6 +936,18 @@ impl Pending {
         intent: &V::Intent,
     ) -> Pending {
         let signed = signed_bytes_as::<V>(credential.scheme(), auth, intent);
+        Pending { signed, credential }
+    }
+
+    /// [`Pending::of`] as a chain checks it when it applies the intent at
+    /// `epoch`.
+    pub fn at<V: MicrochainVm>(
+        credential: Credential,
+        auth: &Authorization,
+        epoch: u64,
+        intent: &V::Intent,
+    ) -> Pending {
+        let signed = signed_bytes_at::<V>(credential.scheme(), auth, epoch, intent);
         Pending { signed, credential }
     }
 

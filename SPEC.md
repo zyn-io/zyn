@@ -258,7 +258,10 @@ to notice.
 Field names travel into signatures already given. Renaming one is a version
 bump, not a cosmetic change.
 
-*Checked:* `swapvm::typed` asserts that rerouting a swap and weakening a
+*Checked:* `objectvm/tests/typed_intent.rs` flips every byte of one intent
+of every op and requires what a wallet is shown to change, unless the byte is
+a created note's nonce or sealed copy (bound by `intentHash`, never deciding
+who owns what). `swapvm::typed` asserts that rerouting a swap and weakening a
 slippage bound both change what was signed, and `zyn::verify` reproduces the
 EIP-712 specification's own worked example — recovering the address that
 specification's own signature was made by, which is the only test in the tree

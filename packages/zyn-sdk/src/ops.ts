@@ -12,7 +12,7 @@
 // the like) are deliberately absent: no holder signature can authorise them.
 
 import {
-  concat, h32, i128be, u32be, u64be, u8, ZynInputError, type Bytes32Like,
+  concat, h32, i128be, readI128, u32be, u64be, u8, ZynInputError, type Bytes32Like,
 } from './bytes.ts';
 import { PROGRAM, type ProgramName } from './ids.ts';
 
@@ -244,4 +244,82 @@ export function doorProblem(op: Op): string | null {
     return "a listing's price is at most 10^15 whole units";
   }
   return null;
+}
+
+// ---- decoding ---------------------------------------------------------------
+
+/// Reads the canonical encoding back, strictly: bounds-checked, no bytes
+/// left over, and only what `encodeOp` would write (it re-encodes to the same
+/// bytes or throws). For showing a holder what they are about to sign from the
+/// bytes themselves, not from whatever built them.
+export function decodeOp(bytes: Uint8Array): Op {
+  if (!(bytes instanceof Uint8Array)) throw new ZynInputError('an intent is bytes');
+  let at = 0;
+  const take = (n: number) => {
+    if (n < 0 || at + n > bytes.length) throw new ZynInputError('the intent is cut short');
+    const out = bytes.subarray(at, at + n);
+    at += n;
+    return out;
+  };
+  const u8n = () => take(1)[0];
+  const u32n = () => new DataView(take(4).slice().buffer).getUint32(0, false);
+  const u64n = () => new DataView(take(8).slice().buffer).getBigUint64(0, false);
+  const h = () => Uint8Array.from(take(32));
+  const fixed = () => readI128(take(16));
+  const flag = () => { const b = u8n(); if (b > 1) throw new ZynInputError('a flag is 0 or 1'); return b === 1; };
+  // A count is refused before anything is allocated if its items, at their
+  // smallest (`unit` bytes each), could not fit in what is left.
+  const n = (what: string, unit: number) => { const c = u32n(); if (c * unit > bytes.length - at) throw new ZynInputError(`${what}: too many`); return c; };
+  const input = (): Input => ({ commitment: h(), nullifier: h() });
+  const output = (): Output => {
+    const note = { asset: h(), amount: fixed(), owner: h(), nonce: h() };
+    const epk = h();
+    const len = n('ciphertext', 1);
+    return { note, enc: { epk, ciphertext: Uint8Array.from(take(len)) } };
+  };
+  const times = <T>(c: number, f: () => T): T[] => Array.from({ length: c }, f);
+  const readers: { [K in Kind]: () => KindTypes[K] } = {
+    acct: h, hash: h, fixed, u8: u8n, u32: u32n, u64: u64n, bool: flag,
+    inputs: () => times(n('inputs', 64), input),
+    outputs: () => times(n('outputs', 148), output),
+    output: () => { if (u32n() !== 1) throw new ZynInputError('one output'); return output(); },
+    hashes: () => times(n('hashes', 32), h),
+    serials: () => times(n('serials', 4), u32n),
+    proof: () => { const c = n('proof', 33); if (c > MAX_PROOF) throw new ZynInputError('proof too long'); return times(c, () => ({ sibling: h(), nodeIsRight: flag() })); },
+    hops: () => {
+      const c = u8n();
+      if (c < 1 || c > MAX_HOPS) throw new ZynInputError('a route has 1 to 4 hops');
+      return times(c, (): Hop => {
+        switch (u8n()) {
+          case 0: return { kind: 'pool', pool: h(), sellA: flag() };
+          case 1: return { kind: 'curveSell', token: h() };
+          case 2: return { kind: 'curveBuy', token: h() };
+          default: throw new ZynInputError('unknown hop');
+        }
+      });
+    },
+    pay: () => { const t = u8n(); if (t === 0) return null; if (t !== 1) throw new ZynInputError('bad payment tag'); return { asset: h(), amount: fixed(), to: h() }; },
+  };
+  const tag = u8n();
+  const entry = Object.entries(OP_DEFS as Record<string, OpDef>).find(([, d]) => d.tag === tag);
+  if (!entry) throw new ZynInputError(`not a user-facing op: tag ${tag}`);
+  const [name, def] = entry;
+  const o: Record<string, unknown> = { op: name };
+  o[def.actor] = h();
+  o.program = h();
+  const names = Object.keys(def.fields);
+  const body = def.split ? names.slice(0, -2) : names;
+  for (const f of body) o[f] = (readers[def.fields[f] as Kind] as () => unknown)();
+  if (def.split) {
+    const [a, b] = def.split;
+    const na = n(a, 0), nb = n(b, 0);
+    if (na * 64 + nb * 148 > bytes.length - at) throw new ZynInputError(`${a}, ${b}: too many`);
+    o[a] = times(na, input);
+    o[b] = times(nb, output);
+  }
+  if (at !== bytes.length) throw new ZynInputError('bytes left over after the intent');
+  const op = o as unknown as Op;
+  const again = encodeOp(op);
+  if (again.length !== bytes.length || again.some((x, i) => x !== bytes[i])) throw new ZynInputError('not the canonical encoding');
+  return op;
 }

@@ -4,7 +4,7 @@ import { createServer, type IncomingMessage, type ServerResponse } from 'node:ht
 import type { AddressInfo } from 'node:net';
 import {
   ZynClient, ZynRpcError, ZynProtocolError, ZynTransportError, ZynRejected, ZynInputError, RawKeySigner, build, hex, unhex,
-  signFrame, encodeOp,
+  signFrame, encodeOp, describeText,
 } from '../src/index.ts';
 
 type Handler = (req: { method: string; body: Record<string, unknown>; raw: string }, res: ServerResponse, http: IncomingMessage) => void;
@@ -258,4 +258,28 @@ test('the epoch options are validated', () => {
   for (const bad of [{ maxEpochJump: -1 }, { maxEpochJump: 1.5 }, { epochCeiling: -5 }, { epochCeiling: NaN }, { epochSlack: -1 }, { epochSeconds: 0 }, { trustedAnchor: { epoch: -1, atMs: 0 } }]) {
     assert.throws(() => new ZynClient({ chain: 212, url: 'http://127.0.0.1:1', ...bad } as never), ZynInputError, JSON.stringify(bad));
   }
+});
+
+test('submit reads receipts_json when the node sends it, and shows the typed fields to review first', async () => {
+  const signer = new RawKeySigner(new Uint8Array(32).fill(7));
+  const op = build.Register({ account: signer.account, viewing: new Uint8Array(32).fill(1) });
+  const acct = hex(signer.account);
+  const n = await node(({ method, body }, res) => {
+    if (method === 'zyn_status') return ok(res, body.id, status);
+    ok(res, body.id, { receipts: '[Refused("old text")]', receipts_json: { version: 1, items: [{ type: 'Registered', account: acct }] } });
+  });
+  try {
+    const c = new ZynClient({ chain: 212, url: n.url });
+    let seen: [string, string][] = [];
+    const r = await c.submit(signer, op, { review: (shown) => { seen = describeText(shown); return true; } });
+    assert.deepEqual(r.receipts, [{ variant: 'Registered', fields: { account: acct } }]);
+    const rows = Object.fromEntries(seen);
+    assert.equal(rows.account, 'you');
+    assert.equal(rows.viewing, '01'.repeat(32));
+    assert.equal(rows['valid until epoch'], '150');
+    // Declining signs nothing and posts nothing.
+    const before = n.seen.filter((s) => s.method === 'zyn_submitSigned').length;
+    await assert.rejects(c.submit(signer, op, { review: () => false }), ZynRejected);
+    assert.equal(n.seen.filter((s) => s.method === 'zyn_submitSigned').length, before);
+  } finally { await n.close(); }
 });

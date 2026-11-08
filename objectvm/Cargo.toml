@@ -13,7 +13,7 @@ zyn = { path = "../zyn" }
 # Witness countersignatures are checked in the VM (`witness`); the same
 # version zyn-vm already uses.
 ed25519-dalek = { version = "2", default-features = false, features = ["alloc"] }
-# The default S13 rendering, reproduced for every op but the witness ones.
+# S13: `intentHash` and the opaque rendering EVM signatures keep before activation (`typed`).
 sha2 = { version = "0.10", default-features = false }
 
 [dev-dependencies]

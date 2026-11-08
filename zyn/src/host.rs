@@ -274,7 +274,7 @@ impl<V: MicrochainVm + Send> Hosted for Node<V> {
                 continue;
             }
             let at = pending.len();
-            pending.push(Pending::of::<V>(credential.clone(), &auth, &intent));
+            pending.push(Pending::at::<V>(credential.clone(), &auth, self.state().epoch(), &intent));
             prepared.push(Prepared::Ready {
                 intent,
                 required,

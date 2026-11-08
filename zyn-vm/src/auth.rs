@@ -239,6 +239,11 @@ pub enum Signed {
 /// function, and by the tag inside the payload. Any one would do; all three are
 /// here because a cross-scheme confusion is not a bug that gets noticed, it is
 /// a bug that gets exploited.
+///
+/// This is the VM's *current* rendering for EVM wallets. A chain applying the
+/// intent checks [`signed_bytes_at`] at its own epoch, which differs from this
+/// only for a VM that moves to a new rendering at an activation epoch
+/// ([`MicrochainVm::signed_typed_intent`]).
 pub fn signed_bytes_as<V: MicrochainVm>(
     scheme: Scheme,
     auth: &Authorization,
@@ -247,6 +252,24 @@ pub fn signed_bytes_as<V: MicrochainVm>(
     match scheme {
         Scheme::Ed25519 => Signed::Message(signing_payload::<V>(auth, intent)),
         Scheme::Secp256k1Eip712 => Signed::Prehash(eip712_digest::<V>(auth, intent)),
+        // Solana wallets sign the bytes they display, so the message is the
+        // payload — hashing it first would verify something the user never saw.
+        Scheme::Ed25519Solana => Signed::Message(solana_message::<V>(auth, intent).into_bytes()),
+    }
+}
+
+/// [`signed_bytes_as`] as a chain checks it when it applies the intent at
+/// `epoch`. Only the EIP-712 digest depends on the epoch: Ed25519 and Solana
+/// frames sign the canonical encoding, which no rendering changes.
+pub fn signed_bytes_at<V: MicrochainVm>(
+    scheme: Scheme,
+    auth: &Authorization,
+    epoch: u64,
+    intent: &V::Intent,
+) -> Signed {
+    match scheme {
+        Scheme::Ed25519 => Signed::Message(signing_payload::<V>(auth, intent)),
+        Scheme::Secp256k1Eip712 => Signed::Prehash(eip712_digest_at::<V>(auth, epoch, intent)),
         // Solana wallets sign the bytes they display, so the message is the
         // payload — hashing it first would verify something the user never saw.
         Scheme::Ed25519Solana => Signed::Message(solana_message::<V>(auth, intent).into_bytes()),
@@ -267,6 +290,23 @@ pub fn typed_data<V: MicrochainVm>(
     auth: &Authorization,
     intent: &V::Intent,
 ) -> (crate::eip712::Domain, crate::eip712::TypedData) {
+    typed_data_with::<V>(auth, V::typed_intent(intent))
+}
+
+/// [`typed_data`] as a chain checks it when it applies the intent at `epoch`:
+/// the VM's [`MicrochainVm::signed_typed_intent`] for that chain and epoch.
+pub fn typed_data_at<V: MicrochainVm>(
+    auth: &Authorization,
+    epoch: u64,
+    intent: &V::Intent,
+) -> (crate::eip712::Domain, crate::eip712::TypedData) {
+    typed_data_with::<V>(auth, V::signed_typed_intent(auth.chain_id, epoch, intent))
+}
+
+fn typed_data_with<V: MicrochainVm>(
+    auth: &Authorization,
+    rendered: crate::eip712::TypedData,
+) -> (crate::eip712::Domain, crate::eip712::TypedData) {
     use crate::eip712::{Domain, TypedData, Value};
     use alloc::string::ToString;
 
@@ -281,7 +321,7 @@ pub fn typed_data<V: MicrochainVm>(
         salt: Some(domain_salt(auth)),
     };
     let message = TypedData::new("ZynIntent")
-        .field("intent", Value::Struct(V::typed_intent(intent)))
+        .field("intent", Value::Struct(rendered))
         .field("validUntilEpoch", Value::uint(auth.valid_until_epoch));
     (domain, message)
 }
@@ -302,6 +342,14 @@ fn domain_salt(auth: &Authorization) -> Hash {
 
 pub fn eip712_digest<V: MicrochainVm>(auth: &Authorization, intent: &V::Intent) -> Hash {
     let (domain, message) = typed_data::<V>(auth, intent);
+    crate::eip712::digest(&domain, &message)
+}
+
+/// [`eip712_digest`] as a chain checks it when it applies the intent at
+/// `epoch`. What an EVM wallet signs for a live chain: pass the chain's
+/// current epoch.
+pub fn eip712_digest_at<V: MicrochainVm>(auth: &Authorization, epoch: u64, intent: &V::Intent) -> Hash {
+    let (domain, message) = typed_data_at::<V>(auth, epoch, intent);
     crate::eip712::digest(&domain, &message)
 }
 

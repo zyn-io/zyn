@@ -25,8 +25,20 @@ Read this before the rest. It decides whether anything else matters to you.
 - **Zcash records deposits, withdrawals and anchor commitments. It does not
   validate Zyn state transitions.** Built *for* Zcash, not *of* it: Zcash does
   not recognise Zyn, and Zyn does not inherit Zcash's security.
-- **Account reads require the holder's signature**, so a stranger cannot look up
-  a balance. The operator and its verifiers can see activity in the journal.
+- **There is no account lookup.** The node publishes every note as a commitment
+  and a ciphertext only its owner's viewing key opens, and every nullifier
+  (`zyn_published`). A wallet downloads all of it and decrypts its own notes on
+  the device; nothing is asked of the node by account.
+  - **A stranger can see** that notes were created and spent, and when; the
+    kind of each operation and the public object it touched (a pool, a curve
+    token); whether an account registered a viewing key; and the public state:
+    pool reserves, curve and sale terms, listings (item and price, not the
+    seller), lending pool totals, and bridge deposits by their source
+    transaction on the other chain.
+  - **A stranger cannot see** who owns a note, its asset or its amount, or what
+    an account holds.
+  - **The operator and its verifiers see every intent in the journal**,
+    accounts, amounts and destinations included.
 
 Present-tense facts, not a roadmap. Where this is heading is `DECISIONS.md`
 §84 and §103.

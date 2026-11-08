@@ -876,7 +876,7 @@ fn a_chain_with_witnessed_notes_conforms() {
 }
 
 #[test]
-fn old_ops_keep_their_opaque_signing_rendering_and_witness_ops_name_their_fields() {
+fn old_ops_keep_their_opaque_signing_rendering_on_the_live_chains_and_witness_ops_name_their_fields() {
     use sha2::{Digest, Sha256};
     let (mut c, note_c, _) = Chain::alice_locked(10_000, 20_000);
     let (a, b) = (c.a(), c.b());
@@ -885,7 +885,9 @@ fn old_ops_keep_their_opaque_signing_rendering_and_witness_ops_name_their_fields
     for op in [spend, Op::Seal] {
         let digest: [u8; 32] = Sha256::digest(ObjectVm::encode_intent(&op)).into();
         let want = zyn_vm::eip712::TypedData::new("OpaqueIntent").field("intent", zyn_vm::eip712::Value::Bytes32(digest));
-        assert_eq!(ObjectVm::typed_intent(&op).struct_hash(), want.struct_hash());
+        for chain in [26460, 212] {
+            assert_eq!(ObjectVm::signed_typed_intent(chain, c.vm.epoch, &op).struct_hash(), want.struct_hash());
+        }
     }
     let body = c.body(a, &[note_c], &[(b, 3), (a, 7)]);
     let typed = ObjectVm::typed_intent(&c.spend(&body, &[0, 1]));
