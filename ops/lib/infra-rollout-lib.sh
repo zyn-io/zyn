@@ -11,8 +11,14 @@
 #     checks the bytes against the local build (sha256);
 #   * the binary a unit runs is read from its ExecStart, never assumed;
 #   * every file replaced is kept beside itself as <name>.bak-<stamp>;
-#   * a replace runs detached on the host, so a dropped ssh session leaves the
-#     host to finish or restore by itself.
+#   * a replace runs detached on the host, as a transient systemd unit
+#     (systemd-run), so neither a dropped ssh session nor wsl.exe returning
+#     can stop it: the host finishes or restores by itself;
+#   * a gate on a log reads only the lines written after the action it gates:
+#     the host's clock is read just before the action (host-now) and the gate
+#     reads `journalctl --since @<that>` (or the new invocation's own lines);
+#   * remote loops count time with `date +%s`, never $SECONDS, and quote the
+#     python and JSON they carry in single quotes.
 #
 # Bash 3.2 (the Mac's): no associative arrays, no mapfile.
 
@@ -180,10 +186,13 @@ state_passed() { # <net> <phase> [commit]: the last result is "passed" (for that
 state_field() { # <line> <key>
   tr ' ' '\n' <<<"$1" | sed -n "s/^$2=//p" | head -1
 }
-state_age_secs() { # <line>: seconds since it was written
+state_epoch() { # <line>: when it was written, in Unix seconds (0 if unreadable)
   local t
   t=$(awk '{print $1}' <<<"$1")
-  echo $(( $(date -u +%s) - $(date -u -j -f %Y-%m-%dT%H:%M:%SZ "$t" +%s 2>/dev/null || date -u -d "$t" +%s) ))
+  date -u -j -f %Y-%m-%dT%H:%M:%SZ "$t" +%s 2>/dev/null || date -u -d "$t" +%s 2>/dev/null || echo 0
+}
+state_age_secs() { # <line>: seconds since it was written
+  echo $(( $(date -u +%s) - $(state_epoch "$1") ))
 }
 
 # Values a host printed are untrusted: these say whether one has the one shape
@@ -230,7 +239,7 @@ IFS= read -r -d '' R_PROBE_UNIT <<'REMOTE' || true
 # zyn-rollout:probe-unit
 set -u
 unit=$1; shift
-allowed=" ZYN_DATA_DIR ZYN_CHAIN_ID ZYN_EPOCH_SECS ZYN_MAX_IO ZYN_CUSTODY_SHARE ZYN_CUSTODY_LISTEN ZYN_CUSTODY_CHAIN ZYN_CUSTODY_POLICY ZYN_CUSTODY_BLIND ZYN_CUSTODY_VAULT_FVK ZYN_CUSTODY_CLIENT_KEY ZYN_CUSTODIANS ZYN_CUSTODY_THRESHOLD ZYN_VAULT_PUBLIC ZYN_CUSTODY_SPEND_OPS ZYN_CUSTODY_MAX_TX_ZAT ZYN_FENCE_KEYS ZYN_FENCE_LEASE_SECS ZYN_REPLICA_DIR ZYN_SCAN_DATA ZYN_CUSTODY_COORDINATORS ZYN_ZEBRA_HOST ZYN_ZEBRA_PORT ZYN_NETWORK ZYN_LISTEN ZYN_CUSTODY_LEDGER_INIT ZYN_CUSTODY_SOLANA_SHARE ZYN_CUSTODY_BITCOIN_SHARE ZYN_CUSTODY_TREASURY_SHARE ZYN_CUSTODY_REPLICA_KEYS ZYN_CUSTODY_REPLICA_QUORUM ZYN_REPLICA_ATTEST_KEY ZYN_CUSTODY_ZEBRA ZYN_TREASURY_POLICY ZYN_FENCE_TERM ZYN_EXIT_REVEALS ZYN_ZEBRA_REVEALS "
+allowed=" ZYN_DATA_DIR ZYN_CHAIN_ID ZYN_EPOCH_SECS ZYN_MAX_IO ZYN_CUSTODY_SHARE ZYN_CUSTODY_LISTEN ZYN_CUSTODY_CHAIN ZYN_CUSTODY_POLICY ZYN_CUSTODY_BLIND ZYN_CUSTODY_VAULT_FVK ZYN_CUSTODY_CLIENT_KEY ZYN_CUSTODIANS ZYN_CUSTODY_THRESHOLD ZYN_VAULT_PUBLIC ZYN_CUSTODY_SPEND_OPS ZYN_CUSTODY_MAX_TX_ZAT ZYN_FENCE_KEYS ZYN_FENCE_LEASE_SECS ZYN_REPLICA_DIR ZYN_SCAN_DATA ZYN_CUSTODY_COORDINATORS ZYN_ZEBRA_HOST ZYN_ZEBRA_PORT ZYN_NETWORK ZYN_LISTEN ZYN_CUSTODY_LEDGER_INIT ZYN_CUSTODY_SOLANA_SHARE ZYN_CUSTODY_BITCOIN_SHARE ZYN_CUSTODY_TREASURY_SHARE ZYN_CUSTODY_REPLICA_KEYS ZYN_CUSTODY_REPLICA_QUORUM ZYN_REPLICA_ATTEST_KEY ZYN_CUSTODY_ZEBRA ZYN_TREASURY_POLICY ZYN_FENCE_TERM ZYN_EXIT_REVEALS ZYN_ZEBRA_REVEALS ZYN_CUSTODY_EXIT_SIGNERS ZYN_FENCE_LEASE_SECS ZYN_FENCE_KEYS "
 frag=$(systemctl show -p FragmentPath --value "$unit" 2>/dev/null)
 [ -n "$frag" ] || { echo "exists=no"; exit 0; }
 echo "exists=yes"
@@ -257,9 +266,12 @@ for v in "$@"; do
     echo "env.$v=$val"
   fi
 done
-unsafe_re="^ZYN_CUSTODY_UNSAFE_BLIND_(MAINNET|TREASURY_MAINNET|SOL_BTC_MAINNET)="
-if [ "$pid" != 0 ] && [ -r "/proc/$pid/environ" ] && tr "\0" "\n" < "/proc/$pid/environ" | grep -qE "$unsafe_re"; then echo "unsafe=running"; fi
-for f in $ef; do grep -qE "$unsafe_re" "$f" 2>/dev/null && echo "unsafe=$f"; done
+# The unsafe overrides, by name: whether the process runs with one, and which
+# env file sets one (unsafe.<NAME>=running|<file>). Never their values.
+for n in ZYN_CUSTODY_UNSAFE_BLIND_MAINNET ZYN_CUSTODY_UNSAFE_BLIND_TREASURY_MAINNET ZYN_CUSTODY_UNSAFE_BLIND_SOL_BTC_MAINNET ZYN_CUSTODY_UNSAFE_SINGLE_REPLICA; do
+  if [ "$pid" != 0 ] && [ -r "/proc/$pid/environ" ] && tr "\0" "\n" < "/proc/$pid/environ" | grep -q "^$n="; then echo "unsafe.$n=running"; fi
+  for f in $ef; do grep -q "^$n=" "$f" 2>/dev/null && echo "unsafe.$n=$f"; done
+done
 true
 REMOTE
 
@@ -271,18 +283,32 @@ echo "now=$(date +%s)"
 for p in "$@"; do
   [ -e "$p" ] || { echo "missing=$p"; continue; }
   echo "free_kb.$p=$(df -Pk "$p" | awk "NR==2{print \$4}")"
-  echo "used_kb.$p=$(du -sk "$p" 2>/dev/null | cut -f1)"
+  # Only a data directory's size is needed (room for its backup); never / (a du of a whole disk).
+  [ "$p" = / ] || echo "used_kb.$p=$(du -sk "$p" 2>/dev/null | cut -f1)"
 done
 REMOTE
 
-# seq-health <unit> <rpc port> <data dir> <chain>
+# host-now: the host's clock, read just before an action that a log gate
+# follows. It waits one second, so every line the action makes is at or after
+# the time it prints, and no line from before it is.
+IFS= read -r -d '' R_HOST_NOW <<'REMOTE' || true
+# zyn-rollout:host-now
+set -u
+t=$(date +%s)
+sleep 1
+echo "now=$((t + 1))"
+REMOTE
+
+# seq-health <unit> <rpc port> <data dir> <chain> [since]: the node is healthy.
+# With since (a host-now time) it must have sealed after it, else in 15 min.
 IFS= read -r -d '' R_SEQ_HEALTH <<'REMOTE' || true
 # zyn-rollout:seq-health
 set -u
-unit=$1 port=$2 data=$3 chain=$4
+unit=$1 port=$2 data=$3 chain=$4 since=${5:--}
 systemctl is-active --quiet "$unit" || { echo "FAIL $unit is not active"; exit 1; }
 [ ! -e "$data/chain-$chain.halted" ] || { echo "FAIL $data/chain-$chain.halted exists: the node halted on purpose; find out why first"; exit 1; }
-journalctl -u "$unit" --since "-15 min" --no-pager -o cat | grep -q "sealed epoch" || { echo "FAIL $unit has not sealed in 15 min"; exit 1; }
+if [ "$since" = - ]; then w="-15 min"; else w="@$since"; fi
+journalctl -u "$unit" --since "$w" --no-pager -o cat | grep -q "sealed epoch" || { echo "FAIL $unit has not sealed since $w"; exit 1; }
 rpc() { curl -s -m 15 -H content-type:application/json -d "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"$1\",\"params\":[]}" "127.0.0.1:$port"; }
 st=$(rpc zyn_status) || { echo "FAIL zyn_status did not answer"; exit 1; }
 an=$(rpc zyn_anchors || echo '{}')
@@ -318,30 +344,40 @@ IFS= read -r -d '' R_SCAN_AGREES <<'REMOTE' || true
 # zyn-rollout:scan-agrees
 set -u
 unit=$1 port=$2 secs=$3
-end=$((SECONDS + secs))
-while [ $SECONDS -lt $end ]; do
+end=$(( $(date +%s) + secs ))
+while :; do
   systemctl is-active --quiet "$unit" || { echo "FAIL $unit is not active"; exit 1; }
-  if curl -s -m 10 "127.0.0.1:$port/api/summary" | python3 -c "import json,sys; sys.exit(0 if json.load(sys.stdin).get("agrees") is True else 1)" 2>/dev/null; then
+  if curl -s -m 10 "127.0.0.1:$port/api/summary" | python3 -c 'import json,sys; sys.exit(0 if json.load(sys.stdin).get("agrees") is True else 1)' 2>/dev/null; then
     echo "OK $unit agrees: true"; exit 0
   fi
+  [ "$(date +%s)" -lt "$end" ] || break
   sleep 10
 done
 echo "FAIL $unit does not report agrees: true after $secs s"; exit 1
 REMOTE
 
-# replica-gate <unit> <target epoch> <secs>: verified through it, never DISAGREES.
+# replica-gate <unit> <target epoch> <secs> [since]: verified through it,
+# never DISAGREES. With since (a host-now time before the replica's restart)
+# only lines after it count; without, the running invocation's.
 IFS= read -r -d '' R_REPLICA_GATE <<'REMOTE' || true
 # zyn-rollout:replica-gate
 set -u
-unit=$1 target=$2 secs=$3
+unit=$1 target=$2 secs=$3 since=${4:--}
 id=$(systemctl show -p InvocationID --value "$unit")
-end=$((SECONDS + secs))
-while [ $SECONDS -lt $end ]; do
+end=$(( $(date +%s) + secs ))
+while :; do
   systemctl is-active --quiet "$unit" || { echo "FAIL $unit is not active"; exit 1; }
-  log=$(journalctl "_SYSTEMD_INVOCATION_ID=$id" --no-pager -o cat || true)
+  if [ "$since" != - ]; then
+    log=$(journalctl -u "$unit" --since "@$since" --no-pager -o cat) || { echo "FAIL cannot read the journal of $unit"; exit 1; }
+  elif [ -n "$id" ]; then
+    log=$(journalctl "_SYSTEMD_INVOCATION_ID=$id" --no-pager -o cat) || { echo "FAIL cannot read the journal of $unit"; exit 1; }
+  else
+    echo "FAIL $unit has no invocation id to read its log by"; exit 1
+  fi
   if grep -qF DISAGREES <<<"$log"; then grep -F DISAGREES <<<"$log" | tail -3; echo "FAIL $unit DISAGREES"; exit 1; fi
   n=$(grep -oE "verified through epoch [0-9]+" <<<"$log" | tail -1 | grep -oE "[0-9]+$" || true)
   if [ -n "$n" ] && [ "$n" -ge "$target" ]; then echo "OK $unit verified through epoch $n"; exit 0; fi
+  [ "$(date +%s)" -lt "$end" ] || break
   sleep 15
 done
 echo "FAIL $unit has not verified through epoch $target in $secs s"; exit 1
@@ -402,6 +438,10 @@ true
 REMOTE
 
 # backup <name> <path...>: one owner-only tarball under /root, its sha256 printed.
+# Never a key share (share-*.bin): each has its own offline paper backup, and a
+# copy here would outlive the share's destruction when a vault is retired. The
+# policy files, public.bin and viewing.hex are kept (docs/ROLLOUT-INFRA.md
+# says when to delete these tarballs).
 IFS= read -r -d '' R_BACKUP <<'REMOTE' || true
 # zyn-rollout:backup
 set -eu
@@ -413,20 +453,32 @@ paths=""
 for p in "$@"; do [ -e "$p" ] && paths="$paths $p"; done
 [ -n "$paths" ] || { echo "FAIL nothing to back up for $name"; exit 1; }
 # The journal is on every mirror and is large: the state beside it is what matters.
-tar czf "$out" --exclude="*/journal/*" --exclude="*/mainnet-da/*" $paths
+tar czf "$out" --exclude="*/journal/*" --exclude="*/mainnet-da/*" --exclude="share-*.bin" $paths
+if tar tzf "$out" | grep -qE "(^|/)share-[^/]*\.bin$"; then rm -f "$out"; echo "FAIL a key share got into $out; removed"; exit 1; fi
 echo "BACKUP $out $(sha256sum "$out" | cut -d" " -f1)"
 REMOTE
 
 # env-stage <env file> <stamp> [KEY=VALUE | -KEY ...]: write <file>.new-<stamp>
 # with the changes, owner and mode kept. Prints what changes. Values are ours
 # and not secret; nothing already in the file is printed.
+# The unsafe overrides: the treasury and SOL/BTC ones are refused, set or
+# found. ZYN_CUSTODY_UNSAFE_BLIND_MAINNET only as the observe week needs it:
+# set to its exact value together with ZYN_CUSTODY_POLICY=observe, or found in
+# a file this change keeps in observe or takes it out of.
 IFS= read -r -d '' R_ENV_STAGE <<'REMOTE' || true
 # zyn-rollout:env-stage
 set -eu
 f=$1 stamp=$2; shift 2
 [ -f "$f" ] || { echo "FAIL no env file $f"; exit 1; }
-if grep -qE "^ZYN_CUSTODY_UNSAFE_BLIND_(MAINNET|TREASURY_MAINNET|SOL_BTC_MAINNET)=" "$f"; then
+observe=0 unblind=0
+for c in "$@"; do
+  case "$c" in ZYN_CUSTODY_POLICY=observe) observe=1 ;; -ZYN_CUSTODY_UNSAFE_BLIND_MAINNET) unblind=1 ;; esac
+done
+if grep -qE "^ZYN_CUSTODY_UNSAFE_BLIND_(TREASURY_MAINNET|SOL_BTC_MAINNET)=" "$f"; then
   echo "FAIL $f sets $(grep -oE "^ZYN_CUSTODY_UNSAFE_BLIND_[A-Z_]+" "$f" | head -1); this rollout never runs a mainnet share blind. Remove it by hand."; exit 1
+fi
+if grep -qE "^ZYN_CUSTODY_UNSAFE_BLIND_MAINNET=" "$f" && [ $observe = 0 ] && [ $unblind = 0 ]; then
+  echo "FAIL $f sets ZYN_CUSTODY_UNSAFE_BLIND_MAINNET outside the observe week; remove it by hand (or run phase 2e, which takes it out)."; exit 1
 fi
 new=$f.new-$stamp
 cp -p "$f" "$new"
@@ -439,7 +491,12 @@ for c in "$@"; do
     *) echo "FAIL bad change $c"; rm -f "$new"; exit 1 ;;
   esac
   printf "%s" "$k" | grep -qE "^ZYN_[A-Z0-9_]+$" || { echo "FAIL bad key $k"; rm -f "$new"; exit 1; }
-  case "$k" in ZYN_CUSTODY_UNSAFE_BLIND_*) echo "FAIL refusing to set $k"; rm -f "$new"; exit 1 ;; esac
+  case "$op:$k" in
+    unset:*) ;;
+    set:ZYN_CUSTODY_UNSAFE_BLIND_MAINNET)
+      [ "$v" = yes-sign-anything-the-coordinator-sends ] && [ $observe = 1 ] || { echo "FAIL refusing to set $k (only to its exact value, with ZYN_CUSTODY_POLICY=observe)"; rm -f "$new"; exit 1; } ;;
+    set:ZYN_CUSTODY_UNSAFE_BLIND_*) echo "FAIL refusing to set $k"; rm -f "$new"; exit 1 ;;
+  esac
   [ -z "$v" ] || printf "%s\n" "$v" | grep -qE "^[A-Za-z0-9:,.@/_=+-]*$" || { echo "FAIL bad value for $k"; rm -f "$new"; exit 1; }
   cur=$(sed -n "s/^$k=//p" "$new" | tail -1)
   has=$(grep -c "^$k=" "$new" || true)
@@ -460,12 +517,17 @@ if [ $changed = 0 ]; then rm -f "$new"; echo "UNCHANGED $f"; else echo "STAGED $
 REMOTE
 
 # apply <unit> <stamp> <bin|-> <staged|-> <sha|-> <envfile|-> <envnew|-> <gate> <bad> <secs> <wantenv>
-# Run detached (see apply_unit). Stops the unit, puts in the env file and the
-# binary, starts it and waits for the gate. On any failure it puts the old
-# ones back and starts the unit again. The gate is "-" (active for 10 s) or
-# regexes joined by " && ", each of which must match this start's log.
+# Runs detached, as a transient unit (apply-start). Stops the unit, puts in
+# the env file and the binary, starts it and waits for the gate. On any
+# failure it puts the old ones back and starts the unit again. The gate is
+# "-" (active for 10 s) or regexes joined by " && ", each of which must match
+# this start's log (its own invocation, from the second it was started).
+# wantenv is the KEY=VALUE lines the new process must run with, one per line
+# (a value may hold commas), or "-".
 # A binary another unit also runs is never replaced in place: the new one is
 # installed beside it and only this unit is pointed at it (a drop-in).
+# Every file is replaced by a rename, and marked for the restore before it is
+# touched, so a full disk or a failed write leaves the old one or puts it back.
 IFS= read -r -d '' R_APPLY <<'REMOTE' || true
 # zyn-rollout:apply
 set -u
@@ -497,51 +559,62 @@ restore() {
   echo "FAILED $*"
   journalctl -u "$unit" -n 20 --no-pager -o cat 2>/dev/null | sed "s/^/  log: /" || true
   systemctl stop "$unit" 2>/dev/null || true
-  [ $env_done = 1 ] && cat "$envfile.bak-$stamp" > "$envfile"
+  whole=1
+  if [ $env_done = 1 ]; then
+    { cp -p "$envfile.bak-$stamp" "$envfile.r-$stamp" && mv -f "$envfile.r-$stamp" "$envfile"; } || { echo "RESTORE of $envfile FAILED"; whole=0; }
+  fi
   case $bin_done in
-    inplace) install -m 755 "$bin.bak-$stamp" "$bin" || echo "RESTORE of $bin FAILED" ;;
-    split) rm -f "$dropin"; systemctl daemon-reload ;;
+    inplace) { install -m 755 "$bin.bak-$stamp" "$bin.r-$stamp" && mv -f "$bin.r-$stamp" "$bin"; } || { echo "RESTORE of $bin FAILED"; whole=0; } ;;
+    split) rm -f "$dropin" "$dropin.t-$stamp"; systemctl daemon-reload ;;
   esac
   systemctl start "$unit" || true
   sleep 5
-  if systemctl is-active --quiet "$unit"; then echo "RESTORED $unit runs its previous binary and env"; else echo "RESTORE-INCOMPLETE $unit is not active: journalctl -u $unit"; fi
+  if [ $whole = 1 ] && systemctl is-active --quiet "$unit"; then echo "RESTORED $unit runs its previous binary and env"; else echo "RESTORE-INCOMPLETE $unit: journalctl -u $unit"; fi
   exit 1
 }
 if [ "$envfile" != - ]; then
   cp -p "$envfile" "$envfile.bak-$stamp" || restore "cannot back up $envfile"
   echo "BACKUP $envfile.bak-$stamp"
-  cat "$envnew" > "$envfile" && chmod 600 "$envfile" && rm -f "$envnew" || restore "cannot write $envfile"
   env_done=1
+  { chmod 600 "$envnew" && mv -f "$envnew" "$envfile"; } || restore "cannot write $envfile"
 fi
 case $mode in
   inplace)
     cp -p "$bin" "$bin.bak-$stamp" || restore "cannot back up $bin"
     echo "BACKUP $bin.bak-$stamp"
-    install -m 755 "$staged" "$bin" || restore "cannot install $bin"
-    bin_done=inplace ;;
+    bin_done=inplace
+    { install -m 755 "$staged" "$bin.new-$stamp" && mv -f "$bin.new-$stamp" "$bin"; } || { rm -f "$bin.new-$stamp"; restore "cannot install $bin"; }
+    [ "$(sha256sum "$bin" | cut -d" " -f1)" = "$want" ] || restore "$bin is not the binary that was sent after the install" ;;
   split)
     side=$bin-$stamp
+    bin_done=split
     install -m 755 "$staged" "$side" || restore "cannot install $side"
     line=$(systemctl cat "$unit" | grep -E "^ExecStart=" | tail -1)
     grep -qF "$bin" <<<"$line" || restore "cannot find $bin in the ExecStart of $unit"
-    mkdir -p "$(dirname "$dropin")"
-    printf "[Service]\nExecStart=\nExecStart=%s\n" "${line#ExecStart=}" | sed "s#$bin#$side#" > "$dropin"
+    mkdir -p "$(dirname "$dropin")" || restore "cannot make $(dirname "$dropin")"
+    { printf "[Service]\nExecStart=\nExecStart=%s\n" "${line#ExecStart=}" | sed "s#$bin#$side#" > "$dropin.t-$stamp" && mv -f "$dropin.t-$stamp" "$dropin"; } || restore "cannot write $dropin"
     systemctl daemon-reload
-    bin_done=split
     systemctl show -p ExecStart --value "$unit" | grep -qF "path=$side " || restore "the drop-in did not take"
     echo "SPLIT $unit now runs $side; $bin stays for:$others" ;;
 esac
+t0=$(date +%s)
+sleep 1
+t0=$((t0 + 1))
 systemctl start "$unit" || restore "systemctl start $unit failed"
 id=$(systemctl show -p InvocationID --value "$unit")
-end=$((SECONDS + secs)) t0=$SECONDS
+end=$((t0 + secs))
 while :; do
   sleep 3
   systemctl is-active --quiet "$unit" || restore "$unit stopped"
-  log=$(journalctl "_SYSTEMD_INVOCATION_ID=$id" --no-pager -o cat 2>/dev/null || true)
+  if [ -n "$id" ]; then
+    log=$(journalctl "_SYSTEMD_INVOCATION_ID=$id" --since "@$t0" --no-pager -o cat 2>/dev/null) || log=""
+  else
+    log=$(journalctl -u "$unit" --since "@$t0" --no-pager -o cat 2>/dev/null) || log=""
+  fi
   if [ "$bad" != - ] && grep -qE "$bad" <<<"$log"; then restore "$unit logged: $(grep -E "$bad" <<<"$log" | head -1)"; fi
   ok=1
   if [ "$gate" = - ]; then
-    [ $((SECONDS - t0)) -ge 10 ] || ok=0
+    [ $(( $(date +%s) - t0 )) -ge 10 ] || ok=0
   else
     rest=$gate
     while [ -n "$rest" ]; do
@@ -551,13 +624,15 @@ while :; do
     done
   fi
   [ $ok = 1 ] && break
-  [ $SECONDS -lt $end ] || restore "no sign of [$gate] in $secs s"
+  [ "$(date +%s)" -lt "$end" ] || restore "no sign of [$gate] in $secs s"
 done
 if [ "$wantenv" != - ]; then
   pid=$(systemctl show -p MainPID --value "$unit")
-  for kv in $(tr "," " " <<<"$wantenv"); do
-    tr "\0" "\n" < "/proc/$pid/environ" | grep -qxF "$kv" || restore "$unit does not run with ${kv%%=*} as staged"
-  done
+  [ -r "/proc/$pid/environ" ] || restore "cannot read the environment $unit runs with"
+  while IFS= read -r kv; do
+    [ -n "$kv" ] || continue
+    tr "\0" "\n" < "/proc/$pid/environ" | grep -qxF -- "$kv" || restore "$unit does not run with ${kv%%=*} as staged"
+  done <<<"$wantenv"
 fi
 if [ "$gate" != - ]; then
   rest=$gate
@@ -570,20 +645,46 @@ fi
 echo "OK $unit"
 REMOTE
 
-# restore-unit <unit> <stamp> <mode> <bin|-> <envfile|->: undo one apply.
+# apply-poll <script> <transient unit>: WAIT while the apply runs; then its
+# result (RC <n> and its log); LOST when the unit ended and left no result.
+IFS= read -r -d '' R_APPLY_POLL <<'REMOTE' || true
+# zyn-rollout:apply-poll
+set -u
+script=$1 name=$2
+st=$(systemctl is-active "$name" 2>/dev/null || true)
+case $st in active|activating|deactivating|reloading) echo WAIT; exit 0 ;; esac
+if [ -f "$script.rc" ]; then
+  echo "RC $(cat "$script.rc")"
+  cat "$script.log" 2>/dev/null
+  rm -f "$script" "$script.run" "$script.rc" "$script.log"
+else
+  echo "LOST $name ended and left no result ($st)"
+  cat "$script.log" 2>/dev/null
+fi
+REMOTE
+
+# restore-unit <unit> <stamp> <mode> <bin|-> <envfile|->: undo one apply,
+# whatever it got to: the env file and the binary from their .bak-<stamp> when
+# this stamp made one, and this stamp's drop-in when there is one.
 IFS= read -r -d '' R_RESTORE_UNIT <<'REMOTE' || true
 # zyn-rollout:restore-unit
 set -u
 unit=$1 stamp=$2 mode=$3 bin=$4 envfile=$5
+dropin=/etc/systemd/system/$unit.service.d/zz-zyn-rollout.conf
 systemctl stop "$unit" || true
-if [ "$envfile" != - ] && [ -f "$envfile.bak-$stamp" ]; then cat "$envfile.bak-$stamp" > "$envfile"; echo "env $envfile restored"; fi
-case $mode in
-  inplace) [ -f "$bin.bak-$stamp" ] && install -m 755 "$bin.bak-$stamp" "$bin" && echo "binary $bin restored" ;;
-  split) rm -f "/etc/systemd/system/$unit.service.d/zz-zyn-rollout.conf"; systemctl daemon-reload; echo "drop-in removed" ;;
-esac
+whole=1
+if [ "$envfile" != - ] && [ -f "$envfile.bak-$stamp" ]; then
+  if cp -p "$envfile.bak-$stamp" "$envfile.r-$stamp" && mv -f "$envfile.r-$stamp" "$envfile"; then echo "env $envfile restored"; else echo "env $envfile NOT restored"; whole=0; fi
+fi
+if [ "$bin" != - ] && [ -f "$bin.bak-$stamp" ]; then
+  if install -m 755 "$bin.bak-$stamp" "$bin.r-$stamp" && mv -f "$bin.r-$stamp" "$bin"; then echo "binary $bin restored"; else echo "binary $bin NOT restored"; whole=0; fi
+fi
+if [ "$bin" != - ] && [ -f "$dropin" ] && grep -qF "$bin-$stamp" "$dropin"; then
+  rm -f "$dropin"; systemctl daemon-reload; echo "drop-in removed"
+fi
 systemctl start "$unit" || true
 sleep 5
-systemctl is-active --quiet "$unit" && echo "RESTORED $unit" || { echo "RESTORE-INCOMPLETE $unit"; exit 1; }
+if [ $whole = 1 ] && systemctl is-active --quiet "$unit"; then echo "RESTORED $unit ($mode)"; else echo "RESTORE-INCOMPLETE $unit"; exit 1; fi
 REMOTE
 
 # env-edit <env file> <stamp> [KEY=VALUE | -KEY ...]: change it in place (no
@@ -617,64 +718,157 @@ chmod 600 "$key"
 echo "PUB $("$bin" pubkey "$key")"
 REMOTE
 
-# custody-check <check bin> <unit> [--who|--all]: as the coordinator, with
-# the unit running process environment (custody variables only).
+# custody-check <check bin> <unit> [--who|--all|-] [entries] [threshold]: as
+# the coordinator, with the unit's running process environment (custody
+# variables only). Entries and threshold replace the unit's ZYN_CUSTODIANS and
+# ZYN_CUSTODY_THRESHOLD (one custodian at a time: one entry, threshold 1).
+# Round one only: nothing is signed. It prints the host's clock before and
+# after (T0=, T1=): each custodian asked logs one "signing a blind request"
+# line in that window, which phase 2e does not count against it.
 IFS= read -r -d '' R_CUSTODY_CHECK <<'REMOTE' || true
 # zyn-rollout:custody-check
 set -u
-bin=$1 unit=$2 mode=${3:-} override=${4:-}
+bin=$1 unit=$2 mode=${3:--} override=${4:-} thr=${5:-}
+[ "$mode" != - ] || mode=""
 pid=$(systemctl show -p MainPID --value "$unit")
-[ "$pid" != 0 ] || { echo "FAIL $unit is not running"; exit 1; }
+[ -n "$pid" ] && [ "$pid" != 0 ] || { echo "FAIL $unit is not running"; exit 1; }
 args=""
 for v in ZYN_CUSTODIANS ZYN_CUSTODY_THRESHOLD ZYN_VAULT_PUBLIC ZYN_CUSTODY_CLIENT_KEY ZYN_CUSTODY_CHAIN; do
   val=$(tr "\0" "\n" < "/proc/$pid/environ" | sed -n "s/^$v=//p" | head -1)
   [ -n "$val" ] && args="$args $v=$val"
 done
 [ -n "$override" ] && args="$args ZYN_CUSTODIANS=$override"
+[ -n "$thr" ] && args="$args ZYN_CUSTODY_THRESHOLD=$thr"
+echo "T0=$(date +%s)"
 env -i $args "$bin" $mode
+rc=$?
+echo "T1=$(date +%s)"
+exit $rc
 REMOTE
 
-# log-wait <unit> <secs> <regex> <bad regex>: wait for a line in this start's log.
+# log-wait <unit> <since|-> <secs> <regex> <bad regex|->: wait for a line.
+# since is a host-now time taken before the action this gates: only lines
+# after it count. "-" reads the running invocation (a check of how a unit
+# already runs, gating no action). A bad line fails at once.
 IFS= read -r -d '' R_LOG_WAIT <<'REMOTE' || true
 # zyn-rollout:log-wait
 set -u
-unit=$1 secs=$2 re=$3 bad=$4
-id=$(systemctl show -p InvocationID --value "$unit")
-end=$((SECONDS + secs))
-while [ $SECONDS -lt $end ]; do
-  log=$(journalctl "_SYSTEMD_INVOCATION_ID=$id" --no-pager -o cat 2>/dev/null || true)
-  if [ "$bad" != - ] && grep -qE "$bad" <<<"$log"; then echo "FAIL $(grep -E "$bad" <<<"$log" | tail -1)"; exit 1; fi
+unit=$1 since=$2 secs=$3 re=$4 bad=$5
+if [ "$since" = - ]; then
+  id=$(systemctl show -p InvocationID --value "$unit")
+  [ -n "$id" ] || { echo "FAIL $unit is not running"; exit 1; }
+fi
+end=$(( $(date +%s) + secs ))
+while :; do
+  if [ "$since" = - ]; then
+    log=$(journalctl "_SYSTEMD_INVOCATION_ID=$id" --no-pager -o cat 2>/dev/null) || { echo "FAIL cannot read the journal of $unit"; exit 1; }
+  else
+    log=$(journalctl -u "$unit" --since "@$since" --no-pager -o cat 2>/dev/null) || { echo "FAIL cannot read the journal of $unit"; exit 1; }
+  fi
+  if [ "$bad" != - ] && grep -qE "$bad" <<<"$log"; then echo "FAIL $(grep -E "$bad" <<<"$log" | head -1)"; exit 1; fi
   if grep -qE "$re" <<<"$log"; then echo "OK $(grep -E "$re" <<<"$log" | tail -1)"; exit 0; fi
+  [ "$(date +%s)" -lt "$end" ] || break
   sleep 15
 done
 echo "FAIL no [$re] from $unit in $secs s"; exit 1
 REMOTE
 
+# anchor-wait <unit> <since> <after epoch> <secs> <bad regex|->: the first
+# anchor for an epoch past <after> that the coordinator's running invocation
+# broadcast after <since> (a host-now time). A bad line in the same lines
+# fails at once. Exit 0 "OK epoch=<n> <line>", 1 "FAIL ...", 3 "NONE ..."
+# (no anchor in time).
+IFS= read -r -d '' R_ANCHOR_WAIT <<'REMOTE' || true
+# zyn-rollout:anchor-wait
+set -u
+unit=$1 since=$2 after=$3 secs=$4 bad=$5
+end=$(( $(date +%s) + secs ))
+while :; do
+  id=$(systemctl show -p InvocationID --value "$unit")
+  [ -n "$id" ] || { echo "FAIL $unit is not running"; exit 1; }
+  log=$(journalctl "_SYSTEMD_INVOCATION_ID=$id" --since "@$since" --no-pager -o cat 2>/dev/null) || { echo "FAIL cannot read the journal of $unit"; exit 1; }
+  if [ "$bad" != - ] && grep -qE "$bad" <<<"$log"; then echo "FAIL $(grep -E "$bad" <<<"$log" | head -1)"; exit 1; fi
+  e=$(sed -n 's/.*anchor for epoch \([0-9][0-9]*\) (root [0-9a-f]*) broadcast as .*/\1/p' <<<"$log" | awk -v a="$after" '$1 + 0 > a + 0 && (m == "" || $1 + 0 < m + 0) { m = $1 } END { if (m != "") print m }')
+  if [ -n "$e" ]; then echo "OK epoch=$e $(grep -E "anchor for epoch $e \(root" <<<"$log" | head -1)"; exit 0; fi
+  [ "$(date +%s)" -lt "$end" ] || break
+  sleep 15
+done
+echo "NONE no anchor past epoch $after from $unit in $secs s"; exit 3
+REMOTE
+
+# custodian-log <unit> <since> <blind since> <windows|-> <start re> <signed re>
+#   <would re> <refused re> <blind re>: what a custodian logged after <since>
+# (host-now times), as counts. Refusals and blind signings before <blind
+# since> (phase 2's window, while the old coordinator still asked) are not
+# counted, nor blind signings within 60 s of a window "<t0>-<t1>[,...]" (this
+# rollout's own round-one checks). journal=error when the journal cannot be read: the caller
+# takes that, and anything it cannot see, as unknown, never as clean.
+IFS= read -r -d '' R_CUSTODIAN_LOG <<'REMOTE' || true
+# zyn-rollout:custodian-log
+set -u
+set -o pipefail
+unit=$1 since=$2 bs=$3 win=$4 sre=$5 gre=$6 wre=$7 rre=$8 bre=$9
+[ "$win" != - ] || win=""
+echo "now=$(date +%s)"
+out=$(journalctl -u "$unit" --since "@$since" --no-pager -o short-unix 2>/dev/null | awk -v bs="$bs" -v win="$win" -v sre="$sre" -v gre="$gre" -v wre="$wre" -v rre="$rre" -v bre="$bre" '
+  BEGIN { n = split(win, w, ","); starts = obs = enf = other = signed = would = refused = blind = 0; oldest = ""; last = "" }
+  /^-- / { next }
+  { ts = int($1); m = $0; sub(/^[^ ]+ [^ ]+ [^ ]+ /, "", m) }
+  m ~ sre { starts++; if (oldest == "") oldest = ts
+            if (m ~ /spend policy enforce/) { enf++; last = "enforce" } else if (m ~ /spend policy observe/) { obs++; last = "observe" } else { other++; last = "other" } }
+  m ~ gre { signed++ }
+  m ~ wre { would++; if (wl == "") wl = m }
+  m ~ rre { if (ts >= bs + 0) { refused++; if (rl == "") rl = m } }
+  m ~ bre { if (ts >= bs + 0) { ex = 0; for (i = 1; i <= n; i++) { split(w[i], ab, "-"); if (ts >= ab[1] - 60 && ts <= ab[2] + 60) ex = 1 }
+            if (!ex) { blind++; if (bl == "") bl = m } } }
+  END { printf "starts=%d\nobserve_starts=%d\nenforce_starts=%d\nother_starts=%d\noldest_start=%s\nlast_start=%s\nsigned=%d\nwould=%d\nrefused=%d\nblind=%d\n", starts, obs, enf, other, oldest, last, signed, would, refused, blind
+        if (wl != "") print "would_line=" substr(wl, 1, 160)
+        if (rl != "") print "refused_line=" substr(rl, 1, 160)
+        if (bl != "") print "blind_line=" substr(bl, 1, 160) }') || { echo "journal=error"; exit 0; }
+echo "journal=ok"
+printf '%s\n' "$out"
+REMOTE
+
 # scan-preflight <new zynscan> <unit>: the new ZynScan replays the journal on a
 # spare port and must agree with the running node before anything is replaced.
+# It runs as a transient unit with the unit's own environment, in systemd's
+# order (Environment=, then each EnvironmentFile=, a later one winning), and
+# last a file of its own that moves it to 127.0.0.1:18093.
 IFS= read -r -d '' R_SCAN_PREFLIGHT <<'REMOTE' || true
 # zyn-rollout:scan-preflight
 set -u
 bin=$1 unit=$2
+name=zyn-rollout-scan-preflight
+port=18093
+[ -n "$(systemctl show -p FragmentPath --value "$unit")" ] || { echo "FAIL no unit $unit"; exit 1; }
+if ss -Hltn 2>/dev/null | awk "{print \$4}" | grep -qE "[:.]$port\$"; then echo "FAIL port $port is taken; nothing was started"; exit 1; fi
+st=$(systemctl is-active "$name" 2>/dev/null || true)
+case $st in active|activating) echo "FAIL $name is already running"; exit 1 ;; esac
 env_args=$(systemctl show -p Environment --value "$unit")
-ef=$(systemctl show -p EnvironmentFiles --value "$unit" | tr " " "\n" | grep "^/" | head -1)
-(
-  if [ -n "$ef" ]; then
-    while IFS= read -r l; do case "$l" in ZYN_*=*) export "$l" ;; esac; done < "$ef"
-  fi
-  exec env $env_args ZYN_SCAN_LISTEN=127.0.0.1:18093 "$bin"
-) > "$bin.log" 2>&1 < /dev/null &
-pid=$!
-trap "kill $pid 2>/dev/null" EXIT
-end=$((SECONDS + 2400))
-while [ $SECONDS -lt $end ]; do
-  kill -0 $pid 2>/dev/null || { echo "FAIL the new ZynScan exited"; tail -5 "$bin.log"; exit 1; }
-  if curl -s -m 10 127.0.0.1:18093/api/summary | python3 -c "import json,sys; sys.exit(0 if json.load(sys.stdin).get("agrees") is True else 1)" 2>/dev/null; then
+user=$(systemctl show -p User --value "$unit")
+# Outside /root (mode 700), so the unit's own user can run it: the binary and
+# the one setting of its own (not a secret).
+dir=/run/zyn-rollout-preflight
+rm -rf "$dir"
+install -d -m 755 "$dir" && install -m 755 "$bin" "$dir/zynscan" || { echo "FAIL cannot stage the new ZynScan in $dir"; exit 1; }
+printf "ZYN_SCAN_LISTEN=127.0.0.1:%s\n" "$port" > "$dir/listen.env"
+props=()
+[ -z "$env_args" ] || props+=(-p "Environment=$env_args")
+for f in $(systemctl show -p EnvironmentFiles --value "$unit" | tr " " "\n" | grep "^/"); do props+=(-p "EnvironmentFile=$f"); done
+props+=(-p "EnvironmentFile=$dir/listen.env")
+[ -z "$user" ] || props+=(-p "User=$user")
+trap 'systemctl stop "$name" 2>/dev/null || true; rm -rf "$dir"' EXIT
+systemd-run --unit="$name" --collect --quiet "${props[@]}" "$dir/zynscan" || { echo "FAIL systemd-run did not start the new ZynScan"; exit 1; }
+end=$(( $(date +%s) + 2400 ))
+while :; do
+  systemctl is-active --quiet "$name" || { echo "FAIL the new ZynScan exited"; journalctl -u "$name" -n 5 --no-pager -o cat 2>/dev/null; exit 1; }
+  if curl -s -m 10 "127.0.0.1:$port/api/summary" | python3 -c 'import json,sys; sys.exit(0 if json.load(sys.stdin).get("agrees") is True else 1)' 2>/dev/null; then
     echo "OK the new ZynScan agrees with the node"; exit 0
   fi
+  [ "$(date +%s)" -lt "$end" ] || break
   sleep 10
 done
-echo "FAIL the new ZynScan does not agree with the node"; tail -5 "$bin.log"; exit 1
+echo "FAIL the new ZynScan does not agree with the node"; journalctl -u "$name" -n 5 --no-pager -o cat 2>/dev/null; exit 1
 REMOTE
 
 # consts <activation-scan bin>: the activation constants the uploaded build carries.
@@ -684,14 +878,17 @@ set -eu
 "$1" consts
 REMOTE
 
-# zcash-facts <zebra port> <data dir> <chain>: Zcash tip and the bridge cursor.
+# zcash-facts <zebra port> <data dir> <chain>: the Zcash tip (empty when Zebra
+# does not answer) and the bridge cursor ("absent" when the node has no
+# cursor file, empty when it cannot be read).
 IFS= read -r -d '' R_ZCASH_FACTS <<'REMOTE' || true
 # zyn-rollout:zcash-facts
 set -u
 port=$1 data=$2 chain=$3
-tip=$(curl -s -m 15 -H content-type:application/json -d "{"jsonrpc":"2.0","id":1,"method":"getblockchaininfo","params":[]}" "127.0.0.1:$port" | python3 -c "import json,sys; print(json.load(sys.stdin)["result"]["blocks"])" 2>/dev/null || true)
+tip=$(curl -s -m 15 -H content-type:application/json -d '{"jsonrpc":"2.0","id":1,"method":"getblockchaininfo","params":[]}' "127.0.0.1:$port" | python3 -c 'import json,sys; print(int(json.load(sys.stdin)["result"]["blocks"]))' 2>/dev/null || true)
 echo "zcash_tip=$tip"
-echo "bridge_cursor=$(tr -d "[:space:]" < "$data/chain-$chain.bridge" 2>/dev/null || true)"
+f=$data/chain-$chain.bridge
+if [ ! -e "$f" ]; then echo "bridge_cursor=absent"; else echo "bridge_cursor=$(tr -d "[:space:]" < "$f" 2>/dev/null || true)"; fi
 REMOTE
 
 IFS= read -r -d '' R_MKDIR_OWNED <<'REMOTE' || true
@@ -713,10 +910,109 @@ IFS= read -r -d '' R_MIRROR_FILE <<'REMOTE' || true
 # zyn-rollout:mirror-file
 set -u
 port=$1 path=$2 secs=$3
-end=$((SECONDS + secs))
-while [ $SECONDS -lt $end ]; do
+end=$(( $(date +%s) + secs ))
+while :; do
   [ "$(curl -s -m 10 -o /dev/null -w "%{http_code}" "127.0.0.1:$port/$path")" = 200 ] && { echo "OK the mirror serves $path"; exit 0; }
+  [ "$(date +%s)" -lt "$end" ] || break
   sleep 20
 done
 echo "FAIL the mirror does not serve $path after $secs s"; exit 1
+REMOTE
+
+# detach-start <name>: a transient unit that writes /root/.<name> after 15 s.
+# detach-check <name>, from a NEW ssh session: the file appears, so a unit
+# started from a session that has ended (ssh gone, wsl.exe returned) runs to
+# its end. That is what the detached apply relies on.
+IFS= read -r -d '' R_DETACH_START <<'REMOTE' || true
+# zyn-rollout:detach-start
+set -eu
+command -v systemd-run >/dev/null || { echo "FAIL no systemd-run on this host"; exit 1; }
+rm -f "/root/.$1"
+systemd-run --unit="$1" --collect --quiet /bin/sh -c "sleep 15; echo ok > /root/.$1"
+echo "STARTED $1"
+REMOTE
+IFS= read -r -d '' R_DETACH_CHECK <<'REMOTE' || true
+# zyn-rollout:detach-check
+set -u
+end=$(( $(date +%s) + 90 ))
+while :; do
+  if [ -f "/root/.$1" ]; then rm -f "/root/.$1"; echo "OK a unit started from an ended session ran to its end"; exit 0; fi
+  [ "$(date +%s)" -lt "$end" ] || break
+  sleep 5
+done
+echo "FAIL $1 did not finish after its session ended"; exit 1
+REMOTE
+
+# blind-watch-on <unit>: while the unit's env file sets
+# ZYN_CUSTODY_UNSAFE_BLIND_MAINNET (the observe week on 26460), an hourly
+# timer says so in the journal and through zyn-alertctl once alerts are in
+# (phase 4). It switches itself off once the line is gone. Survives reboots.
+IFS= read -r -d '' R_BLIND_WATCH_ON <<'REMOTE' || true
+# zyn-rollout:blind-watch-on
+set -eu
+u=$1
+install -d -m 755 /usr/local/sbin /etc/systemd/system
+cat > /usr/local/sbin/zyn-blind-watch.t <<'ZYNWATCH'
+#!/bin/sh
+# zyn-blind-watch <unit> (ops/infra-rollout.sh phase 2, mainnet).
+u=$1
+f=$(systemctl show -p EnvironmentFiles --value "$u" | tr " " "\n" | grep "^/" | grep -v "/etc/zyn/alerts.env" | head -1)
+if [ -n "$f" ] && grep -q "^ZYN_CUSTODY_UNSAFE_BLIND_MAINNET=" "$f"; then
+  m="ZYN_CUSTODY_UNSAFE_BLIND_MAINNET is set on $u (the observe week): it signs what its policy would refuse. ops/infra-rollout.sh 2e mainnet takes it out"
+  echo "zyn-blind-watch: ALERT $m"
+  if [ -x /usr/local/bin/zyn-alertctl ]; then /usr/local/bin/zyn-alertctl send "$u" ALERT "$m" || true; fi
+else
+  echo "zyn-blind-watch: $u no longer sets ZYN_CUSTODY_UNSAFE_BLIND_MAINNET; switching off"
+  systemctl disable --now "zyn-blind-watch@$u.timer" 2>/dev/null || true
+fi
+ZYNWATCH
+chmod 755 /usr/local/sbin/zyn-blind-watch.t && mv -f /usr/local/sbin/zyn-blind-watch.t /usr/local/sbin/zyn-blind-watch
+cat > /etc/systemd/system/zyn-blind-watch@.service <<'ZYNWATCH'
+[Unit]
+Description=Alert while %i runs with ZYN_CUSTODY_UNSAFE_BLIND_MAINNET
+[Service]
+Type=oneshot
+EnvironmentFile=-/etc/zyn/alerts.env
+ExecStart=/usr/local/sbin/zyn-blind-watch %i
+ZYNWATCH
+cat > /etc/systemd/system/zyn-blind-watch@.timer <<'ZYNWATCH'
+[Unit]
+Description=Hourly: alert while %i runs with ZYN_CUSTODY_UNSAFE_BLIND_MAINNET
+[Timer]
+OnBootSec=5min
+OnUnitActiveSec=1h
+Persistent=true
+[Install]
+WantedBy=timers.target
+ZYNWATCH
+systemctl daemon-reload
+systemctl enable --now "zyn-blind-watch@$u.timer"
+systemctl is-active --quiet "zyn-blind-watch@$u.timer" || { echo "FAIL the alert timer for $u did not start"; exit 1; }
+echo "OK zyn-blind-watch@$u.timer"
+REMOTE
+IFS= read -r -d '' R_BLIND_WATCH_OFF <<'REMOTE' || true
+# zyn-rollout:blind-watch-off
+set -u
+systemctl disable --now "zyn-blind-watch@$1.timer" 2>/dev/null || true
+if systemctl is-active --quiet "zyn-blind-watch@$1.timer"; then echo "FAIL zyn-blind-watch@$1.timer still runs"; exit 1; fi
+echo "OK zyn-blind-watch@$1.timer off"
+REMOTE
+
+# put-file <path> <sha256> <mode> <base64 of the bytes>: write a file the
+# script made (never a secret), by a rename, and check its bytes.
+IFS= read -r -d '' R_PUT_FILE <<'REMOTE' || true
+# zyn-rollout:put-file
+set -eu
+f=$1 want=$2 mode=$3
+[ -d "$(dirname "$f")" ] || { echo "FAIL no directory $(dirname "$f")"; exit 1; }
+printf '%s' "$4" | base64 -d > "$f.t-zyn" 2>/dev/null || printf '%s' "$4" | base64 -D > "$f.t-zyn"
+[ "$(sha256sum "$f.t-zyn" | cut -d" " -f1)" = "$want" ] || { rm -f "$f.t-zyn"; echo "FAIL $f: the bytes are not the ones sent"; exit 1; }
+chmod "$mode" "$f.t-zyn" && mv -f "$f.t-zyn" "$f"
+echo "OK $f $(sha256sum "$f" | cut -d" " -f1)"
+REMOTE
+IFS= read -r -d '' R_RM_FILE <<'REMOTE' || true
+# zyn-rollout:rm-file
+set -u
+rm -f "$1"
+[ ! -e "$1" ] && echo "OK $1 removed" || { echo "FAIL $1 is still there"; exit 1; }
 REMOTE
