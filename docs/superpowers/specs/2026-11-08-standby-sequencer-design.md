@@ -94,7 +94,9 @@ Why the two can never both seal, given the lease: the old node seals only inside
 with a check of its mirrors. The handoff is on every mirror before the new node's wait starts. Any
 check that starts after that finds the handoff and fences. Any check that started before it covers
 less than a lease, and the new node waits a lease plus a margin. Both sides measure durations on
-their own clocks, so only clock *rates* need to agree, not their settings. What remains is a node
+their own clocks, so only clock *rates* need to agree, not their settings. One honest mirror is
+enough: a mirror can withhold the handoff, but with the quorum at all mirrors the honest one
+fences the old node. What remains is a node
 that freezes between its gate check and the seal it then records (at most one seal). The custody
 fence covers the money in that case, and the term rule makes the seal worthless to followers.
 
