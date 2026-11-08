@@ -212,7 +212,19 @@ fn a_mainnet_treasury_share_without_a_policy_does_not_start() {
     let dir = sol_share_dir("treasury");
     let said = refused(bare(26460, "ZYN_CUSTODY_TREASURY_SHARE", &dir, &[]));
     assert!(said.contains("treasury share") && said.contains("ZYN_CUSTODY_UNSAFE_BLIND_TREASURY_MAINNET"), "{}", said);
-    let said = starts(bare(26460, "ZYN_CUSTODY_TREASURY_SHARE", &dir, &[("ZYN_TREASURY_POLICY", "enforce".into()), ("ZYN_CUSTODY_LEDGER_INIT", "yes".into())]));
+    // A policy, but no replica for its view of the epoch: refused.
+    let said = refused(bare(26460, "ZYN_CUSTODY_TREASURY_SHARE", &dir, &[("ZYN_TREASURY_POLICY", "enforce".into()), ("ZYN_CUSTODY_LEDGER_INIT", "yes".into())]));
+    assert!(said.contains("ZYN_CUSTODY_REPLICA_KEYS"), "{}", said);
+    let said = starts(bare(
+        26460,
+        "ZYN_CUSTODY_TREASURY_SHARE",
+        &dir,
+        &[
+            ("ZYN_TREASURY_POLICY", "enforce".into()),
+            ("ZYN_CUSTODY_LEDGER_INIT", "yes".into()),
+            ("ZYN_CUSTODY_REPLICA_KEYS", ClientKey::from_seed([8; 32]).public_hex()),
+        ],
+    ));
     assert!(said.contains("treasury policy enforce") && said.contains("opaque payloads refused"), "{}", said);
     assert!(dir.join("treasury.jsonl").exists());
 }

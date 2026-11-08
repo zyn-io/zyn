@@ -233,7 +233,7 @@ pub fn submit_threshold(
         let signed = if zyn_custody::spend_policy::spend_ops_from_env()? {
             // CU-1: the custodians are sent the intent and compute the
             // payload themselves.
-            let (request, message) = crate::treasury_policy::object_request(chain, auth.valid_until_epoch, op);
+            let (request, message) = crate::treasury_policy::object_request(chain, auth.valid_until_epoch, op, &crate::treasury_policy::attestations_now(chain));
             if message != payload {
                 return Err("the treasury request does not compute the payload being signed".into());
             }

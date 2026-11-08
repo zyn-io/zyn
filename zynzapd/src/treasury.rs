@@ -85,7 +85,7 @@ pub fn frame_submission_across(
 
     let signed = if zyn_custody::spend_policy::spend_ops_from_env()? {
         // CU-1: the custodians are sent the intent and compute the payload.
-        let (request, message) = crate::treasury_policy::swap_request(chain, auth.valid_until_epoch, intent);
+        let (request, message) = crate::treasury_policy::swap_request(chain, auth.valid_until_epoch, intent, &crate::treasury_policy::attestations_now(chain));
         if message != payload_bytes {
             return Err("the treasury request does not compute the payload being signed".into());
         }
