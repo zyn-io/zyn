@@ -1847,6 +1847,77 @@ no share.
     open with a signed hello … update the coordinator"; envelope versions
     that differ say "signed request version N, this custodian speaks M".
 
+### The spend policy (CU-1, built 8 Nov 2026, not deployed)
+
+Until this, a custodian signed any sighash the coordinator sent, so root on
+Contabo could spend the vault. Now a custodian can be sent the **whole unsigned
+transaction** (ops 9/10, a *spend request*) and signs only what it computed
+from it: it rebuilds the sighash itself, opens every note against its
+commitment with its own viewing key, refuses padding and any fee that is not
+exactly ZIP-317, and counts everything that is not change to the vault — the
+fee included — against caps it keeps itself. Design:
+`docs/superpowers/specs/2026-10-31-custodian-spend-policy-design.md`.
+
+- **Custodian env** (Zcash share only):
+  - `ZYN_CUSTODY_POLICY=off|observe|enforce` — observe runs every check, logs
+    `observe mode — would refuse, signing anyway: …` and signs; enforce
+    refuses.
+  - `ZYN_CUSTODY_BLIND=allow|refuse` — the old blind ops 1/2. Default:
+    refuse under enforce, allow otherwise. Refused, they answer "this
+    custodian signs only spend requests it can read — update the
+    coordinator".
+  - `ZYN_CUSTODY_VAULT_FVK=<share-dir>/viewing.hex` — required with a
+    policy; 0600; must be the viewing key of this share's vault or the
+    custodian does not start.
+  - `ZYN_CUSTODY_MAX_TX_ZAT`, `ZYN_CUSTODY_MAX_DAY_ZAT`,
+    `ZYN_CUSTODY_MAX_FEE_DAY_ZAT` — defaults 1 ZEC, 2 ZEC, 0.01 ZEC. The real
+    values are the owner's. Each custodian counts what *it* signed; any spend
+    needs two, so the vault can lose at most `3 × MAX_DAY / 2` a day with the
+    coordinator rotating which two it asks.
+  - `ZYN_CUSTODY_LEDGER_INIT=yes` on the **first** start with a policy only:
+    it creates `<share-dir>/outflow.jsonl` and `outflow.created`. Unset it
+    after. A missing ledger is refused ever after, init or not — restore it
+    from backup; deleting it is not a way to reset the caps.
+  - A **mainnet** custodian (`ZYN_CUSTODY_CHAIN=26460`) with no policy does
+    not start, unless `ZYN_CUSTODY_UNSAFE_BLIND_MAINNET=yes-sign-anything-the-coordinator-sends`
+    (logged as a WARNING at start). Testnet still starts without one.
+- **Coordinator env:** `ZYN_CUSTODY_SPEND_OPS=on` makes the node send spend
+  requests for anchors and exits (default off: blind ops, as before).
+  `ZYN_CUSTODY_MAX_TX_ZAT` on the node splits exit batches so each payment's
+  outflow stays under the custodians' per-transaction cap; set it to the same
+  value as on the custodians.
+- **Files beside the share:** `outflow.jsonl` (append-only, fsynced before a
+  share is released, one line per signed spend), `outflow.created`,
+  `approvals/<digest>`. Back them up with the share.
+- **Above the caps:** the custodian refuses and logs each outflow (amount,
+  address), the fee and an **approval digest**. An operator who has checked
+  the outflows runs, on the custodian host,
+  `zyn-custodian approve <digest> [--hours 24]` (at most 168). The next
+  identical spend (same notes, same payees, same fee) is allowed once. The
+  vault needs two custodians, so a large spend needs approvals on two hosts.
+  `zyn-custodian outflow` prints the last 24 hours against the caps.
+- **Log lines to watch:** `refused a … spend:` (with the reason),
+  `observe mode — would refuse`, `signing a blind request` (a coordinator
+  still on the old ops), `approval … used`, and on the node
+  `spend round one: <custodian>: <reason>`.
+- **Rollout** (no hard cut; one custodian at a time leaves a quorum):
+  1. Custodians in observe mode: `ZYN_CUSTODY_POLICY=observe`,
+     `ZYN_CUSTODY_VAULT_FVK`, the caps, `ZYN_CUSTODY_LEDGER_INIT=yes` once.
+     Hetzner, then the Air, then WSL. Old ops keep working.
+  2. Node: `ZYN_CUSTODY_SPEND_OPS=on` and `ZYN_CUSTODY_MAX_TX_ZAT`. Watch a
+     week of observe logs: every anchor and exit should pass. Fix the node,
+     not the policy, if one does not.
+  3. `ZYN_CUSTODY_POLICY=enforce` on each custodian (blind ops are then
+     refused by default). Hetzner first.
+  Rollback at any step: back to `observe` with `ZYN_CUSTODY_BLIND=allow`; no
+  key or address changes.
+- **Still trusted:** which exits are owed (a compromised coordinator can pay
+  itself up to the caps — the custodian checks where money goes and how much,
+  not that the ledger owes it); the custodian hosts and their clocks; each
+  host's `outflow.jsonl`. The treasury, Solana and Bitcoin custodians still
+  sign blind (no mainnet funds behind SOL/BTC; the treasury policy is not
+  built).
+
 ## 4w. Keeping the signer set up (8 Sep 2026)
 
 The 8 Sep stall: the Mac's SSH tunnel to Hetzner died with a network change,

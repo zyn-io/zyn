@@ -126,6 +126,79 @@ pub enum Blind {
 pub const BLIND_REFUSED: &str =
     "this custodian signs only spend requests it can read — update the coordinator";
 
+/// How a custodian's Zcash share is to be run, from its environment.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Settings {
+    /// `None`: no spend policy (spend ops refused, blind ops served).
+    pub policy: Option<Mode>,
+    pub blind: Blind,
+    /// Set only by [`ENV_UNSAFE_BLIND_MAINNET`] on mainnet.
+    pub unsafe_blind_mainnet: bool,
+}
+
+/// Read `ZYN_CUSTODY_POLICY` (off | observe | enforce) and
+/// `ZYN_CUSTODY_BLIND` (allow | refuse; default refuse under enforce, allow
+/// otherwise) for `chain`.
+///
+/// On mainnet a custodian with no spend policy does not start, unless
+/// [`ENV_UNSAFE_BLIND_MAINNET`] is exactly [`UNSAFE_BLIND_MAINNET_YES`]: an
+/// install that forgot the policy must not quietly sign whatever the
+/// coordinator sends. The rollout decides, by name.
+pub fn settings(get: &dyn Fn(&str) -> Option<String>, chain: u32) -> Result<Settings, String> {
+    let val = |k: &str| get(k).map(|v| v.trim().to_ascii_lowercase()).filter(|v| !v.is_empty());
+    let policy = match val(ENV_POLICY).as_deref() {
+        None | Some("off") => None,
+        Some("observe") => Some(Mode::Observe),
+        Some("enforce") => Some(Mode::Enforce),
+        Some(other) => return Err(format!("{} must be off, observe or enforce, not {:?}", ENV_POLICY, other)),
+    };
+    let blind = match val(ENV_BLIND).as_deref() {
+        None => {
+            if policy == Some(Mode::Enforce) {
+                Blind::Refuse
+            } else {
+                Blind::Allow
+            }
+        }
+        Some("allow") => Blind::Allow,
+        Some("refuse") => Blind::Refuse,
+        Some(other) => return Err(format!("{} must be allow or refuse, not {:?}", ENV_BLIND, other)),
+    };
+    if policy.is_none() && blind == Blind::Refuse {
+        return Err(format!(
+            "{}=refuse with no {}: this custodian could sign nothing; set {}=observe or enforce",
+            ENV_BLIND, ENV_POLICY, ENV_POLICY
+        ));
+    }
+    let unsafe_raw = get(ENV_UNSAFE_BLIND_MAINNET).filter(|v| !v.trim().is_empty());
+    let unsafe_blind_mainnet = match unsafe_raw.as_deref().map(str::trim) {
+        None => false,
+        Some(UNSAFE_BLIND_MAINNET_YES) => true,
+        Some(_) => {
+            return Err(format!(
+                "{} is set but not to {:?}; unset it, or set it exactly",
+                ENV_UNSAFE_BLIND_MAINNET, UNSAFE_BLIND_MAINNET_YES
+            ))
+        }
+    };
+    if chain == MAINNET_CHAIN && policy.is_none() && !unsafe_blind_mainnet {
+        return Err(format!(
+            "this is a mainnet custodian (chain {}) with no spend policy: it would sign any transaction the \
+             coordinator sends. Set {}=observe or enforce with {}, {}, {} and {} — or, to run without one \
+             anyway, {}={}",
+            MAINNET_CHAIN,
+            ENV_POLICY,
+            ENV_VAULT_FVK,
+            ENV_MAX_TX,
+            ENV_MAX_DAY,
+            ENV_MAX_FEE_DAY,
+            ENV_UNSAFE_BLIND_MAINNET,
+            UNSAFE_BLIND_MAINNET_YES
+        ));
+    }
+    Ok(Settings { policy, blind, unsafe_blind_mainnet: unsafe_blind_mainnet && chain == MAINNET_CHAIN })
+}
+
 // ---- refusals ----
 
 /// Why a spend was refused. Always said, always logged.
@@ -659,6 +732,19 @@ pub fn load_fvk(path: &Path) -> Result<FullViewingKey, String> {
     FullViewingKey::from_bytes(&b).ok_or_else(|| format!("{}: {} is not an Orchard full viewing key", ENV_VAULT_FVK, path.display()))
 }
 
+/// Refuse a viewing key that is not this share's vault's: its spend key must
+/// be the group key, or no spend would ever verify.
+pub fn fvk_matches(fvk: &FullViewingKey, group: &reddsa::frost::redpallas::VerifyingKey) -> Result<(), String> {
+    let ak = group.serialize().map_err(|_| "the group key does not serialize".to_string())?;
+    if fvk.to_bytes()[..32] != ak[..] {
+        return Err(format!(
+            "{} is not this vault's viewing key: its spend key is not the share's group key",
+            ENV_VAULT_FVK
+        ));
+    }
+    Ok(())
+}
+
 /// The Zcash network a Zyn chain's vault is on.
 pub fn network_for_chain(chain: u32) -> Network {
     if chain == MAINNET_CHAIN {
@@ -683,13 +769,7 @@ impl SpendPolicy {
         approvals: Approvals,
         log: Log,
     ) -> Result<SpendPolicy, String> {
-        let ak = group.serialize().map_err(|_| "the group key does not serialize".to_string())?;
-        if fvk.to_bytes()[..32] != ak[..] {
-            return Err(format!(
-                "{} is not this vault's viewing key: its spend key is not the share's group key",
-                ENV_VAULT_FVK
-            ));
-        }
+        fvk_matches(&fvk, group)?;
         Ok(SpendPolicy { mode, fvk, network: network_for_chain(chain), chain, caps, ledger, approvals, log })
     }
 
@@ -1545,6 +1625,35 @@ mod tests {
         let ledger = Ledger::open(&dir.join("outflow.jsonl"), true, NOW).unwrap();
         let r = SpendPolicy::new(Mode::Enforce, other.fvk.clone(), &v.group(), CHAIN, Caps::default(), ledger, Approvals::new(dir.join("a")), Box::new(|_| {}));
         assert!(r.err().unwrap().contains("not this vault's viewing key"));
+    }
+
+    fn env_of(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
+        let m: std::collections::BTreeMap<String, String> = pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        move |k: &str| m.get(k).cloned()
+    }
+
+    #[test]
+    fn a_mainnet_custodian_without_a_policy_does_not_start() {
+        let e = settings(&env_of(&[]), MAINNET_CHAIN).unwrap_err();
+        assert!(e.contains("no spend policy") && e.contains(ENV_UNSAFE_BLIND_MAINNET), "{}", e);
+        assert!(settings(&env_of(&[(ENV_POLICY, "off")]), MAINNET_CHAIN).is_err());
+        // Only the exact, loudly named value overrides it.
+        assert!(settings(&env_of(&[(ENV_UNSAFE_BLIND_MAINNET, "yes")]), MAINNET_CHAIN).is_err());
+        let s = settings(&env_of(&[(ENV_UNSAFE_BLIND_MAINNET, UNSAFE_BLIND_MAINNET_YES)]), MAINNET_CHAIN).unwrap();
+        assert_eq!(s, Settings { policy: None, blind: Blind::Allow, unsafe_blind_mainnet: true });
+        // With a policy it starts; enforce refuses blind ops unless told.
+        let s = settings(&env_of(&[(ENV_POLICY, "enforce")]), MAINNET_CHAIN).unwrap();
+        assert_eq!((s.policy, s.blind), (Some(Mode::Enforce), Blind::Refuse));
+        let s = settings(&env_of(&[(ENV_POLICY, "enforce"), (ENV_BLIND, "allow")]), MAINNET_CHAIN).unwrap();
+        assert_eq!(s.blind, Blind::Allow);
+        let s = settings(&env_of(&[(ENV_POLICY, "observe")]), MAINNET_CHAIN).unwrap();
+        assert_eq!((s.policy, s.blind), (Some(Mode::Observe), Blind::Allow));
+        // Testnet keeps working as before.
+        assert_eq!(settings(&env_of(&[]), CHAIN).unwrap().policy, None);
+        // Nonsense is refused, never read as a default.
+        assert!(settings(&env_of(&[(ENV_POLICY, "enforcing")]), CHAIN).is_err());
+        assert!(settings(&env_of(&[(ENV_BLIND, "no")]), CHAIN).is_err());
+        assert!(settings(&env_of(&[(ENV_BLIND, "refuse")]), CHAIN).is_err(), "nothing could be signed");
     }
 
     #[test]

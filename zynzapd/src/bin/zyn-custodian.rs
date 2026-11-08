@@ -23,6 +23,29 @@
 //!                             chain are refused
 //! ```
 //!
+//! The Zcash share's spend policy (CU-1,
+//! `docs/superpowers/specs/2026-10-31-custodian-spend-policy-design.md`):
+//!
+//! ```text
+//!   ZYN_CUSTODY_POLICY         off | observe | enforce (off if unset). With a
+//!                              policy the custodian reads every spend request
+//!                              (ops 9/10) and checks every output and the caps
+//!   ZYN_CUSTODY_BLIND          allow | refuse: whether the old blind ops (a bare
+//!                              sighash) are served; refuse by default under
+//!                              enforce, allow otherwise
+//!   ZYN_CUSTODY_VAULT_FVK      the vault viewing key file (viewing.hex, 0600) —
+//!                              required with a policy
+//!   ZYN_CUSTODY_MAX_TX_ZAT     largest outflow (outputs + fee) per transaction
+//!   ZYN_CUSTODY_MAX_DAY_ZAT    largest outflow in any rolling 24 h
+//!   ZYN_CUSTODY_MAX_FEE_DAY_ZAT  largest total of fees in any rolling 24 h
+//!   ZYN_CUSTODY_LEDGER_INIT    yes, on the first start only: create the empty
+//!                              outflow ledger (<share>/outflow.jsonl)
+//!   ZYN_CUSTODY_UNSAFE_BLIND_MAINNET
+//!                              a mainnet (chain 26460) custodian refuses to start
+//!                              with no policy unless this is exactly
+//!                              yes-sign-anything-the-coordinator-sends
+//! ```
+//!
 //! The coordinator side (the node, the bridges, `zyn-claim`, `zyn-team-vote`)
 //! signs its requests with the key file named by `ZYN_CUSTODY_CLIENT_KEY`:
 //!
@@ -30,6 +53,11 @@
 //!   zyn-custodian keygen <file>   write a new coordinator key (0600) and
 //!                                 print its public half for the custodians
 //!   zyn-custodian pubkey <file>   print an existing key file's public half
+//!   zyn-custodian approve <digest> [--hours N]
+//!                                 allow one spend past the caps (the digest
+//!                                 its refusal logged), once, for N hours (24)
+//!   zyn-custodian outflow         the last 24 hours' outflow and fees, and
+//!                                 the caps
 //! ```
 
 use std::path::PathBuf;
@@ -106,12 +134,129 @@ fn keytool(args: &[String]) -> bool {
                 std::process::exit(1);
             }
         },
+        (Some("approve"), Some(digest)) => {
+            approve(digest, &args[3..]);
+            true
+        }
+        (Some("outflow"), None) => {
+            outflow();
+            true
+        }
         (Some(_), _) => {
-            eprintln!("usage: zyn-custodian [keygen <file> | pubkey <file>]  (no arguments: serve)");
+            eprintln!("usage: zyn-custodian [keygen <file> | pubkey <file> | approve <digest> [--hours N] | outflow]  (no arguments: serve)");
             std::process::exit(2);
         }
         _ => false,
     }
+}
+
+fn die(msg: &str) -> ! {
+    eprintln!("zyn-custodian: {}", msg);
+    std::process::exit(1);
+}
+
+fn share_dir() -> PathBuf {
+    std::env::var("ZYN_CUSTODY_SHARE")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| die("ZYN_CUSTODY_SHARE (the Zcash share directory) is not set"))
+}
+
+/// `approve <digest> [--hours N]`: write `<share>/approvals/<digest>`.
+fn approve(digest: &str, rest: &[String]) {
+    use zyn_custody::spend_policy::{unhex32, Approvals, MAX_APPROVAL_HOURS};
+    let Some(d) = unhex32(digest) else { die("the digest is 64 hex characters, as the refusal logged it") };
+    let hours = match rest {
+        [] => 24,
+        [flag, n] if flag == "--hours" => n.parse::<u64>().unwrap_or_else(|_| die("--hours takes a whole number")),
+        _ => die("usage: zyn-custodian approve <digest> [--hours N]"),
+    };
+    if hours == 0 || hours > MAX_APPROVAL_HOURS {
+        die(&format!("an approval lasts 1 to {} hours", MAX_APPROVAL_HOURS));
+    }
+    let dir = share_dir().join("approvals");
+    match Approvals::new(dir).approve(&d, hours, now_secs()) {
+        Ok(p) => {
+            eprintln!(
+                "zyn-custodian: approved {} for {} hour(s), once: {}. The vault needs a second custodian's approval for the same digest.",
+                digest.trim(),
+                hours,
+                p.display()
+            );
+        }
+        Err(e) => die(&e),
+    }
+}
+
+/// `outflow`: the rolling sums against the caps.
+fn outflow() {
+    let path = share_dir().join("outflow.jsonl");
+    let ledger = zyn_custody::outflow::Ledger::open(&path, false, now_secs()).unwrap_or_else(|e| die(&e));
+    let caps = zyn_custody::spend_policy::Caps::from_env().unwrap_or_else(|e| die(&e));
+    let s = ledger.sums(now_secs(), None);
+    println!("outflow last 24 h: {} zat of {} (per transaction {})", s.outflow, caps.max_day_zat, caps.max_tx_zat);
+    println!("fees last 24 h:    {} zat of {}", s.fee, caps.max_fee_day_zat);
+    println!("ledger lines:      {}", ledger.entries().len());
+}
+
+/// The Zcash participant, with the spend policy its environment names.
+fn zcash_participant(
+    dir: &PathBuf,
+    keys: zyn_custody::ceremony::ThresholdKeys<Zcash>,
+    chain: u32,
+) -> zyn_custody::custodian::Participant {
+    use zyn_custody::spend_policy::{self as sp, Approvals, Caps, Mode, SpendPolicy};
+    let get = |k: &str| std::env::var(k).ok();
+    let settings = sp::settings(&get, chain).unwrap_or_else(|e| die(&e));
+    let policy = match settings.policy {
+        None => {
+            if settings.unsafe_blind_mainnet {
+                eprintln!("zyn-custodian: WARNING: mainnet custodian with NO SPEND POLICY ({} is set) — it signs any transaction the coordinator sends", sp::ENV_UNSAFE_BLIND_MAINNET);
+            } else {
+                eprintln!("zyn-custodian: no spend policy ({} unset): this custodian signs blind requests and refuses spend requests", sp::ENV_POLICY);
+            }
+            None
+        }
+        Some(mode) => {
+            let fvk_path = std::env::var(sp::ENV_VAULT_FVK)
+                .ok()
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| die(&format!("{} is required with {} (the vault viewing key file, viewing.hex)", sp::ENV_VAULT_FVK, sp::ENV_POLICY)));
+            let fvk = sp::load_fvk(std::path::Path::new(&fvk_path)).unwrap_or_else(|e| die(&e));
+            let group = *keys.public_package.verifying_key();
+            // Everything checked before the ledger is touched: a start that
+            // fails must not leave a ledger behind for the next one.
+            sp::fvk_matches(&fvk, &group).unwrap_or_else(|e| die(&e));
+            let caps = Caps::from_env().unwrap_or_else(|e| die(&e));
+            let init = std::env::var(sp::ENV_LEDGER_INIT).map(|v| v.trim() == "yes").unwrap_or(false);
+            let ledger = zyn_custody::outflow::Ledger::open(&dir.join("outflow.jsonl"), init, now_secs()).unwrap_or_else(|e| die(&e));
+            let policy = SpendPolicy::new(
+                mode,
+                fvk,
+                &group,
+                chain,
+                caps,
+                ledger,
+                Approvals::new(dir.join("approvals")),
+                Box::new(|s: &str| eprintln!("{}", s)),
+            )
+            .unwrap_or_else(|e| die(&e));
+            let sums = policy.ledger().sums(now_secs(), None);
+            eprintln!(
+                "zyn-custodian: spend policy {} — caps {} zat per transaction, {} per 24 h, fees {} per 24 h; last 24 h: {} out, {} in fees; blind requests {}",
+                if mode == Mode::Enforce { "enforce" } else { "observe (signs what it would refuse, and logs it)" },
+                caps.max_tx_zat,
+                caps.max_day_zat,
+                caps.max_fee_day_zat,
+                sums.outflow,
+                sums.fee,
+                if settings.blind == sp::Blind::Allow { "served" } else { "refused" }
+            );
+            Some(policy)
+        }
+    };
+    zyn_custody::custodian::Participant::with_policy(keys, policy, settings.blind)
 }
 
 fn main() {
@@ -166,7 +311,7 @@ fn main() {
     if let Some(dir) = &zcash_dir {
         let (id, keys) = one_share::<Zcash>(dir, "zcash");
         held.push(format!("zcash {}", id));
-        custodian.zcash = Some(zyn_custody::custodian::Participant::new(keys));
+        custodian.zcash = Some(zcash_participant(dir, keys, gate.chain()));
     }
     if let Some(dir) = &solana_dir {
         let (id, keys) = one_share::<Solana>(dir, "solana");
