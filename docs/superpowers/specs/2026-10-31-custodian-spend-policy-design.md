@@ -370,3 +370,103 @@ digest, approvals, caps, settings), `outflow.rs` (ledger), `custodian.rs` / `cus
   - *SOL and BTC*: no output-reading policy; their shares refuse mainnet without
     `ZYN_CUSTODY_UNSAFE_BLIND_SOL_BTC_MAINNET`, because no mainnet funds sit behind FROST SOL
     or BTC custodians (the mainnet SOL vault is a Squads multisig; BTC is signet).
+
+## Addendum (8 Nov 2026, `infra-fix-engine`): every exit is paid exactly once
+
+Written after the pre-rollout reviews (custody H2, M6; standby S-1, S-2, S-5). Before this, "an exit is
+paid once" was a per-custodian memory: each custodian refused an exit it had itself signed for, the
+coordinator alone decided when `SettleExit` was recorded, and a promotion trusted the txids and
+heights the mirror's index printed.
+
+### The property
+
+> **For every exit index `X` of a chain, at most one Zcash transaction that pays `X` can ever be
+> mined; and once one is broadcast, every party that could pay `X` again (any custodian pair, the
+> same node after a restart, a promoted standby) knows of it until it is final or provably dead.**
+
+It must hold with Contabo (coordinator, sequencer, FVK) **plus any one custodian host** taken, and
+with a mirror token taken. "Exactly" also needs "at least once"; that part stays the ledger's (an
+exit is owed until settled and the node keeps paying owed exits), and is not a security property
+here.
+
+### Why the per-custodian check cannot be repaired by sharing information
+
+With 3 custodians, threshold 2 and one custodian `C` taken, the coordinator gets `{C, A}` to sign a
+payment of `X` and `{C, B}` to sign another from other notes. It can do both **before broadcasting
+either**. Nothing an honest custodian could look up at signing time — its own ledger, the replicas'
+attestations, a Zcash view, the mempool — shows the other transaction, because it does not exist
+anywhere yet. So the options that only add information (replicas attesting "paid or in flight",
+custodians scanning Zcash for transactions carrying the exit's id, recording `SettleExit` earlier)
+narrow the window but do not close it. Quorum arithmetic says the same thing: two signing sets of
+size 2 out of 3 can intersect only in `C`. For agreement among custodians alone to be safe with one
+Byzantine custodian, the sets that must agree have to intersect in an honest one: `2q − n > 1`, so
+`q = n = 3`.
+
+The only other place agreement can come from is Zcash itself: make the two payments **conflict**
+(share a nullifier) so that only one can be mined. That needs a note chain the custodians can follow
+without a Zcash view ("every vault spend spends the previous one's baton note, created in the same
+action"). It is sound, but it needs the payout builder to pair a specific spend with a specific
+output inside one action, and it serialises the two pools into one chain; neither exists today and
+both are deep changes to the builder. Recorded as the follow-up that would restore 2-of-3 liveness
+for exits.
+
+### What is built
+
+1. **An exit payment is signed by every custodian** (`ZYN_CUSTODY_EXIT_SIGNERS=all`, the default,
+   on the custodians and on the node). A custodian releases its share of a transaction that pays an
+   exit only if the round-two signing package names every share of the vault. Every custodian then
+   holds the payment in its own ledger, so the existing rule — *an exit already signed for in a
+   payment that can still land is refused unless the new payment spends a note in common with it* —
+   holds across custodians. Two honest custodians must both sign every payment of `X`; each refuses
+   the second. Anchors alone stay 2-of-3. **Cost:** while any custodian is down, exits wait (the
+   anchor still goes out alone, see H1 below). `ZYN_CUSTODY_EXIT_SIGNERS=threshold` restores 2-of-3
+   for exits and with it the per-custodian bound: `X` can then be paid at most once per honest
+   custodian, inside the caps. That is the user's call; the default is the safe one.
+2. **Exit memory is never pruned** while it can matter (M6): a ledger line that pays exits and has
+   not lapsed is kept forever, past `KEEP_SECS`. A line lapses only on the custodian's own Zcash
+   view (unknown 30 blocks past expiry, the code compared exactly with `-5`), never on time. So "the
+   coordinator withholds `SettleExit` for 90 days" no longer re-opens an exit.
+3. **Each payment names its exits on Zcash.** The vault's change output of every exit-paying
+   transaction (alone or riding an anchor) carries a `ZYX` memo: tag, version, chain, and the exit
+   indices it pays. The custodian requires exactly one such memo, decrypted with its own viewing key
+   from an output it opened, naming exactly the exits it matched. Anchors alone carry none. Anyone
+   with the vault viewing key — a replica, the promotion scan, an outside verifier — can now find
+   every payment of `X` on Zcash without the coordinator's word. The node's deposit scanner treats
+   `ZYX` like an anchor memo: recorded, never credited.
+4. **Promotion follows payments it did not make** (S-1, S-2, S-5). The promotion scan
+   - looks up every in-range anchor txid on the standby's **own** Zebra, takes the height from
+     there, and checks that the transaction is the vault's and carries that anchor's memo; the
+     index's txid and height are never used to explain a vault send;
+   - explains a vault send only by memos it decoded from that transaction: an anchor of this
+     history, or a `ZYX` memo; a vault send with an outflow the vault's OVK recovers and no `ZYX`
+     memo is unexplained and stops the promotion;
+   - starts no later than the anchor before the oldest exit the rebuilt state still owes, not at the
+     last anchor;
+   - writes every owed exit it found paid into the new data directory's `exits-inflight`, with the
+     raw transaction and its expiry, so the new node follows it to `SettleExit` (or releases it if it
+     expires unseen) instead of paying again;
+   - refuses to run until Zcash is past the custody rotation's height plus the transaction expiry
+     delta plus the confirmation depth, and refuses while the mempool holds a transaction spending a
+     vault note.
+   Replicas remember each verified anchor's txid and height and treat a change as a second history.
+
+### Why the other suggestions were not taken as the mechanism
+
+- *Replicas attest "paid or in flight (txid)"*: useful for display, not for safety — see the
+  withholding argument above. Replicas still attest only unpaid exits.
+- *Record `SettleExit` before a second payout is considered*: with (1) and (2) every custodian
+  already refuses the second payout until the first is final-and-settled or provably dead; a VM rule
+  could not see Zcash anyway. No VM change is needed for this property, so none is made. (The
+  treasury fix, M3, does change the VM behind a `u64::MAX` gate; see the code.)
+- *Custodians refusing an exit while any transaction carrying its id is unexpired*: that is the
+  existing rule, made global by (1). A custodian without a Zcash view never lapses a line; the
+  node rebuilds a payment over the same notes, or an operator approves.
+
+### What is still trusted
+
+- At least one honest custodian per payment (now: every custodian signs, so the honest ones do).
+- The replicas for *which* exits exist (H3): on mainnet a custodian refuses to start trusting fewer
+  than two replica keys or a quorum below two unless `ZYN_CUSTODY_UNSAFE_SINGLE_REPLICA` says
+  otherwise, by name.
+- In observe mode or with blind ops nothing above applies; on mainnet both now need the named
+  unsafe override (L1).
