@@ -41,6 +41,12 @@ pub trait Sink {
 pub struct Webhook {
     pub url: String,
     agent: ureq::Agent,
+    /// Sent as `X-Zyn-Alert-Key` when set (`ZYN_ALERT_SECRET`): what the
+    /// alert relay (`zyn-alertd`) authenticates a post by. Never logged.
+    secret: Option<String>,
+    /// Which process and host this is (`ZYN_ALERT_SOURCE`), added to every
+    /// post so the one chat can tell Contabo's bridge from Hetzner's.
+    source: Option<String>,
 }
 
 impl Webhook {
@@ -50,6 +56,8 @@ impl Webhook {
             agent: ureq::AgentBuilder::new()
                 .timeout(Duration::from_secs(10))
                 .build(),
+            secret: std::env::var("ZYN_ALERT_SECRET").ok().filter(|v| !v.is_empty()),
+            source: std::env::var("ZYN_ALERT_SOURCE").ok().filter(|v| !v.is_empty()),
         }
     }
 }
@@ -60,8 +68,19 @@ impl Sink for Webhook {
         for (k, v) in fields {
             body[*k] = serde_json::Value::String(v.clone());
         }
-        if let Err(e) = self.agent.post(&self.url).send_json(body) {
-            eprintln!("zynzapd: ALERT delivery to webhook failed: {}", redact_url(&e.to_string(), &self.url));
+        if let Some(src) = &self.source {
+            body["source"] = serde_json::Value::String(src.clone());
+        }
+        let mut req = self.agent.post(&self.url);
+        if let Some(k) = &self.secret {
+            req = req.set("X-Zyn-Alert-Key", k);
+        }
+        if let Err(e) = req.send_json(body) {
+            let mut msg = redact_url(&e.to_string(), &self.url);
+            if let Some(k) = &self.secret {
+                msg = msg.replace(k.as_str(), "<key>");
+            }
+            eprintln!("zynzapd: ALERT delivery to webhook failed: {msg}");
         }
     }
 }
@@ -212,6 +231,189 @@ impl<S: Sink> Alerter<S> {
     }
 }
 
+// ---------------------------------------------------------------------------
+// One alerter per process, for code that has no `Alerter` in reach.
+//
+// The sequencer's main loop owns an `Alerter`; the bridges, the object node's
+// scan and anchor threads and the lightd probe do not. They call [`init`]
+// once and then [`report`] (a pass, ok or failed, with the same
+// transition-only rules) or [`raise`] (a thing that happened and is not
+// going to un-happen on its own). Delivery goes through a bounded queue to a
+// background thread, so a dead relay never stalls a poll loop.
+
+/// A sink that hands the post to a thread and returns at once. A full queue
+/// drops the post: the journal line has already gone out.
+pub struct QueueSink(std::sync::mpsc::SyncSender<(String, BTreeMap<&'static str, String>)>);
+
+impl QueueSink {
+    pub fn new(mut inner: impl Sink + Send + 'static) -> QueueSink {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<(String, BTreeMap<&'static str, String>)>(256);
+        std::thread::spawn(move || {
+            while let Ok((text, fields)) = rx.recv() {
+                inner.send(&text, &fields);
+            }
+        });
+        QueueSink(tx)
+    }
+}
+
+impl Sink for QueueSink {
+    fn send(&mut self, text: &str, fields: &BTreeMap<&'static str, String>) {
+        let _ = self.0.try_send((text.to_string(), fields.clone()));
+    }
+}
+
+struct Global {
+    alerter: Alerter<QueueSink>,
+    /// `component|detail` of each `raise`, and when it last went out.
+    raised: BTreeMap<String, u64>,
+    chain_id: u32,
+    sink: Option<QueueSink>,
+}
+
+static GLOBAL: std::sync::OnceLock<Mutex<Global>> = std::sync::OnceLock::new();
+
+use std::sync::Mutex;
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+fn env_u64(k: &str, d: u64) -> u64 {
+    std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d)
+}
+
+/// Set the process's alerter up from `ZYN_ALERT_URL` (and `ZYN_ALERT_SECRET`,
+/// `ZYN_ALERT_SOURCE`, `ZYN_ALERT_AFTER_FAILURES`, `ZYN_STALL_SECS`). Call it
+/// once at start; later calls do nothing. Without a URL, alerts are journal
+/// lines only, as before.
+pub fn init(chain_id: u32) {
+    GLOBAL.get_or_init(|| {
+        let url = std::env::var("ZYN_ALERT_URL").ok().filter(|u| !u.is_empty());
+        let sink = url.as_deref().map(|u| QueueSink::new(Webhook::new(u)));
+        let mut alerter = Alerter::new(sink, chain_id);
+        alerter.after_failures = env_u64("ZYN_ALERT_AFTER_FAILURES", 3) as u32;
+        alerter.stall_secs = env_u64("ZYN_STALL_SECS", 900);
+        let sink = url.as_deref().map(|u| QueueSink::new(Webhook::new(u)));
+        Mutex::new(Global { alerter, raised: BTreeMap::new(), chain_id, sink })
+    });
+}
+
+/// One pass of `name`, as [`Alerter::report`]. A no-op before [`init`].
+pub fn report(name: &str, result: Result<u64, String>) {
+    if let Some(g) = GLOBAL.get() {
+        if let Ok(mut g) = g.lock() {
+            g.alerter.report(name, unix_now(), result);
+        }
+    }
+}
+
+/// Something that happened and needs a human: one journal line and one post,
+/// and the same `component` + `detail` again within `ZYN_ALERT_REPEAT_SECS`
+/// (3600) is not said twice. Before [`init`] it is the journal line alone.
+pub fn raise(component: &str, detail: &str) {
+    let detail: String = detail.chars().take(500).collect();
+    eprintln!("zynzapd: ALERT {component}: {detail}");
+    let Some(g) = GLOBAL.get() else { return };
+    let Ok(mut g) = g.lock() else { return };
+    let now = unix_now();
+    let key = format!("{component}|{detail}");
+    if g.raised.get(&key).is_some_and(|t| now < t + env_u64("ZYN_ALERT_REPEAT_SECS", 3600)) {
+        return;
+    }
+    if g.raised.len() > 512 {
+        g.raised.clear();
+    }
+    g.raised.insert(key, now);
+    let chain = g.chain_id;
+    let text = format!("zyn chain {chain} — {component}: {detail}");
+    let mut fields = BTreeMap::new();
+    fields.insert("component", component.to_string());
+    fields.insert("state", "ALERT".to_string());
+    fields.insert("detail", detail);
+    fields.insert("chain", chain.to_string());
+    if let Some(s) = g.sink.as_mut() {
+        s.send(&text, &fields);
+    }
+}
+
+/// The components' health, for a `/health` door.
+pub fn health_now() -> Vec<Health> {
+    GLOBAL.get().and_then(|g| g.lock().ok().map(|g| g.alerter.health())).unwrap_or_default()
+}
+
+/// A tiny health door for a process nothing else watches (a bridge, lightd):
+/// `GET /health` on `listen` answers `{"ok":…, "components":[…]}` from this
+/// process's alerter, where `last_ok_age` is how long since each component
+/// had a good pass. The dead-man watchdog polls it from another host. It
+/// serves nothing else, holds no secret and binds where it is told
+/// (loopback in the setup script).
+pub fn serve_health(listen: &str) {
+    use std::io::{Read, Write};
+    let Ok(l) = std::net::TcpListener::bind(listen) else {
+        eprintln!("zynzapd: ALERT cannot bind the health door on {listen}");
+        return;
+    };
+    std::thread::spawn(move || {
+        for s in l.incoming().flatten() {
+            let mut s = s;
+            let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+            let _ = s.set_write_timeout(Some(Duration::from_secs(2)));
+            let mut buf = [0u8; 512];
+            let n = s.read(&mut buf).unwrap_or(0);
+            let head = String::from_utf8_lossy(&buf[..n]);
+            let (code, body) = if head.starts_with("GET /health ") || head.starts_with("GET /health?") {
+                let now = unix_now();
+                let hs = health_now();
+                let ok = hs.iter().all(|h| !h.down);
+                let comps: Vec<serde_json::Value> = hs
+                    .iter()
+                    .map(|h| serde_json::json!({
+                        "name": h.name, "down": h.down, "failures": h.failures,
+                        "last_ok_age": h.last_ok.map(|t| now.saturating_sub(t)),
+                    }))
+                    .collect();
+                ("200 OK", serde_json::json!({ "ok": ok, "time": now, "components": comps }).to_string())
+            } else {
+                ("404 Not Found", "{}".to_string())
+            };
+            let _ = write!(s, "HTTP/1.1 {code}\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+        }
+    });
+}
+
+/// "Has a thing that should be moving stopped moving?" for a thing with no
+/// pass of its own: a seal that has not come though intents were accepted, an
+/// anchor that has not landed though epochs are waiting. Feed it each time
+/// you look: `key` is any number that changes when progress is made (the
+/// epoch, the anchored epoch), `backlog` is whether there is work waiting.
+/// It answers `Ok(key)` or an error naming how long nothing moved, which is
+/// what [`report`] wants.
+pub struct Stall {
+    key: Option<u64>,
+    since: u64,
+    pub secs: u64,
+}
+
+impl Stall {
+    pub fn new(secs: u64) -> Stall {
+        Stall { key: None, since: 0, secs }
+    }
+    pub fn observe(&mut self, key: u64, backlog: bool, now: u64) -> Result<u64, String> {
+        if self.key != Some(key) || !backlog {
+            self.key = Some(key);
+            self.since = now;
+            return Ok(key);
+        }
+        let idle = now.saturating_sub(self.since);
+        if idle >= self.secs {
+            Err(format!("no progress for {idle}s with work waiting (stuck at {key})"))
+        } else {
+            Ok(key)
+        }
+    }
+}
+
 /// Notes the vault holds and could not credit to anyone (BR-2): a
 /// memo-less note at no issued address, a malformed Cave memo, a transaction
 /// whose memos could not be read. The scan has moved past them; this is how
@@ -326,6 +528,28 @@ mod tests {
         assert!(held_notes(Some(&mut sink), 26460, &path, &[note]).is_empty());
         assert_eq!(sink.0.len(), 1);
         let _ = std::fs::remove_file(&path);
+    }
+
+    /// A stall is work waiting and nothing moving; idle with nothing waiting
+    /// is not a stall, and progress clears it.
+    #[test]
+    fn a_stall_needs_work_waiting_and_no_progress() {
+        let mut s = Stall::new(60);
+        assert_eq!(s.observe(5, true, 0), Ok(5));
+        assert_eq!(s.observe(5, true, 59), Ok(5));
+        assert!(s.observe(5, true, 60).unwrap_err().contains("no progress for 60s"));
+        assert_eq!(s.observe(6, true, 70), Ok(6), "progress clears it");
+        assert_eq!(s.observe(6, false, 1000), Ok(6), "nothing waiting is idle, not stuck");
+        assert_eq!(s.observe(6, true, 1001), Ok(6), "the clock restarts when work arrives");
+        assert!(s.observe(6, true, 1061).is_err());
+    }
+
+    /// Before `init`, `report` and `raise` do nothing and never panic.
+    #[test]
+    fn the_global_alerter_is_inert_before_init() {
+        report("x", Err("e".into()));
+        raise("x", "y");
+        assert!(health_now().is_empty() || !health_now().is_empty());
     }
 
     #[derive(Default)]

@@ -2,6 +2,7 @@
 //! process. `main.rs` is a thin shell over this.
 
 pub mod alert;
+pub mod relay;
 pub mod anchor;
 pub mod allocation;
 pub mod attend;
