@@ -4,7 +4,7 @@ import { createServer, type IncomingMessage, type ServerResponse } from 'node:ht
 import type { AddressInfo } from 'node:net';
 import {
   ZynClient, ZynRpcError, ZynProtocolError, ZynTransportError, ZynRejected, ZynInputError, RawKeySigner, build, hex, unhex,
-  signFrame, encodeOp, describeText,
+  signFrame, encodeOp, describeText, checkpointCeiling, EPOCH_CHECKPOINTS,
 } from '../src/index.ts';
 
 type Handler = (req: { method: string; body: Record<string, unknown>; raw: string }, res: ServerResponse, http: IncomingMessage) => void;
@@ -215,9 +215,9 @@ test('a node cannot stretch the validity window with a wild epoch', async () => 
 test('a node that steps its epoch up by the jump limit on every reading is refused, not followed', async () => {
   let epoch = 50;
   let clock = 1_000_000;
-  const n = await node(({ body }, res) => ok(res, body.id, { ...status, epoch }));
+  const n = await node(({ body }, res) => ok(res, body.id, { ...status, chain: 7, epoch }));
   try {
-    const c = new ZynClient({ chain: 212, url: n.url, maxEpochJump: 10_000, now: () => clock });
+    const c = new ZynClient({ chain: 7, url: n.url, maxEpochJump: 10_000, now: () => clock });
     assert.equal((await c.status()).epoch, 50);
     // Each step is within maxEpochJump of the last, but no time passes: a ratchet would follow it for ever.
     epoch = 50 + 1_500;                       // inside slack: fine
@@ -235,21 +235,21 @@ test('a node that steps its epoch up by the jump limit on every reading is refus
 
 test('a trusted anchor and a hard ceiling bound the epoch from outside the node', async () => {
   let epoch = 1_000;
-  const n = await node(({ body }, res) => ok(res, body.id, { ...status, epoch }));
+  const n = await node(({ body }, res) => ok(res, body.id, { ...status, chain: 7, epoch }));
   try {
     // 900 + 100 s / 10 s + 50 slack = 960 < 1000: refused
-    const anchored = new ZynClient({ chain: 212, url: n.url, trustedAnchor: { epoch: 900, atMs: 0 }, now: () => 100 * 1000, epochSlack: 50 });
+    const anchored = new ZynClient({ chain: 7, url: n.url, trustedAnchor: { epoch: 900, atMs: 0 }, now: () => 100 * 1000, epochSlack: 50 });
     await assert.rejects(anchored.status(), /clock allows/);
   } finally { await n.close(); }
-  const n2 = await node(({ body }, res) => ok(res, body.id, { ...status, epoch: 950 }));
+  const n2 = await node(({ body }, res) => ok(res, body.id, { ...status, chain: 7, epoch: 950 }));
   try {
-    const ok950 = new ZynClient({ chain: 212, url: n2.url, trustedAnchor: { epoch: 900, atMs: 0 }, now: () => 100 * 1000, epochSlack: 50 });
+    const ok950 = new ZynClient({ chain: 7, url: n2.url, trustedAnchor: { epoch: 900, atMs: 0 }, now: () => 100 * 1000, epochSlack: 50 });
     assert.equal((await ok950.status()).epoch, 950);
     // an explicit expiry beyond the ceiling plus the door's window is refused
     const signer = new RawKeySigner(new Uint8Array(32).fill(7));
     const op = build.Register({ account: signer.account, viewing: new Uint8Array(32).fill(1) });
     await assert.rejects(ok950.submit(signer, op, { validUntilEpoch: 960 + 1441 + 100 }), ZynInputError);
-    const capped = new ZynClient({ chain: 212, url: n2.url, epochCeiling: 900 });
+    const capped = new ZynClient({ chain: 7, url: n2.url, epochCeiling: 900 });
     await assert.rejects(capped.status(), /clock allows/);
   } finally { await n2.close(); }
 });
@@ -308,5 +308,48 @@ test('WAL-11: submit signs exactly the bytes the holder reviewed, even if the ca
     // The frame ends with the intent: the bytes the review showed.
     const reviewed = encodeOp(build.Register({ account: signer.account, viewing: new Uint8Array(32).fill(1) }));
     assert.ok(sent.endsWith(hex(reviewed)), 'the signed intent is not the reviewed one');
+  } finally { await n.close(); }
+});
+
+test('WAL-8: a checkpoint bounds even the first reading, a node cannot ratchet it, and a looser one cannot widen it', async () => {
+  const signer = new RawKeySigner(new Uint8Array(32).fill(7));
+  const op = build.Register({ account: signer.account, viewing: new Uint8Array(32).fill(1) });
+  const cp = { epoch: '1000', atMs: 0 };
+  let clock = 60_000;
+  let epoch = 0;
+  const n = await node(({ method, body }, res) => ok(res, body.id, method === 'zyn_status' ? { ...status, chain: 7, epoch } : { receipts_json: { version: 1, items: [{ type: 'Registered', account: hex(signer.account) }] } }));
+  try {
+    // First use: a minute after the checkpoint, 60 + 360 above it at most.
+    epoch = 1_421;
+    await assert.rejects(new ZynClient({ chain: 7, url: n.url, checkpoint: cp, now: () => clock }).status(), /clock allows/);
+    epoch = 1_420;
+    const c = new ZynClient({ chain: 7, url: n.url, checkpoint: cp, now: () => clock, maxEpochJump: 1e9 });
+    assert.equal((await c.status()).epoch, 1_420);
+    // Ratchet: each hour the node claims the checkpoint's whole ceiling; the
+    // session's first reading keeps the bound where the clock puts it.
+    for (let h = 1; h <= 24; h++) {
+      clock = h * 3_600_000;
+      epoch = Number(checkpointCeiling(cp, clock));
+      await assert.rejects(c.status(), /clock allows/, `hour ${h}`);
+    }
+    // A later, looser checkpoint passed in cannot widen the shipped bound.
+    const shipped = EPOCH_CHECKPOINTS[212];
+    const loose = { epoch: '900000000', atMs: shipped.atMs };
+    clock = shipped.atMs + 60_000;
+    const top = Number(checkpointCeiling(shipped, clock));
+    const t = await node(({ body }, res) => ok(res, body.id, { ...status, epoch }));
+    try {
+      epoch = top;
+      assert.equal((await new ZynClient({ chain: 212, url: t.url, checkpoint: loose, now: () => clock }).status()).epoch, top);
+      epoch = top + 1;
+      await assert.rejects(new ZynClient({ chain: 212, url: t.url, checkpoint: loose, now: () => clock }).status(), /clock allows/);
+    } finally { await t.close(); }
+    // No checkpoint, anchor or ceiling: nothing is signed, unless the caller says it is a devnet.
+    epoch = 50;
+    await assert.rejects(new ZynClient({ chain: 7, url: n.url }).submit(signer, op), /no epoch checkpoint/);
+    assert.ok((await new ZynClient({ chain: 7, url: n.url, trustFirstEpoch: true }).submit(signer, op)).receipts.length);
+    for (const bad of [{ epoch: 5, atMs: 0 }, { epoch: '05', atMs: 0 }, { epoch: '1', atMs: 1.5 }]) {
+      assert.throws(() => new ZynClient({ chain: 212, url: n.url, checkpoint: bad as never }), ZynInputError, JSON.stringify(bad));
+    }
   } finally { await n.close(); }
 });

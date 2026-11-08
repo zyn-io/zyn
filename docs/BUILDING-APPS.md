@@ -65,7 +65,7 @@ await client.submit(signer, build.Register({ account: signer.account, viewing: v
 
 | Call | Does |
 |---|---|
-| `new ZynClient({ url, chain, timeoutMs?, validityEpochs?, maxEpochJump?, epochCeiling?, trustedAnchor?, epochSeconds?, epochSlack?, fetch? })` | `chain` is required. It is what gets signed; the node is never asked which chain to sign for. |
+| `new ZynClient({ url, chain, timeoutMs?, validityEpochs?, maxEpochJump?, epochCeiling?, trustedAnchor?, checkpoint?, trustFirstEpoch?, epochSeconds?, epochSlack?, fetch? })` | `chain` is required. It is what gets signed; the node is never asked which chain to sign for. The node's epoch is bounded by the checkpoint shipped for 26460 and 212 (`EPOCH_CHECKPOINTS`) and the clock; `checkpoint` can only tighten that. For any other chain `submit` needs `checkpoint`, `trustedAnchor` or `epochCeiling`, or `trustFirstEpoch: true` on a local devnet. |
 | `call(method, fields)` | One JSON-RPC call; fields go at the top level (see `docs/RPC.md`). |
 | `status()` | `zyn_status`, checked: same chain, integer epoch, no implausible epoch jump. |
 | `market()`, `published()`, `claims(ids)`, `viewingKey(account)` | Public reads, validated; malformed rows are a `ZynProtocolError`. |
