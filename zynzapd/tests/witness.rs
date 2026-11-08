@@ -467,3 +467,32 @@ fn a_witness_counts_from_the_chains_epoch_at_fetch_at_the_fastest_rate() {
     assert!(matches!(w.countersign(&s.request(1, &to_carol)), Response::Signed(_)));
     assert_eq!(w.recorded(), 2);
 }
+
+/// WAL-5: the default rate is the node's own seal floor, and the margin is
+/// held to the epoch: a lock ending exactly at now + margin signs, one epoch
+/// less refuses.
+#[test]
+fn a_witness_refuses_at_the_boundary_of_the_floor() {
+    let s = Scene::new();
+    let dir = tmp("boundary");
+    let w = s.witness(&dir, 0);
+    assert_eq!(w.min_epoch_ms, zynzapd::epoch_floor::min_epoch_ms(CHAIN));
+    assert_eq!(zynzapd::epoch_floor::min_epoch_ms(CHAIN), (zynzapd::epoch_floor::min_epoch_secs(CHAIN) - 1) * 1000);
+    // Fetched now, the chain at E: "now" is E + 1 (the second under way).
+    // The lock ends at 10,000 and the margin is 100.
+    s.roots_file_at(&dir, 9_900, 0);
+    assert!(matches!(w.countersign(&s.request(0, &s.body(0, [0xB0; 32], 0x61))), Response::Refused(_)), "one epoch inside the margin");
+    let secs = || std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    for _ in 0..3 {
+        let before = secs();
+        s.roots_file_at(&dir, 9_899, 0);
+        let r = w.countersign(&s.request(0, &s.body(0, [0xB0; 32], 0x61)));
+        if secs() != before {
+            continue; // a second ticked over: "now" moved on; try again
+        }
+        assert!(matches!(r, Response::Signed(_)), "exactly at the margin: {r:?}");
+        return;
+    }
+    panic!("the clock ticked over on every try");
+}
+

@@ -222,6 +222,7 @@ fn vectors() -> serde_json::Value {
         "request": hex(&req.encode().unwrap()),
         "margin": 100,
         "max_io": 16,
+        "min_epoch_ms": { "7": zynzapd::epoch_floor::min_epoch_ms(CHAIN), "212": zynzapd::epoch_floor::min_epoch_ms(212), "26460": zynzapd::epoch_floor::min_epoch_ms(26460) },
     })
 }
 

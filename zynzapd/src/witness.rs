@@ -266,7 +266,8 @@ pub struct Witness {
     /// The shortest an epoch can take, in milliseconds: the epochs since the
     /// roots were fetched are counted at this, the fastest rate. An epoch
     /// seals after 10 s or as soon as 64 intents fill it, so the nominal
-    /// rate would undercount a busy chain.
+    /// rate would undercount a busy chain. Default: the floor the node holds
+    /// (`epoch_floor::min_epoch_ms`).
     pub min_epoch_ms: u64,
     /// Roots fetched longer ago than this are too old: the witness refuses
     /// until they are refreshed. None: `margin` epochs at the fastest rate,
@@ -282,7 +283,7 @@ impl Witness {
         set.check().map_err(|e| e.to_string())?;
         let public = key.verifying_key().to_bytes();
         let index = set.keys.iter().position(|k| k == &public).ok_or("this key is not in the witness set")? as u8;
-        Ok(Witness { chain_id, set, index, roots, margin: 100, max_io: 16, min_epoch_ms: 1_000, max_roots_age_secs: None, key, store: Mutex::new(store) })
+        Ok(Witness { chain_id, set, index, roots, margin: 100, max_io: 16, min_epoch_ms: crate::epoch_floor::min_epoch_ms(chain_id), max_roots_age_secs: None, key, store: Mutex::new(store) })
     }
 
     pub fn id(&self) -> Hash {

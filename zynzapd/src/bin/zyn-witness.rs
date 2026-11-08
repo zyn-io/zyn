@@ -21,7 +21,8 @@
 //!   ZYN_WITNESS_MARGIN      epochs of lock a payment must have left (serve; default 100)
 //!   ZYN_WITNESS_MAX_IO      the chain's notes per intent           (serve; default 16)
 //!   ZYN_WITNESS_MIN_EPOCH_MS the shortest an epoch can take: time since the roots
-//!                           were fetched counts at this rate      (serve; default 1000)
+//!                           were fetched counts at this rate (serve; default the
+//!                           node's floor, zynzapd::epoch_floor::min_epoch_ms)
 //!   ZYN_WITNESS_MAX_ROOTS_AGE  seconds since the roots were fetched before the
 //!                           witness refuses   (serve; default margin × min epoch)
 //!   ZYN_WITNESS_ORIGINS     browser origins allowed, comma-separated (serve; default none)
