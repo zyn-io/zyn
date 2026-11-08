@@ -1,0 +1,321 @@
+//! `zyn-standby` — promote a caught-up replica to sequencer (rung 3, §32.8).
+//!
+//! ```text
+//!   zyn-standby keygen <file>   a new Ed25519 key file (0600); prints its public half
+//!   zyn-standby pubkey <file>   the public half of a key file
+//!   zyn-standby terms           the handoffs the mirrors serve, verified
+//!   zyn-standby plan            what a promotion would do; writes nothing
+//!   zyn-standby promote         do it: sign the handoff, write the data directory,
+//!                               publish the handoff to every mirror
+//!   zyn-standby publish         publish a promoted data directory's handoffs again
+//!                               and start its lease wait (after a failed publish)
+//!
+//!   ZYN_CHAIN_ID          the chain                                   (required)
+//!   ZYN_REPLICA_DIR       the replica's ZYN_REPLICA_DIR: its verified anchors,
+//!                         handoffs and bundles                        (plan, promote)
+//!   ZYN_DATA_DIR          the new sequencer's data directory; must not hold the
+//!                         chain yet                                   (promote, publish)
+//!   ZYN_DA_KEY            opens sealed journals                       (if sealed)
+//!   ZYN_FENCE_KEYS        fence public keys, hex, comma-separated     (required)
+//!   ZYN_FENCE_KEY         the fence key FILE that signs the handoff   (promote)
+//!   ZYN_SEQUENCER_KEY     the new sequencer's key FILE                (promote)
+//!   ZYN_DA_MIRRORS        url|token,… the handoff is published to and read from
+//!   ZYN_FENCE_LEASE_SECS  the retiring sequencer's lease              (120)
+//!   ZYN_FENCE_MARGIN_SECS added to the lease before the first seal    (30)
+//!   ZYN_EXTRA_JOURNAL     a journal/chain-<id> directory recovered from the old
+//!                         sequencer: its sealed epochs past the last anchor are
+//!                         adopted                                     (none)
+//!   ZYN_MAX_IO            the chain's I/O limit                       (16)
+//!   ZYN_VAULT_FVK, ZYN_ZEBRA_HOST, ZYN_ZEBRA_PORT, ZYN_ZEBRA_USER, ZYN_ZEBRA_PASSWORD,
+//!   ZYN_NETWORK           a Zcash node and the vault's viewing key: scan from the
+//!                         last anchor for vault sends this history does not explain
+//!   ZYN_STANDBY_SKIP_ZCASH_CHECK=yes   promote without that scan (refused on 26460)
+//! ```
+//!
+//! Plan and promote replay every anchored epoch from genesis, exactly as a
+//! replica does, before writing anything: a promotion that trusted the
+//! replica's copy would be trusting the conclusion it is meant to re-derive.
+
+use std::path::{Path, PathBuf};
+
+use zynzapd::standby::{self, hex, Terms};
+
+fn env(name: &str, default: &str) -> String {
+    std::env::var(name).ok().filter(|v| !v.is_empty()).unwrap_or_else(|| default.to_string())
+}
+
+fn need(name: &str) -> Result<String, String> {
+    std::env::var(name).ok().filter(|v| !v.is_empty()).ok_or_else(|| format!("{name} is required"))
+}
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let r = match args.first().map(String::as_str) {
+        Some("keygen") => args.get(1).ok_or("keygen <file>".to_string()).and_then(|f| {
+            standby::write_key_file(Path::new(f)).map(|pk| println!("{}", hex(&pk)))
+        }),
+        Some("pubkey") => args.get(1).ok_or("pubkey <file>".to_string()).and_then(|f| {
+            standby::load_key_file(Path::new(f)).map(|k| println!("{}", hex(&k.verifying_key().to_bytes())))
+        }),
+        Some("terms") => terms_cmd(),
+        Some("plan") => plan().map(|p| p.print(false)),
+        Some("promote") => promote(),
+        Some("publish") => publish_cmd(),
+        _ => Err("usage: zyn-standby keygen <file> | pubkey <file> | terms | plan | promote | publish".into()),
+    };
+    if let Err(e) = r {
+        eprintln!("zyn-standby: {e}");
+        std::process::exit(1);
+    }
+}
+
+fn chain() -> Result<u32, String> {
+    need("ZYN_CHAIN_ID")?.parse().map_err(|_| "ZYN_CHAIN_ID is not a chain id".into())
+}
+
+fn mirrors() -> Vec<zynzapd::publish::Mirror> {
+    zynzapd::publish::parse_mirrors(&env("ZYN_DA_MIRRORS", ""))
+}
+
+fn agent() -> ureq::Agent {
+    ureq::AgentBuilder::new().timeout(std::time::Duration::from_secs(15)).build()
+}
+
+/// The handoffs the replica holds, then any later ones the mirrors serve.
+fn load_terms(chain: u32, replica: Option<&Path>) -> Result<Terms, String> {
+    let keys = standby::parse_keys(&need("ZYN_FENCE_KEYS")?)?;
+    let mut terms = Terms::new(chain, keys);
+    if let Some(r) = replica {
+        terms.load_dir(&r.join("da").join(format!("chain-{chain}")).join("terms"))?;
+    }
+    let urls: Vec<String> = mirrors().into_iter().map(|m| m.url).collect();
+    if !urls.is_empty() {
+        let new = standby::fetch_handoffs(&agent(), &urls, &mut terms)?;
+        if !new.is_empty() {
+            eprintln!("zyn-standby: the mirrors hold {} handoff(s) the replica has not followed yet", new.len());
+        }
+    }
+    Ok(terms)
+}
+
+fn terms_cmd() -> Result<(), String> {
+    let chain = chain()?;
+    let terms = load_terms(chain, None)?;
+    if terms.current() == 0 {
+        println!("term 0: no handoff on the mirrors");
+    }
+    for h in terms.handoffs() {
+        println!(
+            "term {} from epoch {}: sequencer {}, base root {} seq {}, signed by {}",
+            h.term,
+            h.from_epoch,
+            hex(&h.sequencer),
+            hex(&h.base_root),
+            h.base_seq,
+            hex(&h.signer)
+        );
+    }
+    Ok(())
+}
+
+struct Plan {
+    chain: u32,
+    terms: Terms,
+    bundles: Vec<standby::Bundled>,
+    rebuilt: standby::Rebuilt,
+    adopted: usize,
+    dropped: Option<String>,
+    zcash: String,
+    sequencer: Option<[u8; 32]>,
+}
+
+impl Plan {
+    fn print(&self, writing: bool) {
+        let last = self.bundles.last().map(|b| &b.entry);
+        println!("chain {}", self.chain);
+        println!("  current term          {}", self.terms.current());
+        match last {
+            Some(e) => println!("  last anchor           epoch {} root {} txid {} height {}", e.epoch, hex(&e.root), e.txid, e.height),
+            None => println!("  last anchor           none"),
+        }
+        println!("  anchors replayed      {} (every root reproduced from genesis)", self.bundles.len());
+        println!("  adopted past anchor   {} sealed epoch(s) from ZYN_EXTRA_JOURNAL", self.adopted);
+        if let Some(d) = &self.dropped {
+            println!("  NOT adopted           {d}");
+        }
+        println!(
+            "  base                  epoch {} root {} seq {}",
+            self.rebuilt.base.epoch,
+            hex(&self.rebuilt.base.state_root),
+            self.rebuilt.base.seq
+        );
+        println!("  new term              {} from epoch {}", self.terms.current() + 1, self.rebuilt.base.epoch + 1);
+        match self.sequencer {
+            Some(k) => println!("  new sequencer key     {}", hex(&k)),
+            None => println!("  new sequencer key     (ZYN_SEQUENCER_KEY not set)"),
+        }
+        println!("  zcash check           {}", self.zcash);
+        if !writing {
+            println!("DRY RUN: nothing was written or published. `zyn-standby promote` does it.");
+        }
+    }
+}
+
+fn plan() -> Result<Plan, String> {
+    let chain = chain()?;
+    let replica = PathBuf::from(need("ZYN_REPLICA_DIR")?);
+    let key = match std::env::var("ZYN_DA_KEY").ok().filter(|k| !k.is_empty()) {
+        Some(k) => Some(zynzapd::dacrypt::key_from_hex(&k)?),
+        None => None,
+    };
+    let max_io: u32 = env("ZYN_MAX_IO", &zynzapd::object_verify::DEFAULT_MAX_IO.to_string()).parse().map_err(|_| "ZYN_MAX_IO")?;
+    let terms = load_terms(chain, Some(&replica))?;
+    let bundles = standby::read_da_root(&replica.join("da"), chain, key.as_ref())?;
+    let next = bundles.last().map(|b| b.entry.epoch + 1).unwrap_or(0);
+    let (extra, dropped) = match std::env::var("ZYN_EXTRA_JOURNAL").ok().filter(|d| !d.is_empty()) {
+        Some(d) => standby::read_extra_journal(Path::new(&d), chain, next)?,
+        None => (Vec::new(), None),
+    };
+    let rebuilt = standby::rebuild(chain, max_io, &bundles, &extra, &terms)?;
+    let zcash = zcash_check(chain, &bundles)?;
+    let sequencer = match std::env::var("ZYN_SEQUENCER_KEY").ok().filter(|p| !p.is_empty()) {
+        Some(p) => Some(standby::load_key_file(Path::new(&p))?.verifying_key().to_bytes()),
+        None => None,
+    };
+    if let Some(k) = sequencer {
+        if terms.handoffs().iter().any(|h| h.sequencer == k) {
+            return Err(format!("ZYN_SEQUENCER_KEY ({}) already sequenced a term; every term gets a new key", hex(&k)));
+        }
+    }
+    Ok(Plan { chain, terms, bundles, rebuilt, adopted: extra.len(), dropped, zcash, sequencer })
+}
+
+/// Scan Zcash from the last anchor's height for vault sends this history
+/// does not explain. Refuses on any.
+fn zcash_check(chain: u32, bundles: &[standby::Bundled]) -> Result<String, String> {
+    let Some(fvk_hex) = std::env::var("ZYN_VAULT_FVK").ok().filter(|v| !v.is_empty()) else {
+        if chain == 26460 {
+            return Err("chain 26460: the Zcash check is required (ZYN_VAULT_FVK and ZYN_ZEBRA_HOST) — a vault send the standby does not know is an exit it pays twice".into());
+        }
+        if env("ZYN_STANDBY_SKIP_ZCASH_CHECK", "") == "yes" {
+            return Ok("SKIPPED (ZYN_STANDBY_SKIP_ZCASH_CHECK=yes)".into());
+        }
+        return Err("no ZYN_VAULT_FVK: cannot check Zcash for vault sends past the last anchor (ZYN_STANDBY_SKIP_ZCASH_CHECK=yes for a devnet)".into());
+    };
+    let from = match bundles.last() {
+        Some(b) if b.entry.height == 0 => {
+            return Err(format!(
+                "the last anchor (epoch {}) has no confirmed height: it may still be in flight. Wait until it confirms or expires",
+                b.entry.epoch
+            ))
+        }
+        Some(b) => b.entry.height,
+        None => env("ZYN_BRIDGE_FROM_HEIGHT", "0").parse().unwrap_or(0),
+    };
+    let bytes: Vec<u8> = (0..fvk_hex.len() / 2)
+        .map(|i| u8::from_str_radix(fvk_hex.get(i * 2..i * 2 + 2).unwrap_or("zz"), 16).ok())
+        .collect::<Option<Vec<u8>>>()
+        .ok_or("ZYN_VAULT_FVK is not hex")?;
+    let fvk = orchard::keys::FullViewingKey::from_bytes(&bytes.try_into().map_err(|_| "ZYN_VAULT_FVK is not 96 bytes")?)
+        .ok_or("ZYN_VAULT_FVK is not a viewing key")?;
+    let keys = zyn_custody::shielded::VaultKeys::from_full_viewing_key(fvk);
+    use zyn_custody::zebra::{Network, Zebra};
+    let network = if chain == 26460 || matches!(env("ZYN_NETWORK", "testnet").as_str(), "mainnet" | "main") { Network::Mainnet } else { Network::Testnet };
+    let port: u16 = env("ZYN_ZEBRA_PORT", if network == Network::Mainnet { "8232" } else { "18232" }).parse().map_err(|_| "ZYN_ZEBRA_PORT")?;
+    let auth = match (std::env::var("ZYN_ZEBRA_USER"), std::env::var("ZYN_ZEBRA_PASSWORD")) {
+        (Ok(u), Ok(p)) => Some((u, p)),
+        _ => None,
+    };
+    let zebra = Zebra::connect_reader(&env("ZYN_ZEBRA_HOST", "127.0.0.1"), port, auth.as_ref().map(|(u, p)| (u.as_str(), p.as_str())), network)
+        .map_err(|e| format!("the Zcash node: {e:?}"))?;
+    zebra.verify_network().map_err(|e| format!("the Zcash node is not on this network: {e:?}"))?;
+    let tip = zebra.block_count().map_err(|e| format!("the Zcash tip: {e:?}"))?;
+    let max: u64 = env("ZYN_STANDBY_SCAN_MAX", "20000").parse().unwrap_or(20000);
+    if tip.saturating_sub(from) > max {
+        return Err(format!("{} blocks since the last anchor; more than ZYN_STANDBY_SCAN_MAX ({max})", tip - from));
+    }
+    let mut sends = Vec::new();
+    for height in from..=tip {
+        for (txid, raw) in zebra.block_transactions(height).map_err(|e| format!("block {height}: {e:?}"))? {
+            let Ok(scanned) = keys.scan_actions_lenient(&raw, txid, height) else { continue };
+            if !scanned.actions.iter().any(|a| a.by_vault) {
+                continue;
+            }
+            let anchors = zyn_custody::shielded::anchor_sightings(&scanned, height, txid)
+                .iter()
+                .filter_map(|s| zyn::anchor::Anchor::parse_memo(&s.memo))
+                .collect();
+            let mut display = txid;
+            display.reverse();
+            sends.push(standby::VaultSend { height, txid: hex(&display), anchors });
+        }
+    }
+    let bad = standby::unexplained_sends(chain, &sends, bundles);
+    if !bad.is_empty() {
+        return Err(format!(
+            "Zcash holds vault sends this history does not explain — promoting would pay them again. Recover the old sequencer's journal (ZYN_EXTRA_JOURNAL) or reconcile by hand:\n  {}",
+            bad.join("\n  ")
+        ));
+    }
+    Ok(format!("{} block(s) from {from} to {tip}: {} vault send(s), all explained", tip - from + 1, sends.len()))
+}
+
+fn promote() -> Result<(), String> {
+    let p = plan()?;
+    let out = PathBuf::from(need("ZYN_DATA_DIR")?);
+    let fence = standby::load_key_file(Path::new(&need("ZYN_FENCE_KEY")?))?;
+    if !p.terms.fence_keys().contains(&fence.verifying_key().to_bytes()) {
+        return Err("ZYN_FENCE_KEY is not one of ZYN_FENCE_KEYS: followers would refuse the handoff it signs".into());
+    }
+    let sequencer = p.sequencer.ok_or("ZYN_SEQUENCER_KEY is required to promote")?;
+    if mirrors().is_empty() {
+        return Err("ZYN_DA_MIRRORS is empty: the handoff must reach the mirrors the old sequencer reads".into());
+    }
+    p.print(true);
+    let h = standby::next_handoff(p.chain, &p.terms, &p.rebuilt, sequencer, now_secs()).signed(&fence);
+    let mut terms = p.terms.clone();
+    terms.accept(h)?;
+    // Written with no start time: the node takes no intent until the handoff
+    // is on every mirror and the old lease has had time to run out.
+    standby::write_data_dir(&out, p.chain, &p.rebuilt, &terms, &p.bundles, u64::MAX)?;
+    println!("wrote {} (term {}, from epoch {})", out.display(), h.term, h.from_epoch);
+    publish(&out, p.chain, &terms)
+}
+
+/// Push every handoff to every mirror, read each back, then set the time the
+/// node may first seal: the lease plus a margin from now.
+fn publish(out: &Path, chain: u32, terms: &Terms) -> Result<(), String> {
+    let ms = mirrors();
+    let mut publisher = zynzapd::publish::Publisher::new(ms.clone());
+    publisher.queue(terms.handoffs().iter().map(|h| (standby::terms_rel(chain, h.term), h.encode())).collect());
+    publisher.poll_once().map_err(|e| format!("publishing the handoff: {e}. Nothing will seal until `zyn-standby publish` succeeds"))?;
+    let latest = terms.handoffs().last().ok_or("no handoff to publish")?;
+    let a = agent();
+    for m in &ms {
+        match standby::ask_mirrors(&a, std::slice::from_ref(&m.url), &standby::terms_rel(chain, latest.term)).pop() {
+            Some(standby::MirrorAnswer::Found(b)) if b == latest.encode() => println!("  {}: holds term {}", m.url, latest.term),
+            other => return Err(format!("{} does not serve the term {} handoff back ({other:?}); nothing will seal until `zyn-standby publish` succeeds", m.url, latest.term)),
+        }
+    }
+    let lease: u64 = env("ZYN_FENCE_LEASE_SECS", "120").parse().map_err(|_| "ZYN_FENCE_LEASE_SECS")?;
+    let margin: u64 = env("ZYN_FENCE_MARGIN_SECS", "30").parse().map_err(|_| "ZYN_FENCE_MARGIN_SECS")?;
+    let not_before = now_secs() + lease + margin;
+    let path = standby::promoted_path(out, chain);
+    let text = std::fs::read_to_string(&path).unwrap_or_default();
+    let rest: String = text.lines().filter(|l| !l.starts_with("not_before ")).map(|l| format!("{l}\n")).collect();
+    std::fs::write(&path, format!("not_before {not_before}\n{rest}")).map_err(|e| format!("{}: {e}", path.display()))?;
+    println!("handoff published; the node may first seal at unix time {not_before} ({} s from now)", lease + margin);
+    Ok(())
+}
+
+fn publish_cmd() -> Result<(), String> {
+    let chain = chain()?;
+    let out = PathBuf::from(need("ZYN_DATA_DIR")?);
+    let mut terms = Terms::new(chain, standby::parse_keys(&need("ZYN_FENCE_KEYS")?)?);
+    terms.load_dir(&standby::local_terms_dir(&out, chain))?;
+    publish(&out, chain, &terms)
+}
