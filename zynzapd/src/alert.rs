@@ -386,6 +386,9 @@ fn env_u64(k: &str, d: u64) -> u64 {
 /// once at start; later calls do nothing. Without a URL, alerts are journal
 /// lines only, as before.
 pub fn init(chain_id: u32) {
+    // A unit with no chain of its own (chain 0) takes the host's
+    // `ZYN_ALERT_CHAIN`, so its alerts do not say "chain 0".
+    let chain_id = if chain_id == 0 { env_u64("ZYN_ALERT_CHAIN", 0) as u32 } else { chain_id };
     GLOBAL.get_or_init(|| {
         let url = std::env::var("ZYN_ALERT_URL").ok().filter(|u| !u.is_empty());
         let sink = url.as_deref().map(|u| QueueSink::new(Webhook::new(u)));

@@ -29,7 +29,7 @@
 #     (mode 600, outside the repo) and sent over ssh to both hosts.
 #
 # WHAT RUNS WHERE (each host symmetrical):
-#   zyn-alertd        relay, 127.0.0.1:8498, Telegram out
+#   zyn-alertd        relay, 127.0.0.1:8590, Telegram out
 #   zyn-watchdog      checks the OTHER host through an ssh tunnel (below), posts to the
 #                     local relay, falls back to Telegram directly if the relay is down
 #   zyn-watch-tunnel  ssh -L to the other host's loopback health doors (needs the key at
@@ -55,9 +55,42 @@ selftest_file() {
     END { if (n != 1) { print "expected exactly one EnvironmentFile for alertd.env, found " n+0; bad = 1 } exit bad }
   ' "$1"
 }
+# The hosts, as read from them (ports are loopback unless noted; units are systemd names).
+# A plain function, not associative arrays: this runs under the Mac's bash 3.2.
+#   NODE_*  zyn-object-node JSON-RPC     SCAN_*  zynscan     DOORS  unit:port of each health door
+#   CUSTODIANS  units whose log is tailed for refusals       LISTENING  ports already taken there
+RELAY_PORT=8590   # zyn-alertd, free on both hosts
+WATCH_PORT=8591   # zyn-watchdog heartbeat, free on both hosts
+OFF=10000         # the peer's ports are forwarded to port+OFF here
+host_table() {
+  case $1 in
+    contabo)
+      CHAIN=26460; NODE_PORT=8599; NODE_UNIT=zyn-object-mainnet; SCAN_PORT=8093; SCAN_UNIT=zynscan-mainnet
+      DOORS="zyn-sol-bridge:9101 zyn-eth-bridge:9102 zyn-lightd:9104 zyn-object-replica:9105"
+      CUSTODIANS="zyn-custodian-testnet"
+      LISTENING="80 443 8232 8599 8093 8095 8097 8111" ;;
+    hetzner)
+      CHAIN=212; NODE_PORT=8499; NODE_UNIT=zyn-object-node; SCAN_PORT=8093; SCAN_UNIT=zynscan
+      DOORS="zyn-sol-bridge:9101 zyn-eth-bridge:9102 zyn-btc-bridge:9103 zyn-lightd:9104"
+      CUSTODIANS="zyn-custodian-main zyn-custodian zyn-treasury-custodian zyn-btc-custodian@1 zyn-btc-custodian@2 zyn-btc-custodian@3"
+      LISTENING="8181 8098 8095 8494 8495 8496 8497 8110 8121 8122 8123 8210 8211 8499 8093 18232 18233" ;;
+    *) return 1 ;;
+  esac
+}
+
 if [ "$cmd" = selftest ]; then
-  selftest_file "$0" && echo "selftest ok: only zyn-alertd.service loads alertd.env; no drop-in loads a daemon-only file"
-  exit $?
+  rc=0
+  selftest_file "$0" || rc=1
+  # The unit names and ports must be the ones the hosts really have.
+  host_table contabo
+  [ "$NODE_UNIT $NODE_PORT $SCAN_UNIT $SCAN_PORT $CUSTODIANS $CHAIN" = "zyn-object-mainnet 8599 zynscan-mainnet 8093 zyn-custodian-testnet 26460" ] || { echo "contabo table drifted: $NODE_UNIT $NODE_PORT $SCAN_UNIT $SCAN_PORT $CUSTODIANS $CHAIN"; rc=1; }
+  for p in $RELAY_PORT $WATCH_PORT ${DOORS//[^ ]*:/}; do for l in $LISTENING; do [ "$p" = "$l" ] && { echo "contabo: port $p is already used"; rc=1; }; done; done
+  host_table hetzner
+  [ "$NODE_UNIT $NODE_PORT $SCAN_UNIT $SCAN_PORT $CHAIN" = "zyn-object-node 8499 zynscan 8093 212" ] || { echo "hetzner table drifted: $NODE_UNIT $NODE_PORT $SCAN_UNIT $SCAN_PORT $CHAIN"; rc=1; }
+  case " $CUSTODIANS " in *" zyn-custodian-main "*" zyn-treasury-custodian "*"zyn-btc-custodian@3 "*) ;; *) echo "hetzner custodians drifted: $CUSTODIANS"; rc=1 ;; esac
+  for p in $RELAY_PORT $WATCH_PORT $(for d in $DOORS; do echo "${d##*:}"; done); do for l in $LISTENING; do [ "$p" = "$l" ] && { echo "hetzner: port $p is already used"; rc=1; }; done; done
+  [ $rc = 0 ] && echo "selftest ok: only zyn-alertd.service loads alertd.env; no drop-in loads a daemon-only file; unit names and ports match the hosts, and ours are free on both"
+  exit $rc
 fi
 host=${2:-}
 [ -n "$host" ] || { echo "which host: hetzner or contabo" >&2; exit 2; }
@@ -67,15 +100,12 @@ case $host in
   *) echo "unknown host $host" >&2; exit 2 ;;
 esac
 
-# Loopback ports of the health doors, same on both hosts. The peer's are reached at port+10000.
-# Check these against the unit files before the first install.
-NODE_PORT=8399        # zyn-object-node JSON-RPC (ZYN_LISTEN)
-SCAN_PORT=8090        # zynscan (ZYN_SCAN_LISTEN)
-RELAY_PORT=8498
-WATCH_PORT=8496
-# unit:port (plain list: this runs under the Mac's bash 3.2, which has no associative arrays)
-DOORS="zyn-sol-bridge:9101 zyn-eth-bridge:9102 zyn-btc-bridge:9103 zyn-lightd:9104 zyn-object-replica:9105"
-OFF=10000
+host_table "$peer"
+P_NODE_PORT=$NODE_PORT; P_SCAN_PORT=$SCAN_PORT; P_DOORS=$DOORS; P_NODE_UNIT=$NODE_UNIT
+host_table "$host"
+MY_DOORS=$DOORS
+MY_PORTS_TO_CHECK="$RELAY_PORT:zyn-alertd $WATCH_PORT:zyn-watchdog"
+for d in $DOORS; do MY_PORTS_TO_CHECK="$MY_PORTS_TO_CHECK ${d##*:}:${d%%:*}"; done
 
 ssh_to() { ssh -o BatchMode=yes "$to" "$@"; }
 
@@ -88,27 +118,42 @@ install)
   [ -f "$secrets/watch.key" ] || { umask 077; openssl rand -hex 24 > "$secrets/watch.key"; }
   chmod 600 "$secrets/watch.key"
 
+  # Refuse if a port we need is already held by something else (our own units, from
+  # an earlier install, are fine).
+  # shellcheck disable=SC2086
+  ssh_to "bash -s -- $MY_PORTS_TO_CHECK" <<'REMOTE'
+set -u
+bad=0
+for pair in "$@"; do
+  port=${pair%%:*}; proc=${pair##*:}
+  holder=$(ss -ltnpH "sport = :$port" 2>/dev/null)
+  if [ -n "$holder" ] && ! printf '%s' "$holder" | grep -q "\"$proc\""; then
+    echo "port $port is already listening and it is not $proc: $holder" >&2; bad=1
+  fi
+done
+exit $bad
+REMOTE
   scp -q "$bindir/zyn-alertd" "$bindir/zyn-watchdog" "$bindir/zyn-alertctl" "$to:/tmp/"
   # The heartbeat key goes in over stdin: not on a command line, not echoed.
   ssh_to "umask 077; mkdir -p /etc/zyn; cat > /etc/zyn/.watch.key.new" < "$secrets/watch.key"
 
-  # Targets: the peer's loopback doors, as forwarded by the tunnel unit.
-  targets="node|$peer node|http://127.0.0.1:$((NODE_PORT+OFF))/"
-  targets="$targets;scan|$peer zynscan|http://127.0.0.1:$((SCAN_PORT+OFF))"
+  # Targets: the peer's loopback doors, as forwarded by the tunnel unit (peer port + OFF).
+  targets="node|$peer node|http://127.0.0.1:$((P_NODE_PORT+OFF))/"
+  targets="$targets;scan|$peer zynscan|http://127.0.0.1:$((P_SCAN_PORT+OFF))"
   ports=""
-  for d in $DOORS; do u=${d%%:*}; p=${d##*:}; ports="$ports $p"
+  for d in $P_DOORS; do u=${d%%:*}; p=${d##*:}; ports="$ports $p"
     targets="$targets;health|$peer ${u#zyn-}|http://127.0.0.1:$((p+OFF))/health|600"; done
   targets="$targets;relay|$peer relay|http://127.0.0.1:$((RELAY_PORT+OFF))/health"
   targets="$targets;peer|$peer watcher|http://127.0.0.1:$((WATCH_PORT+OFF))/heartbeat"
   fwd=""
-  for p in $NODE_PORT $SCAN_PORT $RELAY_PORT $WATCH_PORT $ports; do fwd="$fwd -L 127.0.0.1:$((p+OFF)):127.0.0.1:$p"; done
+  for p in $P_NODE_PORT $P_SCAN_PORT $RELAY_PORT $WATCH_PORT $ports; do fwd="$fwd -L 127.0.0.1:$((p+OFF)):127.0.0.1:$p"; done
 
   # ssh joins its arguments into one string for the remote shell: quote them first.
-  q=$(printf '%q ' "$host" "$targets" "$fwd" "$peer_to" "$DOORS")
+  q=$(printf '%q ' "$host" "$targets" "$fwd" "$peer_to" "$MY_DOORS" "$CHAIN")
   ssh_to "bash -s -- $q" <<'REMOTE'
 set -euo pipefail
 host=$1 targets=$2 fwd=$3 peer_to=$4
-doors=$5
+doors=$5 chain=$6
 door_of() { for d in $doors; do [ "${d%%:*}" = "$1" ] && echo "${d##*:}"; done; true; }
 install -m 755 /tmp/zyn-alertd /tmp/zyn-watchdog /tmp/zyn-alertctl /usr/local/bin/
 rm -f /tmp/zyn-alertd /tmp/zyn-watchdog /tmp/zyn-alertctl
@@ -122,9 +167,12 @@ if [ ! -f /etc/zyn/alerts.env ]; then
   secret=$(openssl rand -hex 24)
   # What a sender needs, and nothing else. Loaded by every zyn-* unit.
   cat > /etc/zyn/alerts.env <<EOF
-ZYN_ALERT_URL=http://127.0.0.1:8498/alert
+ZYN_ALERT_URL=http://127.0.0.1:8590/alert
 ZYN_ALERT_SECRET=$secret
 ZYN_ALERT_SOURCE=$host
+# Names the chain in alerts from units that have no ZYN_CHAIN_ID of their own
+# (a unit's own ZYN_CHAIN_ID wins).
+ZYN_ALERT_CHAIN=$chain
 EOF
   echo "wrote /etc/zyn/alerts.env (sender settings only)"
 else
@@ -136,7 +184,7 @@ if [ ! -f /etc/zyn/alertd.env ]; then
 # Loaded by zyn-alertd.service alone. Mode 600. Put the bot token and the owner's
 # chat id here, on this host, and nowhere else in the repo or on a command line.
 ZYN_ALERTD_SECRET=$secret
-ZYN_ALERTD_LISTEN=127.0.0.1:8498
+ZYN_ALERTD_LISTEN=127.0.0.1:8590
 ZYN_ALERTD_TOKEN=<PUT BOT TOKEN HERE>
 ZYN_ALERTD_CHAT=<PUT OWNER CHAT ID HERE>
 EOF
@@ -151,9 +199,9 @@ if [ ! -f /etc/zyn/watchdog.env ]; then
 ZYN_WATCH_NAME=$host
 ZYN_WATCH_TARGETS=$targets
 ZYN_WATCH_INTERVAL=30
-ZYN_WATCH_RELAY=http://127.0.0.1:8498/alert
+ZYN_WATCH_RELAY=http://127.0.0.1:8590/alert
 ZYN_WATCH_RELAY_KEY=$secret
-ZYN_WATCH_LISTEN=127.0.0.1:8496
+ZYN_WATCH_LISTEN=127.0.0.1:8591
 ZYN_WATCH_KEY=$(cat /etc/zyn/watch.key)
 # Fallback when the relay is down: the same bot, straight to Telegram.
 ZYN_WATCH_TG_TOKEN=<PUT BOT TOKEN HERE>
@@ -278,14 +326,17 @@ REMOTE
   ;;
 
 start)
-  ssh_to 'bash -s' <<'REMOTE'
+  # shellcheck disable=SC2086
+  ssh_to "bash -s -- $CUSTODIANS" <<'REMOTE'
 set -euo pipefail
 if grep -l '<PUT' /etc/zyn/alertd.env /etc/zyn/watchdog.env 2>/dev/null; then
   echo "a <PUT ... HERE> placeholder is still in the file(s) above; fill it in on this host first." >&2; exit 1
 fi
 [ -f /etc/zyn/watch-tunnel.key ] || { echo "/etc/zyn/watch-tunnel.key is missing (see RUNBOOK: Alerts)" >&2; exit 1; }
 systemctl enable --now zyn-alertd zyn-watch-tunnel zyn-watchdog
-systemctl enable --now zyn-alert-tail@zyn-custodian 2>/dev/null || echo "(no zyn-custodian log to tail here, or the unit has another name)"
+for c in "$@"; do
+  systemctl enable --now "zyn-alert-tail@$(systemd-escape "$c").service" || echo "(could not tail $c)"
+done
 # The services pick up their drop-ins on their next restart. Restart them at a time of your choosing:
 echo "restart the units that should alert (their drop-ins are installed):"
 ls /etc/systemd/system/zyn-*.service.d/alerts.conf | sed 's#.*/\(zyn-[^/]*\)\.service\.d/.*#  systemctl restart \1#'
@@ -293,8 +344,14 @@ REMOTE
   ;;
 
 verify)
-  ssh_to 'bash -s' <<'REMOTE'
+  units="$NODE_UNIT $SCAN_UNIT $CUSTODIANS"
+  for d in $DOORS; do units="$units ${d%%:*}"; done
+  # shellcheck disable=SC2086
+  ssh_to "bash -s -- $units" <<'REMOTE'
 bad=0
+for u in "$@"; do
+  systemctl cat "$u.service" >/dev/null 2>&1 || { echo "FAIL: no unit $u.service on this host"; bad=1; }
+done
 for f in /etc/systemd/system/zyn-*.service /etc/systemd/system/zyn-*.service.d/*.conf; do
   case $f in */zyn-alertd.service|*/zyn-watchdog.service) continue ;; esac
   grep -qE 'alertd\.env|watchdog\.env' "$f" && { echo "FAIL: $f loads a daemon-only env file"; bad=1; }
@@ -309,12 +366,12 @@ test)
   ssh_to 'bash -s' <<'REMOTE'
 set -a; . /etc/zyn/alerts.env; set +a
 /usr/local/bin/zyn-alertctl send alert-test TEST "this is a test from $(hostname); if you can read it, the relay and Telegram work"
-curl -s -m 5 http://127.0.0.1:8498/health; echo
+curl -s -m 5 http://127.0.0.1:8590/health; echo
 REMOTE
   ;;
 
 status)
-  ssh_to 'systemctl --no-pager --lines=0 status zyn-alertd zyn-watchdog zyn-watch-tunnel; journalctl -u zyn-watchdog -n 15 --no-pager -o cat; curl -s -m 5 http://127.0.0.1:8498/health; echo; curl -s -m 5 -H "X-Zyn-Watch-Key: $(cat /etc/zyn/watch.key)" http://127.0.0.1:8496/heartbeat; echo'
+  ssh_to 'systemctl --no-pager --lines=0 status zyn-alertd zyn-watchdog zyn-watch-tunnel; journalctl -u zyn-watchdog -n 15 --no-pager -o cat; curl -s -m 5 http://127.0.0.1:8590/health; echo; curl -s -m 5 -H "X-Zyn-Watch-Key: $(cat /etc/zyn/watch.key)" http://127.0.0.1:8591/heartbeat; echo'
   ;;
 *) echo "unknown command $cmd" >&2; exit 2 ;;
 esac

@@ -4608,10 +4608,10 @@ local relay (a flood is de-duplicated and rate-limited); it cannot read or send 
 **Setup facts.** The bot token and chat id live only in `/etc/zyn/alertd.env` and `/etc/zyn/watchdog.env` (mode 600),
 never in the repo. The tunnel needs a restricted key per host at `/etc/zyn/watch-tunnel.key`: create it with
 `ssh-keygen -t ed25519 -N '' -f /etc/zyn/watch-tunnel.key` and authorise the public half on the peer with
-`restrict,port-forwarding,permitopen="127.0.0.1:8399",permitopen="127.0.0.1:8090",permitopen="127.0.0.1:8498",permitopen="127.0.0.1:8496",permitopen="127.0.0.1:9101",permitopen="127.0.0.1:9102",permitopen="127.0.0.1:9103",permitopen="127.0.0.1:9104",permitopen="127.0.0.1:9105"`
+`restrict,port-forwarding,permitopen="127.0.0.1:<port>"` for each port the script forwards (the peer's node and zynscan ports, relay 8590, watcher 8591, and its health doors 9101-9105; the script's host table lists them: Contabo node 8599 and zynscan 8093, Hetzner node 8499 and zynscan 8093)
 (and pin the peer's host key in `known_hosts`). Restart a unit after `install` for its drop-in to apply.
 Relay limits: the same alert inside 10 minutes is counted, then sent once as "repeated N more time(s)"; at most 10
-messages at once and 10 a minute; anything held back is one "N more alert(s)" note. `curl 127.0.0.1:8498/health` shows
+messages at once and 10 a minute; anything held back is one "N more alert(s)" note. `curl 127.0.0.1:8590/health` shows
 delivered and failed counts.
 
 **If nothing arrives.** Run `ops/alerts-setup.sh test <host>`. A `failed` count rising on `/health` means Telegram
