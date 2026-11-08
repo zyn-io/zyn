@@ -14,6 +14,10 @@
 //! `--expect-root` is a root the chain published (its latest anchor): the
 //! replay must reach it at that epoch, or the scan stops and proposes
 //! nothing. Run it on the sequencer's host (`ops/infra-activation-scan.sh`).
+//!
+//! The verdict is `clean`, `review` or `partial`. `--probe-from` above 0, or a
+//! journal open in an epoch other than `--tip-epoch`, gives `partial`: the
+//! scan did not see the whole chain and concludes nothing.
 
 use std::path::PathBuf;
 
@@ -119,6 +123,9 @@ fn scan(args: &[String]) -> Result<(), String> {
     };
     let p = propose(&input);
     print!("{}", report(&s, &input, &p));
+    if let Some(why) = s.partial(tip_epoch) {
+        eprintln!("zyn-activation-scan: the verdict is partial: {why}");
+    }
     if let Some(out) = opt.get("out") {
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
         let tmp = format!("{out}.tmp");

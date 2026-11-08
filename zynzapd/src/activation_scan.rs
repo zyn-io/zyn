@@ -10,6 +10,28 @@
 //! (`objectvm::probe`), and, only when that differs from what really
 //! happened, once per gate to say which rule it was.
 //!
+//! What it concludes is `clean`, `review` or `partial` (C-7): partial when it
+//! probed from a later epoch than genesis or its journal does not reach the
+//! node's epoch, so it never calls a view it did not have clean.
+//!
+//! # Activation and the rate epochs seal at (C-6)
+//!
+//! An activation is an epoch, and anyone with funds can make epochs seal
+//! faster than history did (64 accepted intents seal one). The proposal's lead
+//! time assumes the fastest gap the chain has shown, which an attacker can
+//! beat. A Zcash-height bound beside the epoch would not move with them, but
+//! the VM has no Zcash clock it can rely on: its only one (`dao_clock`) is
+//! posted by the operator and only on chains with a DAO, and the typed-EVM
+//! gate is checked in signature verification, which sees the epoch and not
+//! the state. Threading state through every VM's verification for this is a
+//! larger change than the risk. So safety does not rest on the lead time: the
+//! proposal names a hold file, and a sequencer whose build lacks the
+//! proposal's constants applies and seals nothing from one epoch before the
+//! activation (`zyn-object-node`, `activation_hold`). However fast epochs
+//! seal, the old build never journals a record in an epoch the new rules
+//! govern; the chain waits for the new build. The lead time decides only how
+//! long that wait might be.
+//!
 //! What it concludes is advice, and nothing here writes to the chain, its
 //! data directory or any constant. The activation constants are compiled in;
 //! the proposal says which to set, and a rebuild and the rollout's phase 5

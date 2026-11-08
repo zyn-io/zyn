@@ -1280,3 +1280,28 @@ fn the_proof_cache_proves_exactly_what_prove_lock_proves() {
         assert_eq!(cache.prove(&[0x77; 32]), None);
     }
 }
+
+/// S10 for the claim records: a state holding claims and awards round-trips,
+/// and no truncation of it panics.
+#[test]
+fn a_state_with_claims_and_awards_round_trips_and_no_truncation_panics() {
+    let (mut c, note_c, _) = Chain::alice_locked(1_000, 20_000);
+    let (a, b, carol) = (c.a(), c.b(), c.c());
+    let d1 = c.body(a, &[note_c], &[(a, 10)]);
+    c.ok(c.spend(&d1, &[0, 1]));
+    let to_b = c.body(a, &[note_c], &[(b, 10)]);
+    let to_c = c.body(a, &[note_c], &[(carol, 10)]);
+    let op = c.claim(b, &to_b, &[0, 1], z(10));
+    c.ok(op);
+    let op = c.claim(carol, &to_c, &[0, 1], z(10));
+    c.ok(op);
+    c.seal_until(20_001);
+    let op = c.claim(b, &to_b, &[0, 1], z(5));
+    c.ok(op);
+    assert_eq!(c.vm.witness.awards.len(), 1, "Carol's award waits for her");
+    let bytes = c.vm.encode();
+    assert_eq!(ObjectVm::decode(&bytes).as_ref(), Some(&c.vm));
+    for cut in 0..bytes.len() {
+        let _ = ObjectVm::decode(&bytes[..cut]);
+    }
+}
