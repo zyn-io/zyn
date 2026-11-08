@@ -638,7 +638,7 @@ pub fn witness_from(chain_id: u32) -> u64 {
 
 impl ObjectVm {
     pub fn witness_active(&self) -> bool {
-        self.epoch >= witness_from(self.chain_id)
+        self.epoch >= witness_from(self.chain_id) || crate::probe::forced(crate::probe::Gate::Witness)
     }
 
     /// The refusal for an intent that would consume a locked note other than

@@ -56,6 +56,7 @@ pub mod sale;
 pub mod dao;
 pub mod market;
 pub mod witness;
+pub mod probe;
 
 use zyn_vm::commit::{merkle_root, Encoder, Hash};
 use zyn_vm::derive::Address;
@@ -1242,13 +1243,20 @@ impl ObjectVm {
         self.epoch >= hardening_from(self.chain_id)
     }
 
+    /// [`ObjectVm::hardened`], asked for one of its rules: the same answer,
+    /// unless an activation scan forced that rule on (`probe`; never in a
+    /// node or a replica).
+    pub(crate) fn hardened_for(&self, g: probe::Gate) -> bool {
+        self.hardened() || probe::forced(g)
+    }
+
     /// Whether `n` is a listed item's nullifier, reserved to an item other
     /// than `c` (VM-3). A listing publishes the nullifier its sale will use;
     /// without the reservation anyone could spend a note of their own under
     /// it, and the listed item could then never be sold, and a wallet that
     /// derives nullifiers would count the item as spent.
     pub(crate) fn reserved_elsewhere(&self, c: &Hash, n: &Hash) -> bool {
-        self.hardened() && self.market.listings.iter().any(|(item, l)| &l.nullifier == n && item != c)
+        self.hardened_for(probe::Gate::ListingNullifiers) && self.market.listings.iter().any(|(item, l)| &l.nullifier == n && item != c)
     }
 }
 
@@ -1824,7 +1832,7 @@ impl ObjectVm {
         if *destination == [0u8; 32] {
             return vec![Receipt::Refused("a withdrawal needs a destination")];
         }
-        if self.epoch >= exit_rules_from(self.chain_id) {
+        if self.epoch >= exit_rules_from(self.chain_id) || probe::forced(probe::Gate::ExitRules) {
             if let Some(why) = self.exit_refusal(asset, *amount) {
                 return vec![Receipt::Refused(why)];
             }
@@ -2080,7 +2088,7 @@ impl ObjectVm {
                 // And not one so large that the sums over it stop fitting
                 // (VM-1): the take refuses those now, but a listing nobody
                 // can take is only a trap for wallets that show it.
-                if self.hardened() && price_amount.0 > MAX_LISTING_PRICE {
+                if self.hardened_for(probe::Gate::ListingPrice) && price_amount.0 > MAX_LISTING_PRICE {
                     return Err("a listing's price is at most 10^15 whole units");
                 }
                 if *expires_at_epoch < self.epoch {
@@ -2172,7 +2180,7 @@ impl MicrochainVm for ObjectVm {
         // A note's ciphertext is a sealed note, not storage (RPC-2): every
         // honest wallet writes exactly `MAX_NOTE_CIPHERTEXT` bytes, and the
         // published log keeps whatever an intent carries, forever.
-        if self.hardened() && Self::carries_long_ciphertext(intent) {
+        if self.hardened_for(probe::Gate::Ciphertext) && Self::carries_long_ciphertext(intent) {
             return vec![Receipt::Refused("a note's ciphertext is at most 144 bytes")];
         }
         // A locked note leaves only through its witness or an unlock after
@@ -2357,7 +2365,7 @@ impl MicrochainVm for ObjectVm {
                 // through `List` again, under that nullifier: an offer would
                 // let the buyer retire it under any other and the record
                 // would no longer describe the sale (VM-3).
-                if self.hardened() && self.market.listings.contains_key(item) {
+                if self.hardened_for(probe::Gate::ListingNullifiers) && self.market.listings.contains_key(item) {
                     return vec![Receipt::Refused("that object was listed with List; list it with List again")];
                 }
                 if let Err(why) = self.list(seller, item, price_asset, price_amount, expires_at_epoch) {
@@ -2379,7 +2387,7 @@ impl MicrochainVm for ObjectVm {
                         // The listing published the item's nullifier, and a
                         // cancel cannot unpublish it: the record stays as the
                         // item's reservation until the item moves (VM-3).
-                        if !self.hardened() {
+                        if !self.hardened_for(probe::Gate::ListingNullifiers) {
                             self.market.listings.remove(item);
                         }
                         vec![Receipt::Delisted { item: *item }]
@@ -2890,7 +2898,7 @@ impl MicrochainVm for ObjectVm {
             Op::Seal => {
                 // A cancelled listing's record lasts while its item does
                 // (VM-3); once the item has moved, its nullifier names nothing.
-                if self.hardened() {
+                if self.hardened_for(probe::Gate::ListingNullifiers) {
                     let (live, offers) = (&self.live, &self.offers);
                     self.market.listings.retain(|c, _| offers.contains_key(c) || live.contains_key(c));
                 }

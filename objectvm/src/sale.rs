@@ -452,7 +452,7 @@ impl ObjectVm {
     /// audit's rules (R-econ-1): nothing real went into the floor for it, so
     /// what it pays for may draw the floor only as far as real ZEC did.
     pub(crate) fn unbacked_rules(&self, collection: &Address) -> bool {
-        self.hardened() && self.market.open_terms.get(collection).is_some_and(|o| o.unbacked_credit)
+        self.hardened_for(crate::probe::Gate::CreditItems) && self.market.open_terms.get(collection).is_some_and(|o| o.unbacked_credit)
     }
 
     /// What each of `n` items an unbacked-credit payment minted may draw from
@@ -1152,7 +1152,7 @@ impl ObjectVm {
         }
         // Credit posted unbacked stays unbacked (R-econ-1): turning the flag
         // off would let it pay for items the floor is shared with.
-        if self.hardened() && !unbacked_credit && self.market.open_terms.get(collection).is_some_and(|o| o.unbacked_credit) {
+        if self.hardened_for(crate::probe::Gate::CreditStaysUnbacked) && !unbacked_credit && self.market.open_terms.get(collection).is_some_and(|o| o.unbacked_credit) {
             return Err("a sale's credit, once unbacked, stays unbacked");
         }
         let o = self.market.open_terms.entry(*collection).or_default();
