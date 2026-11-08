@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+# df -Pk on a fake host: plenty of room.
+echo "Filesystem 1024-blocks Used Available Capacity Mounted on"
+echo "/dev/fake 999999999 1000 99999999 1% /"

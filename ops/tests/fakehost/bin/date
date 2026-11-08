@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+# date on a fake host: +%s is the world's clock; anything else is the real date.
+. "$FAKEHOST/lib.sh"
+# HOSTILE_NUM: what a hostile host prints for its clock.
+if [ "$*" = +%s ]; then if [ -n "${HOSTILE_NUM:-}" ]; then echo "$HOSTILE_NUM"; else fh_now; fi; else exec /bin/date "$@"; fi

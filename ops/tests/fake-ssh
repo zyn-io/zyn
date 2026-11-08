@@ -1,7 +1,11 @@
 #!/usr/bin/env bash
-# A stand-in for ssh in ops/tests/infra-rollout.test.sh. It never connects:
-# it records what each host would have been sent (the whole script, and its
-# tag and arguments), then answers from the fixture's `respond` function.
+# A stand-in for ssh in ops/tests/infra-rollout.test.sh. It never connects
+# anywhere. It records what each host was sent (the whole script, its tag and
+# its arguments), then RUNS that script, as `bash -s` would on the host, on a
+# fake host: a directory under $FAKE_DIR/hosts with stub systemctl,
+# journalctl, curl, systemd-run, ss and wsl first on PATH (ops/tests/fakehost).
+# The script's absolute paths (/etc, /root, /var, /usr/local, /proc, /run,
+# /mnt/c) are mapped into that directory; nothing else is changed.
 set -u
 args=("$@")
 host="" i=0
@@ -16,18 +20,40 @@ rest="${args[*]:$i}"
 input=$(cat)
 n=$(( $(cat "$FAKE_DIR/count" 2>/dev/null || echo 0) + 1 ))
 echo "$n" > "$FAKE_DIR/count"
-mkdir -p "$FAKE_DIR/calls"
+mkdir -p "$FAKE_DIR/calls" "$FAKE_DIR/world"
 printf '%s\n' "$input" > "$FAKE_DIR/calls/$(printf %04d "$n")"
 tag=$(sed -n 's/^# zyn-rollout:\([a-z0-9-]*\).*/\1/p' <<<"$input" | head -1)
 setline=$(grep -m1 '^set -- ' <<<"$input" || true)
 where=$host
 case $rest in *"wsl -d zyn -u root"*) where="wsl:$host" ;; esac
 extra=""
-if [ "$tag" = apply-start ]; then
-  extra=$(grep -m1 '^setsid nohup' <<<"$input" | sed 's/^setsid nohup bash -c .* \(\/root\/\.zyn-rollout-apply-[^ ]*\.sh\) /\1 /; s/ > .*//')
-fi
+[ "$tag" != apply-start ] || extra=$(sed -n 's/^script=\([^ ]*\) .*/\1/p' <<<"$input" | head -1)
 printf '%s\t%s\t%s\t%s\n' "$where" "${tag:-untagged}" "${setline#set -- }" "$extra" >> "$FAKE_DIR/log"
+
+[ "$(id -u)" != 0 ] || { echo "fake ssh: refusing to run as root" >&2; exit 255; }
+export FAKE_DIR FAKEHOST
+# shellcheck disable=SC1091
+. "$FAKEHOST/lib.sh"
 # shellcheck disable=SC1090
 . "$FAKE_FIXTURE"
-eval "${setline:-set --}"
-respond "$where" "${tag:-untagged}" "$@"
+name=$(fx_host_of_target "$where")
+case $name in hetzner|contabo|wsl) ;; *) echo "fake ssh: no fake host for $where" >&2; exit 255 ;; esac
+H=$(hroot "$name")
+[ -d "$H" ] || fx_seed_host "$name"
+# The knobs, for tools run under `env -i` on the host.
+for v in FAKE_FIXTURE FAIL_UNIT FAIL_ENFORCE REFUSE_ENFORCE WOULD_REFUSE AIR_STATE NO_ANCHORS ANCHOR_SECS WHO_BAD \
+         SCAN_DISAGREES PREFLIGHT_DISAGREES REPLICA_DISAGREES ZCASH_TIP TIP_EPOCH FENCE_STATE JOURNAL_BROKEN \
+         CONSTS_E CONSTS_H CONSTS_T CONSTS_MAIN_E CONSTS_MAIN_H CONSTS_MAIN_T CONSTS_EXTRA HOSTILE_NAME PORTS_TAKEN SLOW_POLLS APPLY_LOST FAIL_INSTALL FAIL_MV; do
+  [ -z "${!v+x}" ] || printf '%s=%q\n' "$v" "${!v}"
+done > "$FAKE_DIR/world/knobs"
+body=$(W="$FAKE_DIR" H="$H" perl -pe 'BEGIN { $w = $ENV{W}; $h = $ENV{H} }
+  s/\Q$w\E/\x01/g;
+  s{(?<![\w.\-/\x01~])/(root|etc|usr/local|var|proc|run|mnt/c)(?=[/\s"'"'"';:,)|]|$)}{$h/$1}g;
+  s/\x01/$w/g' <<<"$input")
+cd "$H" || exit 255
+export FAKE_HOST=$name PATH="$FAKEHOST/bin:$H/usr/local/bin:$PATH"
+if [ "$name" = wsl ]; then
+  printf '%s\n' "$body" | "$FAKEHOST/bin/wsl" ${rest#wsl }
+else
+  printf '%s\n' "$body" | bash -s
+fi

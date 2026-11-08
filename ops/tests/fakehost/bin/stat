@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+# GNU stat -c on a fake host: %U is root (or <file>.owner), %a the mode.
+[ "${1:-}" = -c ] || exec /usr/bin/stat "$@"
+fmt=$2; shift 2
+for f in "$@"; do
+  [ -e "$f" ] || { echo "stat: cannot stat '$f': No such file or directory" >&2; exit 1; }
+  o=$(cat "$f.owner" 2>/dev/null || echo root)
+  m=$(/usr/bin/stat -c %a "$f" 2>/dev/null || /usr/bin/stat -f %Lp "$f")
+  s=$(wc -c < "$f" | tr -d ' ')
+  r=${fmt//%U/$o}; r=${r//%a/$m}; r=${r//%s/$s}
+  echo "$r"
+done

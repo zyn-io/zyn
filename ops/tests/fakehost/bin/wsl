@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+# wsl.exe on the fake Windows box: `wsl -d zyn -u root -- bash -s` runs the
+# script in the WSL host, and when it returns, every process the session left
+# in the background is gone (as on a WSL2 distro whose session ended). Only a
+# transient unit (systemd-run) outlives it.
+[ "$*" = "-d zyn -u root -- bash -s" ] || { echo "fake wsl: $* is not modelled" >&2; exit 1; }
+export FAKE_SESSION_PIDS
+FAKE_SESSION_PIDS=$(mktemp "${FAKE_DIR:?}/session.XXXXXX")
+bash -s
+rc=$?
+while read -r p; do kill -9 "$p" 2>/dev/null; done < "$FAKE_SESSION_PIDS"
+rm -f "$FAKE_SESSION_PIDS"
+exit $rc

@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+# du on a fake host: "/" is the real machine's disk, never walked.
+for a in "$@"; do last=$a; done
+if [ "${last:-}" = / ]; then printf '1000\t/\n'; else exec /usr/bin/du "$@"; fi

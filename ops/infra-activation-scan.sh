@@ -71,6 +71,7 @@ if [ -z "$anchor" ] || [ "${anchor#*:}" = None ]; then
 fi
 zf=$(ro "$sh" "$R_ZCASH_FACTS" "$ZEBRA_PORT" "$data" "$CHAIN" || true)
 ztip=$(numor "$(kv zcash_tip "$zf")") cursor=$(numor "$(kv bridge_cursor "$zf")")
+[ -n "$ztip" ] || warn "the Zcash tip did not answer on $sh (Zebra on $ZEBRA_PORT): the proposed OUTPUT_REFS_FROM rests on the bridge cursor alone, and phase 5 refuses until the tip answers"
 [ -z "$anchor" ] || [[ $anchor =~ ^[0-9]+:[0-9a-f]{64}$ ]] || die "the node's latest anchor is not <epoch>:<64 hex>: $(printf '%s' "$anchor" | cut -c1-80)"
 say "  node $SEQ: epoch $tip, data $data, ZYN_EPOCH_SECS $epoch_secs, latest anchor ${anchor:-none}"
 say "  Zcash tip ${ztip:-unknown}, bridge cursor ${cursor:-none}"

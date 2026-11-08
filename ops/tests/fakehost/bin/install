@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+# install on a fake host: ownership (-o, -g) is not modelled. FAIL_INSTALL=<text>:
+# the first install to a path holding that text writes part of it and fails
+# (a full disk), leaving the destination truncated.
+a=()
+while [ $# -gt 0 ]; do case $1 in -o|-g) shift ;; *) a+=("$1") ;; esac; shift; done
+dest=${a[${#a[@]}-1]}
+if [ -n "${FAIL_INSTALL:-}" ] && [[ $dest == *"$FAIL_INSTALL"* ]] && [ ! -e "$FAKE_DIR/world/install-failed" ]; then
+  : > "$FAKE_DIR/world/install-failed"
+  : > "$dest"
+  echo "install: error writing '$dest': No space left on device" >&2
+  exit 1
+fi
+exec /usr/bin/install "${a[@]}"

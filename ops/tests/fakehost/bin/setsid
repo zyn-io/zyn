@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+# setsid on a fake host. In a WSL session it is noted, and dies with the session.
+if [ -n "${FAKE_SESSION_PIDS:-}" ]; then echo $$ >> "$FAKE_SESSION_PIDS"; /bin/sleep 0.5; fi
+exec "$@"

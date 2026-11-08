@@ -1,0 +1,41 @@
+#!/usr/bin/env bash
+# journalctl on a fake host: reads .journal (after letting the world run).
+# Knows -u, _SYSTEMD_INVOCATION_ID=, --since (@<unix>, "-15 min", "-N days"),
+# -n, -o cat|short-unix, --no-pager.
+set -u
+. "$FAKEHOST/lib.sh"
+h=$FAKE_HOST H=$(hroot "$h")
+units="" inv="" since="" n="" out=short
+while [ $# -gt 0 ]; do
+  case $1 in
+    -u) units="$units ${2%.service}"; shift ;;
+    _SYSTEMD_INVOCATION_ID=*) inv=${1#*=} ;;
+    --since) since=$2; shift ;;
+    -n) n=$2; shift ;;
+    -o) out=$2; shift ;;
+    --no-pager|-q|--quiet) ;;
+    *) echo "fake journalctl: $1 is not modelled" >&2; exit 1 ;;
+  esac
+  shift
+done
+case ",${JOURNAL_BROKEN:-}," in *",$h,"*) echo "Failed to open journal: Input/output error" >&2; exit 1 ;; esac
+fh_tick
+now=$(fh_now) from=0
+case $since in
+  "") ;;
+  @*) from=${since#@} ;;
+  "-"*min) from=$(( now - $(tr -dc 0-9 <<<"$since") * 60 )) ;;
+  "-"*day*) from=$(( now - $(tr -dc 0-9 <<<"$since") * 86400 )) ;;
+  *) echo "fake journalctl: --since $since is not modelled" >&2; exit 1 ;;
+esac
+[[ $from =~ ^[0-9]+$ ]] || { echo "Failed to parse timestamp: $since" >&2; exit 1; }
+[ -f "$H/.journal" ] || exit 0
+awk -F'\t' -v units="$units" -v inv="$inv" -v from="$from" -v out="$out" -v host="$h" '
+  BEGIN { nu = split(units, us, " ") }
+  {
+    if ($1 + 0 < from + 0) next
+    if (inv != "" && $3 != inv) next
+    if (nu > 0) { ok = 0; for (i = 1; i <= nu; i++) if ($2 == us[i]) ok = 1; if (!ok) next }
+    if (out == "cat") print $4
+    else printf "%s.000000 %s %s[1]: %s\n", $1, host, $2, $4
+  }' "$H/.journal" | { if [ -n "$n" ]; then tail -n "$n"; else cat; fi; }
