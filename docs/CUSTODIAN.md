@@ -13,11 +13,15 @@ with it when the coordinator, the Zyn sequencer, asks.
 
 **What you can and cannot check today.** The custodian answers only requests
 signed by the one coordinator key in its configuration, for one chain and one
-vault. It does not yet check *what* it signs. A spend policy that reads every
-output, caps what leaves the vault and needs an approval file above the cap is
-being built (DECISIONS §194.3, CU-1). Until it ships, a custodian protects
-against a stolen share, not against a compromised coordinator. Agree to hold a
-share knowing that, and ask the team for the policy release date.
+vault. With the spend policy on (CU-1, `ZYN_CUSTODY_POLICY`; required on
+mainnet), it also checks *what* it signs: it rebuilds the transaction, reads
+every output, pays only exits that the replicas it trusts attested and that
+were not paid before, caps outflow and fees, and needs an approval file above
+the cap. What it still trusts is those replicas: anyone holding a trusted
+replica's key together with the coordinator can create exits up to the caps.
+Ask the team which replicas your share trusts and what quorum it needs. Until
+the policy is deployed on mainnet, a custodian protects against a stolen share,
+not against a compromised coordinator.
 
 **What you must do.** Keep the machine up, updated and yours alone. Keep the
 share secret and backed up offline. Answer when the team asks you to take part
