@@ -271,6 +271,18 @@ pub trait MicrochainVm: Clone + Sized {
             .field("intent", crate::eip712::Value::Bytes32(digest))
     }
 
+    /// The rendering an EVM wallet's signature over `intent` is checked
+    /// against when `chain_id` applies it at `epoch`.
+    ///
+    /// Replaying a journal re-verifies every signature in it, so a VM that
+    /// changes `typed_intent` would otherwise un-sign every EIP-712 signature
+    /// in its history. Overriding this lets a new rendering start at an
+    /// activation epoch while earlier epochs keep the one they were signed
+    /// under. The default is `typed_intent` at every epoch.
+    fn signed_typed_intent(_chain_id: u32, _epoch: u64, intent: &Self::Intent) -> crate::eip712::TypedData {
+        Self::typed_intent(intent)
+    }
+
     /// Full state, enough to carry the chain. **S8.**
     fn encode(&self) -> Vec<u8>;
     fn decode(bytes: &[u8]) -> Option<Self>;

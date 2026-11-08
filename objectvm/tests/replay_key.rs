@@ -5,7 +5,7 @@
 
 use k256::ecdsa::SigningKey;
 use objectvm::{Limits, ObjectVm, Op, Output};
-use zyn_vm::auth::{account_of, eip712_digest, Authorization, Scheme};
+use zyn_vm::auth::{account_of, eip712_digest_at, Authorization, Scheme};
 use zyn_vm::eip712::keccak;
 use zyn_vm::note_enc::EncryptedNote;
 use zyn_vm::object::{commitment, Note};
@@ -30,7 +30,9 @@ fn evm() -> Evm {
 }
 
 fn sign(who: &Evm, auth: &Authorization, op: &Op, v_base: u8) -> Credential {
-    let digest = eip712_digest::<ObjectVm>(auth, op);
+    // What the chain checks at the epoch it applies this: the genesis epoch
+    // of the test's chain.
+    let digest = eip712_digest_at::<ObjectVm>(auth, 0, op);
     let (sig, rid) = who.key.sign_prehash_recoverable(&digest).unwrap();
     let mut signature = [0u8; 65];
     signature[..64].copy_from_slice(&sig.to_bytes());

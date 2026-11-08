@@ -56,6 +56,7 @@ pub mod sale;
 pub mod dao;
 pub mod market;
 pub mod witness;
+pub mod typed;
 
 use zyn_vm::commit::{merkle_root, Encoder, Hash};
 use zyn_vm::derive::Address;
@@ -2986,62 +2987,16 @@ impl MicrochainVm for ObjectVm {
         false
     }
 
-    /// S13 for the witness ops. Every other op keeps the default opaque
-    /// rendering byte for byte, so no signature already given changes.
+    /// S13: every op as named, typed fields (`typed`). Display for Ed25519
+    /// frames; what EVM frames sign wherever `typed::typed_from` has passed.
     fn typed_intent(intent: &Op) -> zyn_vm::eip712::TypedData {
-        use zyn_vm::eip712::{TypedData, Value};
-        let b32 = |h: &Hash| Value::Bytes32(*h);
-        let list = |hs: Vec<Hash>| Value::Array { elem_type: "bytes32".to_string(), items: hs.iter().map(|h| Value::Bytes32(*h)).collect() };
-        let outs = |os: Vec<&Output>| {
-            let owners: Vec<Hash> = os.iter().map(|o| o.note.owner).collect();
-            let amounts = Value::Array { elem_type: "int256".to_string(), items: os.iter().map(|o| Value::int(o.note.amount.0)).collect() };
-            (list(owners), amounts)
-        };
-        match intent {
-            Op::WitnessBond { operator, keys, threshold, asset, amount, until_epoch, .. } => TypedData::new("WitnessBond")
-                .field("operator", b32(operator))
-                .field("keys", list(keys.clone()))
-                .field("threshold", Value::uint(*threshold as u64))
-                .field("asset", b32(asset))
-                .field("amount", Value::int(amount.0))
-                .field("untilEpoch", Value::uint(*until_epoch))
-                .field("intent", b32(&zyn_vm::commit::hash_leaf(&Self::encode_intent(intent)))),
-            Op::ReleaseBond { operator, witness, payout, .. } => TypedData::new("ReleaseBond")
-                .field("operator", b32(operator))
-                .field("witness", b32(witness))
-                .field("amount", Value::int(payout.note.amount.0))
-                .field("intent", b32(&zyn_vm::commit::hash_leaf(&Self::encode_intent(intent)))),
-            Op::Lock { owner, witness, expires_at_epoch, notes, .. } => TypedData::new("Lock")
-                .field("owner", b32(owner))
-                .field("witness", b32(witness))
-                .field("expiresAtEpoch", Value::uint(*expires_at_epoch))
-                .field("notes", list(notes.iter().map(|(c, _)| *c).collect()))
-                .field("intent", b32(&zyn_vm::commit::hash_leaf(&Self::encode_intent(intent)))),
-            Op::Unlock { owner, notes, .. } => TypedData::new("Unlock")
-                .field("owner", b32(owner))
-                .field("notes", list(notes.clone())),
-            Op::WitnessedSpend { body, .. } => {
-                let (owners, amounts) = outs(body.outputs.iter().map(|o| &o.output).collect());
-                TypedData::new("WitnessedSpend")
-                    .field("spender", b32(&body.spender))
-                    .field("witness", b32(&body.witness))
-                    .field("to", owners)
-                    .field("amounts", amounts)
-                    .field("intent", b32(&zyn_vm::commit::hash_leaf(&Self::encode_intent(intent))))
-            }
-            Op::ClaimEquivocation { claimant, body, payout, .. } => TypedData::new("ClaimEquivocation")
-                .field("claimant", b32(claimant))
-                .field("witness", b32(&body.witness))
-                .field("amount", Value::int(payout.note.amount.0))
-                .field("intent", b32(&zyn_vm::commit::hash_leaf(&Self::encode_intent(intent)))),
-            _ => {
-                use sha2::{Digest, Sha256};
-                let mut h = Sha256::new();
-                h.update(Self::encode_intent(intent));
-                let digest: [u8; 32] = h.finalize().into();
-                TypedData::new("OpaqueIntent").field("intent", Value::Bytes32(digest))
-            }
-        }
+        typed::typed_intent(intent)
+    }
+
+    /// The opaque default on 26460 and 212 until `typed::typed_from`, so no
+    /// EVM signature in an existing journal stops verifying.
+    fn signed_typed_intent(chain_id: u32, epoch: u64, intent: &Op) -> zyn_vm::eip712::TypedData {
+        typed::signed_rendering(chain_id, epoch, intent)
     }
 
     fn intent_authorities(intent: &Op) -> Vec<AccountId> {

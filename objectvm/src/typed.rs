@@ -1,0 +1,772 @@
+//! How each intent is shown to a wallet before it is signed: **S13**.
+//!
+//! A wallet displays these names and these values, so this file is the object
+//! ledger's interface at the one moment a holder decides anything. Every op has
+//! a rendering here, operator ops included: nothing signs those with a wallet,
+//! but a total function leaves no gap to fill in wrongly later.
+//!
+//! # The rules
+//!
+//! These are the field names, and they travel into signatures already given:
+//! renaming a field, reordering fields or changing a type is a version bump
+//! (a new activation epoch), never a cosmetic change.
+//!
+//! - **The struct is named after the op** (`Swap`, `LendOpen`, ...).
+//! - **The signing account comes first**, under the Rust field's name in
+//!   camelCase (`trader`, `seller`, `borrower`). Operator ops have none.
+//! - **Then `program`**, the rule the op claims to obey, as `bytes32`.
+//! - **Then every other field, in wire order**, named as the Rust field in
+//!   camelCase. A `u8`, `u32` or `u64` is a `uint256`, a flag is a `bool`, a
+//!   hash, account or asset id is a `bytes32`, raw bytes are `bytes`.
+//! - **An amount carries its asset and its scale.** When the intent names the
+//!   asset the amount is denominated in, the amount is an
+//!   `Amount(bytes32 asset,int256 amount,uint256 decimals)` and the asset field
+//!   is folded into it (`PlaceOffer.priceAmount` holds `priceAsset`). When the
+//!   asset is fixed by an object the intent names instead (a pool's side, a
+//!   position's debt, a launch's quote), the amount is
+//!   `Units(int256 amount,uint256 decimals)`, and the object is a field of its
+//!   own: a wallet resolves it from that object. `decimals` is always
+//!   [`FIXED_DECIMALS`] (every objectvm amount is 18-decimal fixed point), so
+//!   `amount / 10^decimals` is the value for any wallet.
+//! - **Notes consumed** are `Input(bytes32 commitment,bytes32 nullifier)[]`.
+//! - **Notes created** are `Note(bytes32 owner,Amount value)` (one) or
+//!   `Note[]`. Witness-locked outputs are
+//!   `LockedNote(bytes32 owner,Amount value,bytes32 nullifier)[]`.
+//! - **A route** is `Hop(string venue,bytes32 id,bool sellA)[]`, `venue` one of
+//!   `pool`, `curveSell`, `curveBuy`; `sellA` is false for curve hops.
+//! - **A proof** is `ProofStep(bytes32 sibling,bool nodeIsRight)[]`; a
+//!   proposal's payment is `Payment(bytes32 to,Amount value)[]` with zero or
+//!   one entry; posted prices are `Price(bytes32 asset,int256 usd,uint256
+//!   decimals)[]`; a witness certificate is `Cosig(uint256 index,bytes
+//!   signature)[]`. A witnessed spend's body is flattened into its intent:
+//!   `spender, witness, inputs, outputs`.
+//! - **Last, `intentHash`**: the SHA-256 of the canonical encoding
+//!   (`encode_intent`). It is what makes an EIP-712 signature bind the whole
+//!   intent, including the one thing the readable fields leave out.
+//!
+//! # What is left out, and why it may be
+//!
+//! A created note's `nonce` and its sealed copy (`enc`: `epk`, ciphertext),
+//! and the `enc` of an operator's deposit or mint. They decide whether the
+//! owner can find and open the note, never who owns it, what asset it is or
+//! how much (the commitment is over owner, asset, amount and nonce, and only
+//! the owner's signature spends it). They are bound by `intentHash`, and a
+//! wallet that built them checks its own (Nap opens every note it sends to
+//! itself before it asks for approval). `objectvm/tests/typed_intent.rs`
+//! proves, op by op, that changing any other byte of an intent changes the
+//! readable rendering.
+//!
+//! # Validity window
+//!
+//! The frame's `validUntilEpoch` is not part of the op: EIP-712 wallets see it
+//! beside the op in the `ZynIntent` wrapper (`zyn_vm::auth::typed_data`), and
+//! Nap and the SDK show it with the fields. Ops that carry their own epoch
+//! (`expiresAtEpoch`, `closesAtEpoch`, `untilEpoch`) render it as a field.
+//!
+//! # Activation
+//!
+//! Ed25519 frames, which Nap and the SDK sign, cover the canonical encoding,
+//! so this rendering is display for them and changes no signature. EVM
+//! frames sign the EIP-712 digest of the rendering, and replaying a journal
+//! re-verifies them; so on chains 26460 and 212 the rendering EVM signatures
+//! are checked against stays the opaque default until [`typed_from`]
+//! (`u64::MAX` today) and is this one from then on. Other chains use this one
+//! from genesis.
+
+use sha2::{Digest, Sha256};
+use zyn_vm::commit::{Hash, ProofStep};
+use zyn_vm::eip712::{TypedData, Value};
+use zyn_vm::spec::MicrochainVm;
+use zyn_vm::Fixed;
+
+use crate::{dao, route, witness, ObjectVm, Op, Output};
+
+/// The scale of every objectvm amount: `Fixed` is 18-decimal fixed point.
+pub const FIXED_DECIMALS: u64 = 18;
+
+/// First epoch at which EVM signatures on mainnet (26460) are checked against
+/// this rendering. Until then they are checked against the opaque default, as
+/// they always were. Set it after a journal scan, like the other activations.
+pub const MAINNET_TYPED_FROM: u64 = u64::MAX;
+/// The same for testnet 212.
+pub const TESTNET_TYPED_FROM: u64 = u64::MAX;
+
+/// First epoch at which `chain_id` checks EVM signatures against the typed
+/// rendering. Chains other than 26460 and 212 do from genesis.
+pub fn typed_from(chain_id: u32) -> u64 {
+    match chain_id {
+        26460 => MAINNET_TYPED_FROM,
+        212 => TESTNET_TYPED_FROM,
+        _ => 0,
+    }
+}
+
+/// The rendering `chain_id` checks EVM signatures against at `epoch`.
+pub fn signed_rendering(chain_id: u32, epoch: u64, op: &Op) -> TypedData {
+    if epoch >= typed_from(chain_id) {
+        typed_intent(op)
+    } else {
+        opaque(op)
+    }
+}
+
+/// The trait's default rendering, reproduced: one `bytes32`, the SHA-256 of
+/// the canonical encoding. What EVM signatures on 26460 and 212 cover before
+/// [`typed_from`].
+pub fn opaque(op: &Op) -> TypedData {
+    TypedData::new("OpaqueIntent").field("intent", Value::Bytes32(intent_hash(op)))
+}
+
+/// SHA-256 of `encode_intent`: the `intentHash` field.
+pub fn intent_hash(op: &Op) -> Hash {
+    let mut h = Sha256::new();
+    h.update(ObjectVm::encode_intent(op));
+    h.finalize().into()
+}
+
+/// The full rendering: [`readable`] plus `intentHash`.
+pub fn typed_intent(op: &Op) -> TypedData {
+    readable(op).field("intentHash", Value::Bytes32(intent_hash(op)))
+}
+
+// ---- value shapes ---------------------------------------------------------
+
+fn b32(h: &[u8; 32]) -> Value {
+    Value::Bytes32(*h)
+}
+
+fn uint(v: u64) -> Value {
+    Value::uint(v)
+}
+
+fn amount(asset: &[u8; 32], v: Fixed) -> Value {
+    Value::Struct(
+        TypedData::new("Amount")
+            .field("asset", b32(asset))
+            .field("amount", Value::int(v.0))
+            .field("decimals", uint(FIXED_DECIMALS)),
+    )
+}
+
+fn units(v: Fixed) -> Value {
+    Value::Struct(
+        TypedData::new("Units")
+            .field("amount", Value::int(v.0))
+            .field("decimals", uint(FIXED_DECIMALS)),
+    )
+}
+
+fn array(elem: &str, items: Vec<Value>) -> Value {
+    Value::Array { elem_type: elem.to_string(), items }
+}
+
+fn hashes(hs: &[[u8; 32]]) -> Value {
+    array("bytes32", hs.iter().map(b32).collect())
+}
+
+fn inputs(pairs: &[(Hash, Hash)]) -> Value {
+    array(
+        "Input",
+        pairs
+            .iter()
+            .map(|(c, n)| Value::Struct(TypedData::new("Input").field("commitment", b32(c)).field("nullifier", b32(n))))
+            .collect(),
+    )
+}
+
+fn note_struct(o: &Output) -> TypedData {
+    TypedData::new("Note").field("owner", b32(&o.note.owner)).field("value", amount(&o.note.asset, o.note.amount))
+}
+
+fn note(o: &Output) -> Value {
+    Value::Struct(note_struct(o))
+}
+
+fn notes(os: &[Output]) -> Value {
+    array("Note", os.iter().map(note).collect())
+}
+
+fn locked(os: &[witness::LockedOutput]) -> Value {
+    array(
+        "LockedNote",
+        os.iter()
+            .map(|o| {
+                Value::Struct(
+                    TypedData::new("LockedNote")
+                        .field("owner", b32(&o.output.note.owner))
+                        .field("value", amount(&o.output.note.asset, o.output.note.amount))
+                        .field("nullifier", b32(&o.nullifier)),
+                )
+            })
+            .collect(),
+    )
+}
+
+fn proof(steps: &[ProofStep]) -> Value {
+    array(
+        "ProofStep",
+        steps
+            .iter()
+            .map(|s| Value::Struct(TypedData::new("ProofStep").field("sibling", b32(&s.sibling)).field("nodeIsRight", Value::Bool(s.node_is_right))))
+            .collect(),
+    )
+}
+
+fn hops(hs: &[route::Hop]) -> Value {
+    let hop = |venue: &str, id: &[u8; 32], sell_a: bool| {
+        Value::Struct(
+            TypedData::new("Hop")
+                .field("venue", Value::String(venue.to_string()))
+                .field("id", b32(id))
+                .field("sellA", Value::Bool(sell_a)),
+        )
+    };
+    array(
+        "Hop",
+        hs.iter()
+            .map(|h| match h {
+                route::Hop::Pool { pool, sell_a } => hop("pool", pool, *sell_a),
+                route::Hop::CurveSell { token } => hop("curveSell", token, false),
+                route::Hop::CurveBuy { token } => hop("curveBuy", token, false),
+            })
+            .collect(),
+    )
+}
+
+fn payment(p: &Option<dao::Payment>) -> Value {
+    array(
+        "Payment",
+        p.iter()
+            .map(|p| Value::Struct(TypedData::new("Payment").field("to", b32(&p.to)).field("value", amount(&p.asset, p.amount))))
+            .collect(),
+    )
+}
+
+fn prices(ps: &[([u8; 32], Fixed)]) -> Value {
+    array(
+        "Price",
+        ps.iter()
+            .map(|(a, p)| {
+                Value::Struct(
+                    TypedData::new("Price")
+                        .field("asset", b32(a))
+                        .field("usd", Value::int(p.0))
+                        .field("decimals", uint(FIXED_DECIMALS)),
+                )
+            })
+            .collect(),
+    )
+}
+
+fn cert(cs: &[witness::Cosig]) -> Value {
+    array(
+        "Cosig",
+        cs.iter()
+            .map(|c| Value::Struct(TypedData::new("Cosig").field("index", uint(c.index as u64)).field("signature", Value::Bytes(c.signature.to_vec()))))
+            .collect(),
+    )
+}
+
+fn serials(s: &[u32]) -> Value {
+    Value::uints(s.iter().map(|v| *v as u64))
+}
+
+/// Every field that changes the outcome, named and typed, without
+/// `intentHash`. The completeness test compares these.
+pub fn readable(op: &Op) -> TypedData {
+    let t = TypedData::new;
+    let p = |program: &zyn_vm::program::ProgramId| b32(&program.0);
+    match op {
+        Op::Mint { asset, amount: v, owner, nonce } => t("Mint")
+            .field("amount", amount(asset, *v))
+            .field("owner", b32(owner))
+            .field("nonce", b32(nonce)),
+        Op::Spend { spender, program, inputs: i, outputs } => t("Spend")
+            .field("spender", b32(spender))
+            .field("program", p(program))
+            .field("inputs", inputs(i))
+            .field("outputs", notes(outputs)),
+        Op::SettleExit { program, index, txid } => t("SettleExit")
+            .field("program", p(program))
+            .field("index", uint(*index as u64))
+            .field("txid", b32(txid)),
+        Op::Register { account, program, viewing } => t("Register")
+            .field("account", b32(account))
+            .field("program", p(program))
+            .field("viewing", b32(viewing)),
+        Op::Withdraw { holder, program, inputs: i, asset, amount: v, destination, outputs } => t("Withdraw")
+            .field("holder", b32(holder))
+            .field("program", p(program))
+            .field("amount", amount(asset, *v))
+            .field("destination", b32(destination))
+            .field("inputs", inputs(i))
+            .field("outputs", notes(outputs)),
+        Op::Deposit { program, asset, amount: v, owner, nonce, enc: _, external_ref } => t("Deposit")
+            .field("program", p(program))
+            .field("amount", amount(asset, *v))
+            .field("owner", b32(owner))
+            .field("nonce", b32(nonce))
+            .field("externalRef", b32(external_ref)),
+        Op::PlaceOffer { seller, program, item, price_asset, price_amount, expires_at_epoch } => t("PlaceOffer")
+            .field("seller", b32(seller))
+            .field("program", p(program))
+            .field("item", b32(item))
+            .field("priceAmount", amount(price_asset, *price_amount))
+            .field("expiresAtEpoch", uint(*expires_at_epoch)),
+        Op::CancelOffer { seller, program, item } => t("CancelOffer")
+            .field("seller", b32(seller))
+            .field("program", p(program))
+            .field("item", b32(item)),
+        Op::TakeOffer { buyer, program, item, item_nullifier, payment: pay, outputs } => t("TakeOffer")
+            .field("buyer", b32(buyer))
+            .field("program", p(program))
+            .field("item", b32(item))
+            .field("itemNullifier", b32(item_nullifier))
+            .field("payment", inputs(pay))
+            .field("outputs", notes(outputs)),
+        Op::CreatePool { provider, program, asset_a, asset_b, amount_a, amount_b, fee_bps, inputs: i, change, nonce } => t("CreatePool")
+            .field("provider", b32(provider))
+            .field("program", p(program))
+            .field("amountA", amount(asset_a, *amount_a))
+            .field("amountB", amount(asset_b, *amount_b))
+            .field("feeBps", uint(*fee_bps as u64))
+            .field("nonce", b32(nonce))
+            .field("inputs", inputs(i))
+            .field("change", notes(change)),
+        Op::AddLiquidity { provider, program, pool, amount_a, amount_b, min_shares, inputs: i, change, nonce } => t("AddLiquidity")
+            .field("provider", b32(provider))
+            .field("program", p(program))
+            .field("pool", b32(pool))
+            .field("amountA", units(*amount_a))
+            .field("amountB", units(*amount_b))
+            .field("minShares", units(*min_shares))
+            .field("nonce", b32(nonce))
+            .field("inputs", inputs(i))
+            .field("change", notes(change)),
+        Op::RemoveLiquidity { provider, program, pool, shares, min_a, min_b, inputs: i, change, nonce } => t("RemoveLiquidity")
+            .field("provider", b32(provider))
+            .field("program", p(program))
+            .field("pool", b32(pool))
+            .field("shares", units(*shares))
+            .field("minA", units(*min_a))
+            .field("minB", units(*min_b))
+            .field("nonce", b32(nonce))
+            .field("inputs", inputs(i))
+            .field("change", notes(change)),
+        Op::Swap { trader, program, pool, sell_a, amount_in, min_out, inputs: i, change, nonce } => t("Swap")
+            .field("trader", b32(trader))
+            .field("program", p(program))
+            .field("pool", b32(pool))
+            .field("sellA", Value::Bool(*sell_a))
+            .field("amountIn", units(*amount_in))
+            .field("minOut", units(*min_out))
+            .field("nonce", b32(nonce))
+            .field("inputs", inputs(i))
+            .field("change", notes(change)),
+        Op::Claim { owner, program, claims, outputs } => t("Claim")
+            .field("owner", b32(owner))
+            .field("program", p(program))
+            .field("claims", hashes(claims))
+            .field("outputs", notes(outputs)),
+        Op::CreateLaunch {
+            creator,
+            program,
+            nonce,
+            quote,
+            total_supply,
+            sale_supply,
+            pool_supply,
+            soft_cap,
+            hard_cap,
+            pool_bps,
+            fee_bps,
+            closes_at_epoch,
+            meta,
+        } => t("CreateLaunch")
+            .field("creator", b32(creator))
+            .field("program", p(program))
+            .field("nonce", b32(nonce))
+            .field("totalSupply", units(*total_supply))
+            .field("saleSupply", units(*sale_supply))
+            .field("poolSupply", units(*pool_supply))
+            .field("softCap", amount(quote, *soft_cap))
+            .field("hardCap", amount(quote, *hard_cap))
+            .field("poolBps", uint(*pool_bps as u64))
+            .field("feeBps", uint(*fee_bps as u64))
+            .field("closesAtEpoch", uint(*closes_at_epoch))
+            .field("meta", b32(meta)),
+        Op::Commit { buyer, program, launch, amount: v, inputs: i, change, nonce } => t("Commit")
+            .field("buyer", b32(buyer))
+            .field("program", p(program))
+            .field("launch", b32(launch))
+            .field("amount", units(*v))
+            .field("nonce", b32(nonce))
+            .field("inputs", inputs(i))
+            .field("change", notes(change)),
+        Op::SetFees { program, bridge_bps } => t("SetFees")
+            .field("program", p(program))
+            .field("bridgeBps", uint(*bridge_bps as u64)),
+        Op::RegisterCollection { program, asset, creator, quote, fee_bps, cap } => t("RegisterCollection")
+            .field("program", p(program))
+            .field("asset", b32(asset))
+            .field("creator", b32(creator))
+            .field("quote", b32(quote))
+            .field("feeBps", uint(*fee_bps as u64))
+            .field("cap", uint(*cap as u64)),
+        Op::DepositWithFee { program, asset, gross, amount: v, owner, nonce, enc: _, external_ref } => t("DepositWithFee")
+            .field("program", p(program))
+            .field("gross", amount(asset, *gross))
+            .field("amount", amount(asset, *v))
+            .field("owner", b32(owner))
+            .field("nonce", b32(nonce))
+            .field("externalRef", b32(external_ref)),
+        Op::Redeem { holder, program, asset, inputs: i } => t("Redeem")
+            .field("holder", b32(holder))
+            .field("program", p(program))
+            .field("asset", b32(asset))
+            .field("inputs", inputs(i)),
+        Op::List { seller, program, item, item_nullifier, price_asset, price_amount, expires_at_epoch, nonce } => t("List")
+            .field("seller", b32(seller))
+            .field("program", p(program))
+            .field("item", b32(item))
+            .field("itemNullifier", b32(item_nullifier))
+            .field("priceAmount", amount(price_asset, *price_amount))
+            .field("expiresAtEpoch", uint(*expires_at_epoch))
+            .field("nonce", b32(nonce)),
+        Op::MintItem { program, collection, serial, owner, nonce, enc: _ } => t("MintItem")
+            .field("program", p(program))
+            .field("collection", b32(collection))
+            .field("serial", uint(*serial as u64))
+            .field("owner", b32(owner))
+            .field("nonce", b32(nonce)),
+        Op::CreateCurve { creator, program, nonce, quote, meta, inputs: i, change } => t("CreateCurve")
+            .field("creator", b32(creator))
+            .field("program", p(program))
+            .field("nonce", b32(nonce))
+            .field("quote", b32(quote))
+            .field("meta", b32(meta))
+            .field("inputs", inputs(i))
+            .field("change", notes(change)),
+        Op::CurveTrade { trader, program, token, buy, amount_in, min_out, inputs: i, change, nonce } => t("CurveTrade")
+            .field("trader", b32(trader))
+            .field("program", p(program))
+            .field("token", b32(token))
+            .field("buy", Value::Bool(*buy))
+            .field("amountIn", units(*amount_in))
+            .field("minOut", units(*min_out))
+            .field("nonce", b32(nonce))
+            .field("inputs", inputs(i))
+            .field("change", notes(change)),
+        Op::SetCurveTerms { program, fee_bps, bond } => t("SetCurveTerms")
+            .field("program", p(program))
+            .field("feeBps", uint(*fee_bps as u64))
+            .field("bond", units(*bond)),
+        Op::Route { trader, program, hops: h, amount_in, min_out, inputs: i, change, nonce } => t("Route")
+            .field("trader", b32(trader))
+            .field("program", p(program))
+            .field("hops", hops(h))
+            .field("amountIn", units(*amount_in))
+            .field("minOut", units(*min_out))
+            .field("nonce", b32(nonce))
+            .field("inputs", inputs(i))
+            .field("change", notes(change)),
+        Op::GateSale { program, collection, base } => t("GateSale")
+            .field("program", p(program))
+            .field("collection", b32(collection))
+            .field("base", uint(*base as u64)),
+        Op::AllowBuyers { program, collection, keys } => t("AllowBuyers")
+            .field("program", p(program))
+            .field("collection", b32(collection))
+            .field("keys", hashes(keys)),
+        Op::SetDao { program, collection, backers, voting_epochs, quorum_bps } => t("SetDao")
+            .field("program", p(program))
+            .field("collection", b32(collection))
+            .field("backers", uint(*backers as u64))
+            .field("votingEpochs", uint(*voting_epochs))
+            .field("quorumBps", uint(*quorum_bps as u64)),
+        Op::DaoClock { program, height, hash } => t("DaoClock")
+            .field("program", p(program))
+            .field("height", uint(*height as u64))
+            .field("hash", b32(hash)),
+        Op::SetDaoTerms { program, collection, backers, window_blocks, quorum_bps } => t("SetDaoTerms")
+            .field("program", p(program))
+            .field("collection", b32(collection))
+            .field("backers", uint(*backers as u64))
+            .field("windowBlocks", uint(*window_blocks))
+            .field("quorumBps", uint(*quorum_bps as u64)),
+        Op::MemberPass { holder, program, collection, item, pass } => t("MemberPass")
+            .field("holder", b32(holder))
+            .field("program", p(program))
+            .field("collection", b32(collection))
+            .field("item", b32(item))
+            .field("pass", b32(pass)),
+        Op::Propose { proposer, program, collection, item, text, pay } => t("Propose")
+            .field("proposer", b32(proposer))
+            .field("program", p(program))
+            .field("collection", b32(collection))
+            .field("item", b32(item))
+            .field("text", b32(text))
+            .field("pay", payment(pay)),
+        Op::Vote { voter, program, collection, proposal, items, choice } => t("Vote")
+            .field("voter", b32(voter))
+            .field("program", p(program))
+            .field("collection", b32(collection))
+            .field("proposal", uint(*proposal as u64))
+            .field("choice", uint(*choice as u64))
+            .field("items", hashes(items)),
+        Op::SetZynTrack { program, collection, team, rule, share_bps } => t("SetZynTrack")
+            .field("program", p(program))
+            .field("collection", b32(collection))
+            .field("team", b32(team))
+            .field("rule", uint(*rule as u64))
+            .field("shareBps", uint(*share_bps as u64)),
+        Op::ProposeZyn { proposer, program, collection, item, text } => t("ProposeZyn")
+            .field("proposer", b32(proposer))
+            .field("program", p(program))
+            .field("collection", b32(collection))
+            .field("item", b32(item))
+            .field("text", b32(text)),
+        Op::TeamVote { team, program, collection, proposal, choice } => t("TeamVote")
+            .field("team", b32(team))
+            .field("program", p(program))
+            .field("collection", b32(collection))
+            .field("proposal", uint(*proposal as u64))
+            .field("choice", uint(*choice as u64)),
+        Op::SetCurveQuote { program, quote, graduation_mc, bond } => t("SetCurveQuote")
+            .field("program", p(program))
+            .field("graduationMc", amount(quote, *graduation_mc))
+            .field("bond", amount(quote, *bond)),
+        Op::SetSale { program, collection, ticket_price, claim_price, open_price, treasury_bps } => t("SetSale")
+            .field("program", p(program))
+            .field("collection", b32(collection))
+            .field("ticketPrice", units(*ticket_price))
+            .field("claimPrice", units(*claim_price))
+            .field("openPrice", units(*open_price))
+            .field("treasuryBps", uint(*treasury_bps as u64)),
+        Op::BuyTickets { buyer, program, collection, count, nonce, inputs: i, change } => t("BuyTickets")
+            .field("buyer", b32(buyer))
+            .field("program", p(program))
+            .field("collection", b32(collection))
+            .field("count", uint(*count as u64))
+            .field("nonce", b32(nonce))
+            .field("inputs", inputs(i))
+            .field("change", notes(change)),
+        Op::CloseSale { program, collection, zcash_height, zcash_hash } => t("CloseSale")
+            .field("program", p(program))
+            .field("collection", b32(collection))
+            .field("zcashHeight", uint(*zcash_height as u64))
+            .field("zcashHash", b32(zcash_hash)),
+        Op::PostDraw { program, collection, root } => t("PostDraw")
+            .field("program", p(program))
+            .field("collection", b32(collection))
+            .field("root", b32(root)),
+        Op::ClaimItems { buyer, program, collection, nonce, k, serials: s, proof: pf, items, inputs: i, change } => t("ClaimItems")
+            .field("buyer", b32(buyer))
+            .field("program", p(program))
+            .field("collection", b32(collection))
+            .field("nonce", b32(nonce))
+            .field("k", uint(*k as u64))
+            .field("serials", serials(s))
+            .field("proof", proof(pf))
+            .field("items", notes(items))
+            .field("inputs", inputs(i))
+            .field("change", notes(change)),
+        Op::PostOpenMint { program, collection, root, count } => t("PostOpenMint")
+            .field("program", p(program))
+            .field("collection", b32(collection))
+            .field("root", b32(root))
+            .field("count", uint(*count as u64)),
+        Op::SetOpenTerms { program, collection, listed_price, cap, unbacked_credit } => t("SetOpenTerms")
+            .field("program", p(program))
+            .field("collection", b32(collection))
+            .field("listedPrice", units(*listed_price))
+            .field("cap", uint(*cap as u64))
+            .field("unbackedCredit", Value::Bool(*unbacked_credit)),
+        Op::MintOpen { buyer, program, collection, serial, proof: pf, item, nonce, inputs: i, change } => t("MintOpen")
+            .field("buyer", b32(buyer))
+            .field("program", p(program))
+            .field("collection", b32(collection))
+            .field("serial", uint(*serial as u64))
+            .field("proof", proof(pf))
+            .field("item", note(item))
+            .field("nonce", b32(nonce))
+            .field("inputs", inputs(i))
+            .field("change", notes(change)),
+        Op::SetVoucherCap { program, collection, cap } => t("SetVoucherCap")
+            .field("program", p(program))
+            .field("collection", b32(collection))
+            .field("cap", uint(*cap as u64)),
+        Op::FundSaleCredit { funder, program, collection, amount: v, nonce, inputs: i, change } => t("FundSaleCredit")
+            .field("funder", b32(funder))
+            .field("program", p(program))
+            .field("collection", b32(collection))
+            .field("amount", units(*v))
+            .field("nonce", b32(nonce))
+            .field("inputs", inputs(i))
+            .field("change", notes(change)),
+        Op::PostCredit { program, collection, burn, commitment, amount: v } => t("PostCredit")
+            .field("program", p(program))
+            .field("collection", b32(collection))
+            .field("burn", b32(burn))
+            .field("commitment", b32(commitment))
+            .field("amount", units(*v)),
+        Op::RedeemCredit { buyer, program, collection, secret } => t("RedeemCredit")
+            .field("buyer", b32(buyer))
+            .field("program", p(program))
+            .field("collection", b32(collection))
+            .field("secret", b32(secret)),
+        Op::PostVoucher { program, collection, burn, commitment, count } => t("PostVoucher")
+            .field("program", p(program))
+            .field("collection", b32(collection))
+            .field("burn", b32(burn))
+            .field("commitment", b32(commitment))
+            .field("count", uint(*count as u64)),
+        Op::ClaimVoucherItems { buyer, program, collection, secret, k, serials: s, proof: pf, items, inputs: i, change } => t("ClaimVoucherItems")
+            .field("buyer", b32(buyer))
+            .field("program", p(program))
+            .field("collection", b32(collection))
+            .field("secret", b32(secret))
+            .field("k", uint(*k as u64))
+            .field("serials", serials(s))
+            .field("proof", proof(pf))
+            .field("items", notes(items))
+            .field("inputs", inputs(i))
+            .field("change", notes(change)),
+        Op::RegisterBridged { program, network, origin, decimals } => t("RegisterBridged")
+            .field("program", p(program))
+            .field("network", Value::Bytes(network.clone()))
+            .field("origin", Value::Bytes(origin.clone()))
+            .field("decimals", uint(*decimals as u64)),
+        Op::DepositCommitted { program, asset, gross, external_ref, commitment } => t("DepositCommitted")
+            .field("program", p(program))
+            .field("gross", amount(asset, *gross))
+            .field("externalRef", b32(external_ref))
+            .field("commitment", b32(commitment)),
+        Op::ClaimDeposit { owner, program, secret, asset, output } => t("ClaimDeposit")
+            .field("owner", b32(owner))
+            .field("program", p(program))
+            .field("secret", b32(secret))
+            .field("asset", b32(asset))
+            .field("output", note(output)),
+        Op::LendList { program, asset, max_ltv_bps, liquidation_bps, penalty_bps } => t("LendList")
+            .field("program", p(program))
+            .field("asset", b32(asset))
+            .field("maxLtvBps", uint(*max_ltv_bps as u64))
+            .field("liquidationBps", uint(*liquidation_bps as u64))
+            .field("penaltyBps", uint(*penalty_bps as u64)),
+        Op::LendPrices { program, at, prices: ps } => t("LendPrices")
+            .field("program", p(program))
+            .field("at", uint(*at))
+            .field("prices", prices(ps)),
+        Op::LendSupply { lender, program, asset, amount: v, nonce, inputs: i, change } => t("LendSupply")
+            .field("lender", b32(lender))
+            .field("program", p(program))
+            .field("amount", amount(asset, *v))
+            .field("nonce", b32(nonce))
+            .field("inputs", inputs(i))
+            .field("change", notes(change)),
+        Op::LendWithdraw { lender, program, asset, shares, nonce, inputs: i, change } => t("LendWithdraw")
+            .field("lender", b32(lender))
+            .field("program", p(program))
+            .field("asset", b32(asset))
+            .field("shares", units(*shares))
+            .field("nonce", b32(nonce))
+            .field("inputs", inputs(i))
+            .field("change", notes(change)),
+        Op::LendOpen { borrower, program, collateral_asset, collateral, borrow_asset, amount: v, nonce, inputs: i, change } => t("LendOpen")
+            .field("borrower", b32(borrower))
+            .field("program", p(program))
+            .field("collateral", amount(collateral_asset, *collateral))
+            .field("amount", amount(borrow_asset, *v))
+            .field("nonce", b32(nonce))
+            .field("inputs", inputs(i))
+            .field("change", notes(change)),
+        Op::LendRepay { borrower, program, position, amount: v, nonce, inputs: i, change } => t("LendRepay")
+            .field("borrower", b32(borrower))
+            .field("program", p(program))
+            .field("position", b32(position))
+            .field("amount", units(*v))
+            .field("nonce", b32(nonce))
+            .field("inputs", inputs(i))
+            .field("change", notes(change)),
+        Op::LendAddCollateral { borrower, program, position, amount: v, inputs: i, change } => t("LendAddCollateral")
+            .field("borrower", b32(borrower))
+            .field("program", p(program))
+            .field("position", b32(position))
+            .field("amount", units(*v))
+            .field("inputs", inputs(i))
+            .field("change", notes(change)),
+        Op::LendRemoveCollateral { borrower, program, position, amount: v, nonce } => t("LendRemoveCollateral")
+            .field("borrower", b32(borrower))
+            .field("program", p(program))
+            .field("position", b32(position))
+            .field("amount", units(*v))
+            .field("nonce", b32(nonce)),
+        Op::LendLimits { program, asset, collateral_cap, borrow_cap, min_borrow_usd } => t("LendLimits")
+            .field("program", p(program))
+            .field("collateralCap", amount(asset, *collateral_cap))
+            .field("borrowCap", amount(asset, *borrow_cap))
+            .field("minBorrowUsd", units(*min_borrow_usd)),
+        Op::LendBid { bidder, program, lot, pay, nonce, inputs: i, change } => t("LendBid")
+            .field("bidder", b32(bidder))
+            .field("program", p(program))
+            .field("lot", b32(lot))
+            .field("pay", units(*pay))
+            .field("nonce", b32(nonce))
+            .field("inputs", inputs(i))
+            .field("change", notes(change)),
+        Op::LendRules { program, version } => t("LendRules")
+            .field("program", p(program))
+            .field("version", uint(*version as u64)),
+        Op::LendTime { program, at } => t("LendTime")
+            .field("program", p(program))
+            .field("at", uint(*at)),
+        Op::LendInsure { donor, program, asset, amount: v, inputs: i, change } => t("LendInsure")
+            .field("donor", b32(donor))
+            .field("program", p(program))
+            .field("amount", amount(asset, *v))
+            .field("inputs", inputs(i))
+            .field("change", notes(change)),
+        Op::WitnessBond { operator, program, keys, threshold, asset, amount: v, until_epoch, inputs: i, change } => t("WitnessBond")
+            .field("operator", b32(operator))
+            .field("program", p(program))
+            .field("threshold", uint(*threshold as u64))
+            .field("keys", hashes(keys))
+            .field("amount", amount(asset, *v))
+            .field("untilEpoch", uint(*until_epoch))
+            .field("inputs", inputs(i))
+            .field("change", notes(change)),
+        Op::ReleaseBond { operator, program, witness, payout } => t("ReleaseBond")
+            .field("operator", b32(operator))
+            .field("program", p(program))
+            .field("witness", b32(witness))
+            .field("payout", note(payout)),
+        Op::Lock { owner, program, witness, expires_at_epoch, notes: n } => t("Lock")
+            .field("owner", b32(owner))
+            .field("program", p(program))
+            .field("witness", b32(witness))
+            .field("expiresAtEpoch", uint(*expires_at_epoch))
+            .field("notes", inputs(n)),
+        Op::Unlock { owner, program, notes: n } => t("Unlock")
+            .field("owner", b32(owner))
+            .field("program", p(program))
+            .field("notes", hashes(n)),
+        Op::WitnessedSpend { program, body, cert: c } => t("WitnessedSpend")
+            .field("spender", b32(&body.spender))
+            .field("program", p(program))
+            .field("witness", b32(&body.witness))
+            .field("inputs", inputs(&body.inputs))
+            .field("outputs", locked(&body.outputs))
+            .field("cert", cert(c)),
+        Op::ClaimEquivocation { claimant, program, body, cert: c, payout } => t("ClaimEquivocation")
+            .field("claimant", b32(claimant))
+            .field("program", p(program))
+            .field("spender", b32(&body.spender))
+            .field("witness", b32(&body.witness))
+            .field("inputs", inputs(&body.inputs))
+            .field("outputs", locked(&body.outputs))
+            .field("cert", cert(c))
+            .field("payout", note(payout)),
+        Op::Seal => t("Seal"),
+    }
+}
