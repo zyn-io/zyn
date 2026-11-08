@@ -60,6 +60,25 @@ fn replay_epoch_collecting(
     seq: &mut u64,
     clock: &mut Vec<(u32, [u8; 32])>,
 ) -> Result<[u8; 32], String> {
+    replay_epoch_observed(raw, vm, seq, &mut |_, op, receipts| {
+        for r in receipts {
+            if let (Receipt::DaoClock { .. }, objectvm::Op::DaoClock { height, hash, .. }) = (r, op) {
+                clock.push((*height, *hash));
+            }
+        }
+    })
+}
+
+/// [`replay_epoch`], handing every applied record to `observe` as
+/// `(seq, intent, receipts)` — what a standby needs to rebuild the files a
+/// sequencer keeps beside its state (the published log, the sealed epochs),
+/// from exactly the replay a replica runs (§32.8).
+pub fn replay_epoch_observed(
+    raw: &[u8],
+    vm: &mut ObjectVm,
+    seq: &mut u64,
+    observe: &mut dyn FnMut(u64, &objectvm::Op, &[Receipt]),
+) -> Result<[u8; 32], String> {
     let f = read_epoch(raw).map_err(|e| format!("the journal does not parse: {e:?}"))?;
     match f.records.last() {
         None => return Err("the epoch is empty".into()),
@@ -78,13 +97,13 @@ fn replay_epoch_collecting(
             .map_err(|e| format!("seq {at} does not verify: {e:?}"))?
             .into_intent();
         *seq = *at;
-        for r in vm.apply_committed(*at, &op, bytes) {
-            match (r, &op) {
-                (Receipt::Sealed(cp), _) => committed = Some(cp.state_root),
-                (Receipt::DaoClock { .. }, objectvm::Op::DaoClock { height, hash, .. }) => clock.push((*height, *hash)),
-                _ => {}
+        let receipts = vm.apply_committed(*at, &op, bytes);
+        for r in &receipts {
+            if let Receipt::Sealed(cp) = r {
+                committed = Some(cp.state_root);
             }
         }
+        observe(*at, &op, &receipts);
     }
     committed.ok_or_else(|| "the seal was refused, so the epoch never closed".into())
 }

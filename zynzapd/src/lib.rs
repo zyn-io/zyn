@@ -21,6 +21,8 @@ pub mod draw;
 pub mod exitproof;
 pub mod feeds;
 pub mod publish;
+pub mod published_log;
+pub mod standby;
 pub mod object_client;
 pub mod object_bridge;
 pub mod object_exit;
