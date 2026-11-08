@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+# A stand-in for ssh in ops/tests/infra-rollout.test.sh. It never connects:
+# it records what each host would have been sent (the whole script, and its
+# tag and arguments), then answers from the fixture's `respond` function.
+set -u
+args=("$@")
+host="" i=0
+while [ $i -lt ${#args[@]} ]; do
+  case ${args[$i]} in
+    -o|-i|-p|-J|-L|-R|-l) i=$((i + 2)) ;;
+    -*) i=$((i + 1)) ;;
+    *) host=${args[$i]}; i=$((i + 1)); break ;;
+  esac
+done
+rest="${args[*]:$i}"
+input=$(cat)
+n=$(( $(cat "$FAKE_DIR/count" 2>/dev/null || echo 0) + 1 ))
+echo "$n" > "$FAKE_DIR/count"
+mkdir -p "$FAKE_DIR/calls"
+printf '%s\n' "$input" > "$FAKE_DIR/calls/$(printf %04d "$n")"
+tag=$(sed -n 's/^# zyn-rollout:\([a-z0-9-]*\).*/\1/p' <<<"$input" | head -1)
+setline=$(grep -m1 '^set -- ' <<<"$input" || true)
+where=$host
+case $rest in *"wsl -d zyn -u root"*) where="wsl:$host" ;; esac
+extra=""
+if [ "$tag" = apply-start ]; then
+  extra=$(grep -m1 '^setsid nohup' <<<"$input" | sed 's/^setsid nohup bash -c .* \(\/root\/\.zyn-rollout-apply-[^ ]*\.sh\) /\1 /; s/ > .*//')
+fi
+printf '%s\t%s\t%s\t%s\n' "$where" "${tag:-untagged}" "${setline#set -- }" "$extra" >> "$FAKE_DIR/log"
+# shellcheck disable=SC1090
+. "$FAKE_FIXTURE"
+eval "${setline:-set --}"
+respond "$where" "${tag:-untagged}" "$@"
