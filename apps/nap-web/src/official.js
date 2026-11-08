@@ -51,12 +51,28 @@ export function officialLabels(chain) {
 const short = (a) => `${String(a).slice(0, 8)}…`;
 
 /// Whether a name someone else chose could pass for an official coin: a
-/// `.zy` ticker, or an official name, after NFKC and in any case.
+/// `.zy` ticker, or an official name or lending receipt name (with or without
+/// `.zy`), after NFKC, spaces dropped, in any case.
+const fold = (s) => s.normalize('NFKC').trim().replace(/\s+/g, '').toLowerCase();
+/// Every official name on every chain, lending receipts included, with and
+/// without `.zy`, normalised as `looksOfficial` reads a name.
+let lookalikes = null;
+const officialNames = () => {
+  if (!lookalikes) {
+    lookalikes = new Set();
+    for (const chain of Object.keys(OFFICIAL)) {
+      for (const n of officialSet(Number(chain)).values()) { lookalikes.add(fold(n)); lookalikes.add(fold(n).replace(/\.zy$/, '')); }
+    }
+    for (const n of officialSet(-1).values()) { lookalikes.add(fold(n)); lookalikes.add(fold(n).replace(/\.zy$/, '')); }
+  }
+  return lookalikes;
+};
+
 export function looksOfficial(name) {
   if (typeof name !== 'string') return false;
-  const n = name.normalize('NFKC').trim().toLowerCase();
-  if (/\.\s*zy$/.test(n)) return true;
-  return Object.values(OFFICIAL).some((set) => Object.values(set).some((o) => o.toLowerCase() === n || o.toLowerCase().replace(/\.zy$/, '') === n));
+  const n = fold(name);
+  if (/\.zy$/.test(n)) return true;
+  return officialNames().has(n);
 }
 
 /// The name Nap shows for `asset` (WAL-6): the shipped set's when it is

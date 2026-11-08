@@ -91,3 +91,16 @@ test('a fake ETH.zy the RPC lists is never named with a .zy ticker', async () =>
   assert.equal(displayName(26460, ATTACKER, 'CAVE'), 'CAVE');
   assert.equal(displayName(26460, ETH, 'anything'), 'ETH.zy');
 });
+
+test('every official name and lending receipt name reads as look-alike, with or without .zy', () => {
+  for (const chain of [26460, 212, 99]) {
+    for (const name of officialSet(chain).values()) {
+      const bare = name.replace(/\.zy$/, '');
+      for (const t of [name, bare, bare.toUpperCase(), bare.toLowerCase(), ` ${bare} `, bare.normalize('NFKD'), [...bare].map((c) => String.fromCharCode(c.charCodeAt(0) + 0xfee0)).join('')]) {
+        assert.ok(looksOfficial(t), `${chain}: ${JSON.stringify(t)}`);
+      }
+    }
+  }
+  for (const t of ['lZEC', 'LZEC', 'lzec.zy', 'lETH', 'lSOL', 'lBOLD', 'lBTC', 'lTESTZ', 'ｌＺＥＣ']) assert.ok(looksOfficial(t), t);
+  for (const t of ['lCAVE', 'ZEC2', 'ETHER', 'CAVE']) assert.ok(!looksOfficial(t), t);
+});
