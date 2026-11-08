@@ -422,43 +422,48 @@ fn the_zyn_witness_binary_keeps_its_nullifiers_through_a_kill() {
     let _ = unhex;
 }
 
-/// WAL-5: a witness offline for a while judges expiry by the chain's epoch
-/// when its roots were fetched plus its own clock since, not by the newest
-/// root (which lags a snapshot), and refuses once those are old.
+/// WAL-5: a witness judges expiry by the chain's epoch when its roots were
+/// fetched plus its own clock since, counted at the fastest an epoch can seal
+/// (a full batch seals early), not by the newest root (which lags a snapshot),
+/// and refuses roots older than the margin covers at that rate.
 #[test]
-fn a_witness_counts_from_the_chains_epoch_at_fetch_and_refuses_old_roots() {
+fn a_witness_counts_from_the_chains_epoch_at_fetch_at_the_fastest_rate() {
     let s = Scene::new();
     let dir = tmp("clock");
     let mut w = s.witness(&dir, 0);
     let body = s.body(0, [0xB0; 32], 0x61);
-    // The lock ends at 10,000. Fetched just now with the chain at the
-    // root's epoch, a margin leaving 300 epochs to spare signs.
-    w.margin = 10_000 - s.root.0 - 300;
-    s.roots_file_at(&dir, s.root.0, 0);
-    assert_eq!(w.now(&[s.root]).unwrap(), s.root.0);
-    // The chain had moved on 400 epochs past the newest root when the roots
-    // were fetched, though no new snapshot was out: too close to expiry.
-    s.roots_file_at(&dir, s.root.0 + 400, 0);
-    assert_eq!(w.now(&[s.root]).unwrap(), s.root.0 + 400);
-    assert!(matches!(w.countersign(&s.request(0, &body)), Response::Refused(_)), "a lagging root as now");
-    // Fetched an hour ago (360 epochs): the same.
-    s.roots_file_at(&dir, s.root.0, 3_600);
-    assert!(w.now(&[s.root]).unwrap() >= s.root.0 + 360);
-    assert!(matches!(w.countersign(&s.request(0, &body)), Response::Refused(_)), "an hour-old now");
-    assert_eq!(w.recorded(), 0);
-    // Two days old, a fetch "in the future", or no reading of the chain's
-    // epoch at all: refused, whatever the request.
-    w.margin = 100;
-    s.roots_file_at(&dir, s.root.0, 2 * 86_400);
-    let Response::Refused(why) = w.countersign(&s.request(0, &body)) else { panic!("old roots countersigned") };
+    let req = s.request(0, &body);
+    // The lock ends at 10,000 and the margin is 100. Fetched just now with
+    // the chain at 9,880: 20 epochs to spare, so it signs.
+    assert_eq!(w.margin, 100);
+    s.roots_file_at(&dir, 9_880, 0);
+    let now = w.now(&[s.root]).unwrap();
+    assert!((9_880..=9_881).contains(&now), "{now}");
+    assert!(matches!(w.countersign(&req), Response::Signed(_)));
+    // Fetched 50 s ago: at the nominal 10 s that is 5 epochs (9,885, still
+    // fine), but full batches can seal an epoch a second, so the chain may
+    // be at 9,930 and the lock inside the margin. Refused.
+    let to_carol = s.body(1, [0xC0; 32], 0x62);
+    s.roots_file_at(&dir, 9_880, 50);
+    assert!(w.now(&[s.root]).unwrap() >= 9_930);
+    assert!(matches!(w.countersign(&s.request(1, &to_carol)), Response::Refused(_)), "the fast-sealing case");
+    // The chain had moved on past the newest root when fetched, though no
+    // new snapshot was out: counted from the chain's epoch, not the root's.
+    s.roots_file_at(&dir, 9_950, 0);
+    assert!(matches!(w.countersign(&s.request(1, &to_carol)), Response::Refused(_)), "a lagging root as now");
+    // Older than the margin at the fastest rate (100 s): refused whatever
+    // the lock, as are a fetch "in the future" and a file with no epoch.
+    s.roots_file_at(&dir, s.root.0, 150);
+    let Response::Refused(why) = w.countersign(&s.request(1, &to_carol)) else { panic!("old roots countersigned") };
     assert!(why.contains("refresh"), "{why}");
     let future = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() + 3_600;
     std::fs::write(dir.join("roots"), format!("now {} {future}\n{} {}\n", s.root.0, s.root.0, hex(&s.root.1))).unwrap();
-    assert!(matches!(w.countersign(&s.request(0, &body)), Response::Refused(_)), "a clock behind the fetch");
+    assert!(matches!(w.countersign(&s.request(1, &to_carol)), Response::Refused(_)), "a clock behind the fetch");
     std::fs::write(dir.join("roots"), format!("{} {}\n", s.root.0, hex(&s.root.1))).unwrap();
-    assert!(matches!(w.countersign(&s.request(0, &body)), Response::Refused(_)), "no chain epoch");
-    assert_eq!(w.recorded(), 0);
-    // Refreshed: it signs.
-    s.roots_file_at(&dir, s.root.0, 0);
-    assert!(matches!(w.countersign(&s.request(0, &body)), Response::Signed(_)));
+    assert!(matches!(w.countersign(&s.request(1, &to_carol)), Response::Refused(_)), "no chain epoch");
+    // A slower worst case or a longer limit, set by the operator, is theirs.
+    w.min_epoch_ms = 10_000;
+    s.roots_file_at(&dir, 9_880, 50);
+    assert!(matches!(w.countersign(&s.request(1, &to_carol)), Response::Signed(_)));
+    assert_eq!(w.recorded(), 2);
 }
