@@ -10,7 +10,8 @@
 //!   under another program as the wrong one.
 //! * `rust-extra.json` is written here: the ops `object-vectors.json` does not
 //!   carry, every named program id, a signed frame for a swap, and the
-//!   `typed_intent` digest. The SDK's tests compare against it.
+//!   opaque S13 digest EVM frames on 212 still sign, and the typed
+//!   rendering's struct hash. The SDK's tests compare against it.
 //!
 //! `ZYN_SDK_REGEN=1 cargo test -p zynzapd --test sdk_vectors` rewrites
 //! `rust-extra.json`; otherwise it is compared and a drift fails.
@@ -171,8 +172,11 @@ fn extra() -> Value {
     )
     .expect("a holder's own signature authorizes their own swap");
 
-    let typed = ObjectVm::typed_intent(&swap);
-    let TypedValue::Bytes32(digest) = &typed.fields[0].1 else { panic!("objectvm still renders the opaque default") };
+    // S13: the typed rendering's struct hash, and the opaque one EVM frames
+    // on 212 still sign until `typed::typed_from`.
+    let typed = ObjectVm::typed_intent(&swap).struct_hash();
+    let opaque = objectvm::typed::opaque(&swap);
+    let TypedValue::Bytes32(digest) = &opaque.fields[0].1 else { panic!("the opaque rendering is one bytes32") };
 
     let programs: Vec<(&str, [u8; 32])> = vec![
         ("private-transfer", program::private_transfer().0), ("amm-swap", program::amm_swap().0),
@@ -213,6 +217,7 @@ fn extra() -> Value {
             "payload": hex(&payload),
             "frame": hex(&zyn_vm::verify::encode_authorized::<ObjectVm>(&authorized)),
             "typed_intent_digest": hex(digest),
+            "typed_struct_hash": hex(&typed),
         },
     })
 }

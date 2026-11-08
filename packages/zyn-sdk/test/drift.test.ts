@@ -34,6 +34,8 @@ test('every user-facing op is one the VM names an authority for, and no operator
   const src = read('objectvm/src/lib.rs');
   const auth = /fn intent_authorities\(intent: &Op\) -> Vec<AccountId> \{([\s\S]*?)\n    \}\n/.exec(src)![1];
   const userFacing = new Set([...auth.matchAll(/Op::([A-Z][A-Za-z]+)/g)].map((m) => m[1]));
+  // Witnessed notes are built by Nap's offline payments (apps/nap-web/src/offline.js), not here.
+  for (const w of ['WitnessBond', 'ReleaseBond', 'Lock', 'Unlock', 'WitnessedSpend', 'ClaimEquivocation']) userFacing.delete(w);
   assert.deepEqual([...OP_NAMES].sort(), [...userFacing].sort());
 });
 

@@ -1,12 +1,18 @@
 // Receipts.
 //
-// The node returns a transition's receipts as the Rust `Debug` rendering of
-// `Vec<objectvm::Receipt>` inside a JSON string (`zyn_submitSigned` ->
-// `{"receipts": "[Spent { spent: [[12, 3, ...]], created: [...] }]"}`). There
-// is no structured form on the wire today, so this file parses `Debug`. It is
-// deliberately a small, strict parser with size and depth limits, because it
-// reads text from a server: anything it does not understand is a
-// `ZynProtocolError`, never a guess.
+// The node answers a transition with both forms (`zyn_submitSigned` ->
+// `{ receipts, receipts_json }`):
+// - `receipts_json`, version 1 (zynzapd/src/object_receipts.rs): `{ version:
+//   1, items: [{ type: 'Spent', spent: ['<hex>'], created: [...] }] }`, keys
+//   the Rust field names, amounts raw WAD integers as decimal strings. Read by
+//   `parseReceiptsJson`, checked against `RECEIPT_V1`.
+// - `receipts`, the Rust `Debug` text of `Vec<objectvm::Receipt>`: deprecated,
+//   kept for nodes from before `receipts_json`. Read by `parseReceipts`, a
+//   small, strict parser with size and depth limits.
+// `receiptsOf(result)` takes the JSON when it is there and falls back to the
+// text. Both give the same `Receipt` objects (test/receipts-json.test.ts holds
+// them to `fixtures/receipts-v1.json`, which Rust writes). Anything either
+// parser does not understand is a `ZynProtocolError`, never a guess.
 //
 // Conventions in the parsed form: a list of exactly 32 bytes becomes a 64-char
 // hex string (a `Hash`); a decimal like `3.0` (`Fixed`'s `Debug`) becomes a
@@ -193,5 +199,102 @@ export const RECEIPT_VARIANTS = [
   'Proposed', 'Voted', 'ZynTrackSet', 'TeamVoted', 'BuyersAllowed', 'SaleOpened', 'TicketsBought',
   'SaleClosed', 'DrawPosted', 'ItemsClaimed', 'OpenMintPosted', 'OpenTermsSet', 'VoucherCapSet',
   'VoucherPosted', 'SaleCreditFunded', 'CreditPosted', 'CreditRedeemed', 'BridgedRegistered',
-  'DepositWaiting', 'Lent', 'Refused', 'Sealed',
+  'DepositWaiting', 'Lent', 'WitnessBonded', 'BondReleased', 'Locked', 'Unlocked', 'WitnessSpent',
+  'EquivocationPaid', 'Refused', 'Sealed',
 ] as const;
+
+// ---- receipts_json, version 1 ----------------------------------------------
+
+type Kind1 = 'hash' | 'hashes' | 'amount' | 'int' | 'number' | 'bool' | 'string' | 'checkpoint';
+const H = 'hash', HS = 'hashes', A = 'amount', N = 'number';
+
+/// Every version-1 receipt's keys and what each holds. A test checks it
+/// against `fixtures/receipts-v1.json`, and that against the Rust enum.
+export const RECEIPT_V1: Readonly<Record<(typeof RECEIPT_VARIANTS)[number], Record<string, Kind1>>> = {
+  Minted: { commitment: H, position: N }, Spent: { spent: HS, created: HS }, Deposited: { commitment: H, position: N },
+  Withdrawing: { amount: A, destination: H }, Registered: { account: H }, Settled: { index: N, txid: H },
+  Listed: { item: H }, Delisted: { item: H }, Taken: { item: H, created: HS },
+  Pooled: { pool: H, shares: A, source: H }, Unpooled: { pool: H, source: H }, Ordered: { order: H },
+  Claimed: { created: HS }, Launched: { token: H }, Committed: { commit: H }, FeesSet: { bridge_bps: N },
+  CollectionRegistered: { asset: H }, Redeemed: { paid: A, source: H }, CurveCreated: { token: H },
+  CurveTermsSet: { fee_bps: N, bond: A }, CurveQuoteSet: { quote: H, unit: 'int', bond: A },
+  SaleGated: { collection: H, base: N }, DaoSet: { collection: H }, DaoClock: { height: N }, PassSet: { collection: H },
+  Proposed: { collection: H, id: N }, Voted: { collection: H, id: N, items: N }, ZynTrackSet: { collection: H },
+  TeamVoted: { collection: H, id: N, choice: N }, BuyersAllowed: { collection: H, added: N }, SaleOpened: { collection: H },
+  TicketsBought: { first: H, count: N }, SaleClosed: { collection: H, tickets: N }, DrawPosted: { collection: H },
+  ItemsClaimed: { created: HS }, OpenMintPosted: { collection: H, count: N },
+  OpenTermsSet: { collection: H, listed_price: A, cap: N, unbacked_credit: 'bool' },
+  VoucherCapSet: { collection: H, cap: N }, VoucherPosted: { first: H, count: N },
+  SaleCreditFunded: { collection: H, budget: A }, CreditPosted: { key: H, amount: A }, CreditRedeemed: { amount: A },
+  BridgedRegistered: { asset: H }, DepositWaiting: { key: H, amount: A }, Lent: { id: H },
+  WitnessBonded: { witness: H, bond: A }, BondReleased: { witness: H }, Locked: { witness: H, notes: N },
+  Unlocked: { notes: N }, WitnessSpent: { spent: HS, created: HS }, EquivocationPaid: { witness: H, paid: A },
+  Refused: { reason: 'string' }, Sealed: { checkpoint: 'checkpoint' },
+};
+
+const CHECKPOINT: Record<string, Kind1> = {
+  chain_id: N, epoch: N, parent_root: H, state_root: H, intent_root: H, seq: N, intents: N, gross_volume: A,
+};
+
+const MAX_ITEMS = 4096;
+const isHex32 = (v: unknown): v is string => typeof v === 'string' && /^[0-9a-f]{64}$/.test(v);
+const isObj = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
+const bad = (why: string): never => { throw new ZynProtocolError(`receipts_json: ${why}`); };
+
+function read1(kind: Kind1, v: unknown, where: string): ReceiptValue {
+  switch (kind) {
+    case 'hash': return isHex32(v) ? v : bad(`${where} is not a 32-byte hex id`);
+    case 'hashes':
+      if (!Array.isArray(v) || v.length > MAX_ITEMS || !v.every(isHex32)) bad(`${where} is not a list of ids`);
+      return v as string[];
+    case 'amount': case 'int': {
+      if (typeof v !== 'string' || !/^-?\d{1,40}$/.test(v)) bad(`${where} is not an integer string`);
+      const n = BigInt(v as string);
+      // The Debug parser reads a Fixed as a bigint and any other integer as a
+      // number when it is safe; the same here, so both forms agree.
+      return kind === 'amount' ? n : n >= BigInt(Number.MIN_SAFE_INTEGER) && n <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(n) : n;
+    }
+    case 'number': return typeof v === 'number' && Number.isSafeInteger(v) && v >= 0 ? v : bad(`${where} is not a count`);
+    case 'bool': return typeof v === 'boolean' ? v : bad(`${where} is not true or false`);
+    case 'string': return typeof v === 'string' && v.length <= 4096 ? v : bad(`${where} is not a string`);
+    case 'checkpoint': return { variant: 'Checkpoint', fields: fields1(CHECKPOINT, v, where) };
+  }
+}
+
+function fields1(schema: Record<string, Kind1>, v: unknown, where: string): Record<string, ReceiptValue> {
+  if (!isObj(v)) bad(`${where} is not an object`);
+  const o = v as Record<string, unknown>;
+  const keys = Object.keys(o).filter((k) => k !== 'type');
+  if (keys.length !== Object.keys(schema).length || !keys.every((k) => k in schema)) bad(`${where} has keys ${keys.join(',')}`);
+  const out: Record<string, ReceiptValue> = {};
+  for (const [k, kind] of Object.entries(schema)) out[k] = read1(kind, o[k], `${where}.${k}`);
+  return out;
+}
+
+/// Read `receipts_json`, version 1, into the same `Receipt` objects
+/// `parseReceipts` gives for the `Debug` text: `Refused`'s reason and
+/// `Sealed`'s checkpoint are field `0`, as in a tuple variant. A version or
+/// a receipt type this SDK does not know is a `ZynProtocolError`.
+export function parseReceiptsJson(value: unknown): Receipt[] {
+  if (!isObj(value)) bad('not an object');
+  const v = value as Record<string, unknown>;
+  if (v.version !== 1) bad(`version ${String(v.version)} is not one this SDK reads`);
+  if (!Array.isArray(v.items) || v.items.length > MAX_ITEMS) bad('items is not a list');
+  return (v.items as unknown[]).map((item, i) => {
+    if (!isObj(item) || typeof item.type !== 'string') return bad(`item ${i} has no type`);
+    const schema = (RECEIPT_V1 as Record<string, Record<string, Kind1>>)[item.type];
+    if (!schema || !Object.hasOwn(RECEIPT_V1, item.type)) return bad(`item ${i} is a ${item.type.slice(0, 40)}, which this SDK does not know`);
+    const fields = fields1(schema, item, `item ${i}`);
+    if (item.type === 'Refused') return { variant: 'Refused', fields: { 0: fields.reason } };
+    if (item.type === 'Sealed') return { variant: 'Sealed', fields: { 0: fields.checkpoint } };
+    return { variant: item.type, fields };
+  });
+}
+
+/// A transition's receipts from a node's answer: `receipts_json` when the
+/// node sends it, else the deprecated `Debug` text.
+export function receiptsOf(result: unknown): Receipt[] {
+  if (!isObj(result)) throw new ZynProtocolError('the result is not an object');
+  if ('receipts_json' in result) return parseReceiptsJson(result.receipts_json);
+  return parseReceipts(result.receipts);
+}

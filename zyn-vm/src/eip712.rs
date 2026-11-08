@@ -81,6 +81,19 @@ pub enum Value {
         elem_type: String,
         items: Vec<Value>,
     },
+    /// An array of one struct type, carrying that type.
+    ///
+    /// `encodeType` lists every struct a type references. A plain [`Value::Array`]
+    /// of structs can only find their definitions in its items, so an empty one
+    /// declares none and the type string, and with it the type hash, would
+    /// depend on how many items there are: a wallet given the type list hashes
+    /// something else and the signature fails. `elem` is the element type (its
+    /// name and its fields' types; its values are ignored), so the type string
+    /// is the same at any length. Every item must be that type.
+    StructArray {
+        elem: TypedData,
+        items: Vec<TypedData>,
+    },
 }
 
 impl Value {
@@ -115,6 +128,7 @@ impl Value {
             Value::Bytes(_) => "bytes".to_string(),
             Value::Struct(t) => t.name.clone(),
             Value::Array { elem_type, .. } => format!("{}[]", elem_type),
+            Value::StructArray { elem, .. } => format!("{}[]", elem.name),
         }
     }
 
@@ -153,6 +167,13 @@ impl Value {
                 let mut buf = Vec::with_capacity(32 * items.len());
                 for it in items {
                     buf.extend_from_slice(&it.encode());
+                }
+                keccak(&[&buf])
+            }
+            Value::StructArray { items, .. } => {
+                let mut buf = Vec::with_capacity(32 * items.len());
+                for it in items {
+                    buf.extend_from_slice(&it.struct_hash());
                 }
                 keccak(&[&buf])
             }
@@ -207,6 +228,10 @@ impl TypedData {
                     t.collect_refs(out);
                 }
                 Value::Array { items, .. } => items.iter().for_each(|i| walk(i, out)),
+                Value::StructArray { elem, .. } => {
+                    out.push((elem.name.clone(), elem.fragment()));
+                    elem.collect_refs(out);
+                }
                 _ => {}
             }
         }
@@ -513,5 +538,24 @@ mod tests {
 
     fn hex20_pad(s: &str) -> Word {
         hex(s).try_into().unwrap()
+    }
+
+    /// A struct array declares its element type at any length, and with
+    /// items it encodes exactly as a plain array of those structs.
+    #[test]
+    fn a_struct_array_has_one_type_string_at_any_length() {
+        let person = |name: &str| TypedData::new("Person").field("name", Value::String(name.into()));
+        let holder = |items: Vec<TypedData>| TypedData::new("Group").field("people", Value::StructArray { elem: person(""), items });
+        assert_eq!(holder(vec![]).encode_type(), "Group(Person[] people)Person(string name)");
+        assert_eq!(holder(vec![person("a"), person("b")]).encode_type(), holder(vec![]).encode_type());
+        let plain = TypedData::new("Group").field(
+            "people",
+            Value::Array { elem_type: "Person".into(), items: vec![Value::Struct(person("a")), Value::Struct(person("b"))] },
+        );
+        assert_eq!(plain.encode_type(), holder(vec![person("a"), person("b")]).encode_type());
+        assert_eq!(plain.struct_hash(), holder(vec![person("a"), person("b")]).struct_hash());
+        // A plain array of structs loses its definition when empty: the reason for the variant.
+        let empty = TypedData::new("Group").field("people", Value::Array { elem_type: "Person".into(), items: vec![] });
+        assert_ne!(empty.encode_type(), holder(vec![]).encode_type());
     }
 }

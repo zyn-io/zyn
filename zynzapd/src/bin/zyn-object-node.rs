@@ -1738,10 +1738,7 @@ fn handle(
                 }
             };
             let receipts = apply_operator(&op, node, journal, pub_log, dir, chain);
-            format!(
-                "{{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{{\"receipts\":\"{}\"}}}}",
-                escape(&format!("{receipts:?}"))
-            )
+            zynzapd::object_receipts::result_body(&receipts)
         }
         // The market's public face: every pool's reserves and every sale's
         // terms and raise. What a market cannot work without, and nothing
@@ -2349,14 +2346,8 @@ fn handle(
             if let Some(why) = operator_door_refusal(chain, &op) {
                 return err(why);
             }
-            let receipts = format!(
-                "{:?}",
-                apply_operator(&op, node, journal, pub_log, dir, chain)
-            );
-            format!(
-                "{{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{{\"receipts\":{:?}}}}}",
-                receipts
-            )
+            let receipts = apply_operator(&op, node, journal, pub_log, dir, chain);
+            zynzapd::object_receipts::result_body(&receipts)
         }
         // Where to send Zcash so it becomes an object for this account.
         //
@@ -2600,10 +2591,7 @@ fn handle(
             if !receipts.is_empty() && receipts.iter().all(ObjectVm::rejected) {
                 refund_free(&charge);
             }
-            format!(
-                "{{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{{\"receipts\":\"{}\"}}}}",
-                escape(&format!("{receipts:?}"))
-            )
+            zynzapd::object_receipts::result_body(&receipts)
         }
         // Name what this chain serves rather than saying "unknown method".
         // A wallet built for the AMM chains reaches here the moment it asks
@@ -5276,6 +5264,13 @@ mod signed_door {
         let v = r.submit(&register_frame(&key, &key, 1_000));
         assert!(v.get("error").is_none(), "a valid signature must apply: {v}");
         assert!(v["result"]["receipts"].as_str().unwrap().contains("Registered"), "{v}");
+        // The structured form beside the deprecated text, and they agree.
+        assert_eq!(v["result"]["receipts_json"]["version"], 1, "{v}");
+        assert_eq!(v["result"]["receipts_json"]["items"][0]["type"], "Registered", "{v}");
+        let account = zyn_vm::auth::account_of(zyn_vm::auth::Scheme::Ed25519, key.verifying_key().as_bytes());
+        let hexed: String = account.iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(v["result"]["receipts_json"]["items"][0]["account"], hexed.as_str(), "{v}");
+        assert!(v["result"]["receipts"].as_str().unwrap().starts_with("[Registered { account: ["), "{v}");
         assert_eq!(r.node.lock().unwrap().state().viewing.len(), 1);
     }
 
@@ -5424,6 +5419,8 @@ mod signed_door {
         let a = authorize_intent::<ObjectVm>(&[cred], &auth, intent, r.node.lock().unwrap().state()).unwrap();
         let v = r.submit(&encode_authorized::<ObjectVm>(&a));
         assert!(v["result"]["receipts"].as_str().unwrap_or_default().contains("Refused"), "{v}");
+        assert_eq!(v["result"]["receipts_json"]["items"][0]["type"], "Refused", "{v}");
+        assert!(v["result"]["receipts_json"]["items"][0]["reason"].as_str().is_some_and(|r| !r.is_empty()), "{v}");
         assert_eq!(free_used(&r.dir).1, 0, "a refused registration gave its slot back");
 
         // Applied once, then replayed.

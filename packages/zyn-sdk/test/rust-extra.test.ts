@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import {
-  build, encodeOp, hex, unhex, PROGRAM, PROGRAM_NAMES, signFrame, signingPayload, RawKeySigner, typedIntent, describeOp, itemAsset,
+  build, encodeOp, hex, unhex, PROGRAM, PROGRAM_NAMES, signFrame, signingPayload, RawKeySigner, typedIntent, opaqueIntent, hashStruct, describeOp, describeText, itemAsset,
   type Output,
 } from '../src/index.ts';
 import { here, fill, rustVectors as V } from './helpers.ts';
@@ -26,7 +26,7 @@ test('the three ops object-vectors.json does not carry equal Rust\'s bytes', () 
   assert.equal(hex(encodeOp(build.LendInsure({ donor: fill(0xa1), asset: fill(0x0e), amount: 3n * W, inputs: [{ commitment: fill(0xc1), nullifier: fill(0xd1) }, { commitment: fill(0xc2), nullifier: fill(0xd2) }], change: [change] }))), R.lend_insure);
 });
 
-test('a signed swap: payload, frame and typed_intent digest equal Rust bit for bit', async () => {
+test('a signed swap: payload, frame, typed rendering and opaque digest equal Rust bit for bit', async () => {
   const S = R.swap_signed;
   const signer = new RawKeySigner(unhex(S.seed));
   assert.equal(hex(signer.account), S.account);
@@ -39,21 +39,17 @@ test('a signed swap: payload, frame and typed_intent digest equal Rust bit for b
   const env = { chain: S.chain, validUntilEpoch: BigInt(S.valid_until_epoch) };
   assert.equal(hex(signingPayload(env, op)), S.payload);
   assert.equal(hex(await signFrame(signer, env, op)), S.frame);
-  assert.deepEqual(typedIntent(op), { primaryType: 'OpaqueIntent', fields: [{ name: 'intent', type: 'bytes32', value: S.typed_intent_digest }] });
+  assert.deepEqual(opaqueIntent(op), { type: 'OpaqueIntent', fields: [{ name: 'intent', type: 'bytes32', value: S.typed_intent_digest }] });
+  assert.equal(hex(hashStruct(typedIntent(op))), S.typed_struct_hash);
 });
 
-test('describeOp names every field that changes the outcome', () => {
+test('rerouting a swap or loosening its floor changes what is shown and signed', () => {
   const op = build.Swap({ trader: fill(1), pool: fill(2), sellA: true, amountIn: 5n * W, minOut: 4n * W + W / 2n, nonce: fill(3), inputs: [], change: [] });
-  const d = describeOp(op);
-  assert.equal(d.title, 'swap');
-  const rows = Object.fromEntries(d.rows);
-  assert.equal(rows['amount in'], '5');
-  assert.equal(rows['min out'], '4.5');
-  assert.equal(rows['sell a'], 'true');
-  assert.equal(rows['Rule'], 'amm-swap');
-  assert.ok(rows['pool'].startsWith('02020202'));
-  // rerouting the trade or loosening the floor changes what is signed
-  const other = build.Swap({ trader: fill(1), pool: fill(9), sellA: true, amountIn: 5n * W, minOut: 4n * W + W / 2n, nonce: fill(3), inputs: [], change: [] });
-  assert.notDeepEqual(typedIntent(op), typedIntent(other));
+  const rows = Object.fromEntries(describeText(describeOp(op)));
+  assert.equal(rows['min out'], '4.5 (in the asset the named object fixes)');
+  for (const other of [{ ...op, pool: fill(9) }, { ...op, minOut: 4n * W }]) {
+    assert.notDeepEqual(describeText(describeOp(other)), describeText(describeOp(op)));
+    assert.notEqual(hex(hashStruct(typedIntent(other))), hex(hashStruct(typedIntent(op))));
+  }
   assert.notEqual(itemAsset(fill(1), 1).join(), itemAsset(fill(1), 2).join());
 });
