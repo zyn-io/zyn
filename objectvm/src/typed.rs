@@ -32,6 +32,8 @@
 //! - **Notes created** are `Note(bytes32 owner,Amount value)` (one) or
 //!   `Note[]`. Witness-locked outputs are
 //!   `LockedNote(bytes32 owner,Amount value,bytes32 nullifier)[]`.
+//! - **Lists of structs** declare their element type even when empty, so a
+//!   rendering's type string is the same for every intent of its op.
 //! - **A route** is `Hop(string venue,bytes32 id,bool sellA)[]`, `venue` one of
 //!   `pool`, `curveSell`, `curveBuy`; `sellA` is false for curve hops.
 //! - **A proof** is `ProofStep(bytes32 sibling,bool nodeIsRight)[]`; a
@@ -139,13 +141,15 @@ fn uint(v: u64) -> Value {
     Value::uint(v)
 }
 
+fn amount_struct(asset: &[u8; 32], v: Fixed) -> TypedData {
+    TypedData::new("Amount")
+        .field("asset", b32(asset))
+        .field("amount", Value::int(v.0))
+        .field("decimals", uint(FIXED_DECIMALS))
+}
+
 fn amount(asset: &[u8; 32], v: Fixed) -> Value {
-    Value::Struct(
-        TypedData::new("Amount")
-            .field("asset", b32(asset))
-            .field("amount", Value::int(v.0))
-            .field("decimals", uint(FIXED_DECIMALS)),
-    )
+    Value::Struct(amount_struct(asset, v))
 }
 
 fn units(v: Fixed) -> Value {
@@ -156,22 +160,31 @@ fn units(v: Fixed) -> Value {
     )
 }
 
-fn array(elem: &str, items: Vec<Value>) -> Value {
-    Value::Array { elem_type: elem.to_string(), items }
+fn hashes(hs: &[[u8; 32]]) -> Value {
+    Value::Array { elem_type: "bytes32".to_string(), items: hs.iter().map(b32).collect() }
 }
 
-fn hashes(hs: &[[u8; 32]]) -> Value {
-    array("bytes32", hs.iter().map(b32).collect())
+/// A list of one struct type. `make` builds an item; the element type is
+/// built from zeros, so an empty list still declares it (`StructArray`).
+fn list<T>(items: &[T], zero: T, make: impl Fn(&T) -> TypedData) -> Value {
+    Value::StructArray { elem: make(&zero), items: items.iter().map(make).collect() }
+}
+
+const Z: [u8; 32] = [0; 32];
+
+fn input_struct(p: &(Hash, Hash)) -> TypedData {
+    TypedData::new("Input").field("commitment", b32(&p.0)).field("nullifier", b32(&p.1))
 }
 
 fn inputs(pairs: &[(Hash, Hash)]) -> Value {
-    array(
-        "Input",
-        pairs
-            .iter()
-            .map(|(c, n)| Value::Struct(TypedData::new("Input").field("commitment", b32(c)).field("nullifier", b32(n))))
-            .collect(),
-    )
+    list(pairs, (Z, Z), input_struct)
+}
+
+fn zero_output() -> Output {
+    Output {
+        note: zyn_vm::object::Note { asset: Z, amount: Fixed::ZERO, owner: Z, nonce: Z },
+        enc: zyn_vm::note_enc::EncryptedNote { epk: Z, ciphertext: Vec::new() },
+    }
 }
 
 fn note_struct(o: &Output) -> TypedData {
@@ -183,88 +196,58 @@ fn note(o: &Output) -> Value {
 }
 
 fn notes(os: &[Output]) -> Value {
-    array("Note", os.iter().map(note).collect())
+    list(os, zero_output(), note_struct)
 }
 
 fn locked(os: &[witness::LockedOutput]) -> Value {
-    array(
-        "LockedNote",
-        os.iter()
-            .map(|o| {
-                Value::Struct(
-                    TypedData::new("LockedNote")
-                        .field("owner", b32(&o.output.note.owner))
-                        .field("value", amount(&o.output.note.asset, o.output.note.amount))
-                        .field("nullifier", b32(&o.nullifier)),
-                )
-            })
-            .collect(),
-    )
+    list(os, witness::LockedOutput { output: zero_output(), nullifier: Z }, |o| {
+        TypedData::new("LockedNote")
+            .field("owner", b32(&o.output.note.owner))
+            .field("value", amount(&o.output.note.asset, o.output.note.amount))
+            .field("nullifier", b32(&o.nullifier))
+    })
 }
 
 fn proof(steps: &[ProofStep]) -> Value {
-    array(
-        "ProofStep",
-        steps
-            .iter()
-            .map(|s| Value::Struct(TypedData::new("ProofStep").field("sibling", b32(&s.sibling)).field("nodeIsRight", Value::Bool(s.node_is_right))))
-            .collect(),
-    )
+    list(steps, ProofStep { sibling: Z, node_is_right: false }, |s| {
+        TypedData::new("ProofStep").field("sibling", b32(&s.sibling)).field("nodeIsRight", Value::Bool(s.node_is_right))
+    })
 }
 
 fn hops(hs: &[route::Hop]) -> Value {
     let hop = |venue: &str, id: &[u8; 32], sell_a: bool| {
-        Value::Struct(
-            TypedData::new("Hop")
-                .field("venue", Value::String(venue.to_string()))
-                .field("id", b32(id))
-                .field("sellA", Value::Bool(sell_a)),
-        )
+        TypedData::new("Hop")
+            .field("venue", Value::String(venue.to_string()))
+            .field("id", b32(id))
+            .field("sellA", Value::Bool(sell_a))
     };
-    array(
-        "Hop",
-        hs.iter()
-            .map(|h| match h {
-                route::Hop::Pool { pool, sell_a } => hop("pool", pool, *sell_a),
-                route::Hop::CurveSell { token } => hop("curveSell", token, false),
-                route::Hop::CurveBuy { token } => hop("curveBuy", token, false),
-            })
-            .collect(),
-    )
+    list(hs, route::Hop::Pool { pool: Z, sell_a: false }, |h| match h {
+        route::Hop::Pool { pool, sell_a } => hop("pool", pool, *sell_a),
+        route::Hop::CurveSell { token } => hop("curveSell", token, false),
+        route::Hop::CurveBuy { token } => hop("curveBuy", token, false),
+    })
 }
 
 fn payment(p: &Option<dao::Payment>) -> Value {
-    array(
-        "Payment",
-        p.iter()
-            .map(|p| Value::Struct(TypedData::new("Payment").field("to", b32(&p.to)).field("value", amount(&p.asset, p.amount))))
-            .collect(),
-    )
+    let items: Vec<dao::Payment> = p.iter().copied().collect();
+    list(&items, dao::Payment { asset: Z, amount: Fixed::ZERO, to: Z }, |p| {
+        TypedData::new("Payment").field("to", b32(&p.to)).field("value", amount(&p.asset, p.amount))
+    })
 }
 
 fn prices(ps: &[([u8; 32], Fixed)]) -> Value {
-    array(
-        "Price",
-        ps.iter()
-            .map(|(a, p)| {
-                Value::Struct(
-                    TypedData::new("Price")
-                        .field("asset", b32(a))
-                        .field("usd", Value::int(p.0))
-                        .field("decimals", uint(FIXED_DECIMALS)),
-                )
-            })
-            .collect(),
-    )
+    list(ps, (Z, Fixed::ZERO), |(a, p)| {
+        TypedData::new("Price")
+            .field("asset", b32(a))
+            .field("usd", Value::int(p.0))
+            .field("decimals", uint(FIXED_DECIMALS))
+    })
 }
 
 fn cert(cs: &[witness::Cosig]) -> Value {
-    array(
-        "Cosig",
-        cs.iter()
-            .map(|c| Value::Struct(TypedData::new("Cosig").field("index", uint(c.index as u64)).field("signature", Value::Bytes(c.signature.to_vec()))))
-            .collect(),
-    )
+    list(cs, witness::Cosig { index: 0, signature: [0; 64] }, |c| {
+        TypedData::new("Cosig").field("index", uint(c.index as u64)).field("signature", Value::Bytes(c.signature.to_vec()))
+    })
 }
 
 fn serials(s: &[u32]) -> Value {

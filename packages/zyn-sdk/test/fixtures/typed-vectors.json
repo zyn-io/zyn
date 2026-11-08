@@ -5064,14 +5064,14 @@
     {
       "eip712": {
         "chain212": "d2d5bdcbe6bd9c76c8456f91393034e123bbe8b12af47af4d007dd7c581a70dd",
-        "chain7": "fba1442872bcdbe390e8ec4a7807765a399453fb8ff3c2422e474cba27b28251",
+        "chain7": "ba759f55d57e4bbf5689be19fe54f710413be57c3353db03753640949cd1e076",
         "epoch": 5,
         "validUntilEpoch": 1000
       },
-      "encodeType": "Propose(bytes32 proposer,bytes32 program,bytes32 collection,bytes32 item,bytes32 text,Payment[] pay,bytes32 intentHash)",
+      "encodeType": "Propose(bytes32 proposer,bytes32 program,bytes32 collection,bytes32 item,bytes32 text,Payment[] pay,bytes32 intentHash)Amount(bytes32 asset,int256 amount,uint256 decimals)Payment(bytes32 to,Amount value)",
       "hex": "3aa1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1f9b58c67d082c5c1a968ec6b7130081b7efd4f020cf64f9f4e85dd3912d83397c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c37e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e00",
       "op": "Propose",
-      "structHash": "e8b6d07efd6d4c79f035fdb0a57c105df9ec615ec6000e2f404fdb6bc3655060",
+      "structHash": "d9c2e8e19957d8f9094daf6391c6205e250c581bbc0412fe40e4a87ff3c0efff",
       "typed": {
         "fields": [
           {

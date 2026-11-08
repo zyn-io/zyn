@@ -56,6 +56,7 @@ pub fn value(v: &Tv) -> Value {
         Tv::Bytes(b) => json!(hex(b)),
         Tv::Struct(t) => fields(t),
         Tv::Array { items, .. } => Value::Array(items.iter().map(value).collect()),
+        Tv::StructArray { items, .. } => Value::Array(items.iter().map(|t| json!({ "type": t.name, "value": fields(t) })).collect()),
     };
     json!({ "type": v.sol_type(), "value": inner })
 }

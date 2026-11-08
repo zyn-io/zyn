@@ -359,8 +359,8 @@ fn an_amount_carries_its_asset_and_scale() {
 fn a_withdrawal_shows_its_destination_and_a_note_its_owner() {
     let td = readable(&sample("Withdraw"));
     assert_eq!(field(&td, "destination"), &Value::Bytes32(h(7)));
-    let Value::Array { items, .. } = field(&td, "outputs") else { panic!() };
-    let Value::Struct(n) = &items[0] else { panic!() };
+    let Value::StructArray { items, .. } = field(&td, "outputs") else { panic!() };
+    let n = &items[0];
     assert_eq!(n.encode_type(), "Note(bytes32 owner,Amount value)Amount(bytes32 asset,int256 amount,uint256 decimals)");
     assert_eq!(field(n, "owner"), &Value::Bytes32(out(10).note.owner));
 }
@@ -444,4 +444,21 @@ fn an_evm_signature_is_checked_against_the_rendering_in_force() {
         assert_eq!(typed_res.is_ok(), typed_ok, "typed on {chain}");
         assert_eq!(opaque_res.is_ok(), !typed_ok, "opaque on {chain}");
     }
+}
+
+/// A rendering's EIP-712 type is fixed by its op: empty lists and an absent
+/// payment declare the same struct types as full ones, so a wallet that is
+/// handed the type list hashes what the chain hashes.
+#[test]
+fn a_rendering_has_one_type_string_per_op() {
+    let same = |a: Op, b: Op| assert_eq!(typed_intent(&a).encode_type(), typed_intent(&b).encode_type(), "{a:?}");
+    let Op::Propose { proposer, program, collection, item, text, .. } = sample("Propose") else { panic!() };
+    same(sample("Propose"), Op::Propose { proposer, program, collection, item, text, pay: None });
+    same(sample("Spend"), Op::Spend { spender: h(1), program: p(), inputs: vec![], outputs: vec![] });
+    let Op::Route { trader, program, amount_in, min_out, nonce, .. } = sample("Route") else { panic!() };
+    same(sample("Route"), Op::Route { trader, program, hops: vec![], amount_in, min_out, inputs: vec![], change: vec![], nonce });
+    same(sample("LendPrices"), Op::LendPrices { program: p(), at: 0, prices: vec![] });
+    same(sample("WitnessedSpend"), Op::WitnessedSpend { program: p(), body: witness::Body { spender: h(1), witness: h(2), inputs: vec![], outputs: vec![] }, cert: vec![] });
+    let Op::ClaimItems { buyer, program, collection, nonce, k, .. } = sample("ClaimItems") else { panic!() };
+    same(sample("ClaimItems"), Op::ClaimItems { buyer, program, collection, nonce, k, serials: vec![], proof: vec![], items: vec![], inputs: vec![], change: vec![] });
 }
