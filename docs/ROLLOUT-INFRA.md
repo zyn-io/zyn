@@ -16,19 +16,34 @@ changes. The script then asks before each step, unless you pass `--yes`.
 
 ## The rules the scripts keep
 
-- **Testnet first.** A mainnet phase is refused until the same phase has passed on
-  testnet with the same commit. Phase 5 needs testnet's 5c. Results go in
+- **Testnet first, with the same commit.** A mainnet phase is refused until the
+  same phase has passed on testnet with the same commit. That holds for phase 5
+  and 5c too: mainnet's 5 and 5c need testnet's 5c of the same commit, so one
+  activation commit carries both nets' constants (see phase 5). Results go in
   `~/.zyn-rollout/state.log`, one line per result.
+- **The Air before anything relies on the vault again.** On mainnet, 2e and every
+  phase from 3 on need `2air` passed after the last phase 2, for the coordinator
+  key that phase 2 made. Until then the vault has two working shares and no margin.
 - **Each phase needs the one before it**, plus a phase 0 of this commit from the
   last 12 hours.
 - **Gates after every step.** When a gate fails, the phase is put back in reverse
   order and recorded as `restored`.
+- **A gate reads only what happened after its step.** Before a step a log gate
+  follows, the script reads the host's clock (it waits a second, so no earlier
+  line shares that second) and the gate reads `journalctl --since @<that>`, or
+  the new invocation's own lines. An old anchor line in a week-old log never
+  passes a gate.
+- **Unknown is not clean.** A journal that cannot be read, that is volatile or
+  rotated (no start line old enough), a missing bridge cursor or Zcash tip, a
+  constant the script does not know: each refuses, never passes.
 - **A unit is replaced on its host, detached.** The new binary is checked by sha256
   against your local build. The old binary and env file are kept as
   `<file>.bak-<stamp>`, and if the unit does not pass its gate, the host puts them
-  back by itself. If another unit runs the same binary, the new binary is installed
-  beside it (`<bin>-<stamp>`) and only this unit is pointed at it, through the drop-in
-  `zz-zyn-rollout.conf`.
+  back by itself. Each new file goes in by a rename, and is marked for the restore
+  before it is touched, so a full disk leaves the old file or puts it back. If
+  another unit runs the same binary, the new binary is installed beside it
+  (`<bin>-<stamp>`) and only this unit is pointed at it, through the drop-in
+  `zz-zyn-rollout.conf`. See "The detached apply" below.
 - **Never set:** `ZYN_CUSTODY_UNSAFE_BLIND_MAINNET`,
   `ZYN_CUSTODY_UNSAFE_BLIND_TREASURY_MAINNET` and `ZYN_CUSTODY_UNSAFE_BLIND_SOL_BTC_MAINNET`.
   The script refuses to write any of them. It also refuses an env file that already
@@ -92,11 +107,11 @@ block if you decide otherwise.
 
 | Phase | What | Downtime | Watch |
 |---|---|---|---|
-| `0` preflight | Checks binaries, sealing, books, ZynScan, replicas, mirrors, custodian files, clocks (within 30 s) and free disk (5 GB). `--execute` also takes owner-only backups under `/root` on every host. | none | every line `ok` |
+| `0` preflight | Checks binaries, sealing, books, ZynScan, replicas, mirrors, custodian files, clocks (within 30 s) and free disk (5 GB). `--execute` also takes owner-only backups under `/root` on every host (never a key share), and proves on each host that a transient unit started from an ended ssh session runs to its end. | none | every line `ok` |
 | `1` followers | The mirror first (new public `attest/` files, write-once `terms/`), then each replica, with `ZYN_REPLICA_DIR`, `ZYN_FENCE_KEYS` and an attest key generated on its host. | a few seconds per unit; anchors retry | `verified through epoch`, the attestation on the mirror, no `DISAGREES` |
-| `2` custody | Each custodian in turn (CU-2 env, shares to 0600, the observe policy, replica keys, fence keys, WSL's Zcash view), then the coordinator (pinned `ZYN_CUSTODIANS`, `SPEND_OPS=on`, the same replica keys). The ledger init switch is removed right after each first start, and the removal is checked. | **anchors and exits pause** from the second custodian until the coordinator is back, about 5 to 15 min; the node restarts in about a minute | `share zcash … serving on`, `answering only chain …`, the round-one check, `anchor for epoch … broadcast` |
-| `2air` | Mainnet only: after you have done the Air by hand. A round-one check that all three custodians answer. | none | `3 of 3 committed` |
-| `2e` enforce | At least 7 days after phase 2, if no custodian logged `would refuse`. One custodian at a time. Each custodian must already have an outflow ledger; this phase never creates one. | each custodian restarts in a few seconds | the next anchor signs, no `zyn-custodian: refused` |
+| `2` custody | Each custodian in turn (CU-2 env, shares to 0600, the observe policy, replica keys, fence keys, WSL's Zcash view), then the coordinator (pinned `ZYN_CUSTODIANS`, `SPEND_OPS=on`, the coordinator key owned by the node's user, the same replica keys). The ledger init switch is removed right after each first start, and the removal is checked. | **anchors and exits pause** from the second custodian until the coordinator is back, about 5 to 15 min; the node restarts in about a minute | `share zcash … serving on`, `answering only chain …`, the round-one check, an `anchor for epoch … broadcast` after the restart with no upgraded custodian failing a round (on mainnet the Air's failures are expected and ignored) |
+| `2air` | Mainnet only: after you have done the Air by hand. A round-one check that all three custodians answer, then a real anchor in which none of the three fails a round. Changes nothing. | none | `3 of 3 committed`, then the anchor |
+| `2e` enforce | At least 7 days after phase 2, on each custodian's own journal back to its observe start: no would-refuse line, no refusal, no blind signing outside this rollout's own checks, and anchors signed since phase 2. Then one custodian at a time: only while the threshold of the others answers, and each proven to sign a real anchor under enforce before the next. Each custodian must already have an outflow ledger; this phase never creates one. | each custodian restarts in a few seconds | `co-signed anchor … under enforce` (or, for the share the coordinator never picks for round two, two anchors whose spend round one it answered) |
 | `3` sequencer | The new ZynScan replays on a spare port and must agree first. Then fencing on the node (term 0; `ZYN_FENCE_TERM` stays unset at term 0), then ZynScan. | node about 1 min; ZynScan page shows stale data while it replays | `fencing ON — term 0`, `zyn_status` term 0 with the fence held, ZynScan `agrees` |
 | `3b` backup | `zyn-backup` plus its hourly timer on the sequencer host. One backup is taken, then opened here with the offline key. | none | `zyn-backup: … sealed, sent to …`, the round trip |
 | `4` alerts | `ops/alerts-setup.sh` for the net's host: `install`, `start`, `test`, `verify`. | none; the drop-ins take effect when you restart the units | a test message arrives |
@@ -108,9 +123,13 @@ Mainnet is done after testnet has passed each phase. The usual sequence:
 ```
 ops/infra-rollout.sh 0 testnet --execute
 ops/infra-rollout.sh 1 testnet --execute
-… 2, 3, 3b, 4 on testnet, then the same on mainnet …
-ops/infra-rollout.sh 2air mainnet --execute     # after the Air
-# a week later
+… 2, 3, 3b, 4 on testnet …
+ops/infra-rollout.sh 0 mainnet --execute ; ops/infra-rollout.sh 1 mainnet --execute
+ops/infra-rollout.sh 2 mainnet --execute
+# the Air by hand (phase 2 prints the steps), then:
+ops/infra-rollout.sh 2air mainnet --execute
+… 3, 3b, 4 on mainnet …
+# a week after each net's phase 2
 ops/infra-rollout.sh 2e testnet --execute ; ops/infra-rollout.sh 2e mainnet --execute
 ```
 
@@ -127,12 +146,88 @@ The vault never runs on fewer than two working shares.
   must match one of the custodians just upgraded. On mainnet, the Air's address is
   pinned to share 2.
 - **The no-spend check.** `zyn-custody-check` asks every custodian for round one only,
-  as the coordinator. Round two is never sent, so nothing is signed. Testnet also
-  waits for a real anchor to be signed. On mainnet, the next anchor is watched for an
-  hour.
+  as the coordinator. Round two is never sent, so nothing is signed. The script
+  records the time window of each such check: each custodian logs one "signing a
+  blind request" line for it, which 2e does not count.
+- **The real anchor.** Then it waits for an anchor broadcast after the coordinator's
+  restart, reading only the new invocation's lines. A round failure of any custodian
+  this script upgraded fails phase 2 at once. On mainnet the Air's failures are
+  ignored here (it is still on its old binary and answers `unknown op`). Testnet
+  fails without an anchor in 30 min. Mainnet waits an hour; with nothing to anchor it
+  records `anchor=pending`, and `2air` waits for the real anchor.
 - **The Air (mainnet share 02)** has no ssh from here. Phase 2 prints its steps: the
   build, the chmod, the env lines and the restart. Until you do them, the vault runs
-  on Hetzner and WSL. Then run `2air`.
+  on Hetzner and WSL, and the script refuses 2e and every phase from 3 on. Then run
+  `2air`: round one from all three, then a real anchor in which none fails a round.
+  If the chain has nothing to anchor, `2air` stops and changes nothing; make a small
+  deposit or wait, and run it again.
+
+### Phase 2e: enforce, one proven share at a time
+
+The vault never has fewer than two shares that are known to sign.
+
+- **The observe week, from each custodian's own journal.** From an hour before phase 2
+  passed to now, each custodian's log must:
+  - start under `spend policy observe`, and only so, at least 7 days ago (a volatile
+    or rotated journal, or a restart that lost the old lines, has no such line: that
+    is unknown, and refuses);
+  - hold no `observe mode … would refuse` line and no `zyn-custodian: refused` line
+    after the coordinator went to spend ops;
+  - hold no `signing a blind request` line after that, except within a minute of one
+    of this rollout's own round-one checks.
+
+  The coordinator must have signed anchors since phase 2. The Air is not read from
+  here: read its log by hand first.
+- **Before each switch**, the other shares must answer: each share already switched
+  in this run was proven, and each other one (the Air too) must answer round one as
+  this coordinator. Fewer than the threshold stops 2e without restoring anything (the
+  shares already on enforce were proven, and restarting them would take one more
+  away).
+- **After each switch**, a real anchor must be broadcast after it, with no round
+  failure of this share or of any share switched before it, and this share's own log
+  since the switch must show it starting under enforce, refusing nothing and signing
+  nothing blind. It is proven when it logs `signed an anchor spend`. The coordinator
+  always takes the lowest identifiers for round two, so one share is never picked
+  while the others answer. That share is proven by the spend round one of two real
+  anchors after the switch: the request its policy reads and admits. (`zyn-custody-check`
+  cannot be used here: its round one is blind, which enforce refuses.)
+- **No anchor in time** (30 min on testnet, 2 h on mainnet) is unproven: the share goes
+  back to observe, with every share switched before it.
+
+### The detached apply
+
+Each unit is replaced by a script that runs on its host as a transient systemd unit
+(`systemd-run --unit=zyn-rollout-apply-<unit>-<stamp> --collect`), not as a child of
+the ssh session. A dropped ssh session, or `wsl.exe` returning on the Windows box,
+does not stop it. Its arguments are written into the script, never put on the
+`systemd-run` command line (systemd expands `%` and `$` there). The script asks the
+host until that unit is no longer running, however long the gate takes. If the unit
+ended and left no result, the apply is undone with the rest of the phase. If the host
+says nothing for an hour past the gate's own time, the script stops: it does not
+touch that unit (the host may still be finishing), it restores the rest, and it
+tells you to wait until `systemctl is-active zyn-rollout-apply-<unit>-<stamp>` says
+`inactive` and to read `/root/.zyn-rollout-apply-<unit>-<stamp>.sh.log`.
+
+Phase 0 checks this on every host: it starts a transient unit that writes a file after
+15 s, ends the session, and looks for the file from a new one. To check it by hand on
+the Windows box:
+
+```
+ssh tobia@192.168.1.21 wsl -d zyn -u root -- systemd-run --unit=zyn-detach-test --collect /bin/sh -c "'sleep 60; date > /root/zyn-detach-test'"
+# wait two minutes, with no wsl.exe session open
+ssh tobia@192.168.1.21 wsl -d zyn -u root -- cat /root/zyn-detach-test
+```
+
+If the file is missing, the distro stopped when the session ended: keep it running
+(as share 03 needs anyway) before any phase touches WSL.
+
+### The backups phase 0 takes
+
+They are owner-only tarballs under `/root/zyn-rollout-backup-<stamp>-<unit>.tgz` on
+each host. They never hold a key share (`share-*.bin`; each share has its own paper
+backup). The custodians' tarballs do hold `viewing.hex`, `public.bin` and the policy
+files. Delete them once 2e has passed on that net. When CU-5 retires a vault, delete
+them with its share directories.
 
 ### Phase 5: the consensus activation
 
@@ -170,11 +265,26 @@ The constants are compiled in, so activation is a rebuild:
    `cargo test -p objectvm -p zynzapd`, and commit.
 4. **Install.** Run `ops/infra-rollout.sh 5 <net> --execute`. Pass
    `--findings-reviewed` if the verdict was `review`. The script then:
-   - reads the constants from the uploaded build (`zyn-activation-scan consts`) and
-     refuses if they differ from the proposal;
+   - reads every constant from the uploaded build (`zyn-activation-scan consts`).
+     Each one of this net must be the proposal's, or `u64::MAX` where the proposal
+     does not name it. A constant the script does not know refuses;
+   - on testnet, refuses a mainnet constant that is not mainnet's proposal
+     (`~/.zyn-rollout/proposal-mainnet.txt`), or `u64::MAX` without one;
+   - on mainnet, refuses a build whose testnet constants are not the ones testnet
+     was activated with;
    - refuses an epoch less than 12 h away;
-   - refuses if the bridge cursor is past the height;
-   - on mainnet, refuses a build that would change testnet's constants.
+   - for `OUTPUT_REFS_FROM`, reads the Zcash tip and the bridge cursor live on the
+     sequencer host, and refuses if either cannot be read, or the height is not above
+     both, or is under 12 h above the tip. It reads the cursor again just before the
+     sequencer takes the build.
+
+**One activation commit for both nets.** Mainnet's phase 5 and 5c need testnet's 5c of
+the same commit, so nothing reaches mainnet that testnet did not run first. Scan
+mainnet first with a lead long enough for the whole testnet activation (for example
+`ops/infra-activation-scan.sh mainnet --execute --lead-hours 240`), then scan
+testnet, set both nets' constants in one commit, and run 5 and 5c on testnet, then
+on mainnet. If the mainnet epoch has come too near by then, scan again and make a new
+commit; testnet then runs it again first.
 5. **Confirm.** After the epoch has passed, run `ops/infra-rollout.sh 5c <net> --execute`.
 
 **Replicas go first, without exception.** A replica still on the old build after the
@@ -233,8 +343,15 @@ bash ops/tests/infra-rollout.test.sh
 ```
 
 The test puts stand-ins for ssh, scp and cargo first on `PATH`, so nothing can reach a
-host. The ssh stand-in records what each host would be sent and answers from
-`ops/tests/fixture.sh`. The test checks:
+host. The ssh stand-in records what each host is sent, then runs it, as the host
+would, on a fake host (`ops/tests/fakehost`): a directory per host with stub
+`systemctl`, `journalctl`, `curl`, `systemd-run`, `ss` and `wsl`, whose units,
+journals, Zebra, ZynScan and custodians behave as the real ones log and answer.
+`ops/tests/fixture.sh` seeds the hosts as they are before the rollout; after that only
+the rollout's own remote scripts change them. No script is answered by its tag, so a
+quoting slip or a gate that reads a stale log fails the test. To run the tests against
+another checkout's scripts: `ROLLOUT_UNDER_TEST=<checkout> bash ops/tests/infra-rollout.test.sh`.
+The test checks:
 
 - the exact env each unit gets, and the order of the hosts;
 - the WSL upload path;
@@ -244,4 +361,6 @@ host. The ssh stand-in records what each host would be sent and answers from
   publish, a build without the proposal's constants and an epoch too near;
 - that no unit keeps the ledger init switch after any phase;
 - that names, numbers and addresses a host prints are never used as paths or
-  evaluated.
+  evaluated;
+- every finding of the pre-rollout review (R-1 to R-14), each by a test that fails
+  on the scripts before the fix.
