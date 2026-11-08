@@ -3521,6 +3521,25 @@ fn build_anchoring(chain: u32, dir: &str) -> Option<Anchoring> {
     )
     .ok()?
     .with_backing_floor(BACKING_FLOOR.get_or_init(Default::default).clone());
+    // CU-1 round 2: what the custodians are shown with each spend request —
+    // the replicas' exit attestations, and the anchor lineage from the DA
+    // copy (each anchor with its term signature).
+    let attest_source = || match zynzapd::exit_attest::Source::from_env(chain) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("zyn-object-node: {e}; no exit is paid until it is fixed");
+            None
+        }
+    };
+    let builder = match attest_source() {
+        Some(src) => builder.with_attestations(src),
+        None => builder,
+    };
+    let lineage_dir = std::path::PathBuf::from(env("ZYN_DA_DIR", &format!("{dir}/da")));
+    let builder = builder.with_lineage(Box::new(move |a: &zyn::anchor::Anchor| {
+        let sig = term_sig_file(chain, a).map(|(_, b)| b);
+        zynzapd::custody_fence::lineage_from_da(&lineage_dir, chain, 256, a, sig)
+    }));
     let settler = zynzapd::anchor::AnchorSettler::new(
         Zebra::connect(&host, port, auth, network).ok()?,
         builder,
@@ -3634,6 +3653,10 @@ fn build_anchoring(chain: u32, dir: &str) -> Option<Anchoring> {
             std::path::Path::new(dir),
             chain,
         ))
+        .map(|x| match attest_source() {
+            Some(src) => x.with_attestations(src),
+            None => x,
+        })
     };
 
     Some(Anchoring {

@@ -491,6 +491,11 @@ impl Attested {
         self.atts.iter().filter(|a| a.leaves.binary_search(l).is_ok()).count()
     }
 
+    /// Whether enough trusted replicas list this exit.
+    pub fn attests(&self, l: &[u8; 32]) -> bool {
+        self.atts.len() >= self.quorum && self.count(l) >= self.quorum
+    }
+
     /// Anchors at least `quorum` replicas verified, as `(epoch, root, id)`.
     pub fn anchors(&self) -> Vec<(u64, [u8; 32], [u8; 32])> {
         let mut seen: BTreeMap<(u64, [u8; 32], [u8; 32]), usize> = BTreeMap::new();

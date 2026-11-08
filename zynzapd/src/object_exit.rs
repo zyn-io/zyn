@@ -310,6 +310,10 @@ pub struct ExitSettler {
     warned: bool,
     /// `ZYN_CUSTODY_MAX_TX_ZAT`: each payment's outflow stays within it.
     tx_cap: u64,
+    /// CU-1 round 2: the replicas' attestations. With spend requests on, only
+    /// exits they attest are paid, and the attestations travel with the
+    /// request.
+    attest: Option<crate::exit_attest::Source>,
 }
 
 impl ExitSettler {
@@ -362,7 +366,46 @@ impl ExitSettler {
             proving: None,
             warned: false,
             tx_cap,
+            attest: None,
         }
+    }
+
+    /// Where the replicas' attestations come from.
+    pub fn with_attestations(mut self, source: crate::exit_attest::Source) -> Self {
+        self.attest = Some(source);
+        self
+    }
+
+    /// With spend requests on (`ZYN_CUSTODY_SPEND_OPS=on`): the exits the
+    /// replicas attest, and the attestations to carry. Off: every exit, none.
+    fn attested(&self, exits: &[objectvm::PendingExit]) -> (Vec<Payable>, Vec<Vec<u8>>) {
+        let ready = next_batch(exits, &self.asset, &self.reveals, self.tx_cap);
+        if !zyn_custody::spend_policy::spend_ops_from_env().unwrap_or(false) {
+            return (ready, Vec::new());
+        }
+        let Some(src) = &self.attest else {
+            return (Vec::new(), Vec::new());
+        };
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        let (atts, attested) = src.now(now);
+        // Batch again over the attested ones only, so the cap still holds.
+        let ok: Vec<u32> = crate::exit_attest::attested_only(src.chain, payable_from(exits, &self.asset, &self.reveals).0, exits, &self.reveals, &attested)
+            .iter()
+            .map(|p| p.index)
+            .collect();
+        let only: Vec<objectvm::PendingExit> = exits
+            .iter()
+            .enumerate()
+            .map(|(i, e)| {
+                let mut e = *e;
+                if !ok.contains(&(i as u32)) {
+                    // Not attested yet: treated as not payable for now.
+                    e.paid_by = Some([0xff; 32]);
+                }
+                e
+            })
+            .collect();
+        (next_batch(&only, &self.asset, &self.reveals, self.tx_cap), atts)
     }
 
     /// Exits ready to pay, offered to the next anchor so one transaction
@@ -372,9 +415,13 @@ impl ExitSettler {
         if !self.inflight.is_empty() {
             return Vec::new();
         }
-        next_batch(exits, &self.asset, &self.reveals, self.tx_cap)
+        self.attested(exits)
+            .0
             .into_iter()
-            .map(|r| crate::anchor::Rider { to: r.to, zatoshi: r.zatoshi, index: r.index })
+            .filter_map(|r| {
+                let c = crate::exit_attest::claim(&r, exits, &self.reveals)?;
+                Some(crate::anchor::Rider { to: r.to, zatoshi: r.zatoshi, index: r.index, salt: c.salt })
+            })
             .collect()
     }
 
@@ -477,7 +524,7 @@ impl ExitSettler {
     /// Build, sign and broadcast one payment covering what can be paid.
     fn pay_next(&mut self, exits: &[objectvm::PendingExit]) -> Result<(), String> {
         let (_, blocked) = payable_from(exits, &self.asset, &self.reveals);
-        let ready = next_batch(exits, &self.asset, &self.reveals, self.tx_cap);
+        let (ready, attestations) = self.attested(exits);
         if !blocked.is_empty() && !self.warned {
             eprintln!(
                 "zyn-object-node: {} exit(s) cannot be paid yet: {:?}",
@@ -609,8 +656,19 @@ impl ExitSettler {
         );
         if zyn_custody::spend_policy::spend_ops_from_env()? {
             // CU-1: the custodians are sent the transaction, not a sighash.
+            let claims = covers
+                .iter()
+                .map(|i| {
+                    ready
+                        .iter()
+                        .find(|p| p.index == *i)
+                        .and_then(|p| crate::exit_attest::claim(p, exits, &self.reveals))
+                        .ok_or_else(|| format!("exit {i} has no reveal to show the custodians"))
+                })
+                .collect::<Result<Vec<_>, String>>()?;
+            let evidence = zyn_custody::exit_evidence::Evidence { attestations, claims, anchor: None };
             let request = built
-                .to_spend_request(&env, zyn_custody::spend_request::SpendKind::Exit, self.network)
+                .to_spend_request(&env, zyn_custody::spend_request::SpendKind::Exit, self.network, &evidence)
                 .map_err(|e| e.to_string())?;
             payout::sign_spend_with(
                 &mut built, &request, sighash, &mut q, self.threshold, &group, &self.public, now,
