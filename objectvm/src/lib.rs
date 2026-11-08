@@ -768,7 +768,8 @@ pub enum Op {
         inputs: Vec<(Hash, Hash)>,
         change: Vec<Output>,
     },
-    /// After its term, the operator takes what is left of a bond.
+    /// After its term, the operator takes back a bond no claim was recorded
+    /// against; a bond with a claim is forfeit (`witness::settlement`).
     ReleaseBond {
         operator: AccountId,
         program: ProgramId,
@@ -799,14 +800,18 @@ pub enum Op {
         cert: Vec<witness::Cosig>,
     },
     /// A witnessed spend that could not apply because a witness key
-    /// countersigned one of its nullifiers for another spend: the bond pays
-    /// the claimant what it was paid there.
+    /// countersigned one of its nullifiers for another spend. In the bond's
+    /// term the claim is recorded and posts a deposit (`deposit_inputs`,
+    /// `deposit_change`, in the bond's asset); after the term the same op
+    /// collects the award (`payout`) and funds nothing.
     ClaimEquivocation {
         claimant: AccountId,
         program: ProgramId,
         body: witness::Body,
         cert: Vec<witness::Cosig>,
         payout: Output,
+        deposit_inputs: Vec<(Hash, Hash)>,
+        deposit_change: Vec<Output>,
     },
     Seal,
 }
@@ -908,6 +913,7 @@ impl Op {
             | Op::LendInsure { inputs, .. }
             | Op::LendBid { inputs, .. }
             | Op::WitnessBond { inputs, .. }
+            | Op::ClaimEquivocation { deposit_inputs: inputs, .. }
             | Op::Redeem { inputs, .. } => inputs,
             Op::WitnessedSpend { body, .. } => &body.inputs,
             Op::TakeOffer {
@@ -956,7 +962,8 @@ impl Op {
             Op::ClaimDeposit { output, .. } => vec![output],
             Op::WitnessBond { change, .. } => change.iter().collect(),
             Op::WitnessedSpend { body, .. } => body.outputs.iter().map(|o| &o.output).collect(),
-            Op::ReleaseBond { payout, .. } | Op::ClaimEquivocation { payout, .. } => vec![payout],
+            Op::ReleaseBond { payout, .. } => vec![payout],
+            Op::ClaimEquivocation { payout, deposit_change, .. } => std::iter::once(payout).chain(deposit_change.iter()).collect(),
             _ => Vec::new(),
         }
     }
@@ -2267,10 +2274,10 @@ impl MicrochainVm for ObjectVm {
             } else {
                 self.apply_witnessed_spend(body, cert)
             }),
-            Op::ClaimEquivocation { claimant, program, body, cert, payout } => one(if *program != witness::claim_program() {
+            Op::ClaimEquivocation { claimant, program, body, cert, payout, deposit_inputs, deposit_change } => one(if *program != witness::claim_program() {
                 Err("wrong program for a witness claim")
             } else {
-                self.apply_equivocation_claim(claimant, body, cert, payout)
+                self.apply_equivocation_claim(claimant, body, cert, payout, deposit_inputs, deposit_change)
             }),
             Op::Mint { .. } if !faucet_open(self.chain_id) => {
                 vec![Receipt::Refused("Mint is the devnet faucet; mainnet issues only against deposits")]
@@ -3692,11 +3699,13 @@ impl MicrochainVm for ObjectVm {
                 body.encode(&mut e);
                 witness::encode_cert(&mut e, cert);
             }
-            Op::ClaimEquivocation { claimant, program, body, cert, payout } => {
+            Op::ClaimEquivocation { claimant, program, body, cert, payout, deposit_inputs, deposit_change } => {
                 e.u8(85).bytes(claimant).bytes(&program.0);
                 body.encode(&mut e);
                 witness::encode_cert(&mut e, cert);
                 wire::output(&mut e, payout);
+                wire::inputs(&mut e, deposit_inputs);
+                wire::outputs(&mut e, deposit_change);
             }
             Op::Seal => {
                 e.u8(0);
@@ -4420,6 +4429,8 @@ impl MicrochainVm for ObjectVm {
                 body: witness::Body::decode(d)?,
                 cert: witness::decode_cert(d)?,
                 payout: wire::read_output(d)?,
+                deposit_inputs: wire::read_inputs(d)?,
+                deposit_change: wire::read_outputs(d)?,
             }),
             _ => None,
         }

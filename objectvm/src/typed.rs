@@ -763,7 +763,7 @@ pub fn readable(op: &Op) -> TypedData {
             .field("inputs", inputs(&body.inputs))
             .field("outputs", locked(&body.outputs))
             .field("cert", cert(c)),
-        Op::ClaimEquivocation { claimant, program, body, cert: c, payout } => t("ClaimEquivocation")
+        Op::ClaimEquivocation { claimant, program, body, cert: c, payout, deposit_inputs, deposit_change } => t("ClaimEquivocation")
             .field("claimant", b32(claimant))
             .field("program", p(program))
             .field("spender", b32(&body.spender))
@@ -771,7 +771,9 @@ pub fn readable(op: &Op) -> TypedData {
             .field("inputs", inputs(&body.inputs))
             .field("outputs", locked(&body.outputs))
             .field("cert", cert(c))
-            .field("payout", note(payout)),
+            .field("payout", note(payout))
+            .field("depositInputs", inputs(deposit_inputs))
+            .field("depositChange", notes(deposit_change)),
         Op::Seal => t("Seal"),
     }
 }

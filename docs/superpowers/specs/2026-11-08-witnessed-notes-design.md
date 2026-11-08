@@ -2,8 +2,8 @@
 
 Date: 8 Nov 2026. Status: built behind `objectvm::witness_from` (`u64::MAX` on
 26460, 212 and every chain id but the devnet 7), not deployed. Revised the same
-day after the pre-rollout review (C-1: claims settle after the term, capped per
-nullifier; C-2: the node's doors refuse witness ops before activation without
+day after the pre-rollout review (C-1: a proven equivocation forfeits the bond,
+claims post deposits and settle after the term, the remainder is burned; C-2: the node's doors refuse witness ops before activation without
 journalling them). Code: `objectvm/src/witness.rs`,
 `zynzapd/src/witness.rs`, `zynzapd/src/bin/zyn-witness.rs`, Nap `src/offline.js`.
 
@@ -68,28 +68,29 @@ The design reuses the ledger's existing rules:
      what the chain recorded those inputs held, so its outputs conserve value
      in the bond's asset. The claim asks `want`: the claimant's outputs in the
      body, at most the recorded value of the conflicting inputs. `payout` must
-     name exactly that (S4), and nothing is paid yet (receipt
+     name exactly that (S4). The claim posts a **deposit** of
+     `CLAIM_DEPOSIT_BPS` (10%) of `want`, rounded up, in the bond's asset,
+     funded by `deposit_inputs`/`deposit_change`. Nothing is paid yet (receipt
      `EquivocationClaimed`). Each `(body, claimant)` is recorded once; the
      body's spender cannot claim on it.
+   - **The bond is forfeit** from the first recorded claim. It is never
+     released to the operator, and cannot be topped up (moving its term).
    - **Settled, after the term**, once, for every claim on the bond together
-     (`witness::settlement`), at the first claim or release after
-     `until_epoch`. Each conflicting nullifier backs at most the value it held
-     *across all claims*: a claim's demand on it is `min(want, value)`, and
-     when the demands on one nullifier add up to more than its value each is
-     cut to its share. A claim gets at most `want` in all. If the results add
-     up to more than the bond holds, each is cut to its share of the bond.
-     Rounding is down. The awards leave the bond and are held for the
-     claimants (counted with the bonds for conservation).
-   - **Collected, after the term**: the same op again, with `payout` exactly the
-     award (receipt `EquivocationPaid`). A share can round to nothing.
+     (`witness::settlement`), at the first collection. Each claim is capped at
+     its own `want`. If the claims ask no more than the bond holds, each is
+     paid in full; otherwise each gets `want × bond / total asked`, rounded
+     down. A claim paid in full gets its deposit back with its award; every
+     other deposit is burned. Whatever the claims do not take from the bond
+     is **burned**, never returned to the operator.
+   - **Collected, after the term**: the same op again, with no deposit and
+     `payout` exactly the award (receipt `EquivocationPaid`).
 
-   So the order claims arrive in decides nothing, a victim cannot be
-   front-run into "the bond is spent", and the bond pays out at most the value
-   of the notes its quorum certified twice, however many bodies it signed.
-6. **`ReleaseBond`**: after `until_epoch`, the claims settle first and the
-   operator takes back what they leave. This prunes the bond's retired records,
-   so the state stays bounded; awards stay until collected. A bond the claims
-   empty closes when the first award is collected.
+   So the order claims arrive in decides nothing and a victim cannot be
+   front-run into "the bond is spent".
+6. **`ReleaseBond`**: after `until_epoch`, for a bond no claim was recorded
+   against, the operator takes it back. This prunes the bond's retired records,
+   so the state stays bounded. A forfeit bond is refused; its settlement prunes
+   the same records, and awards stay until collected.
 
 The guard: while a note is locked, the only intent that may consume it is a
 `WitnessedSpend`, and no other intent may use a declared nullifier. The guard
@@ -163,7 +164,7 @@ taken at, and the node checks that root right after sealing (S7).
 | Payer | Sign two spends of one note | Get both countersigned by an honest witness quorum; spend a locked note any other way before expiry |
 | Witness (one key, honest quorum) | Refuse service; read the requests it is sent (amounts, recipients' ids) | Keep more than nullifier and digest by design; sign a spend the payer did not sign |
 | Stranger near the witness | Send it requests | Get a nullifier recorded: only an owner-signed spend of a proven lock is |
-| Witness quorum (dishonest) | Countersign a nullifier twice; sign extra bodies over a nullifier it double-signed, to share in that nullifier's value | Do it without leaving proof (the second recipient claims the bond); make one nullifier pay out more than its note held; take the bond back before claims settle |
+| Witness quorum (dishonest) | Countersign a nullifier twice; sign extra bodies to accounts of its own and claim on them, diluting the real victim (each such claim posts a deposit it loses when it dilutes) | Do it without leaving proof (the second recipient claims the bond); get any of the forfeit bond back except its own claims' shares; take the bond back or move its term once a claim is recorded |
 | Recipient | Refuse or delay sync | Change the intent: the payer's signature and the certificate both cover it |
 | Operator | Read amounts (tier 2, as today); censor | Apply a spend without a valid certificate; censor without a `ZYF` refusal record |
 | Anyone | Submit a queued intent | Use a lock's declared nullifier to block the note (the guard refuses it) |
@@ -175,27 +176,40 @@ taken at, and the node checks that root right after sealing (S7).
    certificate from a bonded witness. A payer and recipient can name either
    party's own phone as the witness, but a witness controlled by the payer
    protects nobody, and the bond is then the payer's own.
-2. **Witness equivocation.** The bond limits the loss, and it does not prevent it.
-   - The bond insures recipients against a witness key that signs twice by
-     accident (a phone restored from a backup, two shop devices that lost
-     sync). It does not fully insure against an operator who equivocates on
-     purpose: such an operator holds the keys, and can sign any number of
-     extra bodies over a nullifier it double-signed, paying accounts of its
-     own. Those claims share that nullifier's value with the real victim's, so
-     the victim's award is diluted. They cannot take more than the note held,
-     and cannot reach the rest of the bond. A wallet that shows the bond
-     must say it insures against a witness that signs twice by accident (Nap:
-     a follow-up for the Nap stream).
-   - A bond smaller than the value claimed against it pays every claim its
-     share, settled after the term, whatever order the claims came in. Nap
-     shows the bond size inline.
-   - Settlement runs over every claim on the bond in one step, so its cost
-     grows with the number of claims. Each claim is a signed intent through
-     the door's per-account limits.
+2. **Witness equivocation.** The bond limits the loss and deters; it does not
+   prevent equivocation, and against a witness quorum that equivocates on
+   purpose it is only a deterrent.
+   - The chain cannot tell a fake recipient from a real one: both are
+     accounts that signed. A quorum that double-signs can also sign any number
+     of extra bodies over the same nullifier to accounts of its own, and claim
+     on them. Those claims share the bond pro rata with the real victim's.
+   - What it costs the operator: the whole bond is forfeit and the remainder
+     burned, so the only money it gets back is its own fake claims' shares,
+     and every fake claim that dilutes anyone loses its deposit. With a
+     deposit rate `d`, fakes lose the operator money once the claims ask more
+     than `bond / d` (ten times the bond at 10%). Below that, a few fakes still
+     bring the operator back part of its bond at the victim's expense: with a
+     50 ZEC bond, one 10 ZEC victim and five 10 ZEC fakes, the victim gets
+     8.33 instead of 10 and the operator gets back 36.67 net of deposits
+     (`objectvm/tests/witnessed.rs`, `the_residual_a_few_fake_claims_still_dilute_the_victim`).
+     When the bond covers every claim, fakes are paid in full and get their
+     deposits back, so they recover what would otherwise be burned without
+     hurting any victim.
+   - The real protection is a witness of `k` of `n` keys held by independent
+     people: one honest key refuses the second countersignature. Who may be a
+     witness is a user decision. A wallet that shows the bond must say it
+     insures against a witness that signs twice by accident, not against its
+     own quorum (Nap: a follow-up for the Nap stream).
+   - A bond smaller than what is claimed pays every claim its share, settled
+     after the term, whatever order the claims came in. Nap shows the bond
+     size inline.
    - In a chain A→B→C, the bond pays the recipient of the hop that was
      double-signed (B). C's recourse is to B, outside the chain.
    - `2k > n` stops two disjoint quorums from each signing honestly once
      without sharing state.
+   - Settlement runs over every claim on the bond in one step, so its cost
+     grows with the number of claims; each claim is a signed intent through
+     the door's per-account limits and posts a deposit.
 3. **Expiry races.** After `expires_at_epoch` the owner can `Unlock`. That
    needs no witness, so a payer can unlock and spend a note they already paid
    away offline. The VM accepts a witnessed spend after expiry for as long as
@@ -214,6 +228,10 @@ taken at, and the node checks that root right after sealing (S7).
 ## User decisions (defaults set in code)
 
 - `CLAIM_WINDOW = 8_640` epochs (about a day).
+- `CLAIM_DEPOSIT_BPS = 1_000` (a claim's deposit, 10% of what it asks).
+- Who may be a witness (independent k-of-n members are the real protection).
+- What happens to burned ZEC.zy: the supply shrinks and the vault holds the
+  ZEC unbacked by any note.
 - `SNAPSHOT_EVERY = 360`, `RECENT_SNAPSHOTS = 168`.
 - `MAX_LOCK_EPOCHS = 241_920` (about 28 days).
 - `MAX_WITNESS_KEYS = 7`.

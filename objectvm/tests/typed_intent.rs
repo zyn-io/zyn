@@ -165,7 +165,7 @@ fn sample(name: &str) -> Op {
         "Lock" => Op::Lock { owner: h(1), program: p, witness: h(2), expires_at_epoch: 5000, notes: ins(3) },
         "Unlock" => Op::Unlock { owner: h(1), program: p, notes: vec![h(2), h(3)] },
         "WitnessedSpend" => Op::WitnessedSpend { program: p, body: body(), cert: cert() },
-        "ClaimEquivocation" => Op::ClaimEquivocation { claimant: h(1), program: p, body: body(), cert: cert(), payout: out(10) },
+        "ClaimEquivocation" => Op::ClaimEquivocation { claimant: h(1), program: p, body: body(), cert: cert(), payout: out(10), deposit_inputs: ins(20), deposit_change: vec![out(30)] },
         "Seal" => Op::Seal,
         other => panic!("no sample for {other}: add one"),
     }
@@ -208,9 +208,10 @@ fn without_delivery(op: &Op) -> Op {
         Op::ClaimDeposit { output, .. } => blank(output),
         Op::ReleaseBond { payout, .. } => blank(payout),
         Op::WitnessedSpend { body, .. } => body.outputs.iter_mut().for_each(|o| blank(&mut o.output)),
-        Op::ClaimEquivocation { body, payout, .. } => {
+        Op::ClaimEquivocation { body, payout, deposit_change, .. } => {
             body.outputs.iter_mut().for_each(|o| blank(&mut o.output));
             blank(payout);
+            deposit_change.iter_mut().for_each(blank);
         }
         Op::Deposit { enc, .. } | Op::DepositWithFee { enc, .. } | Op::MintItem { enc, .. } => blank_enc(enc),
         _ => {}

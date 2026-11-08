@@ -5774,7 +5774,7 @@ mod signed_door {
             Op::Lock { owner: me, program: witness::lock_program(), witness: [2; 32], expires_at_epoch: 100, notes: vec![([3; 32], [4; 32])] },
             Op::Unlock { owner: me, program: witness::lock_program(), notes: vec![[3; 32]] },
             Op::WitnessedSpend { program: witness::spend_program(), body: body.clone(), cert: vec![] },
-            Op::ClaimEquivocation { claimant: me, program: witness::claim_program(), body, cert: vec![], payout },
+            Op::ClaimEquivocation { claimant: me, program: witness::claim_program(), body, cert: vec![], payout, deposit_inputs: vec![([8; 32], [9; 32])], deposit_change: vec![] },
         ];
         for (i, op) in ops.into_iter().enumerate() {
             let tag = <ObjectVm as MicrochainVm>::encode_intent(&op)[0];
