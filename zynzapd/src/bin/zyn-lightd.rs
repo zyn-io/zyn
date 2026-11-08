@@ -169,6 +169,34 @@ fn main() {
         network, zebra_addr, tip, listen
     );
     let server = Arc::new(Server::new(zebra, network, data));
+    // Say so when Zebra stops answering or stops advancing: wallets are
+    // served from it and would otherwise just see a stale chain. Health is
+    // also on `ZYN_HEALTH_LISTEN` for the dead-man watchdog.
+    zynzapd::alert::init(0);
+    if let Ok(l) = std::env::var("ZYN_HEALTH_LISTEN") {
+        zynzapd::alert::serve_health(&l);
+    }
+    {
+        let s = Arc::clone(&server);
+        std::thread::spawn(move || {
+            let mut moving = zynzapd::alert::Stall::new(env("ZYN_LIGHTD_STALL_SECS", "1800").parse().unwrap_or(1800));
+            let mut last = 0u64;
+            loop {
+                let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+                match s.zebra.block_count() {
+                    Ok(h) => {
+                        zynzapd::alert::report("lightd zebra", Ok(h));
+                        // Blocks come every ~75s on Zcash; a tip that has not
+                        // moved for half an hour is a stuck node, not a quiet chain.
+                        zynzapd::alert::report("lightd tip", moving.observe(h, true, now));
+                        last = h;
+                    }
+                    Err(e) => zynzapd::alert::report("lightd zebra", Err(format!("{e:?} (last tip {last})"))),
+                }
+                std::thread::sleep(Duration::from_secs(30));
+            }
+        });
+    }
     if let Ok(http) = std::env::var("ZYN_LIGHTD_HTTP") {
         let web = TcpListener::bind(&http).expect("bind http");
         eprintln!("zyn-lightd: HTTP door on {}", http);

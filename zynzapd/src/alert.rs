@@ -51,6 +51,8 @@ pub struct Webhook {
 
 impl Webhook {
     pub fn new(url: &str) -> Webhook {
+        add_redaction(url);
+        register_env();
         Webhook {
             url: url.to_string(),
             agent: ureq::AgentBuilder::new()
@@ -64,9 +66,10 @@ impl Webhook {
 
 impl Sink for Webhook {
     fn send(&mut self, text: &str, fields: &BTreeMap<&'static str, String>) {
+        let text = redact_all(text);
         let mut body = serde_json::json!({ "text": text, "content": text });
         for (k, v) in fields {
-            body[*k] = serde_json::Value::String(v.clone());
+            body[*k] = serde_json::Value::String(redact_all(v));
         }
         if let Some(src) = &self.source {
             body["source"] = serde_json::Value::String(src.clone());
@@ -82,6 +85,100 @@ impl Sink for Webhook {
             }
             eprintln!("zynzapd: ALERT delivery to webhook failed: {msg}");
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Central redaction. Every alert, journal line and webhook body passes
+// through [`redact_all`], so a caller that formats an error with an RPC URL
+// (API key in the path or query) or a password into its message cannot leak
+// it by forgetting to scrub.
+
+static REDACT: std::sync::OnceLock<std::sync::Mutex<Vec<String>>> = std::sync::OnceLock::new();
+static ENV_SCANNED: std::sync::Once = std::sync::Once::new();
+
+fn registry() -> &'static std::sync::Mutex<Vec<String>> {
+    REDACT.get_or_init(|| std::sync::Mutex::new(Vec::new()))
+}
+
+/// Register an endpoint or secret to be removed from every outgoing message.
+pub fn add_redaction(value: &str) {
+    let v = value.trim();
+    if v.len() < 6 {
+        return;
+    }
+    if let Ok(mut r) = registry().lock() {
+        if !r.iter().any(|x| x == v) {
+            r.push(v.to_string());
+        }
+    }
+}
+
+/// Register every configured endpoint and secret in the environment: any
+/// variable named `*_URL`, `*_RPC`, `*_RPC_URL`, `*_PASSWORD`, `*_TOKEN`,
+/// `*_SECRET`, `*_KEY`, `*_MIRRORS` or `*_API` (ETH/SOL/BTC RPC, Zebra, DA
+/// mirrors, the alert URL itself). A comma list (mirrors) is taken apart, and
+/// a `|token` suffix registered separately. Idempotent.
+pub fn register_env() {
+    ENV_SCANNED.call_once(|| {
+        for (k, v) in std::env::vars() {
+            let k = k.to_uppercase();
+            if !k.starts_with("ZYN_") {
+                continue;
+            }
+            let suffixes = ["_URL", "_RPC", "_PASSWORD", "_TOKEN", "_SECRET", "_KEY", "_MIRRORS", "_API", "_USER"];
+            if !suffixes.iter().any(|s| k.ends_with(s)) {
+                continue;
+            }
+            // Not secrets, and short: leave readable.
+            if k.ends_with("_PUBKEY") {
+                continue;
+            }
+            for item in v.split(',') {
+                for part in item.split('|') {
+                    add_redaction(part);
+                }
+            }
+        }
+    });
+}
+
+/// `message` with every registered endpoint and secret removed, URLs down to
+/// their host, and anything of a bot token's shape gone.
+pub fn redact_all(message: &str) -> String {
+    register_env();
+    let regs: Vec<String> = registry().lock().map(|r| r.clone()).unwrap_or_default();
+    let mut out = message.to_string();
+    for r in &regs {
+        if r.contains("://") {
+            out = redact_url(&out, r);
+            // The userinfo of a URL (`user:pass@`), wherever it is printed.
+            if let Some(at) = r.find('@') {
+                let start = r.find("://").map(|i| i + 3).unwrap_or(0);
+                if at > start {
+                    out = out.replace(&r[start..=at], "");
+                }
+            }
+            // Any query string the URL carried, printed apart from its path.
+            if let Some(q) = r.split_once('?').map(|(_, q)| q) {
+                if q.len() >= 6 {
+                    out = out.replace(q, "…");
+                }
+            }
+        } else {
+            out = out.replace(r.as_str(), "<redacted>");
+        }
+    }
+    crate::relay::scrub(&out, &[])
+}
+
+/// An HTTP client error with the URL left out: the status code or the
+/// transport failure's kind. Use this rather than `e.to_string()` when
+/// building a message.
+pub fn ureq_brief(e: &ureq::Error) -> String {
+    match e {
+        ureq::Error::Status(c, _) => format!("HTTP {c}"),
+        ureq::Error::Transport(t) => format!("transport error ({:?})", t.kind()),
     }
 }
 
@@ -199,10 +296,11 @@ impl<S: Sink> Alerter<S> {
     }
 
     fn emit(&mut self, what: &str, h: &Health, now: u64) {
-        let detail = h
-            .last_error
-            .clone()
-            .unwrap_or_else(|| "no successful pass".to_string());
+        let detail = redact_all(
+            &h.last_error
+                .clone()
+                .unwrap_or_else(|| "no successful pass".to_string()),
+        );
         let text = format!(
             "zyn chain {} — {} {}: {} (scanned to {}, {} consecutive failure(s), last ok {})",
             self.chain_id,
@@ -312,7 +410,7 @@ pub fn report(name: &str, result: Result<u64, String>) {
 /// and the same `component` + `detail` again within `ZYN_ALERT_REPEAT_SECS`
 /// (3600) is not said twice. Before [`init`] it is the journal line alone.
 pub fn raise(component: &str, detail: &str) {
-    let detail: String = detail.chars().take(500).collect();
+    let detail: String = redact_all(detail).chars().take(500).collect();
     eprintln!("zynzapd: ALERT {component}: {detail}");
     let Some(g) = GLOBAL.get() else { return };
     let Ok(mut g) = g.lock() else { return };
@@ -562,6 +660,52 @@ mod tests {
         report("x", Err("e".into()));
         raise("x", "y");
         assert!(health_now().is_empty() || !health_now().is_empty());
+    }
+
+    /// A message that names a configured RPC URL with a key in it reaches the
+    /// sink without the key, however the caller formatted it.
+    #[test]
+    fn a_configured_url_with_a_key_is_redacted_before_the_sink() {
+        let rpc = "https://eth-mainnet.example.io/v2/KEYKEYKEYKEY123?apikey=QUERYSECRET99";
+        add_redaction(rpc);
+        add_redaction("hunter2hunter2");
+        let mut a = alerter();
+        for t in [1, 2, 3] {
+            a.report(
+                "eth bridge",
+                t,
+                Err(format!("POST {rpc} failed; tried {rpc}/x and password hunter2hunter2; apikey=QUERYSECRET99")),
+            );
+        }
+        let s = sent(&a);
+        assert_eq!(s.len(), 1, "{s:?}");
+        for bad in ["KEYKEYKEY", "QUERYSECRET99", "hunter2", "v2/"] {
+            assert!(!s[0].contains(bad), "{bad} reached the sink: {}", s[0]);
+        }
+        assert!(s[0].contains("eth-mainnet.example.io"), "the host stays: {}", s[0]);
+        // And raise() and the webhook body path.
+        assert!(!redact_all(&format!("x {rpc}")).contains("KEYKEY"));
+        let e = ureq::get("http://127.0.0.1:1/KEYPATH?k=SECRETQ").call().unwrap_err();
+        assert!(!ureq_brief(&e).contains("127.0.0.1") && !ureq_brief(&e).contains("KEYPATH"), "{}", ureq_brief(&e));
+    }
+
+    /// A pass that fails stays failed: nothing in the alerter clears it
+    /// except a pass that succeeds.
+    #[test]
+    fn a_failing_pass_stays_failing_until_a_pass_succeeds() {
+        let mut a = alerter();
+        for t in [1, 2, 3] {
+            a.report("zcash exits", t, Err("exit pass failed".into()));
+        }
+        assert!(a.health()[0].down);
+        // Another component's good pass does not clear it.
+        a.report("anchors", 4, Ok(1));
+        assert!(a.health().iter().find(|h| h.name == "zcash exits").unwrap().down);
+        a.report("zcash exits", 5, Err("exit pass failed".into()));
+        assert!(a.health().iter().find(|h| h.name == "zcash exits").unwrap().down);
+        assert_eq!(sent(&a).len(), 1);
+        a.report("zcash exits", 6, Ok(0));
+        assert!(!a.health().iter().find(|h| h.name == "zcash exits").unwrap().down);
     }
 
     #[derive(Default)]

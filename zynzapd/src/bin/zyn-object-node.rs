@@ -4355,7 +4355,12 @@ fn main() {
                         .map_err(|_| "node lock poisoned".to_string())
                         .and_then(|exits| ex.poll_once(&exits, hold));
                     match vm_ops {
-                        Ok(ops) => ops,
+                        Ok(ops) => {
+                            // Good only on the success branch: a failed pass
+                            // must stay failed, not be cleared on the next line.
+                            zynzapd::alert::report("zcash exits", Ok(0));
+                            ops
+                        }
                         Err(e) => {
                             eprintln!("zyn-object-node: exit pass failed: {e}");
                             zynzapd::alert::report("zcash exits", Err(e));
@@ -4363,7 +4368,6 @@ fn main() {
                         }
                     }
                 };
-                zynzapd::alert::report("zcash exits", Ok(0));
                 for op in &ops {
                     let receipts =
                         apply_operator(
