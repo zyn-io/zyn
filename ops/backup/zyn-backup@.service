@@ -1,0 +1,13 @@
+# zyn-backup@26460.service: /etc/zyn/backup-26460.env
+[Unit]
+Description=Seal and ship the files the DA mirror does not carry (chain %i)
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/zyn-backup --env /etc/zyn/backup-%i.env
+Nice=10
+IOSchedulingClass=idle
+UMask=0077
+PrivateTmp=yes
+NoNewPrivileges=yes

@@ -1,0 +1,11 @@
+[Unit]
+Description=Back up chain %i's off-DA files every hour
+
+[Timer]
+OnBootSec=10min
+OnUnitActiveSec=1h
+RandomizedDelaySec=120
+Persistent=true
+
+[Install]
+WantedBy=timers.target

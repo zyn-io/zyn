@@ -429,6 +429,74 @@ impl Terms {
     }
 }
 
+/// The latest handoff, named in a follower's own configuration
+/// (`ZYN_FENCE_TERM=<term>:<handoff id>`), so that it does not depend on the
+/// mirrors to learn it.
+///
+/// Handoffs reach followers through the DA mirrors, and a mirror can lose one
+/// or withhold it. A follower with no copy of its own (a fresh replica, a
+/// signer without `ZYN_REPLICA_DIR`) would then see term 0 and accept the
+/// retired sequencer's anchors again. A pin stops that: until the follower
+/// holds the named term's handoff, with the named id, it follows nothing.
+/// The pin is public, like the handoff it names; `zyn-standby promote`
+/// prints it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TermPin {
+    pub term: u64,
+    pub id: [u8; 32],
+}
+
+pub const TERM_PIN_ENV: &str = "ZYN_FENCE_TERM";
+
+impl TermPin {
+    pub fn of(h: &Handoff) -> TermPin {
+        TermPin { term: h.term, id: h.id() }
+    }
+
+    /// `<term>:<64 hex>`; empty is no pin.
+    pub fn parse(spec: &str) -> Result<Option<TermPin>, String> {
+        let spec = spec.trim();
+        if spec.is_empty() {
+            return Ok(None);
+        }
+        let (t, id) = spec.split_once(':').ok_or_else(|| format!("{TERM_PIN_ENV} is <term>:<handoff id>, not {spec:?}"))?;
+        let term: u64 = t.trim().parse().map_err(|_| format!("{TERM_PIN_ENV}: {t:?} is not a term"))?;
+        if term == 0 {
+            return Err(format!("{TERM_PIN_ENV}: term 0 has no handoff to pin"));
+        }
+        let id = unhex32(id).ok_or_else(|| format!("{TERM_PIN_ENV}: the handoff id is not 64 hex characters"))?;
+        Ok(Some(TermPin { term, id }))
+    }
+
+    pub fn from_env() -> Result<Option<TermPin>, String> {
+        TermPin::parse(&std::env::var(TERM_PIN_ENV).unwrap_or_default())
+    }
+
+    pub fn render(&self) -> String {
+        format!("{}:{}", self.term, hex(&self.id))
+    }
+
+    /// Whether `terms` holds the pinned handoff.
+    pub fn check(&self, terms: &Terms) -> Result<(), String> {
+        let Some(h) = terms.handoff(self.term) else {
+            return Err(format!(
+                "{TERM_PIN_ENV} names term {} and this follower holds term {}: the mirrors do not serve that handoff (lost, deleted or withheld). Nothing is followed until it is found",
+                self.term,
+                terms.current()
+            ));
+        };
+        if h.id() != self.id {
+            return Err(format!(
+                "second history: term {}'s handoff is {}, and {TERM_PIN_ENV} names {}",
+                self.term,
+                hex(&h.id()),
+                hex(&self.id)
+            ));
+        }
+        Ok(())
+    }
+}
+
 fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let parent = path.parent().ok_or("no parent directory")?;
     std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
@@ -570,37 +638,38 @@ pub enum FenceView {
 }
 
 /// Judge the answers for term `own + 1` against `terms` (what this sequencer
-/// already accepts, its own term included). A file that does not decode or
-/// verify is a mirror lying, and is neither a fence nor an all-clear from
-/// that mirror; `quorum` answers of `Absent` (or of junk) are needed to
-/// renew.
+/// already accepts, its own term included).
+///
+/// Only a 404 is an all-clear from a mirror. A 200 whose body does not decode
+/// and verify as the next term's handoff is a mirror that cannot be read
+/// right now, never a clear answer: it is what an attacker holding a mirror
+/// token leaves after blanking or replacing the handoff, and counting it as
+/// "no later term" would renew the retired sequencer's lease. `quorum` clear
+/// answers are needed to renew.
 pub fn judge(terms: &Terms, answers: &[MirrorAnswer], quorum: usize) -> FenceView {
     let mut answered = 0usize;
     let mut why = Vec::new();
     for a in answers {
         match a {
             MirrorAnswer::Absent => answered += 1,
-            MirrorAnswer::Found(bytes) => {
-                answered += 1;
-                match Handoff::decode(bytes) {
-                    Some(h) => {
-                        let mut t = terms.clone();
-                        match t.accept(h) {
-                            Ok(_) if h.term > terms.current() => return FenceView::Fenced(h),
-                            Ok(_) => {}
-                            Err(e) => why.push(format!("ignored a handoff that does not verify: {e}")),
-                        }
+            MirrorAnswer::Found(bytes) => match Handoff::decode(bytes) {
+                Some(h) => {
+                    let mut t = terms.clone();
+                    match t.accept(h) {
+                        Ok(true) if h.term > terms.current() => return FenceView::Fenced(h),
+                        Ok(_) => why.push(format!("a mirror served term {}'s handoff where term {}'s belongs", h.term, terms.current() + 1)),
+                        Err(e) => why.push(format!("a mirror served a handoff that does not verify: {e}")),
                     }
-                    None => why.push("ignored a file that is not a handoff".into()),
                 }
-            }
+                None => why.push("a mirror served a file that is not a handoff".into()),
+            },
             MirrorAnswer::Unreachable(e) => why.push(e.clone()),
         }
     }
     if answered >= quorum.max(1) {
         FenceView::Clear
     } else {
-        FenceView::Unknown(format!("{answered} of {} mirror(s) answered, {} needed: {}", answers.len(), quorum.max(1), why.join("; ")))
+        FenceView::Unknown(format!("{answered} of {} mirror(s) answered clearly, {} needed: {}", answers.len(), quorum.max(1), why.join("; ")))
     }
 }
 
@@ -987,6 +1056,181 @@ pub struct VaultSend {
     pub anchors: Vec<(u32, u64, [u8; 32])>,
 }
 
+/// One transaction as the vault-spend scan reads it.
+pub struct TxView {
+    pub txid: [u8; 32],
+    pub height: u64,
+    /// Every nullifier it reveals, with the pool it is in.
+    pub spent: Vec<(orchard::ValuePool, orchard::note::Nullifier)>,
+    /// Notes it pays the vault (decrypted with the viewing key).
+    pub received: Vec<orchard::Note>,
+    /// An output the vault's outgoing viewing key recovers: the vault built it.
+    pub by_vault: bool,
+    /// `(chain, epoch, anchor id)` of the anchor memos the vault sent in it.
+    pub anchors: Vec<(u32, u64, [u8; 32])>,
+}
+
+impl TxView {
+    /// Read one raw transaction. A transaction that does not parse, or whose
+    /// scan panics, is an error: the scan cannot rule out a vault spend in
+    /// it, and a promotion that skipped it could pay an exit twice.
+    pub fn parse(keys: &zyn_custody::shielded::VaultKeys, raw: &[u8], txid: [u8; 32], height: u64) -> Result<TxView, String> {
+        let mut display = txid;
+        display.reverse();
+        let scanned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| keys.scan_actions_lenient(raw, txid, height)))
+            .map_err(|_| format!("transaction {} at height {height}: reading it panicked", hex(&display)))?
+            .map_err(|e| format!("transaction {} at height {height} does not parse ({e:?})", hex(&display)))?;
+        let anchors = zyn_custody::shielded::anchor_sightings(&scanned, height, txid)
+            .iter()
+            .filter_map(|s| Anchor::parse_memo(&s.memo))
+            .collect();
+        Ok(TxView {
+            txid,
+            height,
+            spent: scanned.actions.iter().map(|a| (a.pool, a.nullifier)).collect(),
+            received: scanned.actions.iter().filter_map(|a| a.ours).collect(),
+            by_vault: scanned.actions.iter().any(|a| a.by_vault),
+            anchors,
+        })
+    }
+}
+
+/// Finds every transaction that spends vault money, over a run of blocks.
+///
+/// A vault spend is found two ways, and either is enough:
+/// - **by nullifier:** the transaction reveals the nullifier of a note the
+///   vault holds — one in the vault's note trees at the start, or one paid
+///   to it earlier in the scan. This is the one that cannot be missed: a
+///   payment that spends a vault note exactly, with no change, has no
+///   output the vault can see;
+/// - **by its outgoing viewing key:** an output of the transaction is the
+///   vault's own (change, an anchor).
+pub struct VaultSpendScan {
+    fvk: orchard::keys::FullViewingKey,
+    orchard: zyn_custody::notes::NoteStore,
+    ironwood: zyn_custody::notes::NoteStore,
+    /// Nullifiers of notes paid to the vault during the scan.
+    received: std::collections::BTreeSet<[u8; 32]>,
+    pub sends: Vec<VaultSend>,
+    pub transactions: u64,
+}
+
+impl VaultSpendScan {
+    /// `orchard` and `ironwood` are the vault's note trees (the node's
+    /// `notes-<chain>-<pool>.tree`): the notes the vault held when they were
+    /// saved. The scan must start no later than one block past
+    /// [`Self::synced_to`], or a note paid in between is not known.
+    pub fn new(fvk: orchard::keys::FullViewingKey, orchard: zyn_custody::notes::NoteStore, ironwood: zyn_custody::notes::NoteStore) -> VaultSpendScan {
+        VaultSpendScan { fvk, orchard, ironwood, received: Default::default(), sends: Vec::new(), transactions: 0 }
+    }
+
+    /// The height both trees are complete to.
+    pub fn synced_to(&self) -> Option<u64> {
+        Some(self.orchard.synced_to()?.min(self.ironwood.synced_to()?))
+    }
+
+    /// Notes the vault held at the start, in both pools.
+    pub fn notes_known(&self) -> usize {
+        self.orchard.held().count() + self.ironwood.held().count()
+    }
+
+    fn is_vault_nullifier(&self, pool: orchard::ValuePool, nf: &orchard::note::Nullifier) -> bool {
+        let store = match pool {
+            orchard::ValuePool::Orchard => &self.orchard,
+            orchard::ValuePool::Ironwood => &self.ironwood,
+        };
+        self.received.contains(&nf.to_bytes()) || store.holds_nullifier(nf, &self.fvk)
+    }
+
+    /// Take one transaction, in chain order.
+    pub fn take(&mut self, tx: TxView) {
+        self.transactions += 1;
+        let spends = tx.spent.iter().any(|(pool, nf)| self.is_vault_nullifier(*pool, nf));
+        for n in &tx.received {
+            self.received.insert(n.nullifier(&self.fvk).to_bytes());
+        }
+        if spends || tx.by_vault {
+            let mut display = tx.txid;
+            display.reverse();
+            self.sends.push(VaultSend { height: tx.height, txid: hex(&display), anchors: tx.anchors });
+        }
+    }
+
+    /// Read and take one raw transaction; see [`TxView::parse`].
+    pub fn take_raw(&mut self, keys: &zyn_custody::shielded::VaultKeys, raw: &[u8], txid: [u8; 32], height: u64) -> Result<(), String> {
+        self.take(TxView::parse(keys, raw, txid, height)?);
+        Ok(())
+    }
+
+    /// Scan `from..=to`, fetching each block's transactions with `block`.
+    /// The first block that cannot be read or transaction that does not parse
+    /// stops the scan with an error.
+    pub fn scan(
+        &mut self,
+        keys: &zyn_custody::shielded::VaultKeys,
+        from: u64,
+        to: u64,
+        mut block: impl FnMut(u64) -> Result<Vec<([u8; 32], Vec<u8>)>, String>,
+    ) -> Result<(), String> {
+        if let Some(s) = self.synced_to() {
+            if from > s.saturating_add(1) {
+                return Err(format!(
+                    "the vault note trees stop at height {s} and the scan starts at {from}: a note paid in between would be missed. Scan from {} or use newer trees",
+                    s + 1
+                ));
+            }
+        } else {
+            return Err("the vault note trees have no synced height".into());
+        }
+        for height in from..=to {
+            for (txid, raw) in block(height).map_err(|e| format!("block {height}: {e}"))? {
+                self.take_raw(keys, &raw, txid, height)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// What a vault note-tree snapshot holds, once checked against Zcash.
+#[derive(Debug, PartialEq, Eq)]
+pub struct TreeCheck {
+    pub synced_to: u64,
+    pub notes: usize,
+    pub held_zat: u64,
+}
+
+/// Check restored note trees (`notes-<chain>-<pool>.tree`, from a backup)
+/// against Zcash: both stop at the same height, and each tree's root there is
+/// the root a Zcash node reports for that pool at that height. A tree that
+/// passes is the chain's tree, so the node resumes from it instead of
+/// rebuilding from the vault's birth (`boot::open_note_trees` makes the same
+/// check at start). What it holds, the vault's own notes, is only as good as
+/// the backup: a held note the chain later shows spent is dropped then.
+pub fn check_trees(
+    orchard: &zyn_custody::notes::NoteStore,
+    ironwood: &zyn_custody::notes::NoteStore,
+    root_at: impl Fn(u64, orchard::ValuePool) -> Result<[u8; 32], String>,
+) -> Result<TreeCheck, String> {
+    let (Some(a), Some(b)) = (orchard.synced_to(), ironwood.synced_to()) else {
+        return Err("a note tree has no synced height".into());
+    };
+    if a != b {
+        return Err(format!("the Orchard tree stops at {a} and the Ironwood tree at {b}: they are fed together and must stop together"));
+    }
+    for (pool, store) in [(orchard::ValuePool::Orchard, orchard), (orchard::ValuePool::Ironwood, ironwood)] {
+        let want = root_at(a, pool).map_err(|e| format!("the {pool:?} root at {a}: {e}"))?;
+        match store.root_bytes() {
+            // An empty tree below a pool's activation has no root to compare.
+            None if store.appended() == 0 => {}
+            Some(r) if r == want => {}
+            Some(r) => return Err(format!("the {pool:?} tree's root at {a} is {}, and Zcash says {}: not this chain's tree", hex(&r), hex(&want))),
+            None => return Err(format!("the {pool:?} tree has commitments and no root")),
+        }
+    }
+    let held: Vec<&zyn_custody::notes::HeldNote> = orchard.held().chain(ironwood.held()).collect();
+    Ok(TreeCheck { synced_to: a, notes: held.len(), held_zat: held.iter().map(|h| h.value()).sum() })
+}
+
 /// Vault spends past the base that this history does not explain. Anything
 /// here is money the old sequencer moved that the standby does not know
 /// about: an anchor whose bundle never reached a mirror (and any exits it
@@ -1166,11 +1410,19 @@ mod tests {
         assert_eq!(judge(&t, &[MirrorAnswer::Unreachable("x".into()), MirrorAnswer::Found(h1.encode())], 2), FenceView::Fenced(h1));
         // A forged handoff fences nothing.
         let forged = handoff(1, 10, [0; 32], 0x51, 0xF9);
-        assert_eq!(judge(&t, &[MirrorAnswer::Found(forged.encode())], 1), FenceView::Clear);
-        assert_eq!(judge(&t, &[MirrorAnswer::Found(b"junk".to_vec())], 1), FenceView::Clear);
-        // The term-1 sequencer itself is not fenced by its own handoff.
+        // A 200 that is not a valid handoff is no answer at all: never a
+        // fence, and never the all-clear that renews the lease.
+        assert!(matches!(judge(&t, &[MirrorAnswer::Found(forged.encode())], 1), FenceView::Unknown(_)));
+        assert!(matches!(judge(&t, &[MirrorAnswer::Found(b"junk".to_vec())], 1), FenceView::Unknown(_)));
+        assert!(matches!(judge(&t, &[MirrorAnswer::Found(Vec::new())], 1), FenceView::Unknown(_)));
+        assert!(matches!(judge(&t, &[MirrorAnswer::Absent, MirrorAnswer::Found(b"junk".to_vec())], 2), FenceView::Unknown(_)));
+        // With a quorum below the mirror count, the others can still clear it.
+        assert_eq!(judge(&t, &[MirrorAnswer::Absent, MirrorAnswer::Found(b"junk".to_vec())], 1), FenceView::Clear);
+        // The term-1 sequencer is not fenced by its own handoff, and a
+        // mirror serving that where term 2's belongs is not a clear answer.
         t.accept(h1).unwrap();
-        assert_eq!(judge(&t, &[MirrorAnswer::Found(h1.encode())], 1), FenceView::Clear);
+        assert!(matches!(judge(&t, &[MirrorAnswer::Found(h1.encode())], 1), FenceView::Unknown(_)));
+        assert_eq!(judge(&t, &[MirrorAnswer::Absent], 1), FenceView::Clear);
     }
 
     #[test]
@@ -1207,5 +1459,132 @@ mod tests {
         assert_eq!(found.len(), 2, "{found:?}");
         assert!(found[0].contains("exit paid alone"));
         assert!(found[1].contains("epoch 9"));
+    }
+
+    /// A vault note held in a fresh tree, as the node's note store keeps it.
+    fn vault_with_note(fvk: &orchard::keys::FullViewingKey, zat: u64, seed: u8) -> (zyn_custody::notes::NoteStore, orchard::Note) {
+        use orchard::note::{ExtractedNoteCommitment, Nullifier, RandomSeed, Rho};
+        let recipient = fvk.address_at(0u32, orchard::keys::Scope::External);
+        // Not every byte string is a valid seed for a note; take the first
+        // that is, from `seed` on.
+        let note = (seed..=u8::MAX)
+            .find_map(|b| {
+                let rho: Option<Rho> = Rho::from_bytes(&Nullifier::from_bytes(&[b & 0x3F; 32]).into_option()?.to_bytes()).into();
+                let rho = rho?;
+                let rseed: Option<RandomSeed> = RandomSeed::from_bytes([b; 32], &rho).into();
+                orchard::Note::from_parts(recipient, orchard::value::NoteValue::from_raw(zat), rho, rseed?, orchard::note::NoteVersion::V2).into_option()
+            })
+            .unwrap();
+        let mut store = zyn_custody::notes::NoteStore::empty_at(99);
+        store.begin_block(100);
+        let pos = store.append(&ExtractedNoteCommitment::from(note.commitment()), true).unwrap();
+        store.hold(note, pos, 100, [seed; 32]);
+        store.finish_block(100);
+        (store, note)
+    }
+
+    fn view(txid: u8, height: u64, spent: Vec<orchard::note::Nullifier>, received: Vec<orchard::Note>, by_vault: bool) -> TxView {
+        TxView { txid: [txid; 32], height, spent: spent.into_iter().map(|n| (orchard::ValuePool::Orchard, n)).collect(), received, by_vault, anchors: vec![] }
+    }
+
+    /// The case the old scan missed: the vault pays one note out exactly, so
+    /// the transaction has no change and no output the vault can see. Its
+    /// nullifier is the vault's, and that is enough.
+    #[test]
+    fn an_exact_vault_spend_with_no_change_stops_a_promotion() {
+        let keys = zyn_custody::shielded::VaultKeys::from_spending_key([7u8; 32]).unwrap();
+        let fvk = keys.fvk().clone();
+        let (store, note) = vault_with_note(&fvk, 50_000, 3);
+        let mut scan = VaultSpendScan::new(fvk.clone(), store, zyn_custody::notes::NoteStore::empty_at(100));
+        assert_eq!(scan.notes_known(), 1);
+        // A stranger's transaction: someone else's nullifier, nothing ours.
+        let stranger = orchard::note::Nullifier::from_bytes(&[0x22; 32]).unwrap();
+        scan.take(view(1, 101, vec![stranger], vec![], false));
+        assert!(scan.sends.is_empty(), "a stranger's spend is not the vault's");
+        // The exact spend: the held note's nullifier, no output to the vault.
+        scan.take(view(2, 102, vec![note.nullifier(&fvk)], vec![], false));
+        assert_eq!(scan.sends.len(), 1, "found by its nullifier alone");
+        let found = unexplained_sends(7, &scan.sends, &[]);
+        assert_eq!(found.len(), 1);
+        assert!(found[0].contains("exit paid alone"), "{found:?}");
+
+        // A note paid to the vault during the scan, then spent exactly: the
+        // second transaction is found too.
+        let (_, later) = vault_with_note(&fvk, 9_000, 8);
+        let mut scan = VaultSpendScan::new(fvk.clone(), zyn_custody::notes::NoteStore::empty_at(100), zyn_custody::notes::NoteStore::empty_at(100));
+        scan.take(view(3, 101, vec![stranger], vec![later], false));
+        assert!(scan.sends.is_empty(), "a deposit is not a send");
+        scan.take(view(4, 103, vec![later.nullifier(&fvk)], vec![], false));
+        assert_eq!(scan.sends.len(), 1);
+        assert_eq!(scan.sends[0].height, 103);
+    }
+
+    /// Fail closed: a transaction in range that does not parse stops the scan
+    /// (and the promotion) instead of being skipped. So does a block that
+    /// cannot be read, and trees that stop before the scan begins.
+    #[test]
+    fn a_transaction_that_does_not_parse_aborts_the_scan() {
+        let keys = zyn_custody::shielded::VaultKeys::from_spending_key([7u8; 32]).unwrap();
+        let fvk = keys.fvk().clone();
+        let fresh = || VaultSpendScan::new(fvk.clone(), zyn_custody::notes::NoteStore::empty_at(100), zyn_custody::notes::NoteStore::empty_at(100));
+        for junk in [&b""[..], &b"junk"[..], &[0xFF; 9][..], &[0x05, 0, 0, 0x80, 0x0A, 0x27, 0xA7, 0x26][..]] {
+            let e = fresh().take_raw(&keys, junk, [9; 32], 101).unwrap_err();
+            assert!(e.contains("does not parse"), "{e}");
+        }
+        let e = fresh()
+            .scan(&keys, 101, 103, |h| Ok(if h == 102 { vec![([1; 32], b"not a transaction".to_vec())] } else { vec![] }))
+            .unwrap_err();
+        assert!(e.contains("height 102") && e.contains("does not parse"), "{e}");
+        let e = fresh().scan(&keys, 101, 101, |_| Err("the node did not answer".into())).unwrap_err();
+        assert!(e.contains("block 101"), "{e}");
+        let e = fresh().scan(&keys, 150, 160, |_| Ok(vec![])).unwrap_err();
+        assert!(e.contains("would be missed"), "{e}");
+        fresh().scan(&keys, 101, 110, |_| Ok(vec![])).unwrap();
+    }
+
+    /// A follower that cannot get the latest handoff from the mirrors must
+    /// not fall back to an earlier term: the pin in its own configuration
+    /// says which term it must hold.
+    #[test]
+    fn a_pinned_term_must_be_held_and_match() {
+        let h1 = handoff(1, 10, [0; 32], 0x51, 0xF1);
+        let pin = TermPin::of(&h1);
+        assert_eq!(TermPin::parse(&pin.render()).unwrap(), Some(pin));
+        assert_eq!(TermPin::parse("").unwrap(), None);
+        for bad in ["1", "x:00", "0:".to_string().as_str(), "1:abc", "-1:00", &format!("0:{}", hex(&[1; 32])), "1:\u{e9}"] {
+            assert!(TermPin::parse(bad).is_err(), "{bad:?}");
+        }
+        let mut t = Terms::new(7, vec![pk(0xF1)]);
+        let e = pin.check(&t).unwrap_err();
+        assert!(e.contains("holds term 0"), "{e}");
+        t.accept(h1).unwrap();
+        pin.check(&t).unwrap();
+        let other = TermPin { term: 1, id: [9; 32] };
+        assert!(other.check(&t).unwrap_err().contains("second history"));
+        // A later term held is fine as long as the pinned one matches.
+        let h2 = handoff(2, 20, h1.id(), 0x52, 0xF1);
+        t.accept(h2).unwrap();
+        pin.check(&t).unwrap();
+    }
+
+    /// Restored trees are checked against Zcash's roots before anything
+    /// resumes from them.
+    #[test]
+    fn restored_note_trees_must_have_zcashs_root() {
+        let keys = zyn_custody::shielded::VaultKeys::from_spending_key([7u8; 32]).unwrap();
+        let (store, _) = vault_with_note(keys.fvk(), 50_000, 3);
+        let root = store.root_bytes().unwrap();
+        let empty = zyn_custody::notes::NoteStore::empty_at(100);
+        let empty_root = empty.root_bytes().unwrap_or([0; 32]);
+        let good = |_: u64, p: orchard::ValuePool| Ok(if p == orchard::ValuePool::Orchard { root } else { empty_root });
+        let c = check_trees(&store, &empty, good).unwrap();
+        assert_eq!(c, TreeCheck { synced_to: 100, notes: 1, held_zat: 50_000 });
+        let e = check_trees(&store, &empty, |_, _| Ok([9; 32])).unwrap_err();
+        assert!(e.contains("not this chain's tree"), "{e}");
+        let e = check_trees(&store, &zyn_custody::notes::NoteStore::empty_at(90), good).unwrap_err();
+        assert!(e.contains("must stop together"), "{e}");
+        let e = check_trees(&store, &empty, |_, _| Err("no answer".into())).unwrap_err();
+        assert!(e.contains("no answer"), "{e}");
+        assert!(check_trees(&zyn_custody::notes::NoteStore::new(), &empty, good).is_err());
     }
 }

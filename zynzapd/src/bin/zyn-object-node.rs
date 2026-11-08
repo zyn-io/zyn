@@ -481,6 +481,9 @@ fn fence_setup(dir: &str, chain: u32) {
         .map(|p| zynzapd::standby::load_key_file(std::path::Path::new(&p)).unwrap_or_else(|e| fail(format!("ZYN_SEQUENCER_KEY: {e}"))));
     let mut terms = zynzapd::standby::Terms::new(chain, keys.clone());
     if keys.is_empty() {
+        if std::env::var(zynzapd::standby::TERM_PIN_ENV).is_ok_and(|v| !v.trim().is_empty()) {
+            fail("ZYN_FENCE_TERM is set and ZYN_FENCE_KEYS is not".into());
+        }
         if has_local || key.is_some() {
             fail(format!("{} holds sequencer handoffs or ZYN_SEQUENCER_KEY is set, and ZYN_FENCE_KEYS is not", local.display()));
         }
@@ -499,6 +502,7 @@ fn fence_setup(dir: &str, chain: u32) {
         return;
     }
     terms.load_dir(&local).unwrap_or_else(|e| fail(format!("the handoffs in {}: {e}", local.display())));
+    let pin = zynzapd::standby::TermPin::from_env().unwrap_or_else(|e| fail(e));
     // This node's term is the latest handoff to its own key; 0 without one.
     let own = match &key {
         Some(k) => {
@@ -511,6 +515,17 @@ fn fence_setup(dir: &str, chain: u32) {
         }
         None => 0,
     };
+    // The pin is the operator's word on the latest term, independent of the
+    // mirrors: a node below it is retired, whatever the mirrors serve.
+    if let Some(p) = pin {
+        if p.term > own {
+            fail(format!(
+                "ZYN_FENCE_TERM names term {} and this data directory sequences term {own}: this sequencer is retired",
+                p.term
+            ));
+        }
+        p.check(&terms).unwrap_or_else(|e| fail(e));
+    }
     let mirrors: Vec<String> = zynzapd::publish::parse_mirrors(&env("ZYN_DA_MIRRORS", "")).into_iter().map(|m| m.url).collect();
     if mirrors.is_empty() {
         fail("fencing (ZYN_FENCE_KEYS) reads the handoffs off the DA mirrors, and ZYN_DA_MIRRORS is empty".into());

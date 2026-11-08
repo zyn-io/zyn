@@ -2756,7 +2756,9 @@ Contabo means a chain that is stopped.
 | a replica that keeps | the standby | `zyn-object-replica` with `ZYN_REPLICA_DIR`, `ZYN_DA_KEY`, `ZYN_FENCE_KEYS`, `ZYN_VAULT_FVK` and its own Zebra |
 | fencing on | Contabo, every replica | `ZYN_FENCE_KEYS=<fence pub>`; on the node also `ZYN_FENCE_LEASE_SECS` (120) |
 | mirrors | Hetzner mirror | upgraded first: an old `zyn-mirror` refuses `sequencer.bin` and `terms/term-<n>.bin` as unsealed files |
-| backups | off Contabo | `chain-26460.issued`, `ZYN_EXIT_REVEALS`, the attributions file, the env file without secrets |
+| backups | off Contabo | `ops/backup-offbox.sh` (§5h-ter): the register, reveals, attributions, vault note trees and the rest, encrypted to an offline key |
+| mirror tokens | your password manager | every mirror's current `ZYN_MIRROR_TOKEN`: promotion proves each mirror now refuses the old box's one (`ZYN_DA_MIRRORS_RETIRED`) |
+| standby tunnels | the standby + each custodian | §5h-quater: installed, keys pinned, idle (`--check-idle`) |
 
 Roll out in the usual order: mirrors, replicas and signers first, then the sequencer
 (§59.5). A node with `ZYN_FENCE_KEYS` and no `ZYN_DA_MIRRORS` refuses to start; one
@@ -2784,8 +2786,28 @@ ops/standby-promote.sh --env ~/standby-26460.env --execute --custody-rotated
 Preflight refuses if the replica is not at the top of every mirror's index, if a mirror
 has no PUT token, if the data directory is not empty, or if the old RPC still answers
 (override: `--old-answers-ok`, only for an old node running this release with fencing).
+
+**Rotate every mirror token first.** The old box holds a PUT token for each mirror, and
+with it can overwrite the index after the handoff. On each mirror, set a new
+`ZYN_MIRROR_TOKEN` and restart it. Put the new tokens in `ZYN_DA_MIRRORS` and the old
+ones in `ZYN_DA_MIRRORS_RETIRED`. `--execute` (and `zyn-standby promote` itself) checks
+that every mirror refuses the old token and takes the new one, and refuses to promote
+otherwise. The check sends an empty file to `probe/` and writes nothing on a strict
+mirror. Mirrors keep `chain-<id>/terms/` append-only: a handoff, once written, cannot be
+replaced or blanked by any token (HTTP 409).
+
+**Pin the new term everywhere.** `promote` prints `ZYN_FENCE_TERM=<term>:<handoff id>`.
+It is public. Put it in every replica's, signer's and node's env, including the old
+sequencer's. A follower with a pin follows nothing until it holds that handoff, so a
+mirror that loses or withholds `term-<N>.bin` cannot roll it back to an earlier term. A
+node whose own term is below the pin refuses to start.
 `plan` replays the whole chain from genesis and scans Zcash from the last anchor for vault
-sends that this history does not explain. One unexplained send stops the promotion: an
+sends that this history does not explain. A vault send is found by the vault's own
+change (outgoing viewing key) **or** by a revealed nullifier of a note the vault holds,
+so an exact payment with no change is found too. That needs the vault note trees
+(`ZYN_VAULT_NOTES`, from the backup, §5h-ter); the scan starts where they stop if that
+is before the last anchor. Any transaction in range that does not parse stops the
+promotion: it cannot be ruled out as a vault spend. One unexplained send stops the promotion: an
 anchor whose bundle never reached a mirror, or an exit paid on its own, is money the
 standby would pay again. The fix is the old disk: mount it, set
 `ZYN_EXTRA_JOURNAL=<old>/journal/chain-26460`, and run plan again. Its sealed epochs past
@@ -2796,8 +2818,8 @@ the last anchor are adopted.
 sequencer's key and restart it. Do at least two of three before the new node starts
 (all three is the goal). With one sequencer key per custodian, two keys can never both
 reach the threshold. Rotate every other coordinator key that lived on the old box
-(bridges, `zyn-claim`, `zyn-team-vote`). The custody tunnels end on Contabo today (§5h),
-so the standby needs its own tunnels from each custodian.
+(bridges, `zyn-claim`, `zyn-team-vote`). The custody tunnels end on Contabo (§5h), so
+bring up the standby's own, which sit idle until now: §5h-quater.
 
 Then start the node with the old env plus `ZYN_DATA_DIR=<new>` and
 `ZYN_SEQUENCER_KEY=<file>`. It logs `promoted to term N: no intent is taken and nothing
@@ -2841,6 +2863,171 @@ from genesis. Then it brings the old sequencer back twice: once with fencing (it
 and once as an old binary (its history is refused). The second test adopts an old disk and
 shows the lease stopping a node whose mirrors go dark. `standby_promote.rs` covers the same
 rules in process.
+
+## 5h-ter. Off-box backups: what the DA mirror does not carry (8 Nov 2026)
+
+Built on `infra-operators`, **not deployed**. A standby rebuilds the ledger from its
+replica's copy of the DA (§5h-bis). These files are not on the mirror, and a promoted
+node without them loses something:
+
+| file (in the node's data dir) | without it |
+|---|---|
+| `chain-<id>.deposit-accounts` | deposit addresses handed out to accounts that never registered are not recognised; their deposits are held as unattributed |
+| `chain-<id>.exits-inflight` | exits broadcast and not yet confirmed are forgotten (the promotion's Zcash scan still stops on a vault send it cannot explain) |
+| `chain-<id>.bridge`, `.pending` | the deposit bridge's cursor and pending credits |
+| `chain-<id>.bridge-reveals`, `.deposit-watch` | watched deposit codes |
+| `chain-<id>.unattributed` | the list of vault money held for a human |
+| `chain-<id>.anchor-demand`, `.history`, `sale-*.json`, `forced-<id>-*.pending` | anchor requests, market history, sale state, pending forced intents |
+| `notes-<id>-orchard.tree`, `notes-<id>-ironwood.tree` | **the vault's note trees.** See below: without them the vault's older notes are not spendable |
+| outside it: `ZYN_EXIT_REVEALS`, the attributions file, `ZYN_VAULT_PUBLIC`, `ZYN_SOL_STATE` / `ZYN_ETH_STATE` / `ZYN_BTC_STATE` | where exits pay, operator attributions, the vault's public package, the bridges' in-flight exits and proposals |
+
+Note: the standby report called the register `chain-26460.issued`. It is
+`chain-26460.deposit-accounts` (`issued_path` in `zyn-object-node`).
+
+### The note trees: restore a verified snapshot, never rebuild
+
+A rebuild from the vault's birth is not hours, it is days. The node's own comment
+says a 200-block scan step "can run for the better part of an hour" on Contabo, about
+13 s a block. The mainnet vault was born at 3,479,600. Since NU7 (3,543,405) Zcash
+makes about 3,456 blocks a day, so the tip on 8 Nov is around 3,553,000: some 74,000
+blocks, or about 11 days at that rate, and growing by about half a day each day.
+
+There is a second reason. Mainnet's trees were **copied from the AMM chain at the
+tip** (§5f-quinquies), and a fresh node seeds them from Zebra's frontier at
+`ZYN_BRIDGE_FROM_HEIGHT`. A rebuild from there does not hold the vault notes received
+before that height, so they could not be spent.
+
+So the trees come back from the backup and are **checked, not trusted**:
+`zyn-standby check-notes` compares each tree's root at its height with
+`z_gettreestate` from the standby's own Zebra. The node makes the same check when it
+starts (`boot::open_note_trees`) and resumes from the trees only if the roots match.
+From an hourly backup it then walks at most about 150 blocks.
+
+### Set it up (on Contabo, for 26460)
+
+1. **The offline key**, on a machine that is not a server (your laptop):
+   `zyn-seal keygen ~/zyn-backup-26460.key`. Keep the file on a USB stick and on
+   paper (64 hex characters). Give the servers only the public line it prints.
+2. `install -m 755 zyn-seal ops/backup/zyn-backup ops/backup/zyn-restore /usr/local/bin/`
+3. `/etc/zyn/backup-26460.env` (mode 600) from `ops/backup/backup.env.example`: the
+   data dir, the extras, `ZYN_BACKUP_TO=<the public line>`, and `ZYN_BACKUP_DEST`.
+   `dir:` is for a mounted disk, `rclone:` for object storage, `scp:` for another
+   host with a key that can only write there (`command="internal-sftp"` in a chroot)
+   and a pinned host key.
+4. `zyn-backup --env /etc/zyn/backup-26460.env --dry-run` lists what it would send.
+   Then install `zyn-backup@.service` and `zyn-backup@.timer`, and run
+   `systemctl enable --now zyn-backup@26460.timer` (hourly).
+5. Watch `/var/lib/zyn/backup/last-ok-26460`: one line per successful run (time,
+   name, files, bytes). An alert on its age belongs in the dead-man checks.
+
+Env files hold secrets (the DA key, bridge seeds) and are **not** backed up by
+default (`ZYN_BACKUP_INCLUDE_ENV=no`). Keep them in your password manager. Set it to
+`yes` with `ZYN_BACKUP_ENV_FILES` if you want them in the sealed backup as well.
+
+### Restore into a standby
+
+```
+# where the offline key is (or bring the key to the standby for this one command):
+zyn-restore stage --from rclone:<remote>:<path>/zyn-backup-26460-<time>.zsl \
+    --identity ~/zyn-backup-26460.key --stage /var/lib/zyn/restore-26460
+# on the standby, with its own Zebra:
+ZYN_CHAIN_ID=26460 ZYN_VAULT_NOTES=/var/lib/zyn/restore-26460/data zyn-standby check-notes
+# the promotion reads the trees for its Zcash scan (ZYN_VAULT_NOTES in its env file):
+ops/standby-promote.sh --env ~/standby-26460.env --execute --custody-rotated
+# then into what the promotion wrote:
+zyn-restore into --stage /var/lib/zyn/restore-26460 --data-dir <ZYN_DATA_DIR> --chain 26460 --extras-root /
+```
+
+`stage` opens the backup with the offline key and checks every file against the
+manifest. A wrong key, an altered file, or a file not in the manifest stops it.
+`into` restores only into a promoted data directory, never overwrites a file the
+promotion wrote, never restores a halt file, and refuses a backup for another chain.
+The backup may be up to an hour older than the crash. Deposit addresses handed out in
+that hour are missing (their deposits are held, not lost), and exits paid in that hour
+are what the promotion's Zcash scan exists to catch.
+
+Rehearsed by `cargo test -p zynzapd --test backup_restore` (the real scripts and
+`zyn-seal`).
+
+## 5h-quater. The standby's own custody tunnels (8 Nov 2026)
+
+Built on `infra-operators`, **not deployed**. Every custody tunnel ends on Contabo
+(§5h): the Air and the Windows box dial in with reverse tunnels, and Contabo dials out
+to Hetzner's share 01. A promoted standby without tunnels of its own can neither anchor
+nor pay. So the standby keeps its own set, **idle until promotion**, so that two
+coordinators never reach the custodians at once.
+
+| share | today (to Contabo) | the standby's own | idle means |
+|---|---|---|---|
+| 01 Hetzner | Contabo `-L 8212:127.0.0.1:8210` | `zyn-standby-forward-1.service` on the standby, its own key, Hetzner's host key pinned | the unit is installed and **stopped**, and Hetzner authorizes its key with `permitopen="127.0.0.1:9"`: it logs in and opens nothing |
+| 02 Air | reverse into Contabo :8213 | the Air's `zyn-custody-tunnel@standby`, a second key, the standby's host key pinned | its key is in the standby's `authorized_keys` with `permitlisten="127.0.0.1:9"`: it logs in and forwards nothing. The Air's unit is stopped too |
+| 03 Windows | reverse into Contabo :8211 | the same, on the Windows box (WSL `zyn`) | the same |
+
+Every key is forward-only (`restrict,port-forwarding,command="/bin/false"`), one port,
+nothing else (`ops/custodian/tunnel-key-line.sh` writes the line). Every client pins
+the far host key (`StrictHostKeyChecking=yes` against a file of one key). The script
+finds a key's lines by the key itself (type and base64), never by comment: every
+rewrite removes all lines carrying that key, and `--check-idle` fails if a key appears
+twice or with any options other than the idle set. It reads `authorized_keys` the way
+sshd does (tabs, runs of spaces, CRLF, quoted options), and a line it cannot parse fails
+the check. `--check-idle` also opens each forward once for real (`ssh -W`): only the far
+host's "administratively prohibited" answer counts as idle. A far host that does not
+answer fails the check too. If it is down for good, `ZYN_STANDBY_ALLOW_UNREACHABLE=yes`
+lets the check pass with a warning, and its operator confirms its line by hand.
+
+### Set it up, before it is needed
+
+1. On the standby: an account `zyn-tunnel` with no shell, and
+   `/etc/zyn/standby-tunnels-26460.env` (mode 600):
+   ```
+   ZYN_STANDBY_REVERSE="2:8213:/etc/zyn/standby-tunnels/air-02.pub:air-custody-standby 3:8211:/etc/zyn/standby-tunnels/win-03.pub:win-custody-standby"
+   ZYN_STANDBY_FORWARD="1:8212:root@168.119.53.39:8210:/etc/zyn/standby-tunnels/hetzner-01.key:/etc/zyn/standby-tunnels/hetzner.known_hosts"
+   ZYN_STANDBY_TUNNEL_USER=zyn-tunnel
+   ```
+   The ports are the ones Contabo uses, so the standby's node takes Contabo's
+   `ZYN_CUSTODIANS` unchanged.
+2. On the Air and the Windows box: a second tunnel key (`ops/custodian/install.sh
+   --tunnel standby`, or `ssh-keygen` by hand), its `.pub` copied to the standby, and the
+   standby's host key pinned. The unit is `zyn-custody-tunnel@standby`, **disabled**.
+3. On Hetzner: authorize the standby's forward key **idle**, `permitopen="127.0.0.1:9"`
+   (the first line `--install` prints). The live line it prints second is for a
+   promotion only.
+4. `ops/standby-tunnels.sh --env /etc/zyn/standby-tunnels-26460.env --install` writes the
+   idle lines and the stopped unit. `--check-idle` confirms that nothing reaches a
+   custodian from this box. Run `--status` any time.
+
+### At promotion
+
+Set `ZYN_STANDBY_TUNNELS_ENV` in the promotion's env file. `ops/standby-promote.sh`
+then checks `--check-idle` in its preflight and refuses `--execute` on 26460 without
+it. After the handoff is published it runs `--up`: the reverse lines get their real
+ports and the forward to Hetzner starts. It waits up to `ZYN_STANDBY_WAIT` (120 s) and
+says how many shares it can reach.
+
+The reverse shares need their own operators, in this order on each box:
+1. check the handoff (`zyn-standby terms` shows the new term);
+2. set `ZYN_CUSTODY_COORDINATORS` to the standby's coordinator key only, and restart the
+   custodian (the money fence, §5h-bis);
+3. `systemctl disable --now zyn-custody-tunnel@primary` (or the box's old unit) and
+   `systemctl enable --now zyn-custody-tunnel@standby`.
+
+Hetzner's operator does the same for share 01: check the handoff, set the coordinator
+key, then replace the standby forward key's idle line with the live one
+(`permitopen="127.0.0.1:8210"`) and stop Contabo's `zyn-mirror-tunnel` forward to 8210.
+`--up` counts a forward as reachable only when the far host actually opens it.
+
+Two of three reachable is enough to anchor and pay. Until then the new node waits.
+
+### Failing back
+
+`ops/standby-tunnels.sh --env … --down` stops the forward, pins the reverse lines back
+to port 9 and ends the sshd sessions holding the custodians' ports. The promotion back
+to the other box (§5h-bis, "Failing back") then uses that box's tunnels.
+
+Rehearsed by `cargo test -p zynzapd --test standby_tunnels` (a real sshd on 127.0.0.1:
+an idle key forwards nothing, a live key opens its one port and no other, `--down` ends
+the session) and `--test standby_promote_script` (the promotion script with rotated
+mirror tokens, the idle check and `--up`).
 
 ## 5f. The mainnet vault, generated distributed (10 Sep 2026)
 

@@ -16,7 +16,10 @@
 #   ZYN_CHAIN_ID          26460 (mainnet) or 212
 #   ZYN_REPLICA_DIR       the replica's ZYN_REPLICA_DIR on this box
 #   ZYN_DATA_DIR          the new sequencer's data directory (must not exist yet)
-#   ZYN_DA_MIRRORS        url|token,…  every mirror the OLD sequencer read
+#   ZYN_DA_MIRRORS        url|token,…  every mirror the OLD sequencer read, with
+#                         NEW tokens: rotate ZYN_MIRROR_TOKEN on each mirror first
+#   ZYN_DA_MIRRORS_RETIRED url|token,… the same mirrors with the tokens the OLD
+#                         box held; each must now refuse its token (--execute)
 #   ZYN_DA_KEY            the DA key (opens sealed journals)
 #   ZYN_FENCE_KEYS        the fence public keys (hex, comma-separated)
 #   ZYN_FENCE_KEY         path to the fence key file that signs the handoff
@@ -24,6 +27,13 @@
 #   ZYN_FENCE_LEASE_SECS  the lease the old sequencer ran with (120)
 #   ZYN_VAULT_FVK, ZYN_ZEBRA_HOST, ZYN_ZEBRA_PORT, ZYN_NETWORK
 #                         the vault viewing key and a Zcash node: required on 26460
+#   ZYN_VAULT_NOTES       directory with the vault note trees (notes-<id>-*.tree),
+#                         restored from the backup (ops/backup-restore.sh): required
+#                         with the Zcash check, so an exact no-change spend is seen
+#   ZYN_FENCE_TERM        optional: the pin followers hold now, if any (<term>:<id>)
+#   ZYN_STANDBY_TUNNELS_ENV  the standby's own custody tunnels (ops/standby-tunnels.sh,
+#                         RUNBOOK §5h-quater): checked idle before, brought up after.
+#                         Required on 26460 with --execute
 #   ZYN_EXTRA_JOURNAL     optional: the old box's journal/chain-<id> directory,
 #                         if its disk was recovered
 #   ZYN_OLD_RPC           optional: the old sequencer's JSON-RPC, to see if it answers
@@ -70,7 +80,7 @@ for v in ZYN_CHAIN_ID ZYN_REPLICA_DIR ZYN_DATA_DIR ZYN_DA_MIRRORS ZYN_FENCE_KEYS
   [ -n "${!v:-}" ] || fail "$v is not set in $env_file"
 done
 if [ "$ZYN_CHAIN_ID" = 26460 ]; then
-  for v in ZYN_DA_KEY ZYN_VAULT_FVK ZYN_ZEBRA_HOST; do
+  for v in ZYN_DA_KEY ZYN_VAULT_FVK ZYN_ZEBRA_HOST ZYN_VAULT_NOTES; do
     [ -n "${!v:-}" ] || fail "$v is required on mainnet"
   done
   [ "${ZYN_STANDBY_SKIP_ZCASH_CHECK:-}" != yes ] || fail "the Zcash check cannot be skipped on mainnet"
@@ -102,6 +112,33 @@ for m in "${mirror_list[@]}"; do
   ok "mirror $url at epoch $top"
 done
 
+# The old box's mirror tokens. Until every mirror refuses them, the old box
+# (or whoever holds its disk) can overwrite the index after the handoff.
+echo "== mirror tokens"
+if [ -z "${ZYN_DA_MIRRORS_RETIRED:-}" ]; then
+  [ "$execute" != 1 ] || fail "ZYN_DA_MIRRORS_RETIRED is not set: list every mirror with the token the old box held, rotate each, then run again"
+  echo "  !!  ZYN_DA_MIRRORS_RETIRED is not set; --execute needs it"
+elif tokens=$("$standby" check-mirrors 2>&1); then
+  printf '%s\n' "$tokens" | sed 's/^/  ok  /'
+else
+  [ "$execute" != 1 ] || fail "$tokens"
+  echo "  !!  $tokens"
+  echo "      rotate ZYN_MIRROR_TOKEN on that mirror and restart it, put the new token in ZYN_DA_MIRRORS"
+fi
+
+echo "== the standby's custody tunnels"
+tunnels="$(cd "$(dirname "$0")" && pwd)/standby-tunnels.sh"
+if [ -n "${ZYN_STANDBY_TUNNELS_ENV:-}" ]; then
+  # Idle until now: this box must not already reach the custodians, or two
+  # coordinators could talk to them at once.
+  "$tunnels" --env "$ZYN_STANDBY_TUNNELS_ENV" --check-idle || fail "the standby's custody tunnels are not idle (above)"
+else
+  if [ "$execute" = 1 ] && [ "$ZYN_CHAIN_ID" = 26460 ]; then
+    fail "ZYN_STANDBY_TUNNELS_ENV is not set: the custody tunnels end on the old box, so the new node could neither anchor nor pay (RUNBOOK §5h-quater)"
+  fi
+  echo "  !!  ZYN_STANDBY_TUNNELS_ENV is not set: the custody tunnels end on the old box"
+fi
+
 if [ -n "${ZYN_OLD_RPC:-}" ]; then
   if st=$(curl -fsS -m 10 -H 'content-type: application/json' -d '{"jsonrpc":"2.0","id":1,"method":"zyn_status"}' "$ZYN_OLD_RPC" 2>/dev/null); then
     echo "  !!  the old sequencer still answers: $(printf '%s' "$st" | tr ',' '\n' | grep -E '"(epoch|fence|term)"' | tr '\n' ' ')"
@@ -124,6 +161,10 @@ cat <<EOF
   both reach the threshold. Rotate every other coordinator key that lived on the
   old box too (bridges, zyn-claim, zyn-team-vote).
   Print the standby's coordinator public key with: zyn-custodian pubkey <its key file>
+  The custody tunnels end on the old box. This box's own are idle until --execute
+  brings them up (ZYN_STANDBY_TUNNELS_ENV, RUNBOOK §5h-quater). On each custodian,
+  after the coordinator key: stop its tunnel to the old box, start its standby tunnel.
+  Mirror tokens: every ZYN_DA_MIRRORS token must be new (checked above).
 EOF
 
 if [ "$execute" != 1 ]; then
@@ -138,20 +179,38 @@ fi
 echo "== promote"
 "$standby" promote
 
+if [ -n "${ZYN_STANDBY_TUNNELS_ENV:-}" ]; then
+  echo "== the standby's custody tunnels go live"
+  set +e
+  "$tunnels" --env "$ZYN_STANDBY_TUNNELS_ENV" --up
+  rc=$?
+  set -e
+  case $rc in
+    0) ;;
+    3) echo "  The handoff is published and the node waits out the lease anyway. Ask each custodian's operator" \
+            "to check the handoff (zyn-standby terms), switch ZYN_CUSTODY_COORDINATORS and start its standby tunnel;" \
+            "then: $tunnels --env $ZYN_STANDBY_TUNNELS_ENV --status" ;;
+    *) echo "  !!  standby-tunnels.sh --up failed ($rc): run it again by hand before the node anchors or pays" ;;
+  esac
+fi
+
 cat <<EOF
 
 == next
   1. Start the node on this box with the SAME settings as the old sequencer, plus:
        ZYN_DATA_DIR=$ZYN_DATA_DIR
        ZYN_SEQUENCER_KEY=$ZYN_SEQUENCER_KEY
-       ZYN_FENCE_KEYS=<as above>  ZYN_DA_MIRRORS=<as above>
+       ZYN_FENCE_KEYS=<as above>  ZYN_DA_MIRRORS=<as above, the NEW tokens>
+       ZYN_FENCE_TERM=<the line printed above>
        ZYN_CUSTODY_CLIENT_KEY=<this box's coordinator key file>
      It takes no intent until the lease wait printed above has passed.
   2. Confirm:   curl -s -d '{"jsonrpc":"2.0","id":1,"method":"zyn_status"}' http://127.0.0.1:<port>
      must show "term":<new term>, "fence":"held", and epoch = base + 1.
   3. Confirm the old one is fenced: if it can run at all, its log says
      "fenced: term <new term>" and its data directory holds chain-$ZYN_CHAIN_ID.halted.
-  4. Every replica and signer: set ZYN_FENCE_KEYS and ZYN_REPLICA_DIR, restart, and check
-     its log for "term <new term> — sequencer $seq_pub".
+  4. Every replica and signer: set ZYN_FENCE_KEYS, ZYN_REPLICA_DIR and the
+     ZYN_FENCE_TERM line printed above, restart, and check its log for
+     "term <new term> — sequencer $seq_pub". The old sequencer's env gets
+     ZYN_FENCE_TERM too: it then refuses to start.
   5. Point DNS / the gateway at this box.
 EOF

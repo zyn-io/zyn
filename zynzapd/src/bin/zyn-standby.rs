@@ -9,6 +9,10 @@
 //!                               publish the handoff to every mirror
 //!   zyn-standby publish         publish a promoted data directory's handoffs again
 //!                               and start its lease wait (after a failed publish)
+//!   zyn-standby check-mirrors   every mirror refuses the retired sequencer's token
+//!                               and takes the new one (promote and publish run it)
+//!   zyn-standby check-notes     restored vault note trees (ZYN_VAULT_NOTES) against
+//!                               a Zcash node's roots: resume from them, or not
 //!
 //!   ZYN_CHAIN_ID          the chain                                   (required)
 //!   ZYN_REPLICA_DIR       the replica's ZYN_REPLICA_DIR: its verified anchors,
@@ -19,7 +23,12 @@
 //!   ZYN_FENCE_KEYS        fence public keys, hex, comma-separated     (required)
 //!   ZYN_FENCE_KEY         the fence key FILE that signs the handoff   (promote)
 //!   ZYN_SEQUENCER_KEY     the new sequencer's key FILE                (promote)
-//!   ZYN_DA_MIRRORS        url|token,… the handoff is published to and read from
+//!   ZYN_DA_MIRRORS        url|token,… the handoff is published to and read from,
+//!                         with the NEW tokens
+//!   ZYN_DA_MIRRORS_RETIRED url|token,… every mirror the old sequencer wrote to,
+//!                         with the tokens it held: each must now refuse them (promote)
+//!   ZYN_FENCE_TERM        <term>:<handoff id>, the latest term followers are
+//!                         configured with: must be held before anything is planned
 //!   ZYN_FENCE_LEASE_SECS  the retiring sequencer's lease              (120)
 //!   ZYN_FENCE_MARGIN_SECS added to the lease before the first seal    (30)
 //!   ZYN_EXTRA_JOURNAL     a journal/chain-<id> directory recovered from the old
@@ -29,6 +38,10 @@
 //!   ZYN_VAULT_FVK, ZYN_ZEBRA_HOST, ZYN_ZEBRA_PORT, ZYN_ZEBRA_USER, ZYN_ZEBRA_PASSWORD,
 //!   ZYN_NETWORK           a Zcash node and the vault's viewing key: scan from the
 //!                         last anchor for vault sends this history does not explain
+//!   ZYN_VAULT_NOTES       the directory holding the vault's note trees
+//!                         (notes-<chain>-orchard.tree, notes-<chain>-ironwood.tree,
+//!                         from a node's data directory or the backup): a spend of
+//!                         a vault note is found by its nullifier, change or not
 //!   ZYN_STANDBY_SKIP_ZCASH_CHECK=yes   promote without that scan (refused on 26460)
 //! ```
 //!
@@ -65,7 +78,9 @@ fn main() {
         Some("plan") => plan().map(|p| p.print(false)),
         Some("promote") => promote(),
         Some("publish") => publish_cmd(),
-        _ => Err("usage: zyn-standby keygen <file> | pubkey <file> | terms | plan | promote | publish".into()),
+        Some("check-mirrors") => check_mirrors().map(|s| println!("{s}")),
+        Some("check-notes") => check_notes().map(|s| println!("{s}")),
+        _ => Err("usage: zyn-standby keygen <file> | pubkey <file> | terms | plan | promote | publish | check-mirrors | check-notes".into()),
     };
     if let Err(e) = r {
         eprintln!("zyn-standby: {e}");
@@ -99,7 +114,71 @@ fn load_terms(chain: u32, replica: Option<&Path>) -> Result<Terms, String> {
             eprintln!("zyn-standby: the mirrors hold {} handoff(s) the replica has not followed yet", new.len());
         }
     }
+    // A mirror that lost the latest handoff must not make this look like an
+    // earlier term: a promotion from there would sign a second successor.
+    if let Some(pin) = standby::TermPin::from_env()? {
+        pin.check(&terms)?;
+    }
     Ok(terms)
+}
+
+/// Every mirror the retired sequencer wrote to must now refuse its token and
+/// take the new one. A token the old box held can otherwise overwrite the
+/// index, or anything else not written once, after the handoff.
+fn check_mirrors() -> Result<String, String> {
+    let new = mirrors();
+    let retired = zynzapd::publish::parse_mirrors(&need("ZYN_DA_MIRRORS_RETIRED").map_err(|_| {
+        "ZYN_DA_MIRRORS_RETIRED is required: url|token for every mirror the old sequencer wrote to, with the token it held, so each can be shown to refuse it".to_string()
+    })?);
+    let a = agent();
+    // The probe is an empty file at a path a mirror treats as confidential:
+    // a strict mirror checks the token first and then refuses the body (422),
+    // so the probe tells whether the token is taken and writes nothing.
+    let takes = |code: u16| (200..300).contains(&code) || code == 422;
+    let probe = |url: &str, token: &str| -> Result<u16, String> {
+        let r = a
+            .put(&format!("{url}/probe/zyn-standby-token-check"))
+            .set("Authorization", &format!("Bearer {token}"))
+            .send_bytes(b"");
+        match r {
+            Ok(r) => Ok(r.status()),
+            Err(ureq::Error::Status(code, _)) => Ok(code),
+            Err(e) => Err(format!("{url} unreachable: {e}")),
+        }
+    };
+    let mut lines = Vec::new();
+    for m in &new {
+        let t = m.token.as_deref().ok_or_else(|| format!("{} in ZYN_DA_MIRRORS has no |token", m.url))?;
+        let code = probe(&m.url, t)?;
+        if !takes(code) {
+            return Err(format!("{} refuses the new token (HTTP {code}): the handoff could not be published there", m.url));
+        }
+    }
+    for old in &retired {
+        let Some(old_token) = old.token.as_deref() else {
+            return Err(format!("{} in ZYN_DA_MIRRORS_RETIRED has no |token", old.url));
+        };
+        let Some(m) = new.iter().find(|m| m.url == old.url) else {
+            return Err(format!("{} is a mirror the old sequencer wrote to, and ZYN_DA_MIRRORS does not include it: the handoff must reach it", old.url));
+        };
+        if m.token.as_deref() == Some(old_token) {
+            return Err(format!("{}: the token in ZYN_DA_MIRRORS is the retired one. Rotate it on the mirror first", old.url));
+        }
+        match probe(&old.url, old_token)? {
+            401 | 403 | 405 => lines.push(format!("  {}: refuses the retired token, takes the new one", old.url)),
+            code if !takes(code) => return Err(format!("{} answered the retired token with HTTP {code}; cannot tell whether it is refused", old.url)),
+            code => {
+                return Err(format!(
+                    "{} still accepts the retired sequencer's token (HTTP {code}). Rotate ZYN_MIRROR_TOKEN on that mirror and restart it",
+                    old.url
+                ))
+            }
+        }
+    }
+    if retired.is_empty() {
+        return Err("ZYN_DA_MIRRORS_RETIRED lists no mirror".into());
+    }
+    Ok(format!("mirror tokens rotated on {} mirror(s):\n{}", retired.len(), lines.join("\n")))
 }
 
 fn terms_cmd() -> Result<(), String> {
@@ -118,6 +197,9 @@ fn terms_cmd() -> Result<(), String> {
             h.base_seq,
             hex(&h.signer)
         );
+    }
+    if let Some(h) = terms.handoffs().last() {
+        println!("{}={}", standby::TERM_PIN_ENV, standby::TermPin::of(h).render());
     }
     Ok(())
 }
@@ -222,7 +304,7 @@ fn zcash_check(chain: u32, bundles: &[standby::Bundled]) -> Result<String, Strin
         .ok_or("ZYN_VAULT_FVK is not hex")?;
     let fvk = orchard::keys::FullViewingKey::from_bytes(&bytes.try_into().map_err(|_| "ZYN_VAULT_FVK is not 96 bytes")?)
         .ok_or("ZYN_VAULT_FVK is not a viewing key")?;
-    let keys = zyn_custody::shielded::VaultKeys::from_full_viewing_key(fvk);
+    let keys = zyn_custody::shielded::VaultKeys::from_full_viewing_key(fvk.clone());
     use zyn_custody::zebra::{Network, Zebra};
     let network = if chain == 26460 || matches!(env("ZYN_NETWORK", "testnet").as_str(), "mainnet" | "main") { Network::Mainnet } else { Network::Testnet };
     let port: u16 = env("ZYN_ZEBRA_PORT", if network == Network::Mainnet { "8232" } else { "18232" }).parse().map_err(|_| "ZYN_ZEBRA_PORT")?;
@@ -238,22 +320,17 @@ fn zcash_check(chain: u32, bundles: &[standby::Bundled]) -> Result<String, Strin
     if tip.saturating_sub(from) > max {
         return Err(format!("{} blocks since the last anchor; more than ZYN_STANDBY_SCAN_MAX ({max})", tip - from));
     }
-    let mut sends = Vec::new();
-    for height in from..=tip {
-        for (txid, raw) in zebra.block_transactions(height).map_err(|e| format!("block {height}: {e:?}"))? {
-            let Ok(scanned) = keys.scan_actions_lenient(&raw, txid, height) else { continue };
-            if !scanned.actions.iter().any(|a| a.by_vault) {
-                continue;
-            }
-            let anchors = zyn_custody::shielded::anchor_sightings(&scanned, height, txid)
-                .iter()
-                .filter_map(|s| zyn::anchor::Anchor::parse_memo(&s.memo))
-                .collect();
-            let mut display = txid;
-            display.reverse();
-            sends.push(standby::VaultSend { height, txid: hex(&display), anchors });
-        }
+    let mut scan = vault_notes(chain, fvk.clone())?;
+    let synced = scan.synced_to().ok_or("the vault note trees have no synced height")?;
+    // From the last anchor, or from where the trees stop if that is earlier:
+    // a note paid in between must be seen to be recognised when it is spent.
+    let from = from.min(synced.saturating_add(1));
+    if tip.saturating_sub(from) > max {
+        return Err(format!("{} blocks to scan from {from}; more than ZYN_STANDBY_SCAN_MAX ({max}). Use newer note trees", tip - from));
     }
+    scan.scan(&keys, from, tip, |h| zebra.block_transactions(h).map_err(|e| format!("{e:?}")))
+        .map_err(|e| format!("the Zcash check stops: {e}. A transaction that cannot be read could be a vault spend, so nothing is promoted"))?;
+    let sends = scan.sends.clone();
     let bad = standby::unexplained_sends(chain, &sends, bundles);
     if !bad.is_empty() {
         return Err(format!(
@@ -261,7 +338,65 @@ fn zcash_check(chain: u32, bundles: &[standby::Bundled]) -> Result<String, Strin
             bad.join("\n  ")
         ));
     }
-    Ok(format!("{} block(s) from {from} to {tip}: {} vault send(s), all explained", tip - from + 1, sends.len()))
+    Ok(format!(
+        "{} block(s), {} transaction(s) from {from} to {tip}, against {} vault note(s): {} vault send(s), all explained",
+        tip - from + 1,
+        scan.transactions,
+        scan.notes_known(),
+        sends.len()
+    ))
+}
+
+fn zebra_from_env(chain: u32) -> Result<zyn_custody::zebra::Zebra, String> {
+    use zyn_custody::zebra::{Network, Zebra};
+    let network = if chain == 26460 || matches!(env("ZYN_NETWORK", "testnet").as_str(), "mainnet" | "main") { Network::Mainnet } else { Network::Testnet };
+    let port: u16 = env("ZYN_ZEBRA_PORT", if network == Network::Mainnet { "8232" } else { "18232" }).parse().map_err(|_| "ZYN_ZEBRA_PORT")?;
+    let auth = match (std::env::var("ZYN_ZEBRA_USER"), std::env::var("ZYN_ZEBRA_PASSWORD")) {
+        (Ok(u), Ok(p)) => Some((u, p)),
+        _ => None,
+    };
+    let zebra = Zebra::connect_reader(&env("ZYN_ZEBRA_HOST", "127.0.0.1"), port, auth.as_ref().map(|(u, p)| (u.as_str(), p.as_str())), network)
+        .map_err(|e| format!("the Zcash node: {e:?}"))?;
+    zebra.verify_network().map_err(|e| format!("the Zcash node is not on this network: {e:?}"))?;
+    Ok(zebra)
+}
+
+/// Restored note trees, checked against Zcash: what a promoted node resumes
+/// from instead of a rebuild from the vault's birth.
+fn check_notes() -> Result<String, String> {
+    let chain = chain()?;
+    let dir = need("ZYN_VAULT_NOTES")?;
+    let read = |pool: orchard::ValuePool| -> Result<zyn_custody::notes::NoteStore, String> {
+        let p = zynzapd::boot::note_tree_path(Path::new(&dir), chain, pool);
+        let bytes = std::fs::read(&p).map_err(|e| format!("{}: {e}", p.display()))?;
+        zyn_custody::notes::NoteStore::decode(&bytes).ok_or_else(|| format!("{} is not a note tree", p.display()))
+    };
+    let (o, i) = (read(orchard::ValuePool::Orchard)?, read(orchard::ValuePool::Ironwood)?);
+    let zebra = zebra_from_env(chain)?;
+    let c = standby::check_trees(&o, &i, |h, pool| zebra.tree_state_of(h, pool).map(|t| t.final_root).map_err(|e| format!("{e:?}")))?;
+    let tip = zebra.block_count().map_err(|e| format!("the Zcash tip: {e:?}"))?;
+    Ok(format!(
+        "note trees at height {}: both roots match Zcash; {} vault note(s), {} zat held; {} block(s) behind the tip ({tip}). A node started on them resumes there",
+        c.synced_to,
+        c.notes,
+        c.held_zat,
+        tip.saturating_sub(c.synced_to)
+    ))
+}
+
+/// The vault's note trees, from `ZYN_VAULT_NOTES`. Required: without the
+/// notes the vault holds, a payment that spends one exactly (no change, no
+/// output the vault can see) is invisible to the scan.
+fn vault_notes(chain: u32, fvk: orchard::keys::FullViewingKey) -> Result<standby::VaultSpendScan, String> {
+    let dir = need("ZYN_VAULT_NOTES").map_err(|_| {
+        "ZYN_VAULT_NOTES is required with the Zcash check: the directory holding notes-<chain>-orchard.tree and notes-<chain>-ironwood.tree (restore them from the backup, RUNBOOK §5h-ter)".to_string()
+    })?;
+    let read = |pool: orchard::ValuePool| -> Result<zyn_custody::notes::NoteStore, String> {
+        let p = zynzapd::boot::note_tree_path(Path::new(&dir), chain, pool);
+        let bytes = std::fs::read(&p).map_err(|e| format!("{}: {e}", p.display()))?;
+        zyn_custody::notes::NoteStore::decode(&bytes).ok_or_else(|| format!("{} is not a note tree", p.display()))
+    };
+    Ok(standby::VaultSpendScan::new(fvk, read(orchard::ValuePool::Orchard)?, read(orchard::ValuePool::Ironwood)?))
 }
 
 fn promote() -> Result<(), String> {
@@ -275,6 +410,7 @@ fn promote() -> Result<(), String> {
     if mirrors().is_empty() {
         return Err("ZYN_DA_MIRRORS is empty: the handoff must reach the mirrors the old sequencer reads".into());
     }
+    println!("{}", check_mirrors()?);
     p.print(true);
     let h = standby::next_handoff(p.chain, &p.terms, &p.rebuilt, sequencer, now_secs()).signed(&fence);
     let mut terms = p.terms.clone();
@@ -283,7 +419,13 @@ fn promote() -> Result<(), String> {
     // is on every mirror and the old lease has had time to run out.
     standby::write_data_dir(&out, p.chain, &p.rebuilt, &terms, &p.bundles, u64::MAX)?;
     println!("wrote {} (term {}, from epoch {})", out.display(), h.term, h.from_epoch);
-    publish(&out, p.chain, &terms)
+    publish(&out, p.chain, &terms)?;
+    println!(
+        "set in every replica's, signer's and node's configuration (it is public):\n  {}={}",
+        standby::TERM_PIN_ENV,
+        standby::TermPin::of(&h).render()
+    );
+    Ok(())
 }
 
 /// Push every handoff to every mirror, read each back, then set the time the
@@ -317,5 +459,6 @@ fn publish_cmd() -> Result<(), String> {
     let out = PathBuf::from(need("ZYN_DATA_DIR")?);
     let mut terms = Terms::new(chain, standby::parse_keys(&need("ZYN_FENCE_KEYS")?)?);
     terms.load_dir(&standby::local_terms_dir(&out, chain))?;
+    println!("{}", check_mirrors()?);
     publish(&out, chain, &terms)
 }
