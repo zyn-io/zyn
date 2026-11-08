@@ -357,12 +357,12 @@ export function checkedEpoch(status, chain) {
 // 10 s rate. Nothing the node says ever moves the bound, and nothing is kept
 // on the device to be corrupted or reset.
 
-/// Per chain: an epoch the chain had not passed at `at` (unix ms). Epoch 0
-/// before each chain's genesis is always true; `ops/epoch-checkpoint.sh`
-/// prints a recent one to ship instead (a tighter bound).
+/// Per chain: an epoch the chain had not passed at `at` (unix ms), read from
+/// each chain's ZynScan (replay agreeing) on 8 Nov 2026. Refresh at each Nap
+/// release with `ops/epoch-checkpoint.sh`: an old one only loosens the bound.
 export const EPOCH_CHECKPOINTS = Object.freeze({
-  26460: Object.freeze({ epoch: '0', at: Date.UTC(2026, 7, 1) }),
-  212: Object.freeze({ epoch: '0', at: Date.UTC(2026, 7, 1) }),
+  26460: Object.freeze({ epoch: '2614', at: Date.UTC(2026, 10, 8, 14, 51, 3) }),
+  212: Object.freeze({ epoch: '178263', at: Date.UTC(2026, 10, 8, 14, 51, 28) }),
 });
 const FLOOR_MS = 1_000; // zynzapd::epoch_floor::min_epoch_ms
 const NOMINAL_MS = 10_000;
@@ -382,17 +382,37 @@ export function epochCeiling(checkpoint, now = Date.now()) {
   return BigInt(checkpoint.epoch) + (fastest < nominal ? fastest : nominal) + EPOCH_SLACK;
 }
 
-/// `checkedEpoch`, and no later than the shipped checkpoint and this
-/// device's clock allow. `checkpoint` defaults to the shipped one for
-/// `chain` (or the config's own, for a chain Nap does not ship).
-export function clockedEpoch(status, chain, { now = Date.now(), checkpoint = EPOCH_CHECKPOINTS[chain] } = {}) {
+/// The first reading this page took per chain, and when: in memory only, so
+/// nothing on the device can be corrupted into trusting more. Its bound is
+/// tighter than an older checkpoint's.
+const firstSeen = new Map();
+
+/// `checkedEpoch`, and no later than every bound Nap trusts: the shipped
+/// checkpoint for `chain`, the config's `checkpoint` (it can only tighten;
+/// alone it serves a chain Nap does not ship), and the first reading this
+/// session. With no checkpoint at all, nothing is signed.
+export function clockedEpoch(status, chain, { now = Date.now(), checkpoint } = {}) {
   const epoch = checkedEpoch(status, chain);
-  const ceiling = epochCeiling(checkpoint, now);
+  const shipped = EPOCH_CHECKPOINTS[chain];
+  let ceiling = epochCeiling(shipped ?? checkpoint, now);
+  if (shipped && checkpoint) {
+    const c = epochCeiling(checkpoint, now);
+    if (c < ceiling) ceiling = c;
+  }
+  const first = firstSeen.get(chain);
+  if (first && now >= first.at) {
+    const c = epochCeiling({ epoch: first.epoch.toString(), at: first.at }, now);
+    if (c < ceiling) ceiling = c;
+  }
   if (epoch > ceiling) {
     throw new Error(`The chain reports epoch ${epoch}, later than this device's clock allows (${ceiling}). Nothing was signed. Check the device's date and time, or update Nap.`);
   }
+  if (!first) firstSeen.set(chain, { epoch, at: now });
   return epoch;
 }
+
+/// Forget this session's first readings (tests).
+export const resetEpochSession = () => firstSeen.clear();
 
 export function forgetIdentity(identity) {
   identity?.secretKey?.fill(0);

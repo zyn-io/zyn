@@ -5,10 +5,11 @@
 #
 # Nap and the SDK refuse to sign over an epoch later than a shipped
 # checkpoint plus the time since (at the node's seal floor, one epoch a
-# second at most). The shipped default is epoch 0 on 1 Aug 2026, which is
-# true but loose; a recent checkpoint from a node you run is tighter. Paste
-# the line into apps/nap-web/src/core.js EPOCH_CHECKPOINTS and
-# packages/zyn-sdk/src/checkpoints.ts. Run it only against your own node.
+# second at most, and at most a day beyond the nominal rate). An old
+# checkpoint only loosens that, so refresh it at each Nap release. Paste the
+# lines into apps/nap-web/src/core.js and packages/zyn-sdk/src/checkpoints.ts
+# EPOCH_CHECKPOINTS. Run it only against a node or ZynScan you run, and check
+# its replay agrees.
 set -euo pipefail
 rpc="${1:?usage: epoch-checkpoint.sh <node rpc url> <chain id>}"
 chain="${2:?usage: epoch-checkpoint.sh <node rpc url> <chain id>}"
@@ -22,5 +23,7 @@ if r.get("chain") != chain:
     sys.exit("that node is on chain %s, not %s" % (r.get("chain"), chain))
 e = int(r["epoch"])
 # A few epochs of headroom: the checkpoint must not be below the chain at `at`.
-print(f"  {chain}: Object.freeze({{ epoch: \x27{e + 60}\x27, at: {int(time.time() * 1000)} }}),")
+at = int(time.time() * 1000)
+print(f"Nap (core.js):        {chain}: Object.freeze({{ epoch: \x27{e + 60}\x27, at: {at} }}),")
+print(f"SDK (checkpoints.ts): {chain}: Object.freeze({{ epoch: \x27{e + 60}\x27, atMs: {at} }}),")
 ' "$chain"
