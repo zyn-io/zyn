@@ -43,7 +43,7 @@ The full statement is the top of `README.md`; an app built on Zyn inherits it.
   account, `program`, every field in wire order, amounts as `Amount { asset, amount, decimals }` (or `Units` when a
   named object fixes the asset), notes created as `Note { owner, value }`, then `intentHash`. A created note's nonce
   and sealed copy are the only parts left out; `intentHash` binds them. `typedIntent(op | bytes)` reproduces it from
-  the bytes; `describeOp(op, { me, name, validUntilEpoch })` turns it into rows for an approval screen;
+  the bytes; `describeOp(op, { me, name, official, validUntilEpoch })` turns it into rows for an approval screen (a name is always shown beside the full asset address; only exact addresses in the official set are badged, DECISIONS §66.16);
   `client.submit(signer, op, { review })` shows them before signing. Ed25519 frames sign the encoding, so this is
   display; an EVM wallet signs the EIP-712 digest of the rendering (`evmDigest`), which on 26460 and 212 stays the
   opaque `OpaqueIntent` until the chain's activation epoch (`typedFrom`).

@@ -130,8 +130,13 @@ export function evmDigest(chain: number, epoch: bigint | number, validUntilEpoch
 export interface DescribeOptions {
   /// The holder's account: shown as "you".
   me?: Bytes32Like;
-  /// A name for an asset or object id (hex), if the app knows one.
+  /// A name for an asset or object id (hex), if the app knows one. A name
+  /// is a label anyone can take (launches are permissionless), so it is
+  /// always shown beside the full id, never instead of it (DECISIONS §66.16).
   name?: (idHex: string) => string | undefined;
+  /// Whether an id is in the protocol's official address set. Only an exact
+  /// match is badged "official"; a name never earns the badge.
+  official?: (idHex: string) => boolean;
   /// The frame's last valid epoch, shown with the fields.
   validUntilEpoch?: bigint | number;
   /// Addresses the app hashed into a withdrawal's `destination` itself, by
@@ -152,19 +157,21 @@ const words = (s: string) => s.replace(/([A-Z])/g, ' $1').toLowerCase().trim();
 const PROGRAM_BY_ID: Record<string, string> = Object.fromEntries(Object.entries(PROGRAM).map(([n, id]) => [id, n]));
 
 /// Every field of a rendering as label and text, for an approval screen.
-/// Ids are shown in full (a shortened id can be ground to look like another),
-/// with a name beside them when `name` knows one.
+/// Ids, assets included, are shown in full (a shortened id can be ground to
+/// look like another), with a name beside them when `name` knows one and the
+/// official badge only for an exact address `official` names.
 export function describe(rendering: TypedStruct, opts: DescribeOptions = {}): Described {
   const me = opts.me === undefined ? null : hex(h32(opts.me));
   const id = (h: string) => {
     if (me && h === me) return 'you';
     const n = opts.name?.(h);
-    return n ? `${n} (${h})` : h;
+    const badge = opts.official?.(h) === true ? ', official' : '';
+    return n ? `${n} (${h}${badge})` : badge ? `${h} (official)` : h;
   };
   const get = (fs: TypedField[], n: string) => fs.find((f) => f.name === n)?.value;
   const money = (fs: TypedField[]) => {
     const a = get(fs, 'asset') as string;
-    return `${formatAmount(BigInt(get(fs, 'amount') as string))} ${opts.name?.(a) ?? a}`;
+    return `${formatAmount(BigInt(get(fs, 'amount') as string))} ${id(a)}`;
   };
   const text = (v: TypedValue): string => {
     const fs = v.value as TypedField[];

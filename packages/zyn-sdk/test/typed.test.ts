@@ -66,7 +66,7 @@ test('describeOp shows every field, the holder as you, assets by name, ids in fu
   assert.equal(rows['sell a'], 'yes');
   assert.match(rows['amount in'], /^5 /);
   assert.match(rows['min out'], /^4\.5 /);
-  assert.equal(rows.change, '1 ZEC.zy to you');
+  assert.equal(rows.change, `1 ZEC.zy (${hex(zec)}) to you`);
   assert.equal(rows.inputs, `note ${hex(fill(4))}`);
   assert.equal(rows['valid until epoch'], '4242');
   assert.equal(rows['intent hash'].length, 64);
@@ -86,4 +86,19 @@ test('a withdrawal shows the address the app hashed, beside the commitment', () 
   assert.equal(rows.destination, `t1example (commitment ${hex(dest)})`);
   assert.equal(rows.amount, `1 ${hex(fill(0x0e))}`);
   assert.equal(Object.fromEntries(describeOp(op).rows).destination, hex(dest));
+});
+
+test('a look-alike asset with the official name is told apart from the official one by its address and badge', () => {
+  const W = 10n ** 18n;
+  const zec = fill(0x0e), fake = fill(0x0f);
+  const names = (h: string) => (h === hex(zec) || h === hex(fake) ? 'ZEC.zy' : undefined);
+  const official = (h: string) => h === hex(zec);
+  const offer = (asset: Uint8Array) => build.PlaceOffer({ seller: fill(1), item: fill(2), priceAsset: asset, priceAmount: 2n * W, expiresAtEpoch: 9 });
+  const real = Object.fromEntries(describeOp(offer(zec), { name: names, official }).rows)['price amount'];
+  const look = Object.fromEntries(describeOp(offer(fake), { name: names, official }).rows)['price amount'];
+  assert.equal(real, `2 ZEC.zy (${hex(zec)}, official)`);
+  assert.equal(look, `2 ZEC.zy (${hex(fake)})`);
+  assert.notEqual(real, look);
+  // With no official set, nothing is badged, and the address still shows.
+  assert.equal(Object.fromEntries(describeOp(offer(fake), { name: names }).rows)['price amount'], `2 ZEC.zy (${hex(fake)})`);
 });
