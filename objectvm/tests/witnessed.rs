@@ -1,6 +1,6 @@
 //! Witnessed notes (`objectvm::witness`): each rule, and each attack on it.
 //!
-//! Chain 7 stands for every chain that has witnessed notes from genesis;
+//! Chain 7 is the devnet that has witnessed notes from genesis (`NEW_RULES_FROM_GENESIS`);
 //! 212 and 26460 have them at `u64::MAX`, which is never.
 
 use ed25519_dalek::{Signer, SigningKey};
@@ -337,21 +337,42 @@ fn a_witness_quorum_that_countersigns_twice_pays_the_second_recipient_from_its_b
     c.refused(c.spend(&to_carol, &[1, 2]), "not locked");
 
     // Carol's rejected intent carries a valid certificate over a nullifier a
-    // different body already retired: proof of equivocation.
+    // different body already retired: proof of equivocation. In the bond's
+    // term the claim is recorded, asking exactly what the body paid her.
     let wrong = c.claim(carol, &to_carol, &[1, 2], z(5));
     c.refused(wrong, "not what is owed");
     let claim = c.claim(carol, &to_carol, &[1, 2], z(4));
-    assert_eq!(c.ok(claim), Receipt::EquivocationPaid { witness: c.witness(), paid: z(4) });
-    assert_eq!(c.vm.witness.bonds[&c.witness()].remaining, z(46));
+    assert_eq!(c.ok(claim), Receipt::EquivocationClaimed { witness: c.witness(), claimed: z(4) });
+    assert_eq!(c.vm.witness.bonds[&c.witness()].remaining, z(50), "nothing is paid in the term");
 
     // Once per body and claimant; never to the spender; never on the body
     // that applied.
     let again = c.claim(carol, &to_carol, &[0, 2], z(4));
-    c.refused(again, "already paid");
+    c.refused(again, "already recorded");
     let alice_claims = c.claim(a, &to_carol, &[1, 2], z(6));
     c.refused(alice_claims, "spender cannot claim");
     let bob_claims = c.claim(b, &to_bob, &[0, 1], z(3));
     c.refused(bob_claims, "retired by a different one");
+    // The operator cannot take the bond back first, nor move its term.
+    let (oc, _) = c.deposit(OPERATOR, ZEC, 2);
+    let ch = c.out(OPERATOR, ZEC, z(1));
+    let (keys, threshold) = c.set();
+    let top_up = Op::WitnessBond { operator: OPERATOR, program: witness::bond_program(), keys, threshold, asset: ZEC, amount: z(1), until_epoch: 30_000, inputs: vec![(oc, nullifier(&nk(&OPERATOR), &oc))], change: vec![ch] };
+    c.refused(top_up, "claims recorded against it");
+    let early = Op::ReleaseBond { operator: OPERATOR, program: witness::bond_program(), witness: c.witness(), payout: c.out(OPERATOR, ZEC, z(46)) };
+    c.refused(early, "only after its term");
+
+    // After the term the claims settle and Carol collects her award.
+    c.seal_until(20_001);
+    let wrong = c.claim(carol, &to_carol, &[1, 2], z(5));
+    c.refused(wrong, "not what is owed");
+    let collect = c.claim(carol, &to_carol, &[1, 2], z(4));
+    assert_eq!(c.ok(collect), Receipt::EquivocationPaid { witness: c.witness(), paid: z(4) });
+    assert_eq!(c.vm.witness.bonds[&c.witness()].remaining, z(46));
+    let twice = c.claim(carol, &to_carol, &[1, 2], z(4));
+    c.refused(twice, "claim window has closed");
+    let release = Op::ReleaseBond { operator: OPERATOR, program: witness::bond_program(), witness: c.witness(), payout: c.out(OPERATOR, ZEC, z(46)) };
+    assert_eq!(c.ok(release), Receipt::BondReleased { witness: c.witness() });
 }
 
 #[test]
@@ -378,13 +399,26 @@ fn a_bond_pays_no_more_than_it_holds_nor_more_than_the_note_held() {
     let to_bob = c.body(a, &[note_c], &[(b, 10)]);
     let to_carol = c.body(a, &[note_c], &[(carol, 10)]);
     c.ok(c.spend(&to_bob, &[0, 1]));
-    let claim = c.claim(carol, &to_carol, &[1, 2], z(2));
-    assert_eq!(c.ok(claim), Receipt::EquivocationPaid { witness: c.witness(), paid: z(2) });
-    assert_eq!(c.vm.witness.bonds[&c.witness()].remaining, z(0));
+    let claim = c.claim(carol, &to_carol, &[1, 2], z(10));
+    assert_eq!(c.ok(claim), Receipt::EquivocationClaimed { witness: c.witness(), claimed: z(10) });
     let dave = MALLORY;
     let to_dave = c.body(a, &[note_c], &[(dave, 10)]);
-    let claim = c.claim(dave, &to_dave, &[0, 2], z(0));
-    c.refused(claim, "bond is spent");
+    let claim = c.claim(dave, &to_dave, &[0, 2], z(10));
+    assert_eq!(c.ok(claim), Receipt::EquivocationClaimed { witness: c.witness(), claimed: z(10) });
+    // The note held 10, so the two claims on it share 10 (5 each); the bond
+    // holds 2, so each gets its share of that: 1.
+    let (awards, left) = witness::settlement(&c.vm.witness, &c.witness(), z(2).0);
+    assert_eq!(awards.iter().map(|(_, a)| a.amount).collect::<Vec<_>>(), vec![z(1), z(1)]);
+    assert_eq!(left, 0);
+    c.seal_until(20_001);
+    let release = Op::ReleaseBond { operator: OPERATOR, program: witness::bond_program(), witness: c.witness(), payout: c.out(OPERATOR, ZEC, z(1)) };
+    c.refused(release, "nothing is left in that bond");
+    let collect = c.claim(carol, &to_carol, &[1, 2], z(1));
+    assert_eq!(c.ok(collect), Receipt::EquivocationPaid { witness: c.witness(), paid: z(1) });
+    assert!(c.vm.witness.bonds.is_empty(), "an emptied bond closes at settlement");
+    let collect = c.claim(dave, &to_dave, &[0, 2], z(1));
+    assert_eq!(c.ok(collect), Receipt::EquivocationPaid { witness: c.witness(), paid: z(1) });
+    assert!(c.vm.witness.awards.is_empty());
 }
 
 #[test]
@@ -555,7 +589,7 @@ fn an_expired_lock_still_settles_until_its_owner_unlocks_and_then_it_is_not_equi
     r.refused(r.spend(&to_carol, &[0, 1]), "not locked");
     // The witness did nothing wrong, so the bond owes Carol nothing.
     let claim = r.claim(carol, &to_carol, &[0, 1], z(10));
-    r.refused(claim, "retired by a different one");
+    r.refused(claim, "neither locked to this witness nor retired by it");
 }
 
 #[test]
@@ -689,7 +723,11 @@ fn witnessed_notes_are_off_on_the_live_chains() {
     assert_eq!(witness::witness_from(26460), u64::MAX);
     assert_eq!(witness::witness_from(212), u64::MAX);
     assert_eq!(witness::witness_from(7), 0);
-    for chain in [212u32, 26460] {
+    // Every chain id but the opted-in devnet keeps them off (C-8).
+    for other in [0u32, 11, 99, 4242] {
+        assert_eq!(witness::witness_from(other), u64::MAX, "chain {other}");
+    }
+    for chain in [212u32, 26460, 11, 99] {
         let mut c = Chain::new(chain);
         let a = c.a();
         let (note_c, _) = c.deposit(a, ZEC, 10);
@@ -1045,4 +1083,200 @@ fn a_witness_request_must_be_the_owners_signed_spend_of_a_note_locked_to_it() {
     uncertified.cert.truncate(1);
     let chained = request(&c, &c.bob, vec![(proof, note)], vec![uncertified], &onward);
     assert!(matches!(check(&chained), Err(Refusal::BadCertificate(_))));
+}
+
+// --- C-1: claims settle after the term, capped per nullifier ----------------
+
+/// The review's PoC (C-1): a quorum that signs fresh bodies over one retired
+/// nullifier, each paying an account of its own, used to drain the whole bond
+/// one note's value at a time. Now every claim on that nullifier, the real
+/// victim's included, shares at most the note's value, settled after the term,
+/// and the bond keeps the rest for its operator to take back.
+#[test]
+fn one_retired_nullifier_backs_at_most_its_value_across_every_claim() {
+    let (mut c, note_c, _) = Chain::alice_locked(1_000, 20_000);
+    let a = c.a();
+    let d1 = c.body(a, &[note_c], &[(a, 10)]);
+    let op = c.spend(&d1, &[0, 1]);
+    c.ok(op);
+    assert_eq!(c.vm.witness.bonds[&c.witness()].remaining, z(50));
+    let mut fakes = Vec::new();
+    for _ in 0..5 {
+        let dj = c.body(a, &[note_c], &[(MALLORY, 10)]);
+        let op = c.claim(MALLORY, &dj, &[0, 1], z(10));
+        assert!(matches!(c.ok(op), Receipt::EquivocationClaimed { .. }));
+        fakes.push(dj);
+    }
+    assert_eq!(c.vm.witness.bonds[&c.witness()].remaining, z(50), "nothing paid in the term");
+    // Bob, really paid offline with the same note, claims after all of them:
+    // recorded, not "bond is spent".
+    let b = c.b();
+    let real = c.body(a, &[note_c], &[(b, 10)]);
+    let op = c.claim(b, &real, &[0, 1], z(10));
+    assert_eq!(c.ok(op), Receipt::EquivocationClaimed { witness: c.witness(), claimed: z(10) });
+
+    let (awards, left) = witness::settlement(&c.vm.witness, &c.witness(), z(50).0);
+    let total: i128 = awards.iter().map(|(_, a)| a.amount.0).sum();
+    assert!(total <= z(10).0, "one 10 ZEC note backs at most 10 ZEC in all, paid {total}");
+    assert_eq!(left, z(50).0 - total);
+    let share = zyn_vm::fixed::mul_div(z(10).0, z(10).0, z(60).0).unwrap();
+    assert!(awards.iter().all(|(_, a)| a.amount.0 == share), "six equal claims on one nullifier, equal shares");
+
+    c.seal_until(20_001);
+    let collect = c.claim(b, &real, &[0, 1], Fixed(share));
+    assert_eq!(c.ok(collect), Receipt::EquivocationPaid { witness: c.witness(), paid: Fixed(share) });
+    for dj in &fakes {
+        let op = c.claim(MALLORY, dj, &[0, 1], Fixed(share));
+        c.ok(op);
+    }
+    let release = Op::ReleaseBond { operator: OPERATOR, program: witness::bond_program(), witness: c.witness(), payout: c.out(OPERATOR, ZEC, Fixed(left)) };
+    assert_eq!(c.ok(release), Receipt::BondReleased { witness: c.witness() });
+}
+
+/// A claimed body is held to the chain's shape rules: it cannot inflate its
+/// outputs past what its inputs held, and its inputs are the witness's notes
+/// as the chain recorded them.
+#[test]
+fn a_claimed_body_must_conserve_value_and_spend_the_retired_note() {
+    let (mut c, note_c, _) = Chain::alice_locked(1_000, 20_000);
+    let a = c.a();
+    let d1 = c.body(a, &[note_c], &[(a, 10)]);
+    let op = c.spend(&d1, &[0, 1]);
+    c.ok(op);
+    let inflated = c.body(a, &[note_c], &[(MALLORY, 50)]);
+    let op = c.claim(MALLORY, &inflated, &[0, 1], z(10));
+    c.refused(op, "value not conserved");
+    // The retired nullifier under another commitment is not that note.
+    let mut forged = c.body(a, &[note_c], &[(MALLORY, 10)]);
+    forged.inputs[0].0 = [0x99; 32];
+    let op = c.claim(MALLORY, &forged, &[0, 1], z(10));
+    c.refused(op, "not the note its nullifier retired");
+    // A body in another asset does not pass the shape check either.
+    let mut other_asset = c.body(a, &[note_c], &[(MALLORY, 10)]);
+    other_asset.outputs[0].output.note.asset = USD;
+    let op = c.claim(MALLORY, &other_asset, &[0, 1], z(10));
+    c.refused(op, "moves one asset");
+}
+
+/// Two claims recorded in either order settle to the same awards, and a
+/// bond smaller than what the claims are owed pays each its share.
+#[test]
+fn claims_settle_pro_rata_whatever_order_they_arrive_in() {
+    let run = |carol_first: bool| {
+        let mut c = Chain::new(CHAIN);
+        c.bond(6, 20_000);
+        let a = c.a();
+        let (n1, _) = c.deposit(a, ZEC, 10);
+        let (n2, _) = c.deposit(a, ZEC, 4);
+        c.ok(c.lock_op(a, &[n1, n2], 10_000));
+        let (b, carol) = (c.b(), c.c());
+        let s1 = c.body(a, &[n1], &[(b, 10)]);
+        let s2 = c.body(a, &[n2], &[(b, 4)]);
+        c.ok(c.spend(&s1, &[0, 1]));
+        c.ok(c.spend(&s2, &[0, 1]));
+        // Carol was paid 10 with n1, Dave 4 with n2.
+        let to_carol = c.body(a, &[n1], &[(carol, 10)]);
+        let to_dave = c.body(a, &[n2], &[(MALLORY, 4)]);
+        let cc = c.claim(carol, &to_carol, &[0, 2], z(10));
+        let cd = c.claim(MALLORY, &to_dave, &[1, 2], z(4));
+        if carol_first {
+            c.ok(cc);
+            c.ok(cd);
+        } else {
+            c.ok(cd);
+            c.ok(cc);
+        }
+        let (mut awards, left) = witness::settlement(&c.vm.witness, &c.witness(), z(6).0);
+        awards.sort_by_key(|(k, _)| *k);
+        (awards, left)
+    };
+    let (one, left) = run(true);
+    assert_eq!(run(false), (one.clone(), left));
+    // Owed 10 and 4 from a bond of 6: 6 * 10/14 and 6 * 4/14.
+    let mut got: Vec<i128> = one.iter().map(|(_, a)| a.amount.0).collect();
+    got.sort();
+    let want = |x: i64| zyn_vm::fixed::mul_div(z(x).0, z(6).0, z(14).0).unwrap();
+    assert_eq!(got, vec![want(4), want(10)]);
+    assert!(got.iter().sum::<i128>() <= z(6).0);
+}
+
+/// C-5: the offline check judges an EVM-signed hop through the chain's own
+/// signer resolution. On 212 before `typed_from`, the chain checks the opaque
+/// rendering; a hop signed over the typed one would pass a check that used the
+/// VM's newest rendering and then be refused at sync. Now the offline verdict
+/// is the chain's, both ways.
+#[test]
+fn an_evm_hop_is_judged_offline_by_the_rendering_the_chain_checks() {
+    use k256::ecdsa::SigningKey as EvmKey;
+    use zyn_vm::auth::eip712_digest_at;
+    use zyn_vm::eip712::keccak;
+    use zyn_vm::verify::authorize_intent;
+
+    // Witness ops are off on 212; force them for this thread only.
+    let _on = objectvm::probe::force(&[objectvm::probe::Gate::Witness]);
+    let mut c = Chain::new(212);
+    let key = EvmKey::from_slice(&[0x42; 32]).unwrap();
+    let point = key.verifying_key().to_encoded_point(false);
+    let payer = account_of(Scheme::Secp256k1Eip712, &keccak(&[&point.as_bytes()[1..]])[12..]);
+    c.ok(Op::Register { account: payer, program: program::register_viewing_key(), viewing: viewing_public(&StaticSecret::from([0x44; 32])) });
+    c.bond(50, 20_000);
+    let (note_c, note) = c.deposit(payer, ZEC, 10);
+    c.ok(c.lock_op(payer, &[note_c], 10_000));
+    c.seal_to_snapshot();
+    let proof = witness::prove_lock(&c.vm, &note_c).unwrap();
+    let roots: Vec<Hash> = c.vm.witness.roots.iter().map(|(_, r)| *r).collect();
+    let b = c.b();
+    let body = c.body(payer, &[note_c], &[(b, 3), (payer, 7)]);
+    let cert = c.cert(&body, &[0, 1]);
+    let intent = Op::WitnessedSpend { program: witness::spend_program(), body: body.clone(), cert: cert.clone() };
+    let auth = Authorization { chain_id: 212, vm_id: zyn_vm::zvm::vm_id::<ObjectVm>(), valid_until_epoch: 10_000 };
+    let sign = |digest: [u8; 32]| {
+        let (sig, rid) = key.sign_prehash_recoverable(&digest).unwrap();
+        let mut signature = [0u8; 65];
+        signature[..64].copy_from_slice(&sig.to_bytes());
+        signature[64] = 27 + rid.to_byte();
+        Credential::Evm { signature }
+    };
+    let opaque = sign(eip712_digest_at::<ObjectVm>(&auth, c.vm.epoch, &intent));
+    let typed = sign(eip712_digest_at::<ObjectVm>(&auth, u64::MAX, &intent));
+    let to_bob = Expected { note: body.outputs[0].output.note, nullifier: body.outputs[0].nullifier };
+    let check = |cred: &Credential| {
+        let hop = Hop { body: body.clone(), cert: cert.clone(), valid_until_epoch: 10_000, credential: cred.clone() };
+        witness::verify_package(212, &Package { proofs: vec![(proof.clone(), note)], hops: vec![hop] }, &roots, &to_bob, c.vm.epoch, 100, 16)
+    };
+    // The chain's verdicts...
+    assert!(authorize_intent::<ObjectVm>(&[opaque.clone()], &auth, intent.clone(), &c.vm).is_ok());
+    assert!(authorize_intent::<ObjectVm>(&[typed.clone()], &auth, intent.clone(), &c.vm).is_err());
+    // ...are the offline check's.
+    assert_eq!(check(&opaque), Ok(()));
+    assert_eq!(check(&typed), Err(Refusal::BadSignature));
+}
+
+/// C-4: the node answers lock proofs from a cache built once per snapshot.
+/// Its proofs are exactly `prove_lock`'s, for every lock, at tree sizes with
+/// and without an odd node at each level.
+#[test]
+fn the_proof_cache_proves_exactly_what_prove_lock_proves() {
+    for count in [1usize, 2, 3, 5, 8, 13] {
+        let mut c = Chain::new(CHAIN);
+        c.bond(50, 20_000);
+        let a = c.a();
+        let mut notes = Vec::new();
+        for _ in 0..count {
+            notes.push(c.deposit(a, ZEC, 1).0);
+        }
+        for chunk in notes.chunks(4) {
+            c.ok(c.lock_op(a, chunk, 10_000));
+        }
+        c.seal_to_snapshot();
+        let s = c.vm.witness.snapshot.clone().unwrap();
+        let cache = witness::ProofCache::new(&s);
+        assert!(cache.is_for(&s));
+        for n in &notes {
+            let want = witness::prove_lock(&c.vm, n).unwrap();
+            assert_eq!(cache.prove(n), Some(want.clone()), "{count} locks");
+            assert_eq!(want.verify(), Ok(()));
+        }
+        assert_eq!(cache.prove(&[0x77; 32]), None);
+    }
 }

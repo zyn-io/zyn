@@ -1,7 +1,10 @@
 # Witnessed notes: offline payments (design)
 
 Date: 8 Nov 2026. Status: built behind `objectvm::witness_from` (`u64::MAX` on
-26460 and 212), not deployed. Code: `objectvm/src/witness.rs`,
+26460, 212 and every chain id but the devnet 7), not deployed. Revised the same
+day after the pre-rollout review (C-1: claims settle after the term, capped per
+nullifier; C-2: the node's doors refuse witness ops before activation without
+journalling them). Code: `objectvm/src/witness.rs`,
 `zynzapd/src/witness.rs`, `zynzapd/src/bin/zyn-witness.rs`, Nap `src/offline.js`.
 
 ## The problem
@@ -35,7 +38,9 @@ The design reuses the ledger's existing rules:
    asset, funded from its own notes. It needs `1 ≤ n ≤ 7` ed25519 keys, sorted and
    unique, and `2k > n`, so any two quorums share a key. The bond is kept until
    `until_epoch`. A second `WitnessBond` for the same `W` tops it up and can only
-   extend `until_epoch`. `witness_id = H("objectvm.witness.set.v1" ‖ k ‖ n ‖ keys)`.
+   extend `until_epoch`, and is refused while claims are recorded against the
+   bond (moving the term would move their settlement).
+   `witness_id = H("objectvm.witness.set.v1" ‖ k ‖ n ‖ keys)`.
 2. **`Lock`**: while online, the owner encumbers notes to `W` until
    `expires_at_epoch`. Each note *declares the nullifier it will be spent under*.
    The asset must be the bond's asset, and `expires_at_epoch + CLAIM_WINDOW ≤ bond.until`.
@@ -49,19 +54,42 @@ The design reuses the ledger's existing rules:
    - A quorum certificate (≥ k distinct key signatures) covers
      `cosign = H("objectvm.witness.cosign.v1" ‖ chain ‖ W ‖ nullifiers ‖ body_digest)`,
      where `body_digest` hashes the whole intent except the certificate.
-   - The VM records `nullifier → (W, body_digest, amount)` for each input.
+   - The VM records `nullifier → (W, body_digest, amount, commitment, owner)`
+     for each input.
 5. **`ClaimEquivocation`**: a recipient presents a witnessed spend that cannot
    apply, because one of its nullifiers was already retired by a witnessed spend
    with a *different* body digest, and its certificate is valid. Two quorum
    certificates over one nullifier and two bodies are proof that a witness key
-   signed twice. The VM pays the claimant from the bond. The payout is the
-   lesser of three amounts: the claimant's outputs in that body, the recorded
-   value of the conflicting inputs, and what remains of the bond. The VM
-   computes the amount and the claimant's output must match it (S4). Each
-   `(body, claimant)` is paid once. The spender of the body cannot claim on it.
-   Claims are accepted while `epoch ≤ bond.until`.
-6. **`ReleaseBond`**: after `until_epoch`, the operator takes the remainder back.
-   This prunes the bond's spent and claimed records, so the state stays bounded.
+   signed twice. The claim has two steps, both this op:
+   - **Recorded, in the term** (`epoch ≤ bond.until`). The body must be one the
+     chain would have taken but for the conflict: every input is a note locked
+     to `W` or one a witnessed spend of `W` retired (same commitment, same
+     owner as the body's spender), and the body passes `check_shape` against
+     what the chain recorded those inputs held, so its outputs conserve value
+     in the bond's asset. The claim asks `want`: the claimant's outputs in the
+     body, at most the recorded value of the conflicting inputs. `payout` must
+     name exactly that (S4), and nothing is paid yet (receipt
+     `EquivocationClaimed`). Each `(body, claimant)` is recorded once; the
+     body's spender cannot claim on it.
+   - **Settled, after the term**, once, for every claim on the bond together
+     (`witness::settlement`), at the first claim or release after
+     `until_epoch`. Each conflicting nullifier backs at most the value it held
+     *across all claims*: a claim's demand on it is `min(want, value)`, and
+     when the demands on one nullifier add up to more than its value each is
+     cut to its share. A claim gets at most `want` in all. If the results add
+     up to more than the bond holds, each is cut to its share of the bond.
+     Rounding is down. The awards leave the bond and are held for the
+     claimants (counted with the bonds for conservation).
+   - **Collected, after the term**: the same op again, with `payout` exactly the
+     award (receipt `EquivocationPaid`). A share can round to nothing.
+
+   So the order claims arrive in decides nothing, a victim cannot be
+   front-run into "the bond is spent", and the bond pays out at most the value
+   of the notes its quorum certified twice, however many bodies it signed.
+6. **`ReleaseBond`**: after `until_epoch`, the claims settle first and the
+   operator takes back what they leave. This prunes the bond's retired records,
+   so the state stays bounded; awards stay until collected. A bond the claims
+   empty closes when the first award is collected.
 
 The guard: while a note is locked, the only intent that may consume it is a
 `WitnessedSpend`, and no other intent may use a declared nullifier. The guard
@@ -135,7 +163,7 @@ taken at, and the node checks that root right after sealing (S7).
 | Payer | Sign two spends of one note | Get both countersigned by an honest witness quorum; spend a locked note any other way before expiry |
 | Witness (one key, honest quorum) | Refuse service; read the requests it is sent (amounts, recipients' ids) | Keep more than nullifier and digest by design; sign a spend the payer did not sign |
 | Stranger near the witness | Send it requests | Get a nullifier recorded: only an owner-signed spend of a proven lock is |
-| Witness quorum (dishonest) | Countersign a nullifier twice | Do it without leaving proof: the second recipient claims the bond |
+| Witness quorum (dishonest) | Countersign a nullifier twice; sign extra bodies over a nullifier it double-signed, to share in that nullifier's value | Do it without leaving proof (the second recipient claims the bond); make one nullifier pay out more than its note held; take the bond back before claims settle |
 | Recipient | Refuse or delay sync | Change the intent: the payer's signature and the certificate both cover it |
 | Operator | Read amounts (tier 2, as today); censor | Apply a spend without a valid certificate; censor without a `ZYF` refusal record |
 | Anyone | Submit a queued intent | Use a lock's declared nullifier to block the note (the guard refuses it) |
@@ -148,8 +176,22 @@ taken at, and the node checks that root right after sealing (S7).
    party's own phone as the witness, but a witness controlled by the payer
    protects nobody, and the bond is then the payer's own.
 2. **Witness equivocation.** The bond limits the loss, and it does not prevent it.
-   - A bond smaller than the value locked to it covers only the first claims.
-     Nap shows the bond size inline.
+   - The bond insures recipients against a witness key that signs twice by
+     accident (a phone restored from a backup, two shop devices that lost
+     sync). It does not fully insure against an operator who equivocates on
+     purpose: such an operator holds the keys, and can sign any number of
+     extra bodies over a nullifier it double-signed, paying accounts of its
+     own. Those claims share that nullifier's value with the real victim's, so
+     the victim's award is diluted. They cannot take more than the note held,
+     and cannot reach the rest of the bond. A wallet that shows the bond
+     must say it insures against a witness that signs twice by accident (Nap:
+     a follow-up for the Nap stream).
+   - A bond smaller than the value claimed against it pays every claim its
+     share, settled after the term, whatever order the claims came in. Nap
+     shows the bond size inline.
+   - Settlement runs over every claim on the bond in one step, so its cost
+     grows with the number of claims. Each claim is a signed intent through
+     the door's per-account limits.
    - In a chain A→B→C, the bond pays the recipient of the hop that was
      double-signed (B). C's recourse is to B, outside the chain.
    - `2k > n` stops two disjoint quorums from each signing honestly once

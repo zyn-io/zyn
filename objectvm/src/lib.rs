@@ -866,6 +866,10 @@ pub enum Receipt {
     Locked { witness: Hash, notes: u32 },
     Unlocked { notes: u32 },
     WitnessSpent { spent: Vec<Hash>, created: Vec<Hash> },
+    /// A claim recorded against a bond, asking `claimed`; it settles, with
+    /// every other claim on the bond, after the bond's term.
+    EquivocationClaimed { witness: Hash, claimed: Fixed },
+    /// A settled claim's award, collected.
     EquivocationPaid { witness: Hash, paid: Fixed },
     Refused(&'static str),
     Sealed(Checkpoint),
@@ -1217,6 +1221,21 @@ pub fn hardening_from(chain_id: u32) -> u64 {
     }
 }
 
+/// The chains that take the rules added after the 31 Oct 2026 audit
+/// (witnessed notes, `witness::witness_from`; the typed EVM rendering,
+/// `typed::typed_from`) from genesis: the devnet chain the test suites run
+/// on. Every other chain id, known or not (a staging chain, the retired
+/// chain 11, a partner's deployment), keeps them off (`u64::MAX`) until a
+/// constant names it, so a build never switches rules on for a chain nobody
+/// scanned (C-8). Add a chain here only for a devnet started on this build.
+pub const NEW_RULES_FROM_GENESIS: &[u32] = &[7];
+
+/// Whether `chain_id` takes the post-audit rules from genesis
+/// ([`NEW_RULES_FROM_GENESIS`]).
+pub fn new_rules_from_genesis(chain_id: u32) -> bool {
+    NEW_RULES_FROM_GENESIS.contains(&chain_id)
+}
+
 /// The highest price a listing may ask: 10^15 whole units of anything. Far
 /// above any real price, and far enough below `i128::MAX` that a price plus
 /// both sides' fees, or a floor plus its share of one, always fits.
@@ -1237,6 +1256,36 @@ impl ObjectVm {
             Op::Deposit { enc, .. } | Op::DepositWithFee { enc, .. } | Op::MintItem { enc, .. } => long(enc),
             _ => intent.created().iter().any(|o| long(&o.enc)),
         }
+    }
+
+    /// Why `intent` is an op this chain does not take yet, if it is one: an op
+    /// tag added after the hardening build (b8c44d8), before its activation.
+    /// The VM refuses it with this reason, and the node's doors refuse it with
+    /// the same reason *without journalling it* (C-2), so no record a build
+    /// older than the activation cannot decode ever reaches a follower. Every
+    /// op added later is listed here with its gate.
+    pub fn not_yet_active(&self, intent: &Op) -> Option<&'static str> {
+        match intent {
+            Op::WitnessBond { .. }
+            | Op::ReleaseBond { .. }
+            | Op::Lock { .. }
+            | Op::Unlock { .. }
+            | Op::WitnessedSpend { .. }
+            | Op::ClaimEquivocation { .. }
+                if !self.witness_active() =>
+            {
+                Some("witnessed notes are not active on this chain")
+            }
+            _ => None,
+        }
+    }
+
+    /// The op tags (first byte of `encode_intent`) the hardening build,
+    /// b8c44d8, decodes: 0 to 68. This build adds the witness ops, 80–85. A
+    /// record whose tag is outside this set must never be journalled before
+    /// its op is active (C-2); `not_yet_active` is that rule.
+    pub fn is_b8c44d8_tag(tag: u8) -> bool {
+        tag <= 68
     }
 
     /// Whether this epoch runs under `hardening_from`'s rules.
@@ -2189,17 +2238,10 @@ impl MicrochainVm for ObjectVm {
         if let Some(why) = self.witness_guard(intent) {
             return vec![Receipt::Refused(why)];
         }
+        if let Some(why) = self.not_yet_active(intent) {
+            return vec![Receipt::Refused(why)];
+        }
         match intent {
-            Op::WitnessBond { .. }
-            | Op::ReleaseBond { .. }
-            | Op::Lock { .. }
-            | Op::Unlock { .. }
-            | Op::WitnessedSpend { .. }
-            | Op::ClaimEquivocation { .. }
-                if !self.witness_active() =>
-            {
-                vec![Receipt::Refused("witnessed notes are not active on this chain")]
-            }
             Op::WitnessBond { operator, program, keys, threshold, asset, amount, until_epoch, inputs, change } => one(if *program != witness::bond_program() {
                 Err("wrong program for a witness bond")
             } else {
@@ -4606,8 +4648,8 @@ impl MicrochainVm for ObjectVm {
         let live = self.held_all();
         // What witness bonds hold counts with the market's escrow.
         let market = self.market.holdings_all().map(|mut m| {
-            for b in self.witness.bonds.values() {
-                market::add(&mut m, &b.asset, b.remaining.0);
+            for (asset, v) in self.witness.held() {
+                market::add(&mut m, &asset, v);
             }
             m
         });
