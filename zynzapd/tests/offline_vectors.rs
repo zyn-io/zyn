@@ -14,7 +14,7 @@ use zyn_vm::object::{commitment, nullifier, Note};
 use zyn_vm::spec::MicrochainVm;
 use zyn_vm::verify::{authorize_intent, encode_authorized, Credential};
 use zyn_vm::{program, Fixed};
-use zynzapd::witness::{hex, lock_proof_json, Request};
+use zynzapd::witness::{hex, lock_proof_json};
 
 const CHAIN: u32 = 7;
 const ZEC: [u8; 32] = [0x0e; 32];
@@ -106,7 +106,18 @@ fn vectors() -> serde_json::Value {
 
     let mut body_bytes = zyn_vm::commit::Encoder::new();
     body.encode(&mut body_bytes);
-    let req = Request { chain_id: CHAIN, witness: w, nullifiers: body.nullifiers(), digest };
+    // What Alice sends the witness: the proof, the body, and her signature
+    // over the request message.
+    let req_msg = witness::request_message(CHAIN, &w, &digest);
+    let req = witness::CosignRequest {
+        chain_id: CHAIN,
+        proofs: vec![(proof.clone(), note)],
+        hops: vec![],
+        body: body.clone(),
+        key: payer.verifying_key().to_bytes(),
+        signature: payer.sign(&req_msg).to_bytes(),
+    };
+    assert_eq!(witness::verify_request(&req, &witness::WitnessSet { keys: keys.clone(), threshold: 2 }, &roots, vm.epoch, 100, 16).map(|(_, d)| d), Ok(digest));
     let unlock = Op::Unlock { owner: alice, program: witness::lock_program(), notes: vec![c] };
     json!({
         "about": "Offline payments (witnessed notes). Built by zynzapd/tests/offline_vectors.rs; test keys only.",
@@ -148,7 +159,8 @@ fn vectors() -> serde_json::Value {
         "valid_until": valid_until,
         "frame": hex(&frame),
         "expected": { "note": note_json(&expected.note), "nullifier": hex(&expected.nullifier) },
-        "request": hex(&req.encode()),
+        "request_message": hex(&req_msg),
+        "request": hex(&req.encode().unwrap()),
         "margin": 100,
         "max_io": 16,
     })

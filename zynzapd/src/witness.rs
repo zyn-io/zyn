@@ -1,9 +1,23 @@
 //! The witness for offline payments (`objectvm::witness`).
 //!
-//! A witness is one ed25519 key in a `k`-of-`n` set. Its whole job is to
+//! A witness is one ed25519 key in a `k`-of-`n` set. Its job is to
 //! countersign each nullifier at most once, so two people offline cannot
-//! both be paid with one note. Its whole state is the set of nullifiers it
-//! has countersigned, each with the body digest it countersigned it for.
+//! both be paid with one note. Its state is the set of nullifiers it has
+//! countersigned, each with the body digest it countersigned it for.
+//!
+//! # What it checks before it records anything
+//!
+//! A nullifier, once recorded, is spoken for: the witness will never sign it
+//! for another body. So it records one only for a real spend
+//! (`objectvm::witness::verify_request`): the note's lock proof against a
+//! snapshot root this witness holds, the hops that made any note received
+//! offline, the owner's signature over the request, and the body held to the
+//! chain's own `check_shape`. A stranger who knows a published nullifier
+//! cannot ask for it, so cannot freeze someone's note until expiry.
+//!
+//! The cost is that the witness sees the request: the body (amounts and
+//! recipients' account ids) and the lock (owner, commitment, expiry). It
+//! keeps none of it, only the nullifier and the digest.
 //!
 //! # Crash safety
 //!
@@ -11,83 +25,36 @@
 //! `nullifier ‖ digest ‖ check`. A request's records are written and
 //! `fsync`ed **before** the signature leaves the process, so a witness that
 //! dies at any point has either recorded a nullifier or never signed for it.
-//! On start, a torn record at the tail (a crash mid-write, never answered)
-//! is cut off; a bad record anywhere else stops the witness, because a
-//! witness that has forgotten what it signed would sign it again.
+//! On start, a torn tail (a crash mid-write, never answered) is cut off; a
+//! bad record before a good one stops the witness, because a witness that has
+//! forgotten what it signed would sign it again.
 //!
-//! # The request format
+//! # The format
 //!
 //! Bytes, so the same request travels over HTTP, Bluetooth or a QR code:
 //!
 //! ```text
-//!   request   "ZYNWIT1" 01 ‖ chain u32 ‖ witness 32 ‖ count u32 ‖ nullifiers ‖ digest 32
+//!   request   objectvm::witness::CosignRequest  ("ZYNWIT1" 02 …)
 //!   response  "ZYNWIT1" 01 ‖ 00 ‖ index u8 ‖ signature 64        signed
 //!             "ZYNWIT1" 01 ‖ 01 ‖ nullifier 32                    already signed for another body
 //!             "ZYNWIT1" 01 ‖ 02 ‖ len u32 ‖ utf-8 reason          refused
 //! ```
-//!
-//! The witness learns the nullifiers and a digest. It never sees an amount,
-//! an owner or a recipient.
 
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
+use std::net::{IpAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use ed25519_dalek::{Signer, SigningKey};
-use objectvm::witness::{cosign_message, quorum, set_id, Cosig, LockProof, WitnessSet};
+use objectvm::witness::{cosign_message, quorum, set_id, verify_request, Cosig, CosignRequest, LockProof, WitnessSet};
 use sha2::{Digest, Sha256};
 use zyn_vm::commit::Hash;
 
 const MAGIC: &[u8; 8] = b"ZYNWIT1\x01";
 const RECORD: usize = 68;
-/// Most nullifiers in one request: a spend's inputs are at most `max_io`.
-pub const MAX_NULLIFIERS: usize = 256;
-
-/// One request for a countersignature.
-#[derive(Clone, PartialEq, Eq, Debug)]
-pub struct Request {
-    pub chain_id: u32,
-    pub witness: Hash,
-    pub nullifiers: Vec<Hash>,
-    pub digest: Hash,
-}
-
-impl Request {
-    pub fn encode(&self) -> Vec<u8> {
-        let mut v = MAGIC.to_vec();
-        v.extend_from_slice(&self.chain_id.to_be_bytes());
-        v.extend_from_slice(&self.witness);
-        v.extend_from_slice(&(self.nullifiers.len() as u32).to_be_bytes());
-        for n in &self.nullifiers {
-            v.extend_from_slice(n);
-        }
-        v.extend_from_slice(&self.digest);
-        v
-    }
-
-    pub fn decode(b: &[u8]) -> Option<Request> {
-        let b = b.strip_prefix(MAGIC.as_slice())?;
-        if b.len() < 4 + 32 + 4 {
-            return None;
-        }
-        let chain_id = u32::from_be_bytes(b[0..4].try_into().ok()?);
-        let witness: Hash = b[4..36].try_into().ok()?;
-        let count = u32::from_be_bytes(b[36..40].try_into().ok()?) as usize;
-        if count == 0 || count > MAX_NULLIFIERS || b.len() != 40 + 32 * count + 32 {
-            return None;
-        }
-        let nullifiers = (0..count).map(|i| b[40 + 32 * i..72 + 32 * i].try_into().unwrap()).collect();
-        let digest: Hash = b[40 + 32 * count..].try_into().ok()?;
-        Some(Request { chain_id, witness, nullifiers, digest })
-    }
-
-    /// What every key in the set signs for this request.
-    pub fn message(&self) -> Hash {
-        cosign_message(self.chain_id, &self.witness, &self.nullifiers, &self.digest)
-    }
-}
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Response {
@@ -213,32 +180,62 @@ impl Store {
         self.seen.get(n)
     }
 
-    /// Record every new nullifier of `req` and make it durable. `Err` with
-    /// the first nullifier already held for another body, and nothing written.
-    fn record(&mut self, req: &Request) -> Result<Result<(), Hash>, String> {
-        for n in &req.nullifiers {
+    /// Record every new nullifier and make it durable. `Err` with the first
+    /// nullifier already held for another body, and nothing written.
+    fn record(&mut self, nullifiers: &[Hash], digest: &Hash) -> Result<Result<(), Hash>, String> {
+        for n in nullifiers {
             if let Some(d) = self.seen.get(n) {
-                if d != &req.digest {
+                if d != digest {
                     return Ok(Err(*n));
                 }
             }
         }
-        let fresh: Vec<&Hash> = req.nullifiers.iter().filter(|n| !self.seen.contains_key(*n)).collect();
+        let fresh: Vec<&Hash> = nullifiers.iter().filter(|n| !self.seen.contains_key(*n)).collect();
         if !fresh.is_empty() {
             let mut buf = Vec::with_capacity(fresh.len() * RECORD);
             for n in &fresh {
                 buf.extend_from_slice(*n);
-                buf.extend_from_slice(&req.digest);
-                buf.extend_from_slice(&check(n, &req.digest));
+                buf.extend_from_slice(digest);
+                buf.extend_from_slice(&check(n, digest));
             }
             self.file.write_all(&buf).map_err(|e| format!("witness state write: {e}"))?;
             // Durable before anyone sees a signature.
             self.file.sync_data().map_err(|e| format!("witness state fsync: {e}"))?;
             for n in fresh {
-                self.seen.insert(*n, req.digest);
+                self.seen.insert(*n, *digest);
             }
         }
         Ok(Ok(()))
+    }
+}
+
+/// The snapshot roots a witness accepts proofs against, and the latest
+/// epoch it knows of. Read from a file of `epoch root` lines that the
+/// operator refreshes whenever the witness is online (from the node's
+/// `zyn_witnessRoots`), so a witness that has been offline keeps working
+/// from the roots it last saw.
+#[derive(Clone, Debug, Default)]
+pub struct Roots {
+    pub file: Option<PathBuf>,
+    pub fixed: Vec<(u64, Hash)>,
+}
+
+impl Roots {
+    pub fn load(&self) -> Vec<(u64, Hash)> {
+        let mut v = self.fixed.clone();
+        if let Some(f) = &self.file {
+            if let Ok(text) = std::fs::read_to_string(f) {
+                for line in text.lines() {
+                    let mut it = line.split_whitespace();
+                    if let (Some(e), Some(r)) = (it.next().and_then(|e| e.parse::<u64>().ok()), it.next().and_then(unhex)) {
+                        if let Ok(r) = <[u8; 32]>::try_from(r) {
+                            v.push((e, r));
+                        }
+                    }
+                }
+            }
+        }
+        v
     }
 }
 
@@ -247,17 +244,22 @@ pub struct Witness {
     pub chain_id: u32,
     pub set: WitnessSet,
     pub index: u8,
+    pub roots: Roots,
+    /// Epochs of lock and frame a payment must have left, as a recipient asks.
+    pub margin: u64,
+    /// The chain's notes-per-intent limit.
+    pub max_io: u32,
     key: SigningKey,
     store: Mutex<Store>,
 }
 
 impl Witness {
     /// `key` must be one of `set`'s keys.
-    pub fn new(chain_id: u32, set: WitnessSet, key: SigningKey, store: Store) -> Result<Witness, String> {
+    pub fn new(chain_id: u32, set: WitnessSet, key: SigningKey, store: Store, roots: Roots) -> Result<Witness, String> {
         set.check().map_err(|e| e.to_string())?;
         let public = key.verifying_key().to_bytes();
         let index = set.keys.iter().position(|k| k == &public).ok_or("this key is not in the witness set")? as u8;
-        Ok(Witness { chain_id, set, index, key, store: Mutex::new(store) })
+        Ok(Witness { chain_id, set, index, roots, margin: 100, max_io: 16, key, store: Mutex::new(store) })
     }
 
     pub fn id(&self) -> Hash {
@@ -268,41 +270,42 @@ impl Witness {
         self.key.verifying_key().to_bytes()
     }
 
-    pub fn countersign(&self, req: &Request) -> Response {
+    pub fn countersign(&self, req: &CosignRequest) -> Response {
         if req.chain_id != self.chain_id {
             return Response::Refused("this witness serves another chain".into());
         }
-        if req.witness != self.id() {
-            return Response::Refused("this key is not that witness".into());
-        }
-        if req.nullifiers.is_empty() || req.nullifiers.len() > MAX_NULLIFIERS {
-            return Response::Refused("one to 256 nullifiers".into());
-        }
-        for (i, n) in req.nullifiers.iter().enumerate() {
-            if req.nullifiers[..i].contains(n) {
-                return Response::Refused("the same nullifier twice".into());
-            }
-        }
+        let known = self.roots.load();
+        let now = known.iter().map(|(e, _)| *e).max().unwrap_or(0);
+        let roots: Vec<Hash> = known.iter().map(|(_, r)| *r).collect();
+        let (nullifiers, digest) = match verify_request(req, &self.set, &roots, now, self.margin, self.max_io) {
+            Ok(v) => v,
+            Err(e) => return Response::Refused(format!("not a spend this witness can countersign: {e:?}")),
+        };
         let mut store = match self.store.lock() {
             Ok(s) => s,
             Err(_) => return Response::Refused("witness state unavailable".into()),
         };
-        match store.record(req) {
+        match store.record(&nullifiers, &digest) {
             Ok(Ok(())) => {}
             Ok(Err(n)) => return Response::Conflict(n),
             Err(e) => return Response::Refused(e),
         }
         drop(store);
-        Response::Signed(Cosig { index: self.index, signature: self.key.sign(&req.message()).to_bytes() })
+        let msg = cosign_message(self.chain_id, &self.id(), &nullifiers, &digest);
+        Response::Signed(Cosig { index: self.index, signature: self.key.sign(&msg).to_bytes() })
     }
 
     /// Bytes in, bytes out: the transport-agnostic entry point.
     pub fn handle(&self, bytes: &[u8]) -> Vec<u8> {
-        match Request::decode(bytes) {
+        match CosignRequest::decode(bytes) {
             Some(req) => self.countersign(&req),
             None => Response::Refused("not a witness request".into()),
         }
         .encode()
+    }
+
+    pub fn recorded(&self) -> usize {
+        self.store.lock().map(|s| s.len()).unwrap_or(0)
     }
 
     pub fn info_json(&self) -> String {
@@ -313,7 +316,7 @@ impl Witness {
             "key": hex(&self.public()),
             "keys": self.set.keys.iter().map(|k| hex(k)).collect::<Vec<_>>(),
             "threshold": self.set.threshold,
-            "signed": self.store.lock().map(|s| s.len()).unwrap_or(0),
+            "signed": self.recorded(),
         })
         .to_string()
     }
@@ -321,8 +324,8 @@ impl Witness {
 
 /// A quorum certificate from responses gathered from `k` of the set's keys.
 /// Every signature is checked, so one bad peer cannot spoil a certificate.
-pub fn assemble(set: &WitnessSet, req: &Request, responses: &[Response]) -> Result<Vec<Cosig>, String> {
-    let msg = req.message();
+pub fn assemble(set: &WitnessSet, req: &CosignRequest, responses: &[Response]) -> Result<Vec<Cosig>, String> {
+    let msg = cosign_message(req.chain_id, &set.id(), &req.body.nullifiers(), &req.body.digest(req.chain_id));
     let mut cert: Vec<Cosig> = Vec::new();
     for r in responses {
         match r {
@@ -347,15 +350,18 @@ pub fn assemble(set: &WitnessSet, req: &Request, responses: &[Response]) -> Resu
 }
 
 /// Ask each witness peer over local HTTP, until a quorum has answered.
-pub fn collect(set: &WitnessSet, req: &Request, peers: &[String]) -> Result<Vec<Cosig>, String> {
-    let body = hex(&req.encode());
+pub fn collect(set: &WitnessSet, req: &CosignRequest, peers: &[String]) -> Result<Vec<Cosig>, String> {
+    let body = req.encode().ok_or("a request carries Ed25519 frames only")?;
     let mut responses = Vec::new();
     for p in peers {
         let url = format!("{}/cosign", p.trim_end_matches('/'));
-        let got = ureq::post(&url).timeout(std::time::Duration::from_secs(5)).send_string(&body);
+        let got = ureq::post(&url).timeout(Duration::from_secs(5)).set("content-type", "application/octet-stream").send_bytes(&body);
         let Ok(resp) = got else { continue };
-        let Ok(text) = resp.into_string() else { continue };
-        if let Some(r) = unhex(text.trim()).and_then(|b| Response::decode(&b)) {
+        let mut bytes = Vec::new();
+        if resp.into_reader().take(4096).read_to_end(&mut bytes).is_err() {
+            continue;
+        }
+        if let Some(r) = Response::decode(&bytes) {
             let conflict = matches!(r, Response::Conflict(_));
             responses.push(r);
             if conflict {
@@ -369,51 +375,131 @@ pub fn collect(set: &WitnessSet, req: &Request, peers: &[String]) -> Result<Vec<
     assemble(set, req, &responses)
 }
 
-/// Serve one witness over plain HTTP on `listener`, one request at a time.
+/// How a witness serves HTTP.
+#[derive(Clone, Debug)]
+pub struct ServeLimits {
+    /// Connections handled at once.
+    pub workers: usize,
+    /// Of those, from one address.
+    pub per_address: usize,
+    /// From accept to the last byte of the answer.
+    pub deadline: Duration,
+    /// Origins a browser may call from. Default none: only non-browser
+    /// clients, and wallets the operator names.
+    pub origins: Vec<String>,
+}
+
+impl Default for ServeLimits {
+    fn default() -> Self {
+        ServeLimits { workers: 16, per_address: 4, deadline: Duration::from_secs(5), origins: Vec::new() }
+    }
+}
+
+/// Serve one witness over plain HTTP on `listener`.
 ///
-/// `POST /cosign` takes a hex request and answers a hex response.
-/// `GET /witness` describes the witness. Text bodies and an open CORS header,
-/// so a wallet page on the same network can call it without a preflight.
-pub fn serve(listener: std::net::TcpListener, w: &Witness) {
+/// `POST /cosign` takes a request as `application/octet-stream` and answers
+/// a response the same way; the content type is not one a page can send
+/// without a CORS preflight, and only an origin in `limits.origins` passes
+/// one. `GET /witness` describes the witness.
+///
+/// Each connection is handled on one of `workers` threads and must finish
+/// within `deadline` of being accepted, so a client that drips bytes holds
+/// one worker for at most that long; one address holds at most
+/// `per_address` workers. Connections beyond either are closed at once.
+pub fn serve(listener: TcpListener, w: Arc<Witness>, limits: ServeLimits) {
+    let busy: Arc<Mutex<(usize, BTreeMap<IpAddr, usize>)>> = Arc::new(Mutex::new((0, BTreeMap::new())));
     for stream in listener.incoming() {
-        let Ok(mut s) = stream else { continue };
-        let _ = s.set_read_timeout(Some(std::time::Duration::from_secs(5)));
-        let (status, body) = match read_request(&mut s) {
-            Some((method, path, body)) => route(w, &method, &path, &body),
-            None => ("400 Bad Request", "bad request".to_string()),
-        };
-        let _ = write!(
-            s,
-            "HTTP/1.1 {status}\r\nContent-Type: text/plain\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-            body.len()
-        );
+        let Ok(s) = stream else { continue };
+        let accepted = Instant::now();
+        let ip = s.peer_addr().map(|a| a.ip()).unwrap_or(IpAddr::from([0, 0, 0, 0]));
+        {
+            let mut b = busy.lock().unwrap();
+            let mine = b.1.get(&ip).copied().unwrap_or(0);
+            if b.0 >= limits.workers || mine >= limits.per_address {
+                drop(s);
+                continue;
+            }
+            b.0 += 1;
+            *b.1.entry(ip).or_insert(0) += 1;
+        }
+        let (w, busy, limits) = (w.clone(), busy.clone(), limits.clone());
+        std::thread::spawn(move || {
+            answer(s, &w, &limits, accepted);
+            let mut b = busy.lock().unwrap();
+            b.0 -= 1;
+            if let Some(n) = b.1.get_mut(&ip) {
+                *n -= 1;
+                if *n == 0 {
+                    b.1.remove(&ip);
+                }
+            }
+        });
     }
 }
 
-pub fn route(w: &Witness, method: &str, path: &str, body: &[u8]) -> (&'static str, String) {
-    match (method, path) {
-        ("GET", "/witness") => ("200 OK", w.info_json()),
-        ("POST", "/cosign") => match std::str::from_utf8(body).ok().and_then(|t| unhex(t.trim())) {
-            Some(bytes) => ("200 OK", hex(&w.handle(&bytes))),
-            None => ("400 Bad Request", hex(&Response::Refused("the body is a hex request".into()).encode())),
-        },
-        ("OPTIONS", _) => ("204 No Content", String::new()),
-        _ => ("404 Not Found", "not found".to_string()),
+fn answer(mut s: TcpStream, w: &Witness, limits: &ServeLimits, accepted: Instant) {
+    let deadline = accepted + limits.deadline;
+    let Some(req) = read_request(&mut s, deadline) else { return };
+    let origin = req.header("origin");
+    let allowed = origin.as_deref().filter(|o| limits.origins.iter().any(|x| x == o));
+    if origin.is_some() && allowed.is_none() {
+        respond(&mut s, deadline, "403 Forbidden", "text/plain", b"origin not allowed", None);
+        return;
+    }
+    let (status, ctype, body): (&str, &str, Vec<u8>) = match (req.method.as_str(), req.path.as_str()) {
+        ("GET", "/witness") => ("200 OK", "application/json", w.info_json().into_bytes()),
+        ("OPTIONS", "/cosign") => ("204 No Content", "text/plain", Vec::new()),
+        ("POST", "/cosign") if req.header("content-type").as_deref() != Some("application/octet-stream") => {
+            ("415 Unsupported Media Type", "text/plain", b"send application/octet-stream".to_vec())
+        }
+        ("POST", "/cosign") => ("200 OK", "application/octet-stream", w.handle(&req.body)),
+        _ => ("404 Not Found", "text/plain", b"not found".to_vec()),
+    };
+    respond(&mut s, deadline, status, ctype, &body, allowed);
+}
+
+fn respond(s: &mut TcpStream, deadline: Instant, status: &str, ctype: &str, body: &[u8], origin: Option<&str>) {
+    let Some(left) = deadline.checked_duration_since(Instant::now()) else { return };
+    let _ = s.set_write_timeout(Some(left.max(Duration::from_millis(1))));
+    let cors = origin
+        .map(|o| format!("Access-Control-Allow-Origin: {o}\r\nAccess-Control-Allow-Methods: POST, GET\r\nAccess-Control-Allow-Headers: content-type\r\nVary: Origin\r\n"))
+        .unwrap_or_default();
+    let head = format!("HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\n{cors}Content-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+    let _ = s.write_all(head.as_bytes()).and_then(|_| s.write_all(body));
+}
+
+struct HttpRequest {
+    method: String,
+    path: String,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+}
+
+impl HttpRequest {
+    fn header(&self, name: &str) -> Option<String> {
+        self.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.trim().to_string())
     }
 }
 
-/// The most a request body may be: a request with 256 nullifiers, in hex.
-const MAX_BODY: usize = 2 * (8 + 40 + 32 * MAX_NULLIFIERS + 32) + 64;
+/// The most a request body may be: generous for a few chained hops.
+const MAX_BODY: usize = 64 * 1024;
 
-fn read_request(s: &mut std::net::TcpStream) -> Option<(String, String, Vec<u8>)> {
+/// Read one request, giving up at `deadline` however the bytes arrive.
+fn read_request(s: &mut TcpStream, deadline: Instant) -> Option<HttpRequest> {
     let mut buf = Vec::new();
     let mut chunk = [0u8; 4096];
-    let head_end = loop {
+    let mut read = |s: &mut TcpStream, buf: &mut Vec<u8>| -> Option<()> {
+        let left = deadline.checked_duration_since(Instant::now())?;
+        s.set_read_timeout(Some(left.max(Duration::from_millis(1)))).ok()?;
         let n = s.read(&mut chunk).ok()?;
-        if n == 0 {
+        if n == 0 || Instant::now() > deadline {
             return None;
         }
         buf.extend_from_slice(&chunk[..n]);
+        Some(())
+    };
+    let head_end = loop {
+        read(s, &mut buf)?;
         if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
             break i + 4;
         }
@@ -426,24 +512,17 @@ fn read_request(s: &mut std::net::TcpStream) -> Option<(String, String, Vec<u8>)
     let mut first = lines.next()?.split(' ');
     let method = first.next()?.to_string();
     let path = first.next()?.to_string();
-    let len = lines
-        .filter_map(|l| l.split_once(':'))
-        .find(|(k, _)| k.trim().eq_ignore_ascii_case("content-length"))
-        .and_then(|(_, v)| v.trim().parse::<usize>().ok())
-        .unwrap_or(0);
+    let headers: Vec<(String, String)> = lines.filter_map(|l| l.split_once(':')).map(|(k, v)| (k.trim().to_string(), v.trim().to_string())).collect();
+    let len = headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("content-length")).and_then(|(_, v)| v.parse::<usize>().ok()).unwrap_or(0);
     if len > MAX_BODY {
         return None;
     }
     let mut body = buf[head_end..].to_vec();
     while body.len() < len {
-        let n = s.read(&mut chunk).ok()?;
-        if n == 0 {
-            return None;
-        }
-        body.extend_from_slice(&chunk[..n]);
+        read(s, &mut body)?;
     }
     body.truncate(len);
-    Some((method, path, body))
+    Some(HttpRequest { method, path, headers, body })
 }
 
 /// The id of a witness set, from its keys and threshold.

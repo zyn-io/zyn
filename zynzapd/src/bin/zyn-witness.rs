@@ -4,7 +4,7 @@
 //!   zyn-witness keygen <key file>          write a new key (0600); print its public key
 //!   zyn-witness id <k> <key>,<key>,...     the witness id of a k-of-n set
 //!   zyn-witness serve                      countersign over local HTTP
-//!   zyn-witness cosign <request hex>       ask the peers for a quorum; print the certificate
+//!   zyn-witness cosign <request file>      ask the peers for a quorum; print the certificate
 //! ```
 //!
 //! `serve` and `cosign` read:
@@ -16,7 +16,18 @@
 //!   ZYN_WITNESS_KEY_FILE    this key's secret, hex                 (serve)
 //!   ZYN_WITNESS_STATE       the nullifier log                      (serve; default ./witness.log)
 //!   ZYN_WITNESS_LISTEN      where to listen                        (serve; default 127.0.0.1:8740)
+//!   ZYN_WITNESS_ROOTS       file of `epoch root` lines: snapshot roots it accepts (serve; required)
+//!   ZYN_WITNESS_MARGIN      epochs of lock a payment must have left (serve; default 100)
+//!   ZYN_WITNESS_MAX_IO      the chain's notes per intent           (serve; default 16)
+//!   ZYN_WITNESS_ORIGINS     browser origins allowed, comma-separated (serve; default none)
 //!   ZYN_WITNESS_PEERS       peer base URLs, comma-separated        (cosign)
+//! ```
+//!
+//! The witness countersigns only an owner-signed spend of a note locked to
+//! it under a root in `ZYN_WITNESS_ROOTS`. Refresh that file from the node's
+//! `zyn_witnessRoots` whenever the witness is online.
+//!
+//! ```text
 //! ```
 //!
 //! The secret is never printed. `keygen` refuses to overwrite a file.
@@ -25,7 +36,8 @@ use std::io::Write;
 
 use ed25519_dalek::SigningKey;
 use objectvm::witness::WitnessSet;
-use zynzapd::witness::{collect, hex, unhex, witness_id, Request, Store, Witness};
+use objectvm::witness::CosignRequest;
+use zynzapd::witness::{collect, hex, unhex, witness_id, Roots, ServeLimits, Store, Witness};
 
 fn env(k: &str) -> Result<String, String> {
     std::env::var(k).map_err(|_| format!("{k} is not set"))
@@ -83,7 +95,18 @@ fn run() -> Result<(), String> {
             let state = std::env::var("ZYN_WITNESS_STATE").unwrap_or_else(|_| "witness.log".into());
             let store = Store::open(std::path::Path::new(&state))?;
             let signed = store.len();
-            let w = Witness::new(chain, set, SigningKey::from_bytes(&seed), store)?;
+            let roots = Roots { file: Some(env("ZYN_WITNESS_ROOTS")?.into()), fixed: Vec::new() };
+            let mut w = Witness::new(chain, set, SigningKey::from_bytes(&seed), store, roots)?;
+            if let Ok(m) = std::env::var("ZYN_WITNESS_MARGIN") {
+                w.margin = m.parse().map_err(|_| "ZYN_WITNESS_MARGIN is not a number")?;
+            }
+            if let Ok(m) = std::env::var("ZYN_WITNESS_MAX_IO") {
+                w.max_io = m.parse().map_err(|_| "ZYN_WITNESS_MAX_IO is not a number")?;
+            }
+            let limits = ServeLimits {
+                origins: std::env::var("ZYN_WITNESS_ORIGINS").unwrap_or_default().split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect(),
+                ..ServeLimits::default()
+            };
             let listen = std::env::var("ZYN_WITNESS_LISTEN").unwrap_or_else(|_| "127.0.0.1:8740".into());
             let listener = std::net::TcpListener::bind(&listen).map_err(|e| format!("{listen}: {e}"))?;
             eprintln!(
@@ -93,13 +116,15 @@ fn run() -> Result<(), String> {
                 w.set.keys.len(),
                 w.set.threshold
             );
-            zynzapd::witness::serve(listener, &w);
+            zynzapd::witness::serve(listener, std::sync::Arc::new(w), limits);
             Ok(())
         }
         Some("cosign") => {
             let (chain, set) = set()?;
-            let req = args.get(1).and_then(|h| unhex(h)).and_then(|b| Request::decode(&b)).ok_or("cosign <request hex>")?;
-            if req.chain_id != chain || req.witness != set.id() {
+            let path = args.get(1).ok_or("cosign <request file>")?;
+            let bytes = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
+            let req = CosignRequest::decode(&bytes).ok_or("that file is not a witness request")?;
+            if req.chain_id != chain || req.body.witness != set.id() {
                 return Err("that request is for another chain or witness".into());
             }
             let peers: Vec<String> = env("ZYN_WITNESS_PEERS")?.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
@@ -109,7 +134,7 @@ fn run() -> Result<(), String> {
             }
             Ok(())
         }
-        _ => Err("zyn-witness keygen <file> | id <k> <keys> | serve | cosign <request hex>".into()),
+        _ => Err("zyn-witness keygen <file> | id <k> <keys> | serve | cosign <request file>".into()),
     }
 }
 

@@ -1130,16 +1130,32 @@ pub struct Expected {
     pub nullifier: Hash,
 }
 
-/// Check a payment offline. `roots` are snapshot roots the recipient holds;
-/// `now` is the latest epoch they know of, `margin` how many epochs they need
-/// to sync in time, and `max_io` the chain's limit on notes per intent.
-///
-/// Each body is held to [`check_shape`], the same function the chain applies,
-/// and to what the chain would check against the notes this package itself
-/// creates and retires. Every hop's frame must still be open at
-/// `now + margin`, run to within `margin` of its lock's expiry, and fit the
-/// node door's window.
-pub fn verify_package(chain_id: u32, pkg: &Package, roots: &[Hash], expected: &Expected, now: u64, margin: u64, max_io: u32) -> Result<(), Refusal> {
+/// How a step of a package is authorised: a settled hop carries the
+/// witness certificate and the payer's frame; the step a witness is asked to
+/// countersign carries only the payer's request signature.
+enum StepAuth<'a> {
+    Hop(&'a Hop),
+    Request { key: &'a [u8; 32], signature: &'a [u8; 64] },
+}
+
+/// What the owner signs to ask a witness for a countersignature:
+/// `H("objectvm.witness.request.v1" ‖ chain ‖ witness ‖ body digest)`.
+/// Without it anyone could ask the witness to burn a nullifier and freeze a
+/// stranger's note until it expires.
+pub fn request_message(chain_id: u32, witness: &Hash, digest: &Hash) -> Hash {
+    let mut e = Encoder::new();
+    e.bytes(b"objectvm.witness.request.v1").u32(chain_id).bytes(witness).bytes(digest);
+    e.leaf()
+}
+
+/// The outputs of the last step walked, with the lock each gets.
+type Walked = Vec<(Note, Hash)>;
+
+/// Walk a package: every proof against a held root, then each step in order,
+/// each held to [`check_shape`] (as the chain is), to the notes the package
+/// itself has created and retired, and to its authorisation.
+#[allow(clippy::too_many_arguments)]
+fn walk(chain_id: u32, proofs: &[(LockProof, Note)], steps: &[(&Body, StepAuth)], roots: &[Hash], now: u64, margin: u64, max_io: u32) -> Result<(WitnessSet, Walked), Refusal> {
     // Notes available to spend: commitment → (note, lock).
     let mut avail: BTreeMap<Hash, (Note, Lock)> = BTreeMap::new();
     // Every commitment and nullifier the package has named so far, which the
@@ -1147,7 +1163,7 @@ pub fn verify_package(chain_id: u32, pkg: &Package, roots: &[Hash], expected: &E
     let mut commitments: Vec<Hash> = Vec::new();
     let mut nullifiers: Vec<Hash> = Vec::new();
     let mut set: Option<WitnessSet> = None;
-    for (p, note) in &pkg.proofs {
+    for (p, note) in proofs {
         if !roots.contains(&p.root) {
             return Err(Refusal::UnknownRoot);
         }
@@ -1172,20 +1188,21 @@ pub fn verify_package(chain_id: u32, pkg: &Package, roots: &[Hash], expected: &E
     }
     let set = set.ok_or(Refusal::UnprovenInput)?;
     let witness = set.id();
-    let mut paid = false;
-    let last = pkg.hops.len().checked_sub(1).ok_or(Refusal::NotPaid)?;
     let soon = now.saturating_add(margin);
-    for (h, hop) in pkg.hops.iter().enumerate() {
-        let body = &hop.body;
+    let mut last: Walked = Vec::new();
+    if steps.is_empty() {
+        return Err(Refusal::NotPaid);
+    }
+    for (body, auth) in steps {
         if body.witness != witness {
             return Err(Refusal::WrongWitness);
+        }
+        if body.inputs.is_empty() || body.inputs.len() as u32 > max_io {
+            return Err(Refusal::Shape("a witnessed spend consumes between one and max_io notes"));
         }
         let mut amount: i128 = 0;
         let mut expiry = u64::MAX;
         let mut asset = None;
-        if body.inputs.len() as u32 > max_io {
-            return Err(Refusal::Shape("a witnessed spend consumes between one and max_io notes"));
-        }
         for (i, (c, n)) in body.inputs.iter().enumerate() {
             if body.inputs[..i].iter().any(|(x, y)| x == c || y == n) {
                 return Err(Refusal::Shape("the same note or nullifier twice in one spend"));
@@ -1201,7 +1218,7 @@ pub fn verify_package(chain_id: u32, pkg: &Package, roots: &[Hash], expected: &E
             expiry = expiry.min(lock.expires_at_epoch);
             asset = Some(note.asset);
         }
-        let asset = asset.ok_or(Refusal::Shape("a witnessed spend consumes between one and max_io notes"))?;
+        let asset = asset.ok_or(Refusal::UnprovenInput)?;
         let created = check_shape(body, max_io, amount, &asset).map_err(|e| match e {
             "value not conserved" | "a witnessed spend moves one asset" | "output overflow" => Refusal::NotConserved,
             other => Refusal::Shape(other),
@@ -1214,46 +1231,239 @@ pub fn verify_package(chain_id: u32, pkg: &Package, roots: &[Hash], expected: &E
                 return Err(Refusal::Shape("an output's nullifier is spent or declared"));
             }
         }
-        // The frame has to survive until someone syncs, and to the end of
-        // the lock it spends, and the node's door has to take it.
-        if expiry < soon || hop.valid_until_epoch < soon {
+        if expiry < soon {
             return Err(Refusal::ExpiresTooSoon);
         }
-        if hop.valid_until_epoch < expiry.saturating_sub(margin) {
-            return Err(Refusal::FrameTooShort);
-        }
-        if hop.valid_until_epoch > now.saturating_add(MAX_LOCK_EPOCHS) {
-            return Err(Refusal::FrameTooLong);
-        }
         let digest = body.digest(chain_id);
-        quorum(&set, &hop.cert, &cosign_message(chain_id, &witness, &body.nullifiers(), &digest)).map_err(Refusal::BadCertificate)?;
-        let auth = zyn_vm::auth::Authorization {
-            chain_id,
-            vm_id: zyn_vm::zvm::vm_id::<ObjectVm>(),
-            valid_until_epoch: hop.valid_until_epoch,
-        };
-        match zyn_vm::verify::signer_of::<ObjectVm>(&hop.credential, &auth, &hop.intent()) {
-            Ok(a) if a == body.spender => {}
-            _ => return Err(Refusal::BadSignature),
+        match auth {
+            StepAuth::Hop(hop) => {
+                // The frame has to survive until someone syncs, and to the
+                // end of the lock it spends, and the node's door has to take it.
+                if hop.valid_until_epoch < soon {
+                    return Err(Refusal::ExpiresTooSoon);
+                }
+                if hop.valid_until_epoch < expiry.saturating_sub(margin) {
+                    return Err(Refusal::FrameTooShort);
+                }
+                if hop.valid_until_epoch > now.saturating_add(MAX_LOCK_EPOCHS) {
+                    return Err(Refusal::FrameTooLong);
+                }
+                quorum(&set, &hop.cert, &cosign_message(chain_id, &witness, &body.nullifiers(), &digest)).map_err(Refusal::BadCertificate)?;
+                let auth = zyn_vm::auth::Authorization { chain_id, vm_id: zyn_vm::zvm::vm_id::<ObjectVm>(), valid_until_epoch: hop.valid_until_epoch };
+                match zyn_vm::verify::signer_of::<ObjectVm>(&hop.credential, &auth, &hop.intent()) {
+                    Ok(a) if a == body.spender => {}
+                    _ => return Err(Refusal::BadSignature),
+                }
+            }
+            StepAuth::Request { key, signature } => {
+                if zyn_vm::auth::account_of(zyn_vm::auth::Scheme::Ed25519, *key) != body.spender {
+                    return Err(Refusal::BadSignature);
+                }
+                let ok = ed25519_dalek::VerifyingKey::from_bytes(key)
+                    .map(|vk| vk.verify_strict(&request_message(chain_id, &witness, &digest), &ed25519_dalek::Signature::from_bytes(signature)).is_ok())
+                    .unwrap_or(false);
+                if !ok {
+                    return Err(Refusal::BadSignature);
+                }
+            }
         }
         for (c, _) in &body.inputs {
             avail.remove(c);
         }
+        last.clear();
         for ((c, note), o) in created.into_iter().zip(&body.outputs) {
-            let lock = Lock { owner: note.owner, witness, expires_at_epoch: expiry, nullifier: o.nullifier };
-            if h == last && note == expected.note {
-                if o.nullifier != expected.nullifier {
-                    return Err(Refusal::WrongNullifier);
-                }
-                paid = true;
-            }
             commitments.push(c);
             nullifiers.push(o.nullifier);
-            avail.insert(c, (note, lock));
+            avail.insert(c, (note, Lock { owner: note.owner, witness, expires_at_epoch: expiry, nullifier: o.nullifier }));
+            last.push((note, o.nullifier));
         }
     }
-    if !paid {
-        return Err(Refusal::NotPaid);
+    Ok((set, last))
+}
+
+/// Check a payment offline. `roots` are snapshot roots the recipient holds;
+/// `now` is the latest epoch they know of, `margin` how many epochs they need
+/// to sync in time, and `max_io` the chain's limit on notes per intent.
+///
+/// Each body is held to [`check_shape`], the same function the chain applies,
+/// and to what the chain would check against the notes this package itself
+/// creates and retires. Every hop's frame must still be open at
+/// `now + margin`, run to within `margin` of its lock's expiry, and fit the
+/// node door's window. The last hop must pay `expected`.
+pub fn verify_package(chain_id: u32, pkg: &Package, roots: &[Hash], expected: &Expected, now: u64, margin: u64, max_io: u32) -> Result<(), Refusal> {
+    let steps: Vec<(&Body, StepAuth)> = pkg.hops.iter().map(|h| (&h.body, StepAuth::Hop(h))).collect();
+    let (_, last) = walk(chain_id, &pkg.proofs, &steps, roots, now, margin, max_io)?;
+    match last.iter().find(|(note, _)| note == &expected.note) {
+        Some((_, n)) if n == &expected.nullifier => Ok(()),
+        Some(_) => Err(Refusal::WrongNullifier),
+        None => Err(Refusal::NotPaid),
     }
-    Ok(())
+}
+
+/// What a witness is asked to countersign: the notes' proofs, the settled
+/// hops that made any note not under a snapshot, and the new body with its
+/// owner's request signature.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct CosignRequest {
+    pub chain_id: u32,
+    pub proofs: Vec<(LockProof, Note)>,
+    pub hops: Vec<Hop>,
+    pub body: Body,
+    pub key: [u8; 32],
+    pub signature: [u8; 64],
+}
+
+/// The witness's check before it records anything: the request is a real
+/// spend, by its owner, of notes locked to `set` under a root the witness
+/// holds, that the chain would accept for its shape. Returns the nullifiers
+/// and digest to countersign.
+pub fn verify_request(req: &CosignRequest, set: &WitnessSet, roots: &[Hash], now: u64, margin: u64, max_io: u32) -> Result<(Vec<Hash>, Hash), Refusal> {
+    let mut steps: Vec<(&Body, StepAuth)> = req.hops.iter().map(|h| (&h.body, StepAuth::Hop(h))).collect();
+    steps.push((&req.body, StepAuth::Request { key: &req.key, signature: &req.signature }));
+    let (s, _) = walk(req.chain_id, &req.proofs, &steps, roots, now, margin, max_io)?;
+    if s.id() != set.id() {
+        return Err(Refusal::WrongWitness);
+    }
+    Ok((req.body.nullifiers(), req.body.digest(req.chain_id)))
+}
+
+// --- The wire form of proofs, hops and requests ---------------------------
+
+const MAX_STEPS: usize = 64;
+
+fn encode_path(e: &mut Encoder, p: &[ProofStep]) {
+    e.u32(p.len() as u32);
+    for s in p {
+        e.bytes(&s.sibling).u8(s.node_is_right as u8);
+    }
+}
+
+fn decode_path(d: &mut Decoder) -> Option<Vec<ProofStep>> {
+    let n = d.u32().ok()? as usize;
+    if n > 64 {
+        return None;
+    }
+    let mut v = Vec::with_capacity(n);
+    for _ in 0..n {
+        let sibling = d.hash().ok()?;
+        let node_is_right = match d.u8().ok()? {
+            0 => false,
+            1 => true,
+            _ => return None,
+        };
+        v.push(ProofStep { sibling, node_is_right });
+    }
+    Some(v)
+}
+
+impl LockProof {
+    pub fn encode(&self, e: &mut Encoder) {
+        e.u64(self.epoch).bytes(&self.root).u32(self.sections.len() as u32);
+        for s in &self.sections {
+            e.bytes(s);
+        }
+        encode_lock(e, &self.commitment, &self.lock);
+        encode_path(e, &self.lock_path);
+        encode_bond(e, &self.lock.witness, &self.bond);
+        encode_path(e, &self.bond_path);
+        e.bytes(&self.locks_root).bytes(&self.retired_root).bytes(&self.claimed_root);
+    }
+
+    pub fn decode(d: &mut Decoder) -> Option<LockProof> {
+        let epoch = d.u64().ok()?;
+        let root = d.hash().ok()?;
+        let n = d.u32().ok()? as usize;
+        if n > 64 {
+            return None;
+        }
+        let mut sections = Vec::with_capacity(n);
+        for _ in 0..n {
+            sections.push(d.hash().ok()?);
+        }
+        let (commitment, lock) = decode_lock(d)?;
+        let lock_path = decode_path(d)?;
+        let (_, bond) = decode_bond(d)?;
+        let bond_path = decode_path(d)?;
+        Some(LockProof { epoch, root, sections, commitment, lock, lock_path, bond, bond_path, locks_root: d.hash().ok()?, retired_root: d.hash().ok()?, claimed_root: d.hash().ok()? })
+    }
+}
+
+fn encode_note(e: &mut Encoder, n: &Note) {
+    e.bytes(&n.asset).fixed(n.amount).bytes(&n.owner).bytes(&n.nonce);
+}
+
+fn decode_note(d: &mut Decoder) -> Option<Note> {
+    Some(Note { asset: d.hash().ok()?, amount: d.fixed().ok()?, owner: d.account().ok()?, nonce: d.hash().ok()? })
+}
+
+impl Hop {
+    /// Only Ed25519 frames: what Nap and the CLI sign with.
+    pub fn encode(&self, e: &mut Encoder) -> Option<()> {
+        let zyn_vm::verify::Credential::Ed25519 { key, signature } = &self.credential else {
+            return None;
+        };
+        self.body.encode(e);
+        encode_cert(e, &self.cert);
+        e.u64(self.valid_until_epoch).bytes(key).bytes(signature);
+        Some(())
+    }
+
+    pub fn decode(d: &mut Decoder) -> Option<Hop> {
+        let body = Body::decode(d)?;
+        let cert = decode_cert(d)?;
+        let valid_until_epoch = d.u64().ok()?;
+        let key = d.hash().ok()?;
+        let signature = d.array::<64>().ok()?;
+        Some(Hop { body, cert, valid_until_epoch, credential: zyn_vm::verify::Credential::Ed25519 { key, signature } })
+    }
+}
+
+impl CosignRequest {
+    /// `"ZYNWIT1" 02 ‖ chain ‖ proofs ‖ hops ‖ body ‖ key ‖ signature`.
+    pub fn encode(&self) -> Option<Vec<u8>> {
+        let mut e = Encoder::new();
+        e.bytes(b"ZYNWIT1\x02").u32(self.chain_id).u32(self.proofs.len() as u32);
+        for (p, n) in &self.proofs {
+            p.encode(&mut e);
+            encode_note(&mut e, n);
+        }
+        e.u32(self.hops.len() as u32);
+        for h in &self.hops {
+            h.encode(&mut e)?;
+        }
+        self.body.encode(&mut e);
+        e.bytes(&self.key).bytes(&self.signature);
+        Some(e.finish().to_vec())
+    }
+
+    pub fn decode(b: &[u8]) -> Option<CosignRequest> {
+        let mut d = Decoder::new(b);
+        if d.take_bytes(8).ok()? != b"ZYNWIT1\x02" {
+            return None;
+        }
+        let chain_id = d.u32().ok()?;
+        let n = d.u32().ok()? as usize;
+        if n > MAX_STEPS {
+            return None;
+        }
+        let mut proofs = Vec::with_capacity(n);
+        for _ in 0..n {
+            proofs.push((LockProof::decode(&mut d)?, decode_note(&mut d)?));
+        }
+        let n = d.u32().ok()? as usize;
+        if n > MAX_STEPS {
+            return None;
+        }
+        let mut hops = Vec::with_capacity(n);
+        for _ in 0..n {
+            hops.push(Hop::decode(&mut d)?);
+        }
+        let body = Body::decode(&mut d)?;
+        let key = d.hash().ok()?;
+        let signature = d.array::<64>().ok()?;
+        if d.remaining() != 0 {
+            return None;
+        }
+        Some(CosignRequest { chain_id, proofs, hops, body, key, signature })
+    }
 }

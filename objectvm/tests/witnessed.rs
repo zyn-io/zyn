@@ -982,3 +982,65 @@ fn a_chained_package_with_a_short_middle_frame_is_refused() {
     let auth = Authorization { chain_id: CHAIN, vm_id: zyn_vm::zvm::vm_id::<ObjectVm>(), valid_until_epoch: late.hops[0].valid_until_epoch };
     assert!(auth.is_live(&c.vm).is_err());
 }
+
+fn request(c: &Chain, payer: &SigningKey, proofs: Vec<(witness::LockProof, Note)>, hops: Vec<Hop>, body: &Body) -> witness::CosignRequest {
+    let msg = witness::request_message(CHAIN, &body.witness, &body.digest(CHAIN));
+    let _ = c;
+    witness::CosignRequest { chain_id: CHAIN, proofs, hops, body: body.clone(), key: payer.verifying_key().to_bytes(), signature: payer.sign(&msg).to_bytes() }
+}
+
+/// A witness records a nullifier only for a real, owner-signed spend of a
+/// note locked to it, so a stranger cannot burn someone's nullifiers and
+/// freeze their notes until expiry.
+#[test]
+fn a_witness_request_must_be_the_owners_signed_spend_of_a_note_locked_to_it() {
+    let (mut c, note_c, note) = Chain::alice_locked(10_000, 20_000);
+    let (a, b, carol) = (c.a(), c.b(), c.c());
+    let proof = witness::prove_lock(&c.vm, &note_c).unwrap();
+    let roots: Vec<Hash> = c.vm.witness.roots.iter().map(|(_, r)| *r).collect();
+    let (keys, k) = c.set();
+    let set = witness::WitnessSet { keys, threshold: k };
+    let body = c.body(a, &[note_c], &[(b, 3), (a, 7)]);
+    let check = |r: &witness::CosignRequest| witness::verify_request(r, &set, &roots, 0, 100, 16);
+
+    let good = request(&c, &c.alice, vec![(proof.clone(), note)], vec![], &body);
+    assert_eq!(check(&good), Ok((body.nullifiers(), body.digest(CHAIN))));
+    let bytes = good.encode().unwrap();
+    assert_eq!(witness::CosignRequest::decode(&bytes).as_ref(), Some(&good));
+    for cut in 0..bytes.len() {
+        assert!(witness::CosignRequest::decode(&bytes[..cut]).is_none(), "a {cut}-byte prefix decoded");
+    }
+
+    // Unsigned, or signed by a stranger, or by the owner over another body.
+    let mut unsigned = good.clone();
+    unsigned.signature = [0; 64];
+    assert_eq!(check(&unsigned), Err(Refusal::BadSignature));
+    let stranger = request(&c, &c.bob, vec![(proof.clone(), note)], vec![], &body);
+    assert_eq!(check(&stranger), Err(Refusal::BadSignature));
+    let mut swapped = good.clone();
+    swapped.body = c.body(a, &[note_c], &[(carol, 3), (a, 7)]);
+    assert_eq!(check(&swapped), Err(Refusal::BadSignature));
+    // Without the lock proof, or under a root the witness does not hold.
+    let bare = request(&c, &c.alice, vec![], vec![], &body);
+    assert_eq!(check(&bare), Err(Refusal::UnprovenInput));
+    assert_eq!(witness::verify_request(&good, &set, &[[3; 32]], 0, 100, 16), Err(Refusal::UnknownRoot));
+    // Another witness set is not asked to vouch for this one's notes.
+    let other = witness::WitnessSet { keys: vec![key(0x91).verifying_key().to_bytes()], threshold: 1 };
+    assert_eq!(witness::verify_request(&good, &other, &roots, 0, 100, 16), Err(Refusal::WrongWitness));
+    // A body the chain would refuse is not countersigned either.
+    let mut bad = body.clone();
+    bad.outputs[0].output.enc.ciphertext.clear();
+    let bad = request(&c, &c.alice, vec![(proof.clone(), note)], vec![], &bad);
+    assert!(matches!(check(&bad), Err(Refusal::Shape(_))));
+
+    // A note received offline: the request carries the hop that made it.
+    let hop = c.hop(&c.alice, &body, &[0, 1], 10_000);
+    let bob_note = commitment(&body.outputs[0].output.note).unwrap();
+    let onward = c.body(b, &[bob_note], &[(carol, 3)]);
+    let chained = request(&c, &c.bob, vec![(proof.clone(), note)], vec![hop.clone()], &onward);
+    assert_eq!(check(&chained).map(|(n, _)| n), Ok(onward.nullifiers()));
+    let mut uncertified = hop;
+    uncertified.cert.truncate(1);
+    let chained = request(&c, &c.bob, vec![(proof, note)], vec![uncertified], &onward);
+    assert!(matches!(check(&chained), Err(Refusal::BadCertificate(_))));
+}
