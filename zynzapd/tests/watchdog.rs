@@ -10,13 +10,26 @@ use std::time::{Duration, Instant};
 
 type Log = Arc<Mutex<Vec<(String, String)>>>;
 
+/// These tests start real processes on ports picked by `free_port`, which
+/// releases the port before the process binds it. Run in parallel, two tests
+/// can be handed the same port, and a target meant to be dead answers. One at
+/// a time, they cannot.
+static SERIAL: Mutex<()> = Mutex::new(());
+
+fn serial() -> std::sync::MutexGuard<'static, ()> {
+    SERIAL.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 fn free_port() -> u16 {
     TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
 }
 
-/// Records request line + body of everything it is sent; answers 200.
-fn fake(port: u16) -> Log {
-    let l = TcpListener::bind(("127.0.0.1", port)).unwrap();
+/// Records request line + body of everything it is sent; answers 200. Binds
+/// its own port and returns it: picking a port first and binding it later
+/// fails now and then with AddrInUse (macOS keeps a just-closed port busy).
+fn fake() -> (u16, Log) {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
     let got: Log = Arc::new(Mutex::new(Vec::new()));
     let g = Arc::clone(&got);
     std::thread::spawn(move || {
@@ -46,7 +59,7 @@ fn fake(port: u16) -> Log {
             }
         }
     });
-    got
+    (port, got)
 }
 
 struct Proc(Child);
@@ -86,9 +99,9 @@ const TOKEN: &str = "555555555:AAEfaketokenfaketokenfaketoken0123";
 
 #[test]
 fn a_dead_target_alerts_through_the_relay_with_the_key() {
-    let (rp, tp) = (free_port(), free_port());
-    let relay = fake(rp);
-    let tg = fake(tp);
+    let _serial = serial();
+    let (rp, relay) = fake();
+    let (tp, tg) = fake();
     let dead = free_port();
     let _w = watchdog("hetzner", &[
         ("ZYN_WATCH_TARGETS", format!("node|contabo node|http://127.0.0.1:{dead}/")),
@@ -107,8 +120,8 @@ fn a_dead_target_alerts_through_the_relay_with_the_key() {
 
 #[test]
 fn with_the_relay_down_it_falls_back_to_telegram() {
-    let tp = free_port();
-    let tg = fake(tp);
+    let _serial = serial();
+    let (tp, tg) = fake();
     let _w = watchdog("contabo", &[
         ("ZYN_WATCH_TARGETS", format!("relay|hetzner relay|http://127.0.0.1:{}/health", free_port())),
         ("ZYN_WATCH_RELAY", format!("http://127.0.0.1:{}/alert", free_port())), // nothing there
@@ -124,8 +137,8 @@ fn with_the_relay_down_it_falls_back_to_telegram() {
 
 #[test]
 fn two_watchers_notice_each_other_dying() {
-    let tp = free_port();
-    let tg = fake(tp);
+    let _serial = serial();
+    let (tp, tg) = fake();
     let (la, lb) = (free_port(), free_port());
     let common = |name: &str, mine: u16, theirs: u16| {
         watchdog(name, &[
