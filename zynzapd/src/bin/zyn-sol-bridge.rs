@@ -327,7 +327,7 @@ impl Bridge {
     /// deposits first — every exit (BR-4).
     fn refused(&self, sig: &str, what: &str, receipts: &str) {
         let why: String = receipts.chars().take(160).collect();
-        eprintln!("zyn-sol-bridge: ALERT the ledger refused deposit {sig} ({what}) — {why}; listed in refused-deposits.jsonl, NOT credited");
+        zynzapd::alert_line!("sol bridge", "zyn-sol-bridge: ALERT the ledger refused deposit {sig} ({what}) — {why}; listed in refused-deposits.jsonl, NOT credited");
         use std::io::Write as _;
         if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(self.state.join("refused-deposits.jsonl")) {
             let _ = writeln!(f, "{}", json!({ "signature": sig, "what": what, "why": why }));
@@ -431,7 +431,7 @@ impl Bridge {
     fn set_aside(&self, covers: &[u32], positions: &[usize], why: &str) -> Result<(), String> {
         for &i in positions {
             let Some(index) = covers.get(i) else { continue };
-            eprintln!("zyn-sol-bridge: ALERT exit {index} cannot be paid ({why}); set aside in {} — the others go", self.stuck_path().display());
+            zynzapd::alert_line!("sol bridge", "zyn-sol-bridge: ALERT exit {index} cannot be paid ({why}); set aside in {} — the others go", self.stuck_path().display());
             mark_stuck(&self.stuck_path(), *index, why)?;
         }
         Ok(())
@@ -474,7 +474,7 @@ impl Bridge {
                     for index in &f.covers {
                         let r = self.submit(&Op::SettleExit { program: program::settle_exit(), index: *index, txid: tx_ref(&f.signature) })?;
                         if r.contains("Refused") && !r.contains("already settled") {
-                            eprintln!("zyn-sol-bridge: SETTLEMENT REFUSED — exit {index} was paid by {} and the ledger will not record it: {r}. Nothing more is paid until it is.", f.signature);
+                            zynzapd::alert_line!("sol bridge", "zyn-sol-bridge: SETTLEMENT REFUSED — exit {index} was paid by {} and the ledger will not record it: {r}. Nothing more is paid until it is.", f.signature);
                             refused = true;
                         }
                     }
@@ -669,7 +669,7 @@ impl Bridge {
         for index in covers.as_array().into_iter().flatten().filter_map(Value::as_u64) {
             let r = self.submit(&Op::SettleExit { program: program::settle_exit(), index: index as u32, txid: tx_ref(sig) })?;
             if r.contains("Refused") && !r.contains("already settled") {
-                eprintln!("zyn-sol-bridge: SETTLEMENT REFUSED — exit {index} was paid by {sig} and the ledger will not record it: {r}. Nothing more is proposed until it is.");
+                zynzapd::alert_line!("sol bridge", "zyn-sol-bridge: SETTLEMENT REFUSED — exit {index} was paid by {sig} and the ledger will not record it: {r}. Nothing more is proposed until it is.");
                 ok = false;
             }
         }
@@ -903,7 +903,7 @@ impl Bridge {
                         let r = self.submit(&Op::SettleExit { program: program::settle_exit(), index: *index, txid: tx_ref(&sig) })?;
                         if r.contains("Refused") && !r.contains("already settled") {
                             // Kept, so the note is not inserted a second time.
-                            eprintln!("zyn-sol-bridge: SETTLEMENT REFUSED — private exit {index} is in the pool ({sig}) and the ledger will not record it: {r}");
+                            zynzapd::alert_line!("sol bridge", "zyn-sol-bridge: SETTLEMENT REFUSED — private exit {index} is in the pool ({sig}) and the ledger will not record it: {r}");
                         } else {
                             println!("out: private exit {index} final — note in the pool ({sig})");
                             sent.remove(&key);
@@ -1254,6 +1254,10 @@ fn main() {
         }
         "once" => b.once(),
         "run" => {
+            zynzapd::alert::init(std::env::var("ZYN_CHAIN_ID").ok().and_then(|v| v.parse().ok()).unwrap_or(0));
+            if let Ok(l) = std::env::var("ZYN_HEALTH_LISTEN") {
+                zynzapd::alert::serve_health(&l);
+            }
             if let (Some(program), Some(keyfile)) = (b.pool_program.clone(), b.pool_key.clone()) {
                 let relay = Relay {
                     agent: b.agent.clone(),
@@ -1270,8 +1274,12 @@ fn main() {
             }
             let every: u64 = env("ZYN_SOL_POLL", "20").parse().unwrap_or(20);
             loop {
-                if let Err(e) = b.once() {
-                    eprintln!("zyn-sol-bridge: {e}");
+                match b.once() {
+                    Ok(()) => zynzapd::alert::report("sol bridge", Ok(0)),
+                    Err(e) => {
+                        eprintln!("zyn-sol-bridge: {e}");
+                        zynzapd::alert::report("sol bridge", Err(e));
+                    }
                 }
                 std::thread::sleep(Duration::from_secs(every));
             }

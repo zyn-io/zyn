@@ -272,10 +272,19 @@ fn door_refusal(vm: &ObjectVm, op: &Op, expiry: u64) -> Option<&'static str> {
 static HALT: std::sync::OnceLock<Mutex<Option<String>>> = std::sync::OnceLock::new();
 
 fn halt(reason: String) {
+    halt_with(reason, true);
+}
+
+/// `announce` false when the caller posts the alert itself, synchronously
+/// (`stop_for_good`, which exits right after and must not lose the post).
+fn halt_with(reason: String, announce: bool) {
     let h = HALT.get_or_init(|| Mutex::new(None));
-    let mut g = h.lock().unwrap();
+    let mut g = h.lock().unwrap_or_else(|p| p.into_inner());
     if g.is_none() {
         eprintln!("zyn-object-node: HALTED — {reason}. No intent is accepted and no epoch seals until an operator fixes this and restarts the node.");
+        if announce {
+            zynzapd::alert::raise("sequencer HALT", &format!("{reason}. No intent is accepted and no epoch seals until an operator fixes this and restarts the node."));
+        }
         *g = Some(reason);
     }
 }
@@ -342,7 +351,7 @@ fn stop_for_good(dir: &str, chain: u32, reason: &str, at: Option<(u64, u64)>) {
     if let Err(e) = write_halt_file(dir, chain, reason, at) {
         eprintln!("zyn-object-node: ALERT could not write {}: {e}", halt_file(dir, chain).display());
     }
-    halt(reason.to_string());
+    halt_with(reason.to_string(), false);
     eprintln!("zyn-object-node: ALERT chain {chain} stopped: {reason}");
     if let Some(url) = std::env::var("ZYN_ALERT_URL").ok().filter(|u| !u.is_empty()) {
         use zynzapd::alert::Sink as _;
@@ -3717,6 +3726,10 @@ fn save_note_trees(dir: &str, chain: u32, notes: &zyn_custody::shielded::PoolSto
 
 fn main() {
     let chain: u32 = env("ZYN_CHAIN_ID", "212").parse().unwrap_or(212);
+    zynzapd::alert::init(chain);
+    if let Ok(l) = std::env::var("ZYN_HEALTH_LISTEN") {
+        zynzapd::alert::serve_health(&l);
+    }
     let listen = env("ZYN_LISTEN", "127.0.0.1:8399");
     let dir = env("ZYN_DATA_DIR", "./object-data");
     let epoch_secs: u64 = env("ZYN_EPOCH_SECS", "10").parse().unwrap_or(10);
@@ -4333,10 +4346,12 @@ fn main() {
         // for good, loudly, with the halt file a restart honours.
         std::thread::spawn(move || loop {
             let pass = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let mut scan_err: Option<String> = None;
                 let tip = match zebra.tip() {
                     Ok(t) => t,
                     Err(e) => {
                         eprintln!("zyn-object-node: cannot read the Zcash tip: {e}");
+                        zynzapd::alert::report("vault scan", Err(format!("cannot read the Zcash tip: {e}")));
                         std::thread::sleep(std::time::Duration::from_secs(30));
                         return;
                     }
@@ -4361,6 +4376,7 @@ fn main() {
                         }
                         Err(e) => {
                             eprintln!("zyn-object-node: note tree catch-up stopped: {e:?}");
+                            scan_err = Some(format!("note tree catch-up stopped: {e:?}"));
                             if let Ok(mut g) = sync_writer.lock() {
                                 g.error = format!("catch-up stopped: {e:?}");
                             }
@@ -4407,6 +4423,7 @@ fn main() {
                                 }
                                 Err(e) => {
                                     eprintln!("zyn-object-node: BRIDGE PASS FAILED: {e}");
+                                    scan_err = Some(format!("deposit bridge pass failed: {e}"));
                                     if let Ok(mut g) = sync_writer.lock() {
                                         g.error = e.chars().take(200).collect();
                                     }
@@ -4423,6 +4440,10 @@ fn main() {
                         }
                     }
                 }
+                zynzapd::alert::report("vault scan", match scan_err {
+                    Some(e) => Err(e),
+                    None => Ok(synced),
+                });
                 std::thread::sleep(std::time::Duration::from_secs(30));
             }));
             if pass.is_err() {
@@ -4533,6 +4554,7 @@ fn main() {
             // carries them, so they wait that pass too.
             let just_confirmed = matches!(polled, Ok(Some(_)));
             let pass_ok = polled.is_ok();
+            zynzapd::alert::report("anchor pass", polled.as_ref().map(|c| c.as_ref().map_or(0, |c| c.height)).map_err(|e| e.clone()));
             let hold = waiting_exits && (settler.in_flight().is_some() || just_confirmed);
             // A pass can propose, confirm or drop epochs: keep disk in step.
             if let Ok(n) = node.lock() {
@@ -4583,10 +4605,13 @@ fn main() {
                             );
                             publisher.queue(files);
                         }
-                        Err(e) => eprintln!(
-                            "zyn-object-node: could not write the bundle for epoch {}: {e}",
-                            c.anchor.checkpoint.epoch
-                        ),
+                        Err(e) => {
+                            eprintln!(
+                                "zyn-object-node: could not write the bundle for epoch {}: {e}",
+                                c.anchor.checkpoint.epoch
+                            );
+                            zynzapd::alert::raise("DA bundle", &format!("could not write the bundle for anchored epoch {}: {e}", c.anchor.checkpoint.epoch));
+                        }
                     }
                 }
                 Ok(None) => {}
@@ -4614,9 +4639,15 @@ fn main() {
                         .map_err(|_| "node lock poisoned".to_string())
                         .and_then(|exits| ex.poll_once(&exits, hold));
                     match vm_ops {
-                        Ok(ops) => ops,
+                        Ok(ops) => {
+                            // Good only on the success branch: a failed pass
+                            // must stay failed, not be cleared on the next line.
+                            zynzapd::alert::report("zcash exits", Ok(0));
+                            ops
+                        }
                         Err(e) => {
                             eprintln!("zyn-object-node: exit pass failed: {e}");
+                            zynzapd::alert::report("zcash exits", Err(e));
                             Vec::new()
                         }
                     }
@@ -4642,6 +4673,7 @@ fn main() {
                             "zyn-object-node: SETTLEMENT REFUSED by the ledger: {receipts:?} — \
                              Zcash has paid this exit and the chain still says it is owed"
                         );
+                        zynzapd::alert::raise("zcash exits", &format!("SETTLEMENT REFUSED by the ledger: {receipts:?} — Zcash has paid this exit and the chain still says it is owed"));
                     }
                 }
                 if !ops.is_empty() {
@@ -4658,7 +4690,42 @@ fn main() {
                         publisher.pending_len()
                     ),
                     Ok(_) => {}
-                    Err(e) => eprintln!("zyn-object-node: DA mirror push failed: {e}"),
+                    Err(e) => {
+                        eprintln!("zyn-object-node: DA mirror push failed: {e}");
+                        zynzapd::alert::report("da mirrors", Err(e.to_string()));
+                    }
+                }
+                if publisher.pending_len() == 0 {
+                    zynzapd::alert::report("da mirrors", Ok(0));
+                }
+            }
+        });
+    }
+
+    // Two clocks the other threads cannot see: a seal that has not come
+    // though intents were accepted, and epochs sealed that no anchor has
+    // carried to Zcash. Neither is a failing pass; each is work waiting while
+    // nothing moves. A halted node says so itself (`halt`), so it is skipped
+    // here rather than announced twice.
+    {
+        let node = Arc::clone(&node);
+        let seal_secs: u64 = env("ZYN_SEAL_STALL_SECS", "300").parse().unwrap_or(300);
+        let anchor_secs: u64 = env("ZYN_ANCHOR_STALL_SECS", "3600").parse().unwrap_or(3600);
+        std::thread::spawn(move || {
+            let mut seal = zynzapd::alert::Stall::new(seal_secs);
+            let mut anchor = zynzapd::alert::Stall::new(anchor_secs);
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(10));
+                if halted().is_some() {
+                    continue;
+                }
+                let now = now_secs();
+                let Ok(n) = node.lock() else { continue };
+                let (epoch, unsealed, waiting) = (n.state().epoch, n.unsealed(), n.pending().len() as u64);
+                drop(n);
+                zynzapd::alert::report("seal", seal.observe(epoch, unsealed > 0, now));
+                if anchors {
+                    zynzapd::alert::report("anchor lag", anchor.observe(epoch.saturating_sub(waiting), waiting > 0, now));
                 }
             }
         });

@@ -255,7 +255,7 @@ impl Bridge {
                     for index in &f.covers {
                         let r = self.submit(&Op::SettleExit { program: program::settle_exit(), index: *index, txid: tx_ref(&txid) })?;
                         if r.contains("Refused") && !r.contains("already settled") {
-                            eprintln!("zyn-btc-bridge: SETTLEMENT REFUSED — exit {index} was paid by {} and the ledger will not record it: {r}. Nothing more is paid until it is.", f.txid);
+                            zynzapd::alert_line!("btc bridge", "zyn-btc-bridge: SETTLEMENT REFUSED — exit {index} was paid by {} and the ledger will not record it: {r}. Nothing more is paid until it is.", f.txid);
                             refused = true;
                         }
                     }
@@ -395,10 +395,18 @@ fn main() {
         }
         "once" => b.once(),
         "run" => {
+            zynzapd::alert::init(std::env::var("ZYN_CHAIN_ID").ok().and_then(|v| v.parse().ok()).unwrap_or(0));
+            if let Ok(l) = std::env::var("ZYN_HEALTH_LISTEN") {
+                zynzapd::alert::serve_health(&l);
+            }
             let every: u64 = env("ZYN_BTC_POLL", "60").parse().unwrap_or(60);
             loop {
-                if let Err(e) = b.once() {
-                    eprintln!("zyn-btc-bridge: {e}");
+                match b.once() {
+                    Ok(()) => zynzapd::alert::report("btc bridge", Ok(0)),
+                    Err(e) => {
+                        eprintln!("zyn-btc-bridge: {e}");
+                        zynzapd::alert::report("btc bridge", Err(e));
+                    }
                 }
                 std::thread::sleep(Duration::from_secs(every));
             }

@@ -482,7 +482,7 @@ impl Bridge {
         if !drop.is_empty() {
             let path = self.state.join("stuck-exits.json");
             for &i in &drop {
-                eprintln!("zyn-eth-bridge: ALERT exit {} cannot be paid (the vault would revert); set aside in {} — the others go", covers[i], path.display());
+                zynzapd::alert_line!("eth bridge", "zyn-eth-bridge: ALERT exit {} cannot be paid (the vault would revert); set aside in {} — the others go", covers[i], path.display());
                 zynzapd::sol_bridge::mark_stuck(&path, covers[i] as u32, "the vault would revert this payout")?;
             }
             payouts = keep.iter().map(|i| payouts[*i]).collect();
@@ -525,7 +525,7 @@ impl Bridge {
         for index in covers.as_array().into_iter().flatten().filter_map(Value::as_u64) {
             let r = self.submit(&Op::SettleExit { program: program::settle_exit(), index: index as u32, txid })?;
             if r.contains("Refused") && !r.contains("already settled") {
-                eprintln!("zyn-eth-bridge: SETTLEMENT REFUSED — exit {index} was paid by {tx} and the ledger will not record it: {r}. Nothing more is paid until it is.");
+                zynzapd::alert_line!("eth bridge", "zyn-eth-bridge: SETTLEMENT REFUSED — exit {index} was paid by {tx} and the ledger will not record it: {r}. Nothing more is paid until it is.");
                 ok = false;
             }
         }
@@ -766,10 +766,18 @@ fn main() {
         }
         "once" => b.once(),
         "run" => {
+            zynzapd::alert::init(std::env::var("ZYN_CHAIN_ID").ok().and_then(|v| v.parse().ok()).unwrap_or(0));
+            if let Ok(l) = std::env::var("ZYN_HEALTH_LISTEN") {
+                zynzapd::alert::serve_health(&l);
+            }
             let every: u64 = env("ZYN_ETH_POLL", "20").parse().unwrap_or(20);
             loop {
-                if let Err(e) = b.once() {
-                    eprintln!("zyn-eth-bridge: {e}");
+                match b.once() {
+                    Ok(()) => zynzapd::alert::report("eth bridge", Ok(0)),
+                    Err(e) => {
+                        eprintln!("zyn-eth-bridge: {e}");
+                        zynzapd::alert::report("eth bridge", Err(e));
+                    }
                 }
                 std::thread::sleep(Duration::from_secs(every));
             }
