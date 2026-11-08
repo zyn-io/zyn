@@ -102,6 +102,15 @@ impl From<SigningError> for CustodyError {
     }
 }
 
+/// Log a spend-round refusal the policy has not already logged (its own
+/// refusals are logged where they are decided, with the outflows).
+fn logged(round: &str, e: CustodyError) -> CustodyError {
+    if !matches!(e, CustodyError::Refused(_)) {
+        eprintln!("zyn-custodian: refused spend round {}: {}", round, e);
+    }
+    e
+}
+
 impl Participant {
     /// A share with no spend policy, serving the blind ops: the behaviour
     /// before CU-1, and what the in-process quorum and tests use.
@@ -184,6 +193,16 @@ impl Participant {
         now: u64,
         rng: &mut R,
     ) -> Result<Vec<frost_core::round1::SigningCommitments<crate::ceremony::Zcash>>, CustodyError> {
+        self.spend_round1_inner(request_id, request, now, rng).map_err(|e| logged("one", e))
+    }
+
+    fn spend_round1_inner<R: rand_core::RngCore + rand_core::CryptoRng>(
+        &mut self,
+        request_id: u64,
+        request: &[u8],
+        now: u64,
+        rng: &mut R,
+    ) -> Result<Vec<frost_core::round1::SigningCommitments<crate::ceremony::Zcash>>, CustodyError> {
         self.can_open(request_id, now)?;
         let vault = self.vault_id();
         let policy = self.policy.as_mut().ok_or_else(|| {
@@ -201,6 +220,15 @@ impl Participant {
     /// this custodian computed; then the caps are checked again, the outflow
     /// is recorded (fsync), and only then are the shares released.
     pub fn spend_round2(
+        &mut self,
+        request_id: u64,
+        packages: &[frost_core::SigningPackage<crate::ceremony::Zcash>],
+        now: u64,
+    ) -> Result<Vec<frost_core::round2::SignatureShare<crate::ceremony::Zcash>>, CustodyError> {
+        self.spend_round2_inner(request_id, packages, now).map_err(|e| logged("two", e))
+    }
+
+    fn spend_round2_inner(
         &mut self,
         request_id: u64,
         packages: &[frost_core::SigningPackage<crate::ceremony::Zcash>],
@@ -256,6 +284,7 @@ impl Participant {
     ) -> Result<Vec<frost_core::round1::SigningCommitments<crate::ceremony::Zcash>>, CustodyError>
     {
         if self.blind == Blind::Refuse {
+            eprintln!("zyn-custodian: refused a blind request: {}", BLIND_REFUSED);
             return Err(CustodyError::Refused(BLIND_REFUSED.into()));
         }
         self.can_open(request_id, now)?;
@@ -283,7 +312,7 @@ impl Participant {
         if req.spend.is_some() {
             // Opened as a spend request: releasing it here would skip the
             // record, and the caps with it.
-            return Err(CustodyError::WrongRound);
+            return Err(logged("two (blind)", CustodyError::WrongRound));
         }
         if self.blind == Blind::Refuse {
             return Err(CustodyError::Refused(BLIND_REFUSED.into()));

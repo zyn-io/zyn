@@ -622,3 +622,78 @@ impl crate::payout::Payout {
             .map_err(crate::payout::PayoutError::Envelope)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::spend_policy::fixtures::{self as fx, Vault};
+
+    #[test]
+    fn a_request_round_trips_byte_for_byte() {
+        let v = Vault::new();
+        for (_, req) in [fx::orchard_exit(&v, 400_000), fx::ironwood_exit(&v, 300_000), fx::anchor(&v)] {
+            let w = Wire::read(&req).unwrap();
+            assert_eq!(w.write(), req);
+            let r = decode(&req).unwrap();
+            let again = encode(&r.bundle, r.transparent_bundle().unwrap().as_ref(), r.pool, &r.env, r.kind, r.network).unwrap();
+            assert_eq!(again, req, "decoded and encoded again, nothing changes");
+        }
+    }
+
+    #[test]
+    fn oversized_counts_are_refused_before_allocating() {
+        let v = Vault::new();
+        let (_, req) = fx::orchard_exit(&v, 400_000);
+        let w = Wire::read(&req).unwrap();
+        // The transparent count sits at byte 12.
+        let mut b = req.clone();
+        b[12..14].copy_from_slice(&u16::MAX.to_be_bytes());
+        assert!(Wire::read(&b).unwrap_err().contains("transparent outputs"));
+        let mut long = w.clone();
+        long.transparent[0].script = vec![0x51; MAX_SCRIPT + 1];
+        assert!(Wire::read(&long.write()).unwrap_err().contains("longer than"));
+        let mut many = w.clone();
+        let a = many.actions[0].clone();
+        many.actions = vec![a; crate::custody_net::MAX_ACTIONS + 1];
+        assert!(Wire::read(&many.write()).unwrap_err().contains("more than"));
+    }
+
+    #[test]
+    fn fields_outside_their_values_are_refused() {
+        let v = Vault::new();
+        let (_, req) = fx::ironwood_exit(&v, 300_000);
+        let w = Wire::read(&req).unwrap();
+        let bad = |f: &dyn Fn(&mut Wire)| {
+            let mut x = w.clone();
+            f(&mut x);
+            decode(&x.write()).unwrap_err()
+        };
+        assert!(bad(&|x| x.version = 2).contains("version"));
+        assert!(bad(&|x| x.network = 2).contains("network"));
+        assert!(bad(&|x| x.kind = 2).contains("kind"));
+        assert!(bad(&|x| x.pool = 2).contains("pool"));
+        assert!(bad(&|x| x.branch = 0x1234_5678).contains("branch"));
+        assert!(bad(&|x| x.flags = 0xff).contains("flags"));
+        // A flag byte that is neither 0 nor 1.
+        let mut b = req.clone();
+        let sign_at = 14 + w.transparent.iter().map(|t| 10 + t.script.len()).sum::<usize>() + 1 + 8;
+        b[sign_at] = 2;
+        assert!(Wire::read(&b).unwrap_err().contains("not 0 or 1"));
+        // A point that is not on the curve.
+        assert!(bad(&|x| x.actions[0].rk = [0xff; 32]).contains("rk"));
+        assert!(bad(&|x| x.actions[0].cv_net = [0xff; 32]).contains("cv_net"));
+    }
+
+    #[test]
+    fn only_standard_scripts_name_an_address() {
+        use zcash_transparent::address::TransparentAddress as T;
+        for a in [T::PublicKeyHash([7; 20]), T::ScriptHash([9; 20])] {
+            assert_eq!(standard_address(&script_bytes(&a)), Some(a));
+        }
+        assert_eq!(standard_address(&[]), None);
+        assert_eq!(standard_address(&[0x76, 0xa9, 0x14]), None);
+        let mut p2pkh = script_bytes(&T::PublicKeyHash([7; 20]));
+        *p2pkh.last_mut().unwrap() = 0xad;
+        assert_eq!(standard_address(&p2pkh), None);
+    }
+}
