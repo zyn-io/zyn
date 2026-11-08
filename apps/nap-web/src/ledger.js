@@ -543,11 +543,37 @@ export async function submitFresh(config, identity, build, tries = 64) {
   throw new Error('Every nonce tried was already used; this wallet has traded from somewhere else a lot. Try again.');
 }
 
+/// Who approves each intent's typed fields before Nap signs it (S13), while
+/// `withReviewer` runs. A site's request runs under one: the holder sees
+/// every field of the exact bytes, and nothing is signed until they approve.
+let reviewer = null;
+
+/// Run `fn` with `review(intentBytes, validUntilEpoch)` asked before every
+/// intent signed inside it. `review` throws to stop the signature.
+export async function withReviewer(review, fn) {
+  const before = reviewer;
+  reviewer = review;
+  try { return await fn(); } finally { reviewer = before; }
+}
+
+/// What the chain refused, if it did: `receipts_json` (version 1) when the
+/// node sends it, the older `Debug` text otherwise.
+export function refusalOf(result) {
+  const items = result?.receipts_json?.version === 1 && Array.isArray(result.receipts_json.items) ? result.receipts_json.items : null;
+  if (items) {
+    const r = items.find((x) => x?.type === 'Refused');
+    return r ? String(r.reason ?? '') : null;
+  }
+  const m = /Refused\("([^"]*)"\)/.exec(String(result?.receipts || ''));
+  return m ? m[1] : null;
+}
+
 /// Sign an intent and hand it to the holders' door. A refusal inside the
 /// receipts is an error too — the frame was accepted, the intent was not.
 export async function submitIntent(config, identity, intent) {
   const status = await call(config, 'zyn_status');
   const epoch = checkedEpoch(status, config.chain);
+  if (reviewer) await reviewer(intent, epoch + VALIDITY);
   const frame = await signedFrame(identity.secretKey, config.chain, epoch + VALIDITY, intent);
   let result;
   try {
@@ -560,8 +586,8 @@ export async function submitIntent(config, identity, intent) {
     }
     throw e;
   }
-  const refused = /Refused\("([^"]*)"\)/.exec(String(result?.receipts || ''));
-  if (refused) throw new Error(`The chain refused: ${refused[1]}`);
+  const refused = refusalOf(result);
+  if (refused !== null) throw new Error(`The chain refused: ${refused}`);
   return result;
 }
 

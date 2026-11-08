@@ -30,7 +30,8 @@
 import { peekSession, saveSession, touchSession } from './session.js';
 import { deriveIdentity, forgetIdentity, openSealedWallet } from './core.js';
 import { deriveZecKeys, stopZec, ZecAccount } from './zec/client.js';
-import { ERR, METHODS, ProviderError, session } from './connect-ops.js';
+import { ERR, METHODS, ProviderError, session, signReviewer } from './connect-ops.js';
+import { withReviewer } from './ledger.js';
 import { allowed, connectedTo, SCOPES, scopesOf, withConnection, withScope, without } from './connect-grants.js';
 import { endpoint, IN_EXTENSION } from './origin.js';
 import { approveGuard } from './approve-guard.js';
@@ -277,10 +278,19 @@ async function handle(job) {
   if (siteGone(job)) throw new ProviderError(ERR.REJECTED, 'The site went away before this ran; nothing was sent');
   tell(job, { nap: 'progress', id: job.id, stage: 'approved' });
   working_(plan.title + '…');
-  const result = await plan.run((s) => {
+  // Every intent the request signs is shown field by field first (S13).
+  const review = await signReviewer(context(), async (card) => {
+    if (siteGone(job)) return false;
+    tell(job, { nap: 'attention' });
+    show(signCard(card));
+    const yes = await decide();
+    if (yes) working_(plan.title + '…');
+    return yes;
+  });
+  const result = await withReviewer(review, () => plan.run((s) => {
     if (s?.proving) working_('Proving the transaction — about half a minute…');
     else if (s?.to) working_(`Syncing ${Number(s.at).toLocaleString('en-US')} of ${Number(s.to).toLocaleString('en-US')}…`);
-  });
+  }));
   flash(`Done: ${plan.title}.`);
   return result;
 }
@@ -439,6 +449,23 @@ function approvalCard(plan) {
     <dl class="rows">${plan.rows.map(([k, v]) => `<dt>${esc(k)}</dt><dd>${esc(v)}</dd>`).join('')}</dl>
     <p class="muted">${esc(plan.note || '')}</p>
     <div class="actions"><button class="quiet" id="no">Reject</button><button class="primary${plan.danger ? ' danger' : ''}" id="yes">Approve <span>→</span></button></div>`;
+}
+
+/// One part of a signed field: text Nap wrote, or an id. The official badge
+/// is its own element, from the official set only; a name comes last, quoted,
+/// and has passed `safeName`.
+function partHtml(p) {
+  if ('text' in p) return esc(p.text);
+  if (p.you) return '<b>you</b>';
+  return `<code class="cn-id">${esc(p.id)}</code>${p.official ? ' <span class="cn-badge">official</span>' : ''}${p.name ? ` <span class="cn-name">"${esc(p.name)}"</span>` : ''}`;
+}
+
+/// The fields of the exact intent Nap is about to sign.
+function signCard(card) {
+  return `<p class="kicker">SIGN FOR ${esc(new URL(site).host)}</p><h2>${esc(card.title)}.</h2>
+    <dl class="rows cn-sign">${card.rows.map((r) => `<dt>${esc(r.label)}</dt><dd>${r.parts.map(partHtml).join('')}</dd>`).join('')}</dl>
+    <p class="muted">${esc(card.note)}</p>
+    <div class="actions"><button class="quiet" id="no">Reject</button><button class="primary${card.danger ? ' danger' : ''}" id="yes">Sign <span>→</span></button></div>`;
 }
 
 /// Put a screen up. A card that asks something clears the last result; the

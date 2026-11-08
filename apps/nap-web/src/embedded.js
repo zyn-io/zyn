@@ -27,9 +27,9 @@ import * as ed from '@noble/ed25519';
 import { entropyToMnemonic, mnemonicToEntropy } from '@scure/bip39';
 import { wordlist } from '@scure/bip39/wordlists/english.js';
 import { deriveIdentity, forgetIdentity, WAD } from './core.js';
-import { ERR, METHODS, ProviderError, session } from './connect-ops.js';
+import { ERR, METHODS, ProviderError, session, signReviewer } from './connect-ops.js';
 import { objectCall, registerIntent } from './object.js';
-import { submitIntent, call, loadPositions } from './ledger.js';
+import { submitIntent, call, loadPositions, withReviewer } from './ledger.js';
 import { notes as poolNotes } from './pool.js';
 import { loadPocket, payOnZyn, resolveRecipient } from './pocket.js';
 import CONFIG from '../public/config.json';
@@ -128,10 +128,15 @@ export async function open({ config, identity, approve, progress = () => {} }) {
       if (m.kind === 'public' || m.kind === 'read' || m.kind === 'auto') return m.run(ctx, params);
       const plan = await m.prepare(ctx, params);
       if (!(await approve(plan))) throw new ProviderError(ERR.REJECTED, 'You declined');
-      return plan.run((s) => {
+      // Each intent's own fields before it is signed (S13): `approve` gets a
+      // plan whose `rows` are text (id and badge first, a cleaned name last)
+      // and whose `parts` are the structured rows, for a screen that draws
+      // the official badge as its own element.
+      const review = await signReviewer(ctx, (card) => approve({ title: card.title, rows: card.text, parts: card.rows, note: card.note, danger: card.danger, signs: true }));
+      return withReviewer(review, () => plan.run((s) => {
         if (s?.proving) progress('Proving the transaction — about half a minute…');
         else if (s?.to) progress(`Syncing ${Number(s.at).toLocaleString('en-US')} of ${Number(s.to).toLocaleString('en-US')}…`);
-      });
+      }));
     },
   };
   return {
@@ -157,7 +162,8 @@ export async function open({ config, identity, approve, progress = () => {} }) {
         note: 'It arrives at the next seal. A payment on Zyn cannot be taken back.',
       });
       if (!ok) throw new ProviderError(ERR.REJECTED, 'You declined');
-      return payOnZyn(config, identity, pocket.held, asset, raw, account);
+      const review = await signReviewer(ctx, (card) => approve({ title: card.title, rows: card.text, parts: card.rows, note: card.note, danger: card.danger, signs: true }));
+      return withReviewer(review, () => payOnZyn(config, identity, pocket.held, asset, raw, account));
     },
   };
 }

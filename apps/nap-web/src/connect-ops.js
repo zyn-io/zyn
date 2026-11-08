@@ -13,7 +13,8 @@
 // site claims, and the site's claim is checked against it.
 
 import { forgetIdentity, parseAmount, WAD } from './core.js';
-import { contentHash, contentProof, hex, nullifierOf, unhex } from './object.js';
+import { contentHash, contentProof, hex, nullifierOf, openNote, unhex } from './object.js';
+import { describe, ownNotesProblem, rowText, typedIntent, unknownProgram, withoutNonce } from './typed-intent.js';
 import * as mk from './market.js';
 import * as ledger from './ledger.js';
 import * as bridges from './bridges.js';
@@ -332,6 +333,56 @@ export function siteNotes(notes) {
 /// without a card; 'write' after the holder approves its card. A read that
 /// names a `scope` (connect-grants.js) also waits for the holder to allow
 /// that scope to the site, once.
+// ---------------------------------------------------------------------------
+// Signing what was approved (S13).
+// ---------------------------------------------------------------------------
+
+/// Labels for ids, and the official set. Official is by exact address only
+/// (DECISIONS §66.16): ZEC.zy, the assets the operator registered as bridged,
+/// and the lending receipts of those. A coin's name from its launch is a
+/// label anyone can pick: shown (cleaned) beside the address, never badged.
+async function signLabels(ctx) {
+  const market = await ledger.call(ctx.config, 'zyn_market').catch(() => ({}));
+  const bridged = await ledger.loadBridged(ctx.config).catch(() => []);
+  const official = new Map([[ctx.config.zecAsset, 'ZEC.zy'], ...bridged.map((b) => [b.asset, ledger.bridgedName(ctx.config, b)])]);
+  for (const [a, n] of [...official]) official.set(hex(mk.lendAsset(unhex(a))), `l${n}`);
+  const coin = (a) => {
+    const c = (market?.curves || []).find((x) => x.token === a);
+    const meta = c && isHex(c.meta) ? mk.decodeMeta(c.meta) : null;
+    return meta?.symbol || undefined;
+  };
+  return { name: (a) => official.get(a) ?? coin(a), official: (a) => official.has(a) };
+}
+
+/// The reviewer a host runs a site's approved request under: before Nap
+/// signs any intent, `ask(card)` is shown every typed field of those exact
+/// bytes (`card`: `{ title, rows, text, note, danger }`, `rows` structured,
+/// `text` as `[label, text]`) and must answer true. A retry that only took
+/// Nap's next nonce is not asked again. A note sent back to the holder that
+/// would not open with their key is refused outright.
+export async function signReviewer(ctx, ask) {
+  const labels = await signLabels(ctx);
+  let approved = null;
+  return async (bytes, validUntilEpoch) => {
+    let typed;
+    try { typed = typedIntent(bytes); } catch (e) { throw new ProviderError(ERR.REJECTED, `${e.message}. Nothing was signed.`); }
+    const problem = ownNotesProblem(bytes, ctx.identity.accountHex, ctx.identity.viewing, openNote);
+    if (problem) throw new ProviderError(ERR.REJECTED, problem);
+    const key = withoutNonce(typed);
+    if (approved === key) return;
+    const shown = describe(typed, { me: ctx.identity.accountHex, ...labels, validUntilEpoch });
+    const card = {
+      title: `Sign: ${shown.title}`,
+      rows: shown.rows,
+      text: shown.rows.map((r) => [r.label, rowText(r)]),
+      note: 'These are the fields Nap signs, read from the intent itself. Each address is shown in full; only an exact official address is marked official.',
+      danger: unknownProgram(shown),
+    };
+    if (!(await ask(card))) throw new ProviderError(ERR.REJECTED, 'The holder did not sign the intent');
+    approved = key;
+  };
+}
+
 export const METHODS = {
   nap_connect: { kind: 'connect' },
   nap_session: { kind: 'session' },
