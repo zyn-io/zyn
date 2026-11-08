@@ -2623,6 +2623,108 @@ own** mainnet Zebra rather than the sequencer's — a replica pointed at the nod
 it is checking is asking the party under audit (§40.2). Installed as a second
 binary so the testnet replica keeps the one it was running.
 
+## 5h-bis. The standby sequencer: promote, fence, fail back (8 Nov 2026)
+
+DECISIONS §32.8. Design: `docs/superpowers/specs/2026-11-08-standby-sequencer-design.md`.
+Built on `infra-standby`, **not deployed**. Until it is, the old way still applies: a dead
+Contabo means a chain that is stopped.
+
+### What has to be in place before it is needed
+
+| | where | what |
+|---|---|---|
+| fence key | the user's laptop, offline | `zyn-standby keygen ~/.zyn/fence-26460.key`; its public half is `ZYN_FENCE_KEYS` everywhere |
+| sequencer key | each box that may sequence | `zyn-standby keygen /var/lib/zyn/sequencer.key`, a **new** one for every term |
+| coordinator key | the standby | its own `ZYN_CUSTODY_CLIENT_KEY` (`zyn-custodian keygen`), **not** in any custodian's list yet |
+| a replica that keeps | the standby | `zyn-object-replica` with `ZYN_REPLICA_DIR`, `ZYN_DA_KEY`, `ZYN_FENCE_KEYS`, `ZYN_VAULT_FVK` and its own Zebra |
+| fencing on | Contabo, every replica | `ZYN_FENCE_KEYS=<fence pub>`; on the node also `ZYN_FENCE_LEASE_SECS` (120) |
+| mirrors | Hetzner mirror | upgraded first: an old `zyn-mirror` refuses `sequencer.bin` and `terms/term-<n>.bin` as unsealed files |
+| backups | off Contabo | `chain-26460.issued`, `ZYN_EXIT_REVEALS`, the attributions file, the env file without secrets |
+
+Roll out in the usual order: mirrors, replicas and signers first, then the sequencer
+(§59.5). A node with `ZYN_FENCE_KEYS` and no `ZYN_DA_MIRRORS` refuses to start; one
+without `ZYN_FENCE_KEYS` says `fencing OFF` at start.
+
+### When to promote
+
+Promote when the sequencer is **gone**, not when it is slow: the host is unreachable from
+two places, the provider console shows it down or wedged, and a restart did not bring it
+back. A halt file (`chain-26460.halted`) is not a reason: that node stopped on purpose,
+and its cause is the thing to fix. While the old box might come back, prefer to cut it
+off first (provider console: power off, or detach its network). The fence holds without
+that, but the old box running can still confuse users.
+
+### How
+
+On the standby, with an env file (mode 600) as described at the top of the script:
+
+```
+ops/standby-promote.sh --env ~/standby-26460.env                     # dry run: preflight + plan
+# custody step, by hand (below)
+ops/standby-promote.sh --env ~/standby-26460.env --execute --custody-rotated
+```
+
+Preflight refuses if the replica is not at the top of every mirror's index, if a mirror
+has no PUT token, if the data directory is not empty, or if the old RPC still answers
+(override: `--old-answers-ok`, only for an old node running this release with fencing).
+`plan` replays the whole chain from genesis and scans Zcash from the last anchor for vault
+sends that this history does not explain. One unexplained send stops the promotion: an
+anchor whose bundle never reached a mirror, or an exit paid on its own, is money the
+standby would pay again. The fix is the old disk: mount it, set
+`ZYN_EXTRA_JOURNAL=<old>/journal/chain-26460`, and run plan again. Its sealed epochs past
+the last anchor are adopted.
+
+**The custody step** is the fence that protects the vault. On each custodian, set
+`ZYN_CUSTODY_COORDINATORS` to the standby's coordinator public key in place of the old
+sequencer's key and restart it. Do at least two of three before the new node starts
+(all three is the goal). With one sequencer key per custodian, two keys can never both
+reach the threshold. Rotate every other coordinator key that lived on the old box
+(bridges, `zyn-claim`, `zyn-team-vote`). The custody tunnels end on Contabo today (§5h),
+so the standby needs its own tunnels from each custodian.
+
+Then start the node with the old env plus `ZYN_DATA_DIR=<new>` and
+`ZYN_SEQUENCER_KEY=<file>`. It logs `promoted to term N: no intent is taken and nothing
+seals for … s` and waits out the old lease.
+
+### Confirming it
+
+- New node: `zyn_status` shows `"term":N`, `"fence":"held"`, `epoch` = base + 1,
+  `seq` = base seq. Its first anchor's bundle has `sequencer.bin`.
+- Replicas (with `ZYN_FENCE_KEYS`): the log says `term N — sequencer <key> from epoch <F>`,
+  then `epoch … root … OK` past the base.
+- **The old sequencer is fenced** when either of these holds:
+  1. it runs this release with `ZYN_FENCE_KEYS`: its log says `fenced: term N …`, its data
+     directory holds `chain-26460.halted`, and `zyn_status` shows `"fence":"fenced"`. With
+     the mirrors unreachable it shows `"lapsed"` after one lease and takes nothing;
+  2. it runs an older binary, or cannot be reached: then the fence is custody (no
+     custodian answers its key) and the followers (each replica refuses its anchors past
+     the handoff with `DISAGREES … retired`, and any rewrite of a verified epoch with
+     `DISAGREES … second history`).
+
+  Check 2 always, whatever 1 says.
+
+### Failing back
+
+Failing back is a promotion in the other direction. It is never a restart of the old
+data directory, which stays halted for good.
+
+1. Leave the old box's data directory alone (it is evidence). Give the box a new replica
+   (`ZYN_REPLICA_DIR`, fence keys) and let it catch up.
+2. Make a new sequencer key on it.
+3. Run `ops/standby-promote.sh` there. The handoff is term N+1, from the current base.
+4. Do the custody step back to that box's coordinator key.
+5. The standby sees term N+1 on the mirrors and fences itself.
+
+### Rehearsing it
+
+`cargo test -p zynzapd --test standby_drill` runs the real binaries on one machine: a
+sequencer with devnet anchors (`ZYN_DEVNET_ANCHOR_EVERY`), a mirror, a replica that keeps
+its copy. It kills the sequencer mid-stream, promotes, continues and checks the roots
+from genesis. Then it brings the old sequencer back twice: once with fencing (it halts)
+and once as an old binary (its history is refused). The second test adopts an old disk and
+shows the lease stopping a node whose mirrors go dark. `standby_promote.rs` covers the same
+rules in process.
+
 ## 5f. The mainnet vault, generated distributed (10 Sep 2026)
 
 DECISIONS §42. The key was never whole on any machine, at creation or since —
