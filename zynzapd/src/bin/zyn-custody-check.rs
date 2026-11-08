@@ -13,27 +13,32 @@
 //!
 //!   zyn-custody-check          exit 0 when at least the threshold committed
 //!   zyn-custody-check --all    exit 0 only when every custodian committed
+//!   zyn-custody-check --who    print `<address> <identifier>` for each entry,
+//!                              asked unsigned (the identifier is public), so
+//!                              each address can be pinned to what answers there
 //! ```
 
 use zyn_custody::custody_net::RemoteQuorum;
 use zyn_custody::signing::Quorum;
 
 fn main() {
-    let all = match std::env::args().nth(1).as_deref() {
-        None => false,
-        Some("--all") => true,
+    let arg = std::env::args().nth(1);
+    let result = match arg.as_deref() {
+        None => run(false),
+        Some("--all") => run(true),
+        Some("--who") => who(),
         Some(_) => {
-            eprintln!("usage: zyn-custody-check [--all]");
+            eprintln!("usage: zyn-custody-check [--all | --who]");
             std::process::exit(2);
         }
     };
-    if let Err(e) = run(all) {
+    if let Err(e) = result {
         eprintln!("zyn-custody-check: {e}");
         std::process::exit(1);
     }
 }
 
-fn run(all: bool) -> Result<(), String> {
+fn entries() -> Result<Vec<String>, String> {
     let entries: Vec<String> = std::env::var("ZYN_CUSTODIANS")
         .map_err(|_| "ZYN_CUSTODIANS is not set".to_string())?
         .split(',')
@@ -43,6 +48,44 @@ fn run(all: bool) -> Result<(), String> {
     if entries.is_empty() {
         return Err("ZYN_CUSTODIANS is empty".into());
     }
+    Ok(entries)
+}
+
+fn vault() -> Result<[u8; 32], String> {
+    let dir = std::env::var("ZYN_VAULT_PUBLIC").unwrap_or_else(|_| "/var/lib/zyn/vault-public".into());
+    let public = zyn_custody::shares::load_public::<zyn_custody::ceremony::Zcash>(std::path::Path::new(&dir))
+        .map_err(|e| format!("{dir}/public.bin: {e}"))?;
+    Ok(zyn_custody::custody_auth::vault_id(&public))
+}
+
+/// Who answers at each address, for this vault: unsigned, and nothing else.
+fn who() -> Result<(), String> {
+    let vault = vault()?;
+    let mut frame = vec![zyn_custody::custody_auth::OP_WHO];
+    frame.extend_from_slice(&vault);
+    let mut bad = 0;
+    for e in entries()? {
+        let addr = zyn_custody::custody_net::bare(&e);
+        match zyn_custody::custody_net::ask_with(addr, &frame, None) {
+            Ok(id) if id.len() == 32 => println!("{addr} {}", id.iter().map(|b| format!("{b:02x}")).collect::<String>()),
+            Ok(id) => {
+                println!("{addr} BAD-ANSWER {} bytes", id.len());
+                bad += 1;
+            }
+            Err(err) => {
+                println!("{addr} NO-ANSWER {}", err.replace(['\n', ' '], "_"));
+                bad += 1;
+            }
+        }
+    }
+    if bad > 0 {
+        return Err(format!("{bad} address(es) did not say who they are"));
+    }
+    Ok(())
+}
+
+fn run(all: bool) -> Result<(), String> {
+    let entries = entries()?;
     if let Some(e) = entries.iter().find(|e| !e.contains('@')) {
         return Err(format!("{e} has no @<share index> pin; a coordinator signs nothing for it"));
     }
@@ -53,10 +96,7 @@ fn run(all: bool) -> Result<(), String> {
         .unwrap_or_else(|_| "2".into())
         .parse()
         .map_err(|_| "ZYN_CUSTODY_THRESHOLD is not a number")?;
-    let dir = std::env::var("ZYN_VAULT_PUBLIC").unwrap_or_else(|_| "/var/lib/zyn/vault-public".into());
-    let public = zyn_custody::shares::load_public::<zyn_custody::ceremony::Zcash>(std::path::Path::new(&dir))
-        .map_err(|e| format!("{dir}/public.bin: {e}"))?;
-    let vault = zyn_custody::custody_auth::vault_id(&public);
+    let vault = vault()?;
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
     let report = zynzapd::custody_check::check(&entries, threshold, now, &mut |e| -> Box<dyn Quorum> {
         Box::new(RemoteQuorum::for_vault(vec![e.to_string()], vault))
