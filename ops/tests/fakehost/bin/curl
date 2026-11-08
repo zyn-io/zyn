@@ -1,0 +1,86 @@
+#!/usr/bin/env bash
+# curl on a fake host: the node's JSON-RPC, Zebra, ZynScan, the mirror. A
+# JSON body that does not parse gets a JSON-RPC parse error, as a real server
+# answers it. Every body sent is kept in $FAKE_DIR/curl.log.
+set -u
+. "$FAKEHOST/lib.sh"
+h=$FAKE_HOST
+data="" ofile="" wfmt="" url=""
+while [ $# -gt 0 ]; do
+  case $1 in
+    -d|--data) data=$2; shift ;;
+    -o) ofile=$2; shift ;;
+    -w) wfmt=$2; shift ;;
+    -m|-H|--max-time) shift ;;
+    -s|-f|-S|-fsS|-sS) ;;
+    -*) ;;
+    *) url=$1 ;;
+  esac
+  shift
+done
+fh_tick
+url=${url#http://}
+hostport=${url%%/*} path=/${url#*/}
+[ "$path" != "/$url" ] || path=/
+port=${hostport##*:}
+code=200 body=""
+answer_rpc() {
+  printf '%s\t%s\t%s\n' "$h" "$port" "$data" >> "$FAKE_DIR/curl.log"
+  if ! method=$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["method"])' "$data" 2>/dev/null); then
+    body='{"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"Parse error"}}'; return
+  fi
+  local u n c
+  for u in $(units_of "$h"); do
+    [ "$(udef "$h" "$u" kind)" = node ] && [ "$(udef "$h" "$u" rpc)" = "$port" ] && n=$u
+    [ "$(udef "$h" "$u" kind)" = zebra ] && [ "$(udef "$h" "$u" port)" = "$port" ] && n=zebra
+  done
+  case ${n:-}:$method in
+    zebra:getblockchaininfo) body="{\"result\":{\"blocks\":${ZCASH_TIP:-3600000},\"chain\":\"main\"}}" ;;
+    :*) code=000; body="" ;;
+    zebra:*) body='{"error":{"code":-32601,"message":"Method not found"}}' ;;
+    *:zyn_status)
+      is_active "$h" "$n" || { code=000; return; }
+      c=$(udef "$h" "$n" chain)
+      f=held; is_new "$(ust "$h" "$n" exec)" && [ -n "$(uenv "$h" "$n" ZYN_FENCE_KEYS)" ] || f=off
+      body="{\"result\":{\"chain\":$c,\"epoch\":${TIP_EPOCH:-$(ust "$h" "$n" epoch)},\"seq\":99,\"anchored_epoch\":$(ust "$h" "$n" anchored),\"term\":0,\"fence\":\"${FENCE_STATE:-$f}\",\"synced_to\":1,\"state_root\":\"$P\",\"reconciled\":true}}" ;;
+    *:zyn_anchors) body="{\"result\":[{\"epoch\":$(ust "$h" "$n" anchored),\"root\":\"$P\"}]}" ;;
+    *) body='{"error":{"code":-32601,"message":"Method not found"}}' ;;
+  esac
+}
+summary() { # ZynScan on this port, or the preflight's transient one
+  local u ok=0
+  for u in $(units_of "$h"); do
+    [ "$(udef "$h" "$u" kind)" = zynscan ] && [ "$(udef "$h" "$u" port)" = "$port" ] && is_active "$h" "$u" && ok=1
+  done
+  if [ $ok = 1 ] && [ -z "${SCAN_DISAGREES:-}" ]; then body='{"agrees": true, "epoch": 1}'; return; fi
+  for u in $(ls "$(hroot "$h")/.transient" 2>/dev/null); do
+    [ "$(sed -n 's/^active=//p' "$(hroot "$h")/.transient/$u")" = active ] || continue
+    grep -qx "ZYN_SCAN_LISTEN=127.0.0.1:$port" "$(hroot "$h")/.transient/$u.env" 2>/dev/null || continue
+    if [ -z "${PREFLIGHT_DISAGREES:-}" ]; then body='{"agrees": true, "epoch": 1}'; else body='{"agrees": false, "epoch": 1}'; fi
+    return
+  done
+  if [ $ok = 1 ]; then body='{"agrees": false, "epoch": 1}'; else code=000; fi
+}
+mirror() {
+  local u ok=0 c x hh uu
+  for u in $(units_of "$h"); do [ "$(udef "$h" "$u" kind)" = mirror ] && is_active "$h" "$u" && ok=1; done
+  [ $ok = 1 ] || { code=000; return; }
+  case $path in
+    /chain-*/index) code=200; body=index ;;
+    /chain-*/attest/*.bin)
+      c=${path#/chain-}; c=${c%%/*}; x=${path##*/}; x=${x%.bin}; code=404
+      for hh in $(hosts); do for uu in $(units_of "$hh"); do
+        [ "$(udef "$hh" "$uu" kind)" = replica ] && [ "$(udef "$hh" "$uu" chain)" = "$c" ] && is_active "$hh" "$uu" && [ "$(ust "$hh" "$uu" attest)" = "$x" ] && code=200
+      done; done ;;
+    *) code=404 ;;
+  esac
+}
+if [ -n "$data" ]; then answer_rpc
+elif [ "$path" = /api/summary ]; then summary
+elif [ "$port" = 8181 ]; then mirror
+else code=404
+fi
+if [ -n "$ofile" ]; then [ "$ofile" = /dev/null ] || printf '%s' "$body" > "$ofile"; else printf '%s' "$body"; fi
+case $wfmt in *http_code*) printf '%s' "$code" ;; esac
+[ "$code" != 000 ] || exit 7
+exit 0

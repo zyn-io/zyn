@@ -1,0 +1,92 @@
+#!/usr/bin/env bash
+# systemctl on a fake host (ops/tests/fakehost/lib.sh): units from .units,
+# their state in .state, transient units (systemd-run) in .transient.
+set -u
+. "$FAKEHOST/lib.sh"
+h=$FAKE_HOST H=$(hroot "$h")
+args=() value=0 prop="" quiet=0
+while [ $# -gt 0 ]; do
+  case $1 in
+    --value) value=1 ;;
+    -p) prop=$2; shift ;;
+    --quiet|-q) quiet=1 ;;
+    --no-legend|--plain|--all|--no-pager|--now|--type=*) ;;
+    *) args+=("$1") ;;
+  esac
+  shift
+done
+cmd=${args[0]:-}
+name() { local n=${1%.service}; echo "${n%.timer}"; }
+tstate() { cat "$H/.transient/$1" 2>/dev/null | sed -n 's/^active=//p'; }
+template_ok() { # zyn-backup@212 exists once its template is installed
+  case $1 in *@*) [ -f "$H/etc/systemd/system/${1%%@*}@.service" ] ;; *) return 1 ;; esac
+}
+show() {
+  local u=$1 p=$2 v=""
+  if ! has_unit "$h" "$u"; then
+    case $p in ActiveState) v=$(tstate "$u"); v=${v:-inactive} ;; esac
+    template_ok "$u" && [ "$p" = FragmentPath ] && v="$H/etc/systemd/system/${u%%@*}@.service"
+    echo "$v"; return 0
+  fi
+  case $p in
+    FragmentPath) v="$H/etc/systemd/system/$u.service" ;;
+    ExecStart) v="{ path=$(uexec "$h" "$u") ; argv[]=$(uexec "$h" "$u") $(udef "$h" "$u" args) ; ignore_errors=no ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }" ;;
+    User) v=$(udef "$h" "$u" user) ;;
+    EnvironmentFiles) v=$(udef "$h" "$u" envfile); [ -z "$v" ] || v="$v (ignore_errors=no)" ;;
+    Environment) v=$(udef "$h" "$u" environment) ;;
+    MainPID) if is_active "$h" "$u"; then v=$(ust "$h" "$u" pid); else v=0; fi ;;
+    InvocationID) if is_active "$h" "$u"; then v=$(ust "$h" "$u" inv); fi ;;
+    ActiveState) if is_active "$h" "$u"; then v=active; else v=inactive; fi ;;
+  esac
+  echo "$v"
+}
+case $cmd in
+  show) u=$(name "${args[1]}"); show "$u" "$prop" ;;
+  is-active)
+    u=$(name "${args[1]}")
+    if has_unit "$h" "$u"; then
+      if is_active "$h" "$u"; then st=active; else st=inactive; fi
+    elif [ -f "$H/.transient/$u" ]; then
+      st=$(tstate "$u")
+      k=$(sed -n 's/^polls=//p' "$H/.transient/$u")
+      if [ -n "$k" ]; then
+        if [ "$k" -gt 0 ]; then printf 'active=active\npolls=%s\n' $((k - 1)) > "$H/.transient/$u"; else printf 'active=inactive\n' > "$H/.transient/$u"; st=inactive; fi
+      fi
+    else
+      case $u in *.timer|*@*) st=$(cat "$H/.timers/$u" 2>/dev/null || echo inactive) ;; *) st=inactive ;; esac
+    fi
+    [ $quiet = 1 ] || echo "$st"
+    [ "$st" = active ] ;;
+  start)
+    u=$(name "${args[1]}")
+    if has_unit "$h" "$u"; then fh_start "$h" "$u"; exit 0; fi
+    if template_ok "$u"; then
+      # A oneshot from an installed template: zyn-backup@<chain>.
+      mkdir -p "$H/.units"; printf 'kind=oneshot\nexec=%s\n' "$H/usr/local/bin/zyn-backup" > "$H/.units/$u"
+      fh_start "$h" "$u"; rm -f "$H/.units/$u"; exit 0
+    fi
+    echo "Failed to start $u.service: Unit $u.service not found." >&2; exit 5 ;;
+  stop)
+    u=$(name "${args[1]}")
+    if has_unit "$h" "$u"; then fh_stop "$h" "$u"; exit 0; fi
+    [ ! -f "$H/.transient/$u" ] || printf 'active=inactive\n' > "$H/.transient/$u"
+    exit 0 ;;
+  restart) u=$(name "${args[1]}"); has_unit "$h" "$u" || exit 5; fh_stop "$h" "$u"; fh_start "$h" "$u" ;;
+  daemon-reload) exit 0 ;;
+  enable|disable)
+    mkdir -p "$H/.timers"
+    for u in "${args[@]:1}"; do
+      if [ "$cmd" = enable ]; then echo active > "$H/.timers/$u"; else echo inactive > "$H/.timers/$u"; fi
+    done ;;
+  list-units)
+    for u in $(units_of "$h"); do
+      if is_active "$h" "$u"; then echo "$u.service loaded active running $u"; else echo "$u.service loaded inactive dead $u"; fi
+    done ;;
+  cat)
+    u=$(name "${args[1]}")
+    has_unit "$h" "$u" || { echo "No files found for $u.service." >&2; exit 1; }
+    printf '# %s\n[Service]\nExecStart=%s %s\n' "$H/etc/systemd/system/$u.service" "$(udef "$h" "$u" exec)" "$(udef "$h" "$u" args)"
+    d="$H/etc/systemd/system/$u.service.d/zz-zyn-rollout.conf"
+    [ ! -f "$d" ] || { printf '\n# %s\n' "$d"; cat "$d"; } ;;
+  *) echo "fake systemctl: $cmd is not modelled" >&2; exit 1 ;;
+esac

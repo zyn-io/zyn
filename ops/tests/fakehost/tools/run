@@ -1,0 +1,80 @@
+#!/usr/bin/env bash
+# The fake zyn binaries (fake cargo writes a wrapper per binary that execs
+# this with its name). Only the tools the rollout runs on a host do anything;
+# the services (zyn-custodian serving, zyn-object-node, ...) are modelled by
+# the fake systemctl, never run.
+#   run <bin> <path of the wrapper> [args...]
+set -u
+bin=$1 self=$2
+shift 2
+# Run with `env -i` (R_CUSTODY_CHECK), the world is found from the path.
+if [ -z "${FAKE_DIR:-}" ]; then
+  case $self in */hosts/*/*) FAKE_DIR=${self%%/hosts/*}; r=${self#*/hosts/}; FAKE_HOST=${r%%/*} ;; *) echo "fake $bin: no world" >&2; exit 1 ;; esac
+fi
+FAKEHOST=$(cd "$(dirname "$0")/.." && pwd)
+export FAKE_DIR FAKE_HOST FAKEHOST
+# shellcheck disable=SC1091
+[ ! -f "$FAKE_DIR/world/knobs" ] || . "$FAKE_DIR/world/knobs"
+. "$FAKEHOST/lib.sh"
+# shellcheck disable=SC1090
+. "$FAKE_FIXTURE"
+
+case $bin in
+  zyn-custodian|zyn-standby)
+    case ${1:-} in
+      keygen) printf 'secret=%s\npub=%s\n' "fake-$RANDOM" "$P" > "$2"; echo "$P" ;;
+      pubkey) key_pub "$2" ;;
+      *) echo "fake $bin: $* is not modelled" >&2; exit 2 ;;
+    esac ;;
+  zyn-custody-check)
+    mode=${1:-}
+    chain=${ZYN_CUSTODY_CHAIN:-} entries=${ZYN_CUSTODIANS:-}
+    [ -n "$entries" ] || { echo "zyn-custody-check: ZYN_CUSTODIANS is not set" >&2; exit 1; }
+    if [ "$mode" = --who ]; then
+      bad=0
+      for e in $(tr ',' ' ' <<<"$entries"); do
+        a=${e%%@*} o=$(fx_addr_owner "$chain" "$a")
+        if [ "$o" = air ]; then
+          if [ "${AIR_STATE:-old}" = new ]; then echo "$a $(printf 'f6%.0s' $(seq 32))"; else echo "$a NO-ANSWER unknown_op"; bad=$((bad + 1)); fi
+        elif [ -n "${WHO_BAD:-}" ] && [ "$a" = 127.0.0.1:8311 ]; then echo "$a $(printf 'ff%.0s' $(seq 32))"
+        elif [ -n "$o" ] && is_active "${o% *}" "${o#* }" && is_new "$(ust "${o% *}" "${o#* }" exec)"; then
+          echo "$a $(share_id "$(uenv "${o% *}" "${o#* }" ZYN_CUSTODY_SHARE)")"
+        else echo "$a NO-ANSWER connection_refused"; bad=$((bad + 1)); fi
+      done
+      [ $bad = 0 ] || { echo "zyn-custody-check: $bad address(es) did not say who they are" >&2; exit 1; }
+      exit 0
+    fi
+    for e in $(tr ',' ' ' <<<"$entries"); do
+      case $e in *@*) ;; *) echo "zyn-custody-check: $e has no @<share index> pin; a coordinator signs nothing for it" >&2; exit 1 ;; esac
+    done
+    [ -n "${ZYN_CUSTODY_CLIENT_KEY:-}" ] || { echo "zyn-custody-check: ZYN_CUSTODY_CLIENT_KEY is not set" >&2; exit 1; }
+    pub=$(key_pub "$ZYN_CUSTODY_CLIENT_KEY") thr=${ZYN_CUSTODY_THRESHOLD:-2} n=0 c=0
+    for e in $(tr ',' ' ' <<<"$entries"); do
+      n=$((n + 1))
+      r=$(cust_answer "$chain" "${e%%@*}" "$pub" no yes)
+      case $r in "OK "*) c=$((c + 1)); echo "committed $e" ;; *) echo "NO ANSWER $e" ;; esac
+    done
+    echo "round one: $c of $n committed, threshold $thr; round two was not sent, nothing was signed"
+    if [ "$mode" = --all ] && [ $c -lt $n ]; then echo "zyn-custody-check: not every custodian committed" >&2; exit 1; fi
+    [ $c -ge "$thr" ] || { echo "zyn-custody-check: fewer custodians than the threshold committed" >&2; exit 1; }
+    exit 0 ;;
+  zyn-activation-scan)
+    case ${1:-} in
+      consts)
+        e=${CONSTS_E:-$MAX}
+        for k in HARDENING_FROM EXIT_RULES_FROM; do echo "MAINNET_$k=${CONSTS_MAIN_E:-$MAX}"; echo "TESTNET_$k=$e"; done
+        echo "MAINNET_WITNESS_FROM=$MAX"; echo "TESTNET_WITNESS_FROM=$MAX"
+        echo "MAINNET_TYPED_FROM=${CONSTS_MAIN_T:-$MAX}"; echo "TESTNET_TYPED_FROM=${CONSTS_T:-$MAX}"
+        echo "MAINNET_OUTPUT_REFS_FROM=${CONSTS_MAIN_H:-$MAX}"; echo "TESTNET_OUTPUT_REFS_FROM=${CONSTS_H:-$MAX}"
+        [ -z "${CONSTS_EXTRA:-}" ] || echo "$CONSTS_EXTRA" ;;
+      scan)
+        out=""
+        while [ $# -gt 0 ]; do [ "$1" = --out ] && out=$2; shift; done
+        printf '%s\n' "$*" > /dev/null
+        echo "chain 212: 99 records replayed from genesis"; echo "Verdict: clean."
+        printf 'format=1\nchain=212\nverdict=clean\nproposed_epoch=40000\nassumed_epoch_secs=2\nTESTNET_HARDENING_FROM=40000\nTESTNET_EXIT_RULES_FROM=40000\nTESTNET_WITNESS_FROM=18446744073709551615\nTESTNET_OUTPUT_REFS_FROM=3611000\n' > "$out" ;;
+      *) exit 2 ;;
+    esac ;;
+  zynscan) exec /bin/sleep 30 ;;
+  *) exit 0 ;;
+esac

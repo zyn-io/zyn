@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+# mv on a fake host. FAIL_MV=<text>: the first mv of a source holding that text fails.
+src=""; for a in "$@"; do case $a in -*) ;; *) [ -n "$src" ] || src=$a ;; esac; done
+if [ -n "${FAIL_MV:-}" ] && [[ $src == *"$FAIL_MV"* ]] && [ ! -e "$FAKE_DIR/world/mv-failed" ]; then
+  : > "$FAKE_DIR/world/mv-failed"
+  echo "mv: cannot move '$src': No space left on device" >&2
+  exit 1
+fi
+exec /bin/mv "$@"

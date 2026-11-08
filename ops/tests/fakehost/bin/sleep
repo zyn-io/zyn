@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+# sleep on a fake host: the world's clock moves on; nothing waits.
+. "$FAKEHOST/lib.sh"
+s=${1:-0}; s=${s%%.*}; [[ $s =~ ^[0-9]+$ ]] || s=1
+# FAKE_TIME_SCALE (default 4): the world runs that much faster than the
+# scripts' loops ask, so a gate waiting an hour takes few rounds of the loop.
+fh_advance $((s * ${FAKE_TIME_SCALE:-4}))

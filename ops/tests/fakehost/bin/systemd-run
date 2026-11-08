@@ -1,0 +1,56 @@
+#!/usr/bin/env bash
+# systemd-run on a fake host. A transient service whose command is a service
+# binary (zynscan) stays "active" until systemctl stop; any other command runs
+# to its end, outside the ssh session that started it (as a real transient
+# unit does: wsl.exe returning does not stop it). Each call is logged, with the
+# environment the unit gets in systemd's order: Environment= first, then each
+# EnvironmentFile= in turn, a later setting winning.
+set -u
+. "$FAKEHOST/lib.sh"
+h=$FAKE_HOST H=$(hroot "$h")
+name="" envs=() files=() props=()
+while [ $# -gt 0 ]; do
+  case $1 in
+    --unit=*) name=${1#--unit=} ;;
+    --unit) name=$2; shift ;;
+    -p|--property) props+=("$2"); shift ;;
+    --property=*) props+=("${1#--property=}") ;;
+    -E|--setenv) envs+=("$2"); shift ;;
+    --setenv=*) envs+=("${1#--setenv=}") ;;
+    --collect|--quiet|-q|--no-block|-G) ;;
+    -*) echo "fake systemd-run: $1 is not modelled" >&2; exit 1 ;;
+    *) break ;;
+  esac
+  shift
+done
+[ -n "$name" ] || name=run-u$$
+name=${name%.service}
+mkdir -p "$H/.transient"
+if [ "$(sed -n 's/^active=//p' "$H/.transient/$name" 2>/dev/null)" = active ]; then echo "Failed to start transient service unit: Unit $name.service already exists." >&2; exit 1; fi
+for p in "${props[@]+"${props[@]}"}"; do
+  case $p in
+    Environment=*) for kv in ${p#Environment=}; do envs=("$kv" "${envs[@]+"${envs[@]}"}"); done ;;
+    EnvironmentFile=*) files+=("${p#EnvironmentFile=}") ;;
+  esac
+done
+{
+  for kv in "${envs[@]+"${envs[@]}"}"; do echo "$kv"; done
+  for f in "${files[@]+"${files[@]}"}"; do grep -E '^[A-Za-z_][A-Za-z0-9_]*=' "$f" 2>/dev/null; done
+} | awk -F= '{ k = $1; if (!(k in v)) o[++n] = k; v[k] = $0 } END { for (i = 1; i <= n; i++) print v[o[i]] }' > "$H/.transient/$name.env"
+printf '%s\t%s\t%s\t%s\n' "$h" "$name" "$*" "$(tr '\n' ' ' < "$H/.transient/$name.env")" >> "$FAKE_DIR/systemd-run.log"
+case $(basename "$1") in
+  zynscan*) printf 'active=active\n' > "$H/.transient/$name"; exit 0 ;;
+esac
+case $name in
+  zyn-rollout-apply-"${APPLY_LOST:-none}"-*)
+    # Killed before it wrote a result (the host went down mid-apply).
+    printf 'active=inactive\n' > "$H/.transient/$name"; exit 0 ;;
+esac
+printf 'active=active\n' > "$H/.transient/$name"
+( unset FAKE_SESSION_PIDS; "$@" ) < /dev/null > /dev/null 2>&1
+case $name in
+  # A slow gate: the unit still runs for the next SLOW_POLLS questions.
+  zyn-rollout-apply-*) if [ -n "${SLOW_POLLS:-}" ]; then printf 'active=active\npolls=%s\n' "$SLOW_POLLS" > "$H/.transient/$name"; exit 0; fi ;;
+esac
+printf 'active=inactive\n' > "$H/.transient/$name"
+exit 0
