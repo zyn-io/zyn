@@ -30,11 +30,17 @@ use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub const MAX_BODY: usize = 8 * 1024;
 pub const MAX_HEAD: usize = 8 * 1024;
 pub const MAX_CONNECTIONS: usize = 64;
+/// Connections one address may hold before it has authenticated.
+pub const MAX_PENDING_PER_IP: usize = 8;
+/// A whole request, accept to last byte, or the connection is cut: the
+/// deadline is absolute, so a client dripping a byte at a time gets no more
+/// than this however it paces itself.
+pub const CONN_DEADLINE: Duration = Duration::from_secs(5);
 /// Telegram refuses messages over 4096 characters; the relay stays well
 /// under so a long detail is cut, not refused.
 pub const MAX_MESSAGE_CHARS: usize = 1500;
@@ -327,7 +333,7 @@ pub struct Relay {
     core: Mutex<Core>,
     queue: Mutex<VecDeque<String>>,
     deliver: Arc<dyn Deliver>,
-    busy: AtomicUsize,
+    slots: Arc<Slots>,
     pub rejected_auth: AtomicUsize,
     pub delivered: AtomicUsize,
     pub failed: AtomicUsize,
@@ -348,10 +354,98 @@ fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     d == 0
 }
 
+/// Connection slots: a global cap, claimed atomically, and a cap per address
+/// on connections that have not yet shown the secret. Over its share, an
+/// address's *oldest* unauthenticated connection is closed to make room for
+/// the newest, so a crowd of slow clients from one address can neither hold
+/// slots forever nor keep that address's own authenticated post out.
+/// Released on every path by the guard's `Drop`.
+pub struct Slots {
+    total: AtomicUsize,
+    max: usize,
+    per_ip: usize,
+    next_id: AtomicUsize,
+    #[allow(clippy::type_complexity)]
+    pending: Mutex<std::collections::HashMap<std::net::IpAddr, Vec<(usize, Option<TcpStream>)>>>,
+}
+
+pub struct Guard {
+    slots: Arc<Slots>,
+    ip: std::net::IpAddr,
+    id: usize,
+}
+
+impl Slots {
+    pub fn new(max: usize, per_ip: usize) -> Arc<Slots> {
+        Arc::new(Slots {
+            total: AtomicUsize::new(0),
+            max,
+            per_ip,
+            next_id: AtomicUsize::new(0),
+            pending: Mutex::new(Default::default()),
+        })
+    }
+
+    /// `None` when the box is full. `stream` is a handle to the connection,
+    /// used only to close it if it is evicted.
+    pub fn claim(self: &Arc<Self>, ip: std::net::IpAddr, stream: Option<TcpStream>) -> Option<Guard> {
+        if self.total.fetch_add(1, Ordering::SeqCst) >= self.max {
+            self.total.fetch_sub(1, Ordering::SeqCst);
+            return None;
+        }
+        let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        if let Ok(mut m) = self.pending.lock() {
+            let list = m.entry(ip).or_default();
+            while list.len() >= self.per_ip.max(1) {
+                let (_, old) = list.remove(0);
+                if let Some(o) = old {
+                    let _ = o.shutdown(std::net::Shutdown::Both);
+                }
+            }
+            list.push((id, stream));
+        }
+        Some(Guard { slots: Arc::clone(self), ip, id })
+    }
+
+    pub fn in_use(&self) -> usize {
+        self.total.load(Ordering::SeqCst)
+    }
+
+    pub fn pending_for(&self, ip: std::net::IpAddr) -> usize {
+        self.pending.lock().map(|m| m.get(&ip).map_or(0, |l| l.len())).unwrap_or(0)
+    }
+
+    fn release_pending(&self, ip: std::net::IpAddr, id: usize) {
+        if let Ok(mut m) = self.pending.lock() {
+            if let Some(l) = m.get_mut(&ip) {
+                l.retain(|(i, _)| *i != id);
+                if l.is_empty() {
+                    m.remove(&ip);
+                }
+            }
+        }
+    }
+}
+
+impl Guard {
+    /// The client showed the secret: it no longer counts against its
+    /// address's unauthenticated share and cannot be evicted by it (it still
+    /// holds a global slot, and the deadline still applies).
+    pub fn authenticated(&mut self) {
+        self.slots.release_pending(self.ip, self.id);
+    }
+}
+
+impl Drop for Guard {
+    fn drop(&mut self) {
+        self.slots.release_pending(self.ip, self.id);
+        self.slots.total.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 struct Req {
     method: String,
     path: String,
-    key: Option<String>,
     body: Vec<u8>,
 }
 
@@ -363,8 +457,24 @@ fn respond(s: &mut TcpStream, code: &str, body: &str) {
     );
 }
 
-/// Read one request, bounded. `Err` is the status line to answer with.
-fn read_req(s: &mut TcpStream) -> Result<Req, &'static str> {
+/// One read, within what is left of the connection's deadline.
+fn read_by(s: &mut TcpStream, deadline: Instant, buf: &mut [u8]) -> Result<usize, &'static str> {
+    let left = deadline.saturating_duration_since(Instant::now());
+    if left.is_zero() {
+        return Err("408 Request Timeout");
+    }
+    s.set_read_timeout(Some(left)).map_err(|_| "408 Request Timeout")?;
+    s.read(buf).map_err(|_| "408 Request Timeout")
+}
+
+/// Read one request, bounded in size and in time. `on_head` sees the method,
+/// path and key as soon as the headers are in and before any body is read; an
+/// `Err` from it is the status to answer with.
+fn read_req(
+    s: &mut TcpStream,
+    deadline: Instant,
+    on_head: &mut dyn FnMut(&str, &str, Option<&str>) -> Result<(), &'static str>,
+) -> Result<Req, &'static str> {
     let mut buf: Vec<u8> = Vec::new();
     let mut chunk = [0u8; 2048];
     let head_end = loop {
@@ -374,7 +484,7 @@ fn read_req(s: &mut TcpStream) -> Result<Req, &'static str> {
         if buf.len() > MAX_HEAD {
             return Err("431 Request Header Fields Too Large");
         }
-        let n = s.read(&mut chunk).map_err(|_| "408 Request Timeout")?;
+        let n = read_by(s, deadline, &mut chunk)?;
         if n == 0 {
             return Err("400 Bad Request");
         }
@@ -396,8 +506,9 @@ fn read_req(s: &mut TcpStream) -> Result<Req, &'static str> {
             _ => {}
         }
     }
+    on_head(&method, &path, key.as_deref())?;
     if method != "POST" {
-        return Ok(Req { method, path, key, body: Vec::new() });
+        return Ok(Req { method, path, body: Vec::new() });
     }
     let want = len.ok_or("411 Length Required")?;
     if want > MAX_BODY {
@@ -405,7 +516,7 @@ fn read_req(s: &mut TcpStream) -> Result<Req, &'static str> {
     }
     let mut body = buf[head_end + 4..].to_vec();
     while body.len() < want {
-        let n = s.read(&mut chunk).map_err(|_| "408 Request Timeout")?;
+        let n = read_by(s, deadline, &mut chunk)?;
         if n == 0 {
             return Err("400 Bad Request");
         }
@@ -415,7 +526,7 @@ fn read_req(s: &mut TcpStream) -> Result<Req, &'static str> {
         }
     }
     body.truncate(want);
-    Ok(Req { method, path, key, body })
+    Ok(Req { method, path, body })
 }
 
 impl Relay {
@@ -429,7 +540,7 @@ impl Relay {
             core: Mutex::new(core),
             queue: Mutex::new(VecDeque::new()),
             deliver,
-            busy: AtomicUsize::new(0),
+            slots: Slots::new(MAX_CONNECTIONS, MAX_PENDING_PER_IP),
             rejected_auth: AtomicUsize::new(0),
             delivered: AtomicUsize::new(0),
             failed: AtomicUsize::new(0),
@@ -464,25 +575,31 @@ impl Relay {
         }
     }
 
-    fn handle(&self, mut s: TcpStream) {
-        let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
-        let _ = s.set_write_timeout(Some(Duration::from_secs(5)));
-        let req = match read_req(&mut s) {
+    fn handle(&self, mut s: TcpStream, mut guard: Guard, deadline: Instant) {
+        let _ = s.set_write_timeout(Some(Duration::from_secs(2)));
+        let secret = self.cfg.secret.clone();
+        let rejected = &self.rejected_auth;
+        let req = {
+            let mut on_head = |method: &str, _path: &str, key: Option<&str>| -> Result<(), &'static str> {
+                // The secret is checked before any body is read: a POST that
+                // cannot show it never gets its bytes taken in.
+                if method == "POST" {
+                    if !key.is_some_and(|k| ct_eq(k.as_bytes(), secret.as_bytes())) {
+                        rejected.fetch_add(1, Ordering::Relaxed);
+                        return Err("401 Unauthorized");
+                    }
+                    guard.authenticated();
+                }
+                Ok(())
+            };
+            read_req(&mut s, deadline, &mut on_head)
+        };
+        let req = match req {
             Ok(r) => r,
             Err(code) => {
+                // Answer and close. Nothing is drained: the refusal is the
+                // whole reply, and an unread rest costs this connection only.
                 respond(&mut s, code, "{}");
-                // Let the client finish writing what it was sending, within
-                // a bound: closing on unread bytes resets the connection and
-                // the client then never sees the refusal.
-                let _ = s.shutdown(std::net::Shutdown::Write);
-                let mut sink = [0u8; 4096];
-                let mut left = 512 * 1024usize;
-                while left > 0 {
-                    match s.read(&mut sink) {
-                        Ok(0) | Err(_) => break,
-                        Ok(n) => left = left.saturating_sub(n),
-                    }
-                }
                 return;
             }
         };
@@ -498,17 +615,10 @@ impl Relay {
                 });
                 respond(&mut s, "200 OK", &body.to_string());
             }
-            ("POST", "/alert") | ("POST", "/") => {
-                let ok = req.key.as_deref().is_some_and(|k| ct_eq(k.as_bytes(), self.cfg.secret.as_bytes()));
-                if !ok {
-                    self.rejected_auth.fetch_add(1, Ordering::Relaxed);
-                    return respond(&mut s, "401 Unauthorized", "{}");
-                }
-                match self.post(&req.body, now_secs()) {
-                    202 => respond(&mut s, "202 Accepted", "{\"ok\":true}"),
-                    _ => respond(&mut s, "400 Bad Request", "{\"ok\":false}"),
-                }
-            }
+            ("POST", "/alert") | ("POST", "/") => match self.post(&req.body, now_secs()) {
+                202 => respond(&mut s, "202 Accepted", "{\"ok\":true}"),
+                _ => respond(&mut s, "400 Bad Request", "{\"ok\":false}"),
+            },
             _ => respond(&mut s, "404 Not Found", "{}"),
         }
     }
@@ -552,17 +662,15 @@ impl Relay {
             }
         });
         for s in l.incoming().flatten() {
-            if self.busy.load(Ordering::SeqCst) >= MAX_CONNECTIONS {
+            let deadline = Instant::now() + CONN_DEADLINE;
+            let ip = s.peer_addr().map(|a| a.ip()).unwrap_or(std::net::IpAddr::from([0, 0, 0, 0]));
+            let Some(guard) = self.slots.claim(ip, s.try_clone().ok()) else {
                 let mut s = s;
                 respond(&mut s, "503 Service Unavailable", "{}");
                 continue;
-            }
-            self.busy.fetch_add(1, Ordering::SeqCst);
+            };
             let me = Arc::clone(&self);
-            std::thread::spawn(move || {
-                me.handle(s);
-                me.busy.fetch_sub(1, Ordering::SeqCst);
-            });
+            std::thread::spawn(move || me.handle(s, guard, deadline));
         }
     }
 }
@@ -656,5 +764,49 @@ mod tests {
         let a = parse_alert(serde_json::json!({ "text": format!("a\u{0007}b{long}") }).to_string().as_bytes(), &[]).unwrap();
         assert!(a.text.chars().count() <= MAX_FIELD_CHARS + 90 && !a.text.contains('\u{7}'));
         assert!(trim(&a.text).chars().count() <= MAX_MESSAGE_CHARS);
+    }
+
+    #[test]
+    fn concurrent_claims_never_exceed_the_cap() {
+        let slots = Slots::new(MAX_CONNECTIONS, 1000);
+        let barrier = Arc::new(std::sync::Barrier::new(256));
+        let held = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let hs: Vec<_> = (0..256u32)
+            .map(|i| {
+                let (slots, barrier, held, peak) = (Arc::clone(&slots), Arc::clone(&barrier), Arc::clone(&held), Arc::clone(&peak));
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    let g = slots.claim(std::net::IpAddr::from([10, 0, (i / 250) as u8, (i % 250) as u8]), None);
+                    if g.is_some() {
+                        let now = held.fetch_add(1, Ordering::SeqCst) + 1;
+                        peak.fetch_max(now, Ordering::SeqCst);
+                        std::thread::sleep(Duration::from_millis(100));
+                        held.fetch_sub(1, Ordering::SeqCst);
+                    }
+                    g.is_some()
+                })
+            })
+            .collect();
+        let got = hs.into_iter().map(|h| h.join().unwrap()).filter(|x| *x).count();
+        assert!(peak.load(Ordering::SeqCst) <= MAX_CONNECTIONS, "peak {}", peak.load(Ordering::SeqCst));
+        assert!(got >= MAX_CONNECTIONS && got <= 256);
+        assert_eq!(slots.in_use(), 0, "every path released its slot");
+    }
+
+    #[test]
+    fn an_address_over_its_share_loses_its_oldest_unauthenticated_connection() {
+        let slots = Slots::new(64, 3);
+        let ip = std::net::IpAddr::from([1, 2, 3, 4]);
+        let mut gs: Vec<Guard> = (0..3).map(|_| slots.claim(ip, None).unwrap()).collect();
+        assert_eq!(slots.pending_for(ip), 3);
+        let fourth = slots.claim(ip, None).unwrap();
+        assert_eq!(slots.pending_for(ip), 3, "room was made, not added");
+        gs[1].authenticated();
+        assert_eq!(slots.pending_for(ip), 2, "an authenticated connection stops counting");
+        drop(fourth);
+        drop(gs);
+        assert_eq!(slots.in_use(), 0);
+        assert_eq!(slots.pending_for(ip), 0);
     }
 }

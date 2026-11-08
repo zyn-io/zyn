@@ -153,16 +153,18 @@ fn malformed_and_oversized_posts_are_refused_and_the_relay_lives() {
         assert!(!resp.contains(SECRET));
     }
     // Declared over the limit: 413 before the body is read.
-    let big = vec![b'a'; 100_000];
-    let resp = post(r.port, Some(SECRET), &big);
-    assert!(resp.starts_with("HTTP/1.1 413"), "{}", &resp[..resp.len().min(80)]);
+    let big = raw(r.port, format!("POST /alert HTTP/1.1\r\nContent-Length: 100000\r\nX-Zyn-Alert-Key: {SECRET}\r\n\r\n").as_bytes());
+    assert!(big.starts_with("HTTP/1.1 413"), "{big}");
     let huge = raw(r.port, format!("POST /alert HTTP/1.1\r\nContent-Length: 99999999999999\r\nX-Zyn-Alert-Key: {SECRET}\r\n\r\n").as_bytes());
     assert!(huge.starts_with("HTTP/1.1 413"), "{huge}");
     // No length at all, endless headers, a request line of garbage.
-    assert!(raw(r.port, b"POST /alert HTTP/1.1\r\n\r\n").starts_with("HTTP/1.1 411"));
+    assert!(raw(r.port, format!("POST /alert HTTP/1.1\r\nX-Zyn-Alert-Key: {SECRET}\r\n\r\n").as_bytes()).starts_with("HTTP/1.1 411"));
     let mut endless = b"GET / HTTP/1.1\r\n".to_vec();
     endless.extend(std::iter::repeat(b'x').take(20_000));
-    assert!(raw(r.port, &endless).starts_with("HTTP/1.1 431"));
+    // The refusal is not drained for, so a client still writing may see a
+    // reset instead of the 431; either way the connection is closed.
+    let e = raw(r.port, &endless);
+    assert!(!e.contains(" 200") && !e.contains(" 202") && (e.is_empty() || "HTTP/1.1 431".starts_with(&e[..e.len().min(12)]) || e.starts_with("HTTP/1.1 431")), "{e}");
     let _ = raw(r.port, b"\x00\x01\x02 not http\r\n\r\n");
     assert!(raw(r.port, b"GET /nothing HTTP/1.1\r\n\r\n").starts_with("HTTP/1.1 404"));
     // A control-laden, over-long text is sent cut and clean.
@@ -255,4 +257,54 @@ fn a_dead_telegram_does_not_stop_the_relay_answering() {
     assert!(resp.starts_with("HTTP/1.1 202"), "{resp}");
     let h = raw(r.port, b"GET /health HTTP/1.1\r\n\r\n");
     assert!(h.starts_with("HTTP/1.1 200"), "{h}");
+}
+
+#[test]
+fn a_slow_drip_client_is_cut_off_by_the_deadline() {
+    let (tg, _got) = fake_telegram();
+    let r = start(tg, &[]);
+    let mut s = TcpStream::connect(("127.0.0.1", r.port)).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
+    let t = Instant::now();
+    // One byte a second: each read is "in time", the request never ends.
+    for b in b"POST /alert HTTP/1.1\r\nX-A: ".iter().cycle() {
+        if s.write_all(&[*b]).is_err() || t.elapsed() > Duration::from_secs(9) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(700));
+    }
+    let mut out = Vec::new();
+    let _ = s.read_to_end(&mut out);
+    assert!(t.elapsed() < Duration::from_secs(8), "cut off by the 5s deadline, not left to drip: {:?}", t.elapsed());
+    assert!(String::from_utf8_lossy(&out).starts_with("HTTP/1.1 408") || out.is_empty());
+}
+
+#[test]
+fn slow_clients_cannot_block_an_authenticated_post() {
+    let (tg, got) = fake_telegram();
+    let r = start(tg, &[]);
+    // Far more half-open connections than one address may hold.
+    let slow: Vec<TcpStream> = (0..40)
+        .filter_map(|_| {
+            let mut s = TcpStream::connect(("127.0.0.1", r.port)).ok()?;
+            let _ = s.write_all(b"POST /alert HTTP/1.1\r\nX-");
+            Some(s)
+        })
+        .collect();
+    std::thread::sleep(Duration::from_millis(300));
+    let resp = post(r.port, Some(SECRET), br#"{"text":"through the crowd","component":"x"}"#);
+    assert!(resp.starts_with("HTTP/1.1 202"), "{resp}");
+    wait_for(&got, 1);
+    drop(slow);
+}
+
+#[test]
+fn a_wrong_key_is_refused_before_the_body_is_read() {
+    let (tg, _got) = fake_telegram();
+    let r = start(tg, &[]);
+    // Declares a body and never sends it: the 401 comes at once anyway.
+    let t = Instant::now();
+    let resp = raw(r.port, b"POST /alert HTTP/1.1\r\nContent-Length: 5000\r\nX-Zyn-Alert-Key: nope\r\n\r\n");
+    assert!(resp.starts_with("HTTP/1.1 401"), "{resp}");
+    assert!(t.elapsed() < Duration::from_secs(2));
 }

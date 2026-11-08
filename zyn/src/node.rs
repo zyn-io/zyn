@@ -431,6 +431,14 @@ impl<V: MicrochainVm> Node<V> {
     pub fn state(&self) -> &V {
         &self.state
     }
+    /// Accepted intents since the last seal: what the seal policy counts, and
+    /// so work an epoch is due to close over. Read-only; the alerting watches
+    /// it to tell a quiet chain (or one fielding only refused intents) from a
+    /// stuck seal.
+    pub fn unsealed(&self) -> u64 {
+        self.accepted_since_seal
+    }
+
     pub fn policy(&self) -> &EpochPolicy {
         &self.policy
     }

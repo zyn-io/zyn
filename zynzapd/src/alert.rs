@@ -337,6 +337,18 @@ pub fn raise(component: &str, detail: &str) {
     }
 }
 
+/// A journal line that is also an alert: `alert_line!("sol bridge", "…{x}…")`
+/// prints the line as `eprintln!` does and raises it (once per hour per
+/// distinct text) to the webhook.
+#[macro_export]
+macro_rules! alert_line {
+    ($component:expr, $($arg:tt)*) => {{
+        let m = format!($($arg)*);
+        eprintln!("{}", m);
+        $crate::alert::raise($component, &m);
+    }};
+}
+
 /// The components' health, for a `/health` door.
 pub fn health_now() -> Vec<Health> {
     GLOBAL.get().and_then(|g| g.lock().ok().map(|g| g.alerter.health())).unwrap_or_default()

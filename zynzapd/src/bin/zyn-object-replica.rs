@@ -62,6 +62,10 @@ enum Verdict {
 
 fn main() -> Result<(), String> {
     let chain: u32 = env("ZYN_CHAIN_ID", "212").parse().map_err(|_| "ZYN_CHAIN_ID")?;
+    zynzapd::alert::init(chain);
+    if let Ok(l) = std::env::var("ZYN_HEALTH_LISTEN") {
+        zynzapd::alert::serve_health(&l);
+    }
     let mirrors: Vec<String> = env("ZYN_DA_MIRRORS", "")
         .split(',')
         .map(|s| s.trim().trim_end_matches('/').to_string())
@@ -119,8 +123,22 @@ fn main() -> Result<(), String> {
     );
 
     let mut verified_through: u64 = 0;
+    // Behind: a published epoch this replica cannot get or check, for this
+    // long. A replica that quietly stops verifying is a replica that agrees
+    // with everything.
+    let mut behind = zynzapd::alert::Stall::new(env("ZYN_REPLICA_BEHIND_SECS", "900").parse().unwrap_or(900));
     loop {
-        match pass(&agent, &mirrors, chain, verified_through, zcash.as_ref(), clock.as_ref(), &mut clock_state) {
+        UNAVAILABLE.store(false, std::sync::atomic::Ordering::SeqCst);
+        let result = pass(&agent, &mirrors, chain, verified_through, zcash.as_ref(), clock.as_ref(), &mut clock_state);
+        if !once {
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+            zynzapd::alert::report("replica verification", result.clone());
+            if let Ok(through) = &result {
+                let waiting = UNAVAILABLE.load(std::sync::atomic::Ordering::SeqCst);
+                zynzapd::alert::report("replica behind", behind.observe(*through, waiting, now));
+            }
+        }
+        match result {
             Ok(through) => {
                 if through > verified_through {
                     eprintln!(
@@ -147,6 +165,9 @@ type Zcash = (
     zyn_custody::shielded::Scanner,
     zyn_custody::zebra::Zebra,
 );
+
+/// Set when a pass stopped at an epoch it could not fetch or check.
+static UNAVAILABLE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 fn pass(
     agent: &ureq::Agent,
@@ -195,11 +216,13 @@ fn pass(
             }
             Verdict::Unavailable { epoch, why } => {
                 eprintln!("zyn-object-replica: epoch {epoch} unavailable: {why}");
+                UNAVAILABLE.store(true, std::sync::atomic::Ordering::SeqCst);
                 break;
             }
             Verdict::Disagrees { epoch, why } => {
                 // The whole reason this binary exists.
                 eprintln!("zyn-object-replica: DISAGREES at epoch {epoch}: {why}");
+                zynzapd::alert::raise("replica ROOT MISMATCH", &format!("chain {chain} epoch {epoch}: {why}. This replica does not accept the operator's root."));
                 return Err(format!("chain {chain} rejected at epoch {epoch}"));
             }
         }
