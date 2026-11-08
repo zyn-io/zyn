@@ -5,8 +5,9 @@
 //! | Intent | Limit |
 //! |---|---|
 //! | swap ledger `Transfer` of one item of a listed collection (the claims) | `ZYN_TREASURY_MAX_ITEMS_DAY` per 24 h |
-//! | object ledger `TeamVote` by the treasury | none |
-//! | object ledger `Register` of the treasury's viewing key | once |
+//! | object ledger `TeamVote` by the treasury, NO | none |
+//! | object ledger `TeamVote` by the treasury, YES | an approval: the custodian cannot see whether the proposal pays out of the treasury (review L3) |
+//! | object ledger `Register` of exactly `ZYN_TREASURY_VIEWING_KEY` | none; any other key is refused (review M3) |
 //! | anything else, fungible transfers included | an approval file for its digest |
 //!
 //! # Request
@@ -28,9 +29,12 @@
 //! signing payload — chain, ledger, validity and intent — so every distinct
 //! signature counts against the daily cap.
 //!
-//! The viewing key is registered once: a marker beside the ledger
-//! (`treasury.registered`, never pruned) is written and fsynced before the
-//! share is released, and a second registration needs an approval.
+//! The viewing key is pinned: only `ZYN_TREASURY_VIEWING_KEY` is ever
+//! registered, so a registration signed again (by this custodian or any
+//! other) sets the same key, and "once" is a property of the vault, not of
+//! one custodian's memory. From `objectvm::register_once_from` the ledger
+//! itself refuses to replace a registered key. Without the setting every
+//! registration needs an approval.
 //!
 //! The custodian decodes the intent, refuses one that does not re-encode to
 //! the same bytes, and signs `signing_payload::<V>` under
@@ -58,6 +62,8 @@ pub const ENV_MAX_SERIAL: &str = "ZYN_TREASURY_MAX_SERIAL";
 pub const DEFAULT_MAX_ITEMS_DAY: u64 = 50;
 pub const DEFAULT_MAX_SERIAL: u32 = 10_000;
 pub const ENV_MAX_VALID_EPOCHS: &str = "ZYN_TREASURY_MAX_VALID_EPOCHS";
+/// The treasury's viewing key (64 hex): the one key a `Register` may name.
+pub const ENV_VIEWING_KEY: &str = "ZYN_TREASURY_VIEWING_KEY";
 /// How far past the attested epoch a signature may stay valid. Generous,
 /// because the attested epoch is the newest *anchored* one, which can lag.
 pub const DEFAULT_MAX_VALID_EPOCHS: u64 = 10_000;
@@ -200,8 +206,11 @@ pub struct TreasuryPolicy {
     log: Log,
     trust: zyn_custody::exit_evidence::Trust,
     max_valid_epochs: u64,
-    /// `treasury.registered`: written once, never pruned.
+    /// `treasury.registered`: a record that this custodian signed the
+    /// registration, written atomically. No longer what decides anything.
     registered: std::path::PathBuf,
+    /// `ZYN_TREASURY_VIEWING_KEY`: the only key a registration may name.
+    viewing_key: Option<[u8; 32]>,
 }
 
 fn refused(why: impl std::fmt::Display) -> String {
@@ -236,13 +245,14 @@ impl TreasuryPolicy {
             trust,
             max_valid_epochs,
             registered: dir.join("treasury.registered"),
+            viewing_key: None,
         }
     }
 
-    /// Whether this custodian has signed the treasury's viewing-key
-    /// registration. A marker it cannot read counts as registered.
-    fn is_registered(&self) -> bool {
-        !matches!(std::fs::metadata(&self.registered), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+    /// Pin the viewing key a registration may name.
+    pub fn with_viewing_key(mut self, key: Option<[u8; 32]>) -> TreasuryPolicy {
+        self.viewing_key = key;
+        self
     }
 
     /// `ZYN_TREASURY_COLLECTIONS` (hex, comma-separated),
@@ -270,9 +280,13 @@ impl TreasuryPolicy {
                 zyn_custody::exit_evidence::ENV_REPLICA_KEYS
             ));
         }
+        let viewing_key = match get(ENV_VIEWING_KEY) {
+            None => None,
+            Some(h) => Some(crate::standby::unhex32(h.trim()).ok_or_else(|| format!("{ENV_VIEWING_KEY}: {h:?} is not 64 hex characters"))?),
+        };
         let init = std::env::var(zyn_custody::spend_policy::ENV_LEDGER_INIT).map(|v| v.trim() == "yes").unwrap_or(false);
         let ledger = Ledger::open(&dir.join("treasury.jsonl"), init, now)?;
-        Ok(TreasuryPolicy::new(mode, chain, account, collections, max_serial, max_items_day, ledger, dir, trust, max_valid_epochs, log))
+        Ok(TreasuryPolicy::new(mode, chain, account, collections, max_serial, max_items_day, ledger, dir, trust, max_valid_epochs, log).with_viewing_key(viewing_key))
     }
 
     pub fn ledger(&self) -> &Ledger {
@@ -312,9 +326,23 @@ impl TreasuryPolicy {
                 }
                 let auth = Authorization { chain_id: chain, vm_id: zyn_vm::zvm::vm_id::<ObjectVm>(), valid_until_epoch: valid_until };
                 let kind = match &op {
-                    Op::TeamVote { team, .. } if *team == self.account => Kind::Vote,
-                    // Once; a second registration is outside the list.
-                    Op::Register { account, .. } if *account == self.account && !self.is_registered() => Kind::Register,
+                    // A NO is free; a YES can carry a payment out of the
+                    // treasury under the weighted rule, which this custodian
+                    // cannot see from the vote, so it needs an approval.
+                    Op::TeamVote { team, choice, .. } if *team == self.account && *choice != objectvm::dao::YES => Kind::Vote,
+                    // Exactly the pinned key, any number of times: the same
+                    // key again changes nothing. Any other key never.
+                    Op::Register { account, viewing, .. } if *account == self.account => match self.viewing_key {
+                        Some(k) if k == *viewing => Kind::Register,
+                        Some(k) => {
+                            return Err(refused(format!(
+                                "it registers viewing key {}… for the treasury, and the only key this custodian registers is {}… ({ENV_VIEWING_KEY})",
+                                &hex(viewing)[..16],
+                                &hex(&k)[..16]
+                            )))
+                        }
+                        None => Kind::Approved,
+                    },
                     _ => Kind::Approved,
                 };
                 (signing_payload::<ObjectVm>(&auth, &op), kind)
@@ -347,9 +375,9 @@ impl TreasuryPolicy {
                 Ok(true) => {}
                 _ => {
                     return Err(refused(format!(
-                        "this intent is outside the treasury's list (item claims, team votes, registering its viewing key once — it is registered: {})\n  \
+                        "this intent is outside the treasury's list (item claims, NO team votes, registering {ENV_VIEWING_KEY}{})\n  \
                          approval digest {}\n  after checking the intent, approve with: zyn-custodian approve --treasury {} [--hours 24]",
-                        self.is_registered(),
+                        if self.viewing_key.is_none() { ", which is not set" } else { "" },
                         hex(&digest),
                         hex(&digest)
                     )))
@@ -427,14 +455,8 @@ impl MessagePolicy for TreasuryPolicy {
         let key: [u8; 32] = a.note.get(1..33).and_then(|k| k.try_into().ok()).ok_or_else(|| refused("a damaged admission"))?;
         // Again, against the ledger as it is now.
         if kind == Kind::Register {
-            if self.is_registered() {
-                let e = refused("the treasury's viewing key is registered once, and this custodian signed that already");
-                (self.log)(&e);
-                return Err(e);
-            }
-            // Before the share is released, and never pruned.
-            zyn_custody::shares::write_private(&self.registered, now.to_string().as_bytes())
-                .and_then(|_| zyn_custody::outflow::sync_dir(&self.registered).map_err(std::io::Error::other))
+            // A record, written whole (tmp, fsync, rename) before release.
+            zyn_custody::shares::write_private_atomic(&self.registered, now.to_string().as_bytes())
                 .map_err(|e| {
                     let e = refused(format!("the registration could not be recorded, so no share is released: {e}"));
                     (self.log)(&e);
@@ -574,7 +596,7 @@ mod tests {
         let (req, msg) = sreq(140, &i);
         assert_eq!(msg, crate::treasury::payload(CHAIN, 40, &i).1, "the same payload zyn-claim signs");
         assert_eq!(sign(&mut p, &req, NOW).unwrap(), msg);
-        let vote = Op::TeamVote { team: TREASURY, program: zyn_vm::program::dao(), collection: COLLECTION, proposal: 4, choice: objectvm::dao::YES };
+        let vote = Op::TeamVote { team: TREASURY, program: zyn_vm::program::dao(), collection: COLLECTION, proposal: 4, choice: objectvm::dao::NO };
         let (req, msg) = oreq(99, &vote);
         let auth = Authorization { chain_id: CHAIN, vm_id: zyn_vm::zvm::vm_id::<ObjectVm>(), valid_until_epoch: 99 };
         assert_eq!(msg, signing_payload::<ObjectVm>(&auth, &vote));
@@ -622,32 +644,46 @@ mod tests {
     }
 
     #[test]
-    fn the_viewing_key_is_registered_once() {
-        let (mut p, _, _) = policy(Mode::Enforce, 10);
+    fn only_the_pinned_viewing_key_is_registered_and_again_changes_nothing() {
+        let dir = tmp("pinned");
+        let (p, _) = policy_in(&dir, Mode::Enforce, 10, NOW);
+        let mut p = p.with_viewing_key(Some([5; 32]));
         let reg = Op::Register { account: TREASURY, program: zyn_vm::program::register_viewing_key(), viewing: [5; 32] };
         sign(&mut p, &oreq(99, &reg).0, NOW).unwrap();
+        // The same key again (a retry, or another custodian's pair): harmless.
+        sign(&mut p, &oreq(99, &reg).0, NOW + 1).unwrap();
         let again = Op::Register { account: TREASURY, program: zyn_vm::program::register_viewing_key(), viewing: [6; 32] };
-        assert!(sign(&mut p, &oreq(99, &again).0, NOW + 1).unwrap_err().contains("it is registered: true"), "a second registration needs an approval");
+        let (req, msg) = oreq(99, &again);
+        let e = sign(&mut p, &req, NOW + 2).unwrap_err();
+        assert!(e.contains(ENV_VIEWING_KEY), "{e}");
+        // Not even an approval moves it: the pin is the setting.
+        Approvals::new(dir.join("approvals")).approve(&approval_digest(&msg), 1, NOW).unwrap();
+        assert!(sign(&mut p, &req, NOW + 3).is_err());
+        // The record was written whole.
+        assert!(dir.join("treasury.registered").exists());
+        assert!(!dir.join(".treasury.registered.tmp").exists());
     }
 
     #[test]
-    fn the_viewing_key_stays_registered_after_the_ledger_forgets() {
-        // Security review: the one-time check must not expire with pruning.
-        let dir = tmp("forget");
-        let (mut p, _) = policy_in(&dir, Mode::Enforce, 10, NOW);
+    fn without_a_pinned_key_a_registration_needs_an_approval() {
+        let (mut p, _, dir) = policy(Mode::Enforce, 10);
         let reg = Op::Register { account: TREASURY, program: zyn_vm::program::register_viewing_key(), viewing: [5; 32] };
-        sign(&mut p, &oreq(99, &reg).0, NOW).unwrap();
-        drop(p);
-        let later = NOW + zyn_custody::outflow::KEEP_SECS + 10;
-        let (mut p, _) = policy_in(&dir, Mode::Enforce, 10, later);
-        assert!(p.ledger().entries().is_empty(), "the ledger line was pruned");
-        let again = Op::Register { account: TREASURY, program: zyn_vm::program::register_viewing_key(), viewing: [6; 32] };
-        let (req, msg) = object_request(CHAIN, 99, &again, &att(100, later));
-        let e = sign(&mut p, &req, later).unwrap_err();
-        assert!(e.contains("outside the treasury's list") && e.contains("it is registered: true"), "{e}");
-        // An operator's approval for that exact payload is the only way.
-        Approvals::new(dir.join("approvals")).approve(&approval_digest(&msg), 1, later).unwrap();
-        assert!(sign(&mut p, &req, later + 1).is_ok());
+        let (req, msg) = oreq(99, &reg);
+        let e = sign(&mut p, &req, NOW).unwrap_err();
+        assert!(e.contains("outside the treasury's list") && e.contains("which is not set"), "{e}");
+        Approvals::new(dir.join("approvals")).approve(&approval_digest(&msg), 1, NOW).unwrap();
+        assert!(sign(&mut p, &req, NOW + 1).is_ok());
+    }
+
+    #[test]
+    fn a_yes_team_vote_needs_an_approval_and_a_no_does_not() {
+        let (mut p, _, dir) = policy(Mode::Enforce, 10);
+        let vote = |choice| Op::TeamVote { team: TREASURY, program: zyn_vm::program::dao(), collection: COLLECTION, proposal: 4, choice };
+        assert!(sign(&mut p, &oreq(99, &vote(objectvm::dao::NO)).0, NOW).is_ok());
+        let (req, msg) = oreq(99, &vote(objectvm::dao::YES));
+        assert!(sign(&mut p, &req, NOW).unwrap_err().contains("outside the treasury's list"));
+        Approvals::new(dir.join("approvals")).approve(&approval_digest(&msg), 1, NOW).unwrap();
+        assert!(sign(&mut p, &req, NOW + 1).is_ok());
     }
 
     #[test]
@@ -732,5 +768,19 @@ mod tests {
         others.insert(*keys[0].key_package.identifier(), c);
         let right = zyn_custody::frost_core::SigningPackage::<zyn_custody::ceremony::Solana>::new(others, &msg);
         assert!(part.round2_at(3, &right, NOW).is_ok());
+    }
+
+    /// PoC E (review M3), now a regression test: a custodian that has signed
+    /// no registration (a fresh policy, or the one left out of the first
+    /// pair) refuses a Register naming any key but the pinned one.
+    #[test]
+    fn poc_a_fresh_custodian_signs_a_registration_of_any_viewing_key() {
+        let (p, _, _) = policy(Mode::Enforce, 50);
+        let mut p = p.with_viewing_key(Some([5; 32]));
+        let attacker = Op::Register { account: TREASURY, program: zyn_vm::program::register_viewing_key(), viewing: [0xEE; 32] };
+        assert!(sign(&mut p, &oreq(140, &attacker).0, NOW).is_err());
+        // With no key pinned it is not signed either, without an approval.
+        let (mut q, _, _) = policy(Mode::Enforce, 50);
+        assert!(sign(&mut q, &oreq(140, &attacker).0, NOW).is_err());
     }
 }

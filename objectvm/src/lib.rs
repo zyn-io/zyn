@@ -1217,6 +1217,23 @@ pub fn hardening_from(chain_id: u32) -> u64 {
     }
 }
 
+/// The epoch from which an account's registered viewing key cannot be
+/// replaced by another (`Op::Register` of a different key is refused; the
+/// same key again is a no-op). Earlier epochs overwrite, as they always did,
+/// so old journals replay to the same roots. `u64::MAX` on the live chains
+/// until the operator picks an epoch after a journal scan; every other chain
+/// has it from genesis.
+pub const MAINNET_REGISTER_ONCE_FROM: u64 = u64::MAX;
+pub const TESTNET_REGISTER_ONCE_FROM: u64 = u64::MAX;
+
+pub fn register_once_from(chain_id: u32) -> u64 {
+    match chain_id {
+        26460 => MAINNET_REGISTER_ONCE_FROM,
+        212 => TESTNET_REGISTER_ONCE_FROM,
+        _ => 0,
+    }
+}
+
 /// The highest price a listing may ask: 10^15 whole units of anything. Far
 /// above any real price, and far enough below `i128::MAX` that a price plus
 /// both sides' fees, or a floor plus its share of one, always fits.
@@ -2311,6 +2328,17 @@ impl MicrochainVm for ObjectVm {
                 }
                 if *viewing == [0u8; 32] {
                     return vec![Receipt::Refused("not a viewing key")];
+                }
+                // One viewing key per account, from the gate on: the same key
+                // again is a no-op, another is refused, so a taken operator
+                // (with any two custodians of a treasury) cannot swap the
+                // key notes are sealed to (review M3).
+                if self.epoch >= register_once_from(self.chain_id) {
+                    if let Some(old) = self.viewing.get(account) {
+                        if old != viewing {
+                            return vec![Receipt::Refused("that account's viewing key is registered already")];
+                        }
+                    }
                 }
                 self.viewing.insert(*account, *viewing);
                 self.accounts.entry(*account).or_insert(0);
