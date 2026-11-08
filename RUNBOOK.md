@@ -4597,9 +4597,15 @@ Contabo goes down, both go. Nothing reads from it yet.
 Set up with `ops/alerts-setup.sh` (install, fill in the placeholders on the host, start, test). Each host runs
 `zyn-alertd` (loopback relay to one Telegram chat), `zyn-watchdog` (checks the other host through
 `zyn-watch-tunnel`), and every `zyn-*` unit posts to its own host's relay (`ZYN_ALERT_URL`, `ZYN_ALERT_SECRET`,
-`ZYN_ALERT_SOURCE` from `/etc/zyn/alerts.env`).
+`ZYN_ALERT_SOURCE` from `/etc/zyn/alerts.env`, which holds only what a sender needs).
 
-**Setup facts.** The bot token and chat id live only in `/etc/zyn/alerts.env` and `/etc/zyn/watchdog.env` (mode 600),
+**Who sees the bot token.** Only `zyn-alertd.service` (`/etc/zyn/alertd.env`) and `zyn-watchdog.service`
+(`/etc/zyn/watchdog.env`, for its direct-to-Telegram fallback). No `zyn-*` daemon, bridge or gateway gets it: their
+drop-ins load `alerts.env` alone. `ops/alerts-setup.sh install` ends by checking this on the host, `verify <host>`
+repeats the check, and `selftest` checks the script itself. The sender secret in `alerts.env` can only post alerts to the
+local relay (a flood is de-duplicated and rate-limited); it cannot read or send anything else.
+
+**Setup facts.** The bot token and chat id live only in `/etc/zyn/alertd.env` and `/etc/zyn/watchdog.env` (mode 600),
 never in the repo. The tunnel needs a restricted key per host at `/etc/zyn/watch-tunnel.key`: create it with
 `ssh-keygen -t ed25519 -N '' -f /etc/zyn/watch-tunnel.key` and authorise the public half on the peer with
 `restrict,port-forwarding,permitopen="127.0.0.1:8399",permitopen="127.0.0.1:8090",permitopen="127.0.0.1:8498",permitopen="127.0.0.1:8496",permitopen="127.0.0.1:9101",permitopen="127.0.0.1:9102",permitopen="127.0.0.1:9103",permitopen="127.0.0.1:9104",permitopen="127.0.0.1:9105"`

@@ -12,9 +12,16 @@
 #
 # SECRETS. Nothing secret is in the repo or in this script.
 #   * The Telegram bot token and the owner's chat id are NOT written by this
-#     script. It writes /etc/zyn/alerts.env and /etc/zyn/watchdog.env with
+#     script. It writes /etc/zyn/alertd.env and /etc/zyn/watchdog.env with
 #     <PUT ... HERE> placeholders; you edit them on the host (mode 600), then run
 #     `start`. `start` refuses while a placeholder is left.
+#   * Who sees what. /etc/zyn/alerts.env holds only what a SENDER needs (relay URL,
+#     the post secret, the source name) and is loaded by the zyn-* drop-ins and the
+#     alert-tail/alert-failed units. The token and chat id are in /etc/zyn/alertd.env,
+#     loaded by zyn-alertd.service alone, and in watchdog.env for the watcher's
+#     Telegram fallback (zyn-watchdog.service alone). No daemon that faces the
+#     internet, and no bridge, has the token in its environment. `install` ends with
+#     a check of exactly that, and `selftest` runs the same check on this script.
 #   * The shared relay secret (poster -> relay) is generated on the host with
 #     openssl and never printed.
 #   * The watcher heartbeat key must be the same on both hosts: it is generated
@@ -33,8 +40,27 @@
 #   drop-in alerts.conf on every zyn-* unit: ZYN_ALERT_URL/SECRET/SOURCE + a health door port
 set -euo pipefail
 
-cmd=${1:?install | start | test | status}
-host=${2:?hetzner or contabo}
+cmd=${1:?install | start | test | status | verify | selftest}
+
+# The rule, as a check on a text: only zyn-alertd.service may load alertd.env, and
+# nothing but zyn-watchdog.service may load watchdog.env. $1 = a file to read.
+selftest_file() {
+  awk '
+    /Description=Zyn alert relay/ { unit = "alertd" }
+    /Description=Zyn dead-man watcher/ { unit = "watchdog" }
+    /Description=(Loopback tunnel|Zyn alerts from|Say that)/ { unit = "other" }
+    /^ *EnvironmentFile=.*alertd\.env/ { if (unit != "alertd") { print "alertd.env loaded outside zyn-alertd.service: " $0; bad = 1 } n++ }
+    /^ *EnvironmentFile=.*watchdog\.env/ { if (unit != "watchdog") { print "watchdog.env loaded outside zyn-watchdog.service: " $0; bad = 1 } }
+    /echo "EnvironmentFile=.*(alertd|watchdog)\.env/ { print "a drop-in loads a daemon-only file: " $0; bad = 1 }
+    END { if (n != 1) { print "expected exactly one EnvironmentFile for alertd.env, found " n+0; bad = 1 } exit bad }
+  ' "$1"
+}
+if [ "$cmd" = selftest ]; then
+  selftest_file "$0" && echo "selftest ok: only zyn-alertd.service loads alertd.env; no drop-in loads a daemon-only file"
+  exit $?
+fi
+host=${2:-}
+[ -n "$host" ] || { echo "which host: hetzner or contabo" >&2; exit 2; }
 case $host in
   contabo) to=root@95.111.240.24; peer=hetzner; peer_to=root@168.119.53.39 ;;
   hetzner) to=root@168.119.53.39; peer=contabo; peer_to=root@95.111.240.24 ;;
@@ -94,20 +120,29 @@ mv /etc/zyn/.watch.key.new /etc/zyn/watch.key
 
 if [ ! -f /etc/zyn/alerts.env ]; then
   secret=$(openssl rand -hex 24)
+  # What a sender needs, and nothing else. Loaded by every zyn-* unit.
   cat > /etc/zyn/alerts.env <<EOF
-# Read by every zyn-* unit (as ZYN_ALERT_*) and by zyn-alertd (as ZYN_ALERTD_*). Mode 600.
 ZYN_ALERT_URL=http://127.0.0.1:8498/alert
 ZYN_ALERT_SECRET=$secret
 ZYN_ALERT_SOURCE=$host
+EOF
+  echo "wrote /etc/zyn/alerts.env (sender settings only)"
+else
+  echo "/etc/zyn/alerts.env exists; left as it is"
+fi
+if [ ! -f /etc/zyn/alertd.env ]; then
+  secret=$(sed -n 's/^ZYN_ALERT_SECRET=//p' /etc/zyn/alerts.env)
+  cat > /etc/zyn/alertd.env <<EOF
+# Loaded by zyn-alertd.service alone. Mode 600. Put the bot token and the owner's
+# chat id here, on this host, and nowhere else in the repo or on a command line.
 ZYN_ALERTD_SECRET=$secret
 ZYN_ALERTD_LISTEN=127.0.0.1:8498
-# The bot token and the owner's chat id. Put them here, on this host, and nowhere else.
 ZYN_ALERTD_TOKEN=<PUT BOT TOKEN HERE>
 ZYN_ALERTD_CHAT=<PUT OWNER CHAT ID HERE>
 EOF
-  echo "wrote /etc/zyn/alerts.env (placeholders for the token and chat id)"
+  echo "wrote /etc/zyn/alertd.env (placeholders for the token and chat id)"
 else
-  echo "/etc/zyn/alerts.env exists; left as it is"
+  echo "/etc/zyn/alertd.env exists; left as it is"
 fi
 
 if [ ! -f /etc/zyn/watchdog.env ]; then
@@ -131,7 +166,7 @@ EOF
 else
   echo "/etc/zyn/watchdog.env exists; left as it is (targets are NOT regenerated)"
 fi
-chmod 600 /etc/zyn/alerts.env /etc/zyn/watchdog.env /etc/zyn/watch.key
+chmod 600 /etc/zyn/alerts.env /etc/zyn/alertd.env /etc/zyn/watchdog.env /etc/zyn/watch.key
 
 cat > /etc/systemd/system/zyn-alertd.service <<'EOF'
 [Unit]
@@ -139,7 +174,7 @@ Description=Zyn alert relay (webhook posts to Telegram)
 After=network-online.target
 
 [Service]
-EnvironmentFile=/etc/zyn/alerts.env
+EnvironmentFile=/etc/zyn/alertd.env
 ExecStart=/usr/local/bin/zyn-alertd
 Restart=always
 RestartSec=5
@@ -228,14 +263,24 @@ for f in /etc/systemd/system/zyn-*.service; do
   echo "  alert drop-in for $u${port:+ (health door $port)}"
 done
 systemctl daemon-reload
-echo "installed. Next: edit the placeholders in /etc/zyn/alerts.env and /etc/zyn/watchdog.env, put the tunnel key at /etc/zyn/watch-tunnel.key, then run: ops/alerts-setup.sh start $host"
+
+# The rule, checked on what is now on this host.
+bad=0
+for f in /etc/systemd/system/zyn-*.service /etc/systemd/system/zyn-*.service.d/*.conf; do
+  case $f in */zyn-alertd.service|*/zyn-watchdog.service) continue ;; esac
+  if grep -qE 'alertd\.env|watchdog\.env' "$f"; then echo "FAIL: $f loads a daemon-only env file" >&2; bad=1; fi
+done
+if grep -qE 'TOKEN|CHAT' /etc/zyn/alerts.env; then echo "FAIL: /etc/zyn/alerts.env holds the bot token or chat id" >&2; bad=1; fi
+[ "$bad" = 0 ] || exit 1
+echo "check ok: only zyn-alertd and zyn-watchdog can see the bot token"
+echo "installed. Next: edit the placeholders in /etc/zyn/alertd.env and /etc/zyn/watchdog.env, put the tunnel key at /etc/zyn/watch-tunnel.key, then run: ops/alerts-setup.sh start $host"
 REMOTE
   ;;
 
 start)
   ssh_to 'bash -s' <<'REMOTE'
 set -euo pipefail
-if grep -l '<PUT' /etc/zyn/alerts.env /etc/zyn/watchdog.env 2>/dev/null; then
+if grep -l '<PUT' /etc/zyn/alertd.env /etc/zyn/watchdog.env 2>/dev/null; then
   echo "a <PUT ... HERE> placeholder is still in the file(s) above; fill it in on this host first." >&2; exit 1
 fi
 [ -f /etc/zyn/watch-tunnel.key ] || { echo "/etc/zyn/watch-tunnel.key is missing (see RUNBOOK: Alerts)" >&2; exit 1; }
@@ -244,6 +289,19 @@ systemctl enable --now zyn-alert-tail@zyn-custodian 2>/dev/null || echo "(no zyn
 # The services pick up their drop-ins on their next restart. Restart them at a time of your choosing:
 echo "restart the units that should alert (their drop-ins are installed):"
 ls /etc/systemd/system/zyn-*.service.d/alerts.conf | sed 's#.*/\(zyn-[^/]*\)\.service\.d/.*#  systemctl restart \1#'
+REMOTE
+  ;;
+
+verify)
+  ssh_to 'bash -s' <<'REMOTE'
+bad=0
+for f in /etc/systemd/system/zyn-*.service /etc/systemd/system/zyn-*.service.d/*.conf; do
+  case $f in */zyn-alertd.service|*/zyn-watchdog.service) continue ;; esac
+  grep -qE 'alertd\.env|watchdog\.env' "$f" && { echo "FAIL: $f loads a daemon-only env file"; bad=1; }
+done
+grep -qE 'TOKEN|CHAT' /etc/zyn/alerts.env && { echo "FAIL: alerts.env holds the bot token or chat id"; bad=1; }
+[ "$bad" = 0 ] && echo "ok: only zyn-alertd and zyn-watchdog can see the bot token"
+exit $bad
 REMOTE
   ;;
 
