@@ -139,6 +139,15 @@ pub fn is_confidential(rel: &str) -> bool {
     // roots, which every follower must read to know whose anchors to accept.
     let mut parts = rel.rsplit('/');
     let (_, dir) = (parts.next(), parts.next());
+    // A replica's exit attestation (`chain-<id>/attest/<key>.bin`): leaves
+    // that are hashes, signed; what the custodians check exits against.
+    if dir == Some("attest")
+        && name
+            .strip_suffix(".bin")
+            .is_some_and(|k| k.len() == 64 && k.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
+        return false;
+    }
     !(dir == Some("terms")
         && name
             .strip_prefix("term-")
@@ -256,6 +265,7 @@ mod tests {
             "chain-11/40/sequencer.bin",
             "chain-11/terms/term-1.bin",
             "chain-11/terms/term-12.bin",
+            "chain-11/attest/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef.bin",
         ] {
             assert!(!is_confidential(public), "{public}");
         }
@@ -265,6 +275,8 @@ mod tests {
             "chain-11/40/something-invented-next-year.bin",
             "chain-11/40/term-1.bin",
             "chain-11/terms/term-x.bin",
+            "chain-11/attest/xyz.bin",
+            "chain-11/attest/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef.tmp",
             "chain-11/terms/term-.bin",
             "chain-11/terms/term-1.bin.tmp",
         ] {

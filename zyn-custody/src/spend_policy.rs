@@ -145,14 +145,70 @@ pub struct Settings {
 /// install that forgot the policy must not quietly sign whatever the
 /// coordinator sends. The rollout decides, by name.
 pub fn settings(get: &dyn Fn(&str) -> Option<String>, chain: u32) -> Result<Settings, String> {
+    settings_for(get, chain, &ZCASH)
+}
+
+/// The environment names one kind of share is configured by.
+pub struct Names {
+    pub what: &'static str,
+    pub policy: &'static str,
+    pub blind: &'static str,
+    pub unsafe_mainnet: &'static str,
+    /// What the policy needs, for the mainnet refusal's sentence.
+    pub needs: &'static str,
+}
+
+pub const ZCASH: Names = Names {
+    what: "Zcash vault",
+    policy: ENV_POLICY,
+    blind: ENV_BLIND,
+    unsafe_mainnet: ENV_UNSAFE_BLIND_MAINNET,
+    needs: "ZYN_CUSTODY_VAULT_FVK, ZYN_CUSTODY_REPLICA_KEYS, ZYN_CUSTODY_MAX_TX_ZAT, ZYN_CUSTODY_MAX_DAY_ZAT and ZYN_CUSTODY_MAX_FEE_DAY_ZAT",
+};
+
+pub const ENV_TREASURY_POLICY: &str = "ZYN_TREASURY_POLICY";
+pub const ENV_TREASURY_BLIND: &str = "ZYN_TREASURY_BLIND";
+pub const ENV_UNSAFE_BLIND_TREASURY_MAINNET: &str = "ZYN_CUSTODY_UNSAFE_BLIND_TREASURY_MAINNET";
+pub const TREASURY: Names = Names {
+    what: "treasury",
+    policy: ENV_TREASURY_POLICY,
+    blind: ENV_TREASURY_BLIND,
+    unsafe_mainnet: ENV_UNSAFE_BLIND_TREASURY_MAINNET,
+    needs: "ZYN_TREASURY_COLLECTIONS and ZYN_TREASURY_MAX_ITEMS_DAY",
+};
+
+/// SOL and BTC custodians on mainnet: no policy reads their transactions,
+/// and no mainnet funds sit behind them (the mainnet SOL vault is the
+/// owners' Squads multisig, BTC is signet only), so a share of either does
+/// not start on mainnet unless this says so, exactly.
+pub const ENV_UNSAFE_BLIND_SOL_BTC_MAINNET: &str = "ZYN_CUSTODY_UNSAFE_BLIND_SOL_BTC_MAINNET";
+
+/// Whether a SOL or BTC share may run on `chain`.
+pub fn sol_btc_allowed(get: &dyn Fn(&str) -> Option<String>, chain: u32) -> Result<bool, String> {
+    let v = get(ENV_UNSAFE_BLIND_SOL_BTC_MAINNET).filter(|v| !v.trim().is_empty());
+    match v.as_deref().map(str::trim) {
+        Some(UNSAFE_BLIND_MAINNET_YES) => Ok(true),
+        Some(_) => Err(format!("{} is set but not to {:?}; unset it, or set it exactly", ENV_UNSAFE_BLIND_SOL_BTC_MAINNET, UNSAFE_BLIND_MAINNET_YES)),
+        None if chain == MAINNET_CHAIN => Err(format!(
+            "this is a mainnet custodian (chain {}) holding a Solana or Bitcoin share: no policy reads those transactions, so it \
+             would sign whatever the coordinator sends, and no mainnet funds are meant to be behind them. Remove the share, \
+             or set {}={}",
+            MAINNET_CHAIN, ENV_UNSAFE_BLIND_SOL_BTC_MAINNET, UNSAFE_BLIND_MAINNET_YES
+        )),
+        None => Ok(false),
+    }
+}
+
+/// [`settings`] for one kind of share.
+pub fn settings_for(get: &dyn Fn(&str) -> Option<String>, chain: u32, n: &Names) -> Result<Settings, String> {
     let val = |k: &str| get(k).map(|v| v.trim().to_ascii_lowercase()).filter(|v| !v.is_empty());
-    let policy = match val(ENV_POLICY).as_deref() {
+    let policy = match val(n.policy).as_deref() {
         None | Some("off") => None,
         Some("observe") => Some(Mode::Observe),
         Some("enforce") => Some(Mode::Enforce),
-        Some(other) => return Err(format!("{} must be off, observe or enforce, not {:?}", ENV_POLICY, other)),
+        Some(other) => return Err(format!("{} must be off, observe or enforce, not {:?}", n.policy, other)),
     };
-    let blind = match val(ENV_BLIND).as_deref() {
+    let blind = match val(n.blind).as_deref() {
         None => {
             if policy == Some(Mode::Enforce) {
                 Blind::Refuse
@@ -162,45 +218,38 @@ pub fn settings(get: &dyn Fn(&str) -> Option<String>, chain: u32) -> Result<Sett
         }
         Some("allow") => Blind::Allow,
         Some("refuse") => Blind::Refuse,
-        Some(other) => return Err(format!("{} must be allow or refuse, not {:?}", ENV_BLIND, other)),
+        Some(other) => return Err(format!("{} must be allow or refuse, not {:?}", n.blind, other)),
     };
     if policy.is_none() && blind == Blind::Refuse {
         return Err(format!(
             "{}=refuse with no {}: this custodian could sign nothing; set {}=observe or enforce",
-            ENV_BLIND, ENV_POLICY, ENV_POLICY
+            n.blind, n.policy, n.policy
         ));
     }
-    let unsafe_raw = get(ENV_UNSAFE_BLIND_MAINNET).filter(|v| !v.trim().is_empty());
+    let unsafe_raw = get(n.unsafe_mainnet).filter(|v| !v.trim().is_empty());
     let unsafe_blind_mainnet = match unsafe_raw.as_deref().map(str::trim) {
         None => false,
         Some(UNSAFE_BLIND_MAINNET_YES) => true,
         Some(_) => {
             return Err(format!(
                 "{} is set but not to {:?}; unset it, or set it exactly",
-                ENV_UNSAFE_BLIND_MAINNET, UNSAFE_BLIND_MAINNET_YES
+                n.unsafe_mainnet, UNSAFE_BLIND_MAINNET_YES
             ))
         }
     };
     if chain == MAINNET_CHAIN && policy.is_none() && !unsafe_blind_mainnet {
         return Err(format!(
-            "this is a mainnet custodian (chain {}) with no spend policy: it would sign any transaction the \
-             coordinator sends. Set {}=observe or enforce with {}, {}, {} and {} — or, to run without one \
-             anyway, {}={}",
-            MAINNET_CHAIN,
-            ENV_POLICY,
-            ENV_VAULT_FVK,
-            ENV_MAX_TX,
-            ENV_MAX_DAY,
-            ENV_MAX_FEE_DAY,
-            ENV_UNSAFE_BLIND_MAINNET,
-            UNSAFE_BLIND_MAINNET_YES
+            "this is a mainnet custodian (chain {}) with no spend policy for its {} share: it would sign any request the coordinator sends. \
+             Set {}=observe or enforce with {} — or, to run without one anyway, {}={}",
+            MAINNET_CHAIN, n.what, n.policy, n.needs, n.unsafe_mainnet, UNSAFE_BLIND_MAINNET_YES
         ));
     }
     Ok(Settings { policy, blind, unsafe_blind_mainnet: unsafe_blind_mainnet && chain == MAINNET_CHAIN })
 }
 
 /// The coordinator's switch: `ZYN_CUSTODY_SPEND_OPS=on` sends spend requests
-/// (ops 9/10) for anchors and exits; unset or `off`, the blind ops as before.
+/// (ops 9/10, and 11 for the treasury) with their evidence; unset or `off`,
+/// the blind ops as before.
 pub const ENV_SPEND_OPS: &str = "ZYN_CUSTODY_SPEND_OPS";
 
 pub fn spend_ops_from_env() -> Result<bool, String> {
@@ -410,6 +459,8 @@ pub fn verify_output(i: usize, action: &orchard::pczt::Action) -> Result<Verifie
 /// spend, in action order (the order the coordinator's packages come in).
 pub struct Signable {
     pub sighash: [u8; 32],
+    /// The transaction these signatures complete.
+    pub txid: [u8; 32],
     pub alphas: Vec<Randomizer<PallasBlake2b512>>,
     /// The actions whose spends are the vault's.
     pub vault_spends: Vec<usize>,
@@ -418,7 +469,7 @@ pub struct Signable {
 /// Steps 2–3: rebuild the transaction and find the actions this vault signs.
 /// What observe mode needs to sign at all.
 pub fn signable(req: &SpendRequest, fvk: &FullViewingKey) -> Result<Signable, Refusal> {
-    let sighash = req.sighash().map_err(|e| Refusal(format!("the transaction cannot be rebuilt: {}", e)))?;
+    let (sighash, txid) = req.sighash_and_txid().map_err(|e| Refusal(format!("the transaction cannot be rebuilt: {}", e)))?;
     let mut alphas = Vec::new();
     let mut vault_spends = Vec::new();
     for (i, a) in req.bundle.actions().iter().enumerate() {
@@ -435,7 +486,7 @@ pub fn signable(req: &SpendRequest, fvk: &FullViewingKey) -> Result<Signable, Re
     if vault_spends.is_empty() {
         return refuse("no spend in this transaction is the vault's — nothing for this custodian to sign");
     }
-    Ok(Signable { sighash, alphas, vault_spends })
+    Ok(Signable { sighash, txid, alphas, vault_spends })
 }
 
 /// What a spend does, once every check has passed.
@@ -452,6 +503,11 @@ pub struct Checked {
     pub outflow: u64,
     pub expiry: u32,
     pub digest: [u8; 32],
+    pub txid: [u8; 32],
+    /// The anchor memo the vault pays itself, if the transaction carries one.
+    pub anchor_memo: Option<[u8; 512]>,
+    /// The ledger exits it pays, once matched ([`SpendPolicy::round1`]).
+    pub exits: Vec<u32>,
 }
 
 /// Where a check runs: the custodian's own key, network, chain and vault.
@@ -593,30 +649,45 @@ pub fn check(req: &SpendRequest, s: &Signable, cx: &Context) -> Result<Checked, 
         };
     }
 
-    // 7. Kind.
+    // 7. Kind. Any transaction may carry at most one anchor; an anchor
+    // carries exactly one and pays nothing out but its fee.
+    let memos = anchor_memos(req, fvk)?;
+    if memos.len() > 1 {
+        return refuse(format!("a transaction carries at most one anchor memo, and this one carries {}", memos.len()));
+    }
     if req.kind == SpendKind::Anchor {
         if !outflows.is_empty() {
             return refuse(format!("an anchor pays nothing out but its fee, and this one pays {} output(s)", outflows.len()));
         }
-        let memos = anchor_memos(req, fvk)?;
-        if memos != 1 {
-            return refuse(format!("an anchor carries exactly one anchor memo to the vault, and this one carries {}", memos));
+        if memos.len() != 1 {
+            return refuse(format!("an anchor carries exactly one anchor memo to the vault, and this one carries {}", memos.len()));
         }
     }
 
     nullifiers.sort();
     let digest = approval_digest(cx.chain, &cx.vault, req.network, req.kind, fee, &nullifiers, &outflows);
-    Ok(Checked { kind: req.kind, nullifiers, outflows, fee, outflow: total, expiry, digest })
+    Ok(Checked {
+        kind: req.kind,
+        nullifiers,
+        outflows,
+        fee,
+        outflow: total,
+        expiry,
+        digest,
+        txid: s.txid,
+        anchor_memo: memos.into_iter().next(),
+        exits: Vec::new(),
+    })
 }
 
-/// How many outputs decrypt, with the vault's own keys, to an anchor memo.
-fn anchor_memos(req: &SpendRequest, fvk: &FullViewingKey) -> Result<usize, Refusal> {
+/// The anchor memos of outputs that decrypt with the vault's own keys.
+fn anchor_memos(req: &SpendRequest, fvk: &FullViewingKey) -> Result<Vec<[u8; 512]>, Refusal> {
     let effects = match req.bundle.extract_effects::<ZatBalance>() {
         Ok(Some(b)) => b,
         _ => return refuse("the bundle's outputs cannot be read for the anchor memo"),
     };
     let ivks = [Scope::External, Scope::Internal].map(|s| PreparedIncomingViewingKey::new(&fvk.to_ivk(s)));
-    let mut n = 0;
+    let mut out = Vec::new();
     for action in effects.actions() {
         let memo = match req.pool {
             ValuePool::Orchard => {
@@ -628,12 +699,76 @@ fn anchor_memos(req: &SpendRequest, fvk: &FullViewingKey) -> Result<usize, Refus
                 ivks.iter().find_map(|k| try_note_decryption(&d, k, action)).map(|(_, _, m)| m)
             }
         };
-        if memo.is_some_and(|m| crate::memo::is_anchor(&m)) {
-            n += 1;
+        if let Some(m) = memo.filter(|m| crate::memo::is_anchor(m)) {
+            out.push(m);
         }
     }
-    Ok(n)
+    Ok(out)
 }
+
+// ---- the fence and the Zcash view ----
+
+/// Checks the anchor a transaction carries (CU-1 round 2, the fence): that
+/// its id is the memo's, that it extends the anchors this custodian already
+/// trusts, and that the sequencer term in force signed it. Implemented where
+/// anchors and terms are known (`zynzapd::custody_fence`).
+pub trait AnchorFence: Send {
+    /// `memo` is the anchor memo decrypted from the vault's own output;
+    /// `bases` the anchors `(epoch, root, id)` the trusted replicas verified.
+    /// `Ok` is a token for [`Self::commit`], applied when the share is
+    /// released.
+    fn check(
+        &mut self,
+        memo: &[u8; 512],
+        evidence: Option<&crate::exit_evidence::AnchorEvidence>,
+        bases: &[(u64, [u8; 32], [u8; 32])],
+        now: u64,
+    ) -> Result<Vec<u8>, String>;
+    fn commit(&mut self, token: &[u8]) -> Result<(), String>;
+}
+
+/// The fence when none is configured: every anchor is refused.
+pub struct NoFence;
+
+impl AnchorFence for NoFence {
+    fn check(&mut self, _: &[u8; 512], _: Option<&crate::exit_evidence::AnchorEvidence>, _: &[(u64, [u8; 32], [u8; 32])], _: u64) -> Result<Vec<u8>, String> {
+        Err("no anchor fence is configured on this custodian".into())
+    }
+    fn commit(&mut self, _: &[u8]) -> Result<(), String> {
+        Err("no anchor fence".into())
+    }
+}
+
+/// A Zcash view the custodian trusts, for marking spends whose transaction
+/// can no longer land ([`Ledger::lapse`]).
+pub trait ZcashView: Send {
+    fn tip(&self) -> Result<u32, String>;
+    /// `None` unknown, `Some(None)` in the mempool, `Some(Some(h))` mined.
+    fn where_is(&self, txid: &[u8; 32]) -> Result<Option<Option<u64>>, String>;
+}
+
+/// A Zebra node as the view. Its network is checked before it is used.
+pub struct ZebraView(pub crate::zebra::Zebra);
+
+impl ZcashView for ZebraView {
+    fn tip(&self) -> Result<u32, String> {
+        self.0.verify_network().map_err(|e| e.to_string())?;
+        let info = self.0.chain_info().map_err(|e| e.to_string())?;
+        if info.estimated > info.blocks + 10 {
+            return Err(format!("the Zcash view is syncing ({} of {})", info.blocks, info.estimated));
+        }
+        u32::try_from(info.blocks).map_err(|_| "height out of range".to_string())
+    }
+    fn where_is(&self, txid: &[u8; 32]) -> Result<Option<Option<u64>>, String> {
+        let shown: String = txid.iter().rev().map(|b| format!("{:02x}", b)).collect();
+        self.0.transaction_height(&shown).map_err(|e| e.to_string())
+    }
+}
+
+/// Blocks past a spend's expiry before its absence is final.
+pub const LAPSE_DEPTH: u32 = 30;
+/// How often the ledger is reconciled against the view.
+pub const LAPSE_EVERY_SECS: u64 = 60;
 
 // ---- approvals ----
 
@@ -719,6 +854,8 @@ pub struct Admitted {
     pub alphas: Vec<Randomizer<PallasBlake2b512>>,
     /// `None` when a check failed and observe mode signed it anyway.
     pub checked: Option<Checked>,
+    /// What the fence commits when the share is released.
+    pub fence: Option<Vec<u8>>,
 }
 
 pub type Log = Box<dyn Fn(&str) + Send>;
@@ -733,6 +870,10 @@ pub struct SpendPolicy {
     ledger: Ledger,
     approvals: Approvals,
     log: Log,
+    trust: crate::exit_evidence::Trust,
+    fence: Box<dyn AnchorFence>,
+    view: Option<Box<dyn ZcashView>>,
+    last_lapse: u64,
 }
 
 /// Read a viewing key file: 96 bytes of hex, owner-only.
@@ -788,11 +929,82 @@ impl SpendPolicy {
         log: Log,
     ) -> Result<SpendPolicy, String> {
         fvk_matches(&fvk, group)?;
-        Ok(SpendPolicy { mode, fvk, network: network_for_chain(chain), chain, caps, ledger, approvals, log })
+        Ok(SpendPolicy {
+            mode,
+            fvk,
+            network: network_for_chain(chain),
+            chain,
+            caps,
+            ledger,
+            approvals,
+            log,
+            // Until configured: no replica is trusted, so no exit is paid,
+            // and no fence, so no anchor is signed.
+            trust: crate::exit_evidence::Trust { keys: Vec::new(), quorum: 1, max_age: 0, require_zcash: true, local: Vec::new() },
+            fence: Box::new(NoFence),
+            view: None,
+            last_lapse: 0,
+        })
     }
 
     pub fn caps(&self) -> Caps {
         self.caps
+    }
+
+    /// The replicas whose attestations decide which exits are owed.
+    pub fn with_trust(mut self, trust: crate::exit_evidence::Trust) -> SpendPolicy {
+        self.trust = trust;
+        self
+    }
+
+    /// The anchor fence.
+    pub fn with_fence(mut self, fence: Box<dyn AnchorFence>) -> SpendPolicy {
+        self.fence = fence;
+        self
+    }
+
+    /// A Zcash view for reconciling lapsed spends.
+    pub fn with_view(mut self, view: Box<dyn ZcashView>) -> SpendPolicy {
+        self.view = Some(view);
+        self
+    }
+
+    pub fn trust(&self) -> &crate::exit_evidence::Trust {
+        &self.trust
+    }
+
+    /// Mark spends whose transaction can no longer land, at most every
+    /// [`LAPSE_EVERY_SECS`]. A view that cannot answer marks nothing.
+    pub fn reconcile(&mut self, now: u64) {
+        let Some(view) = &self.view else { return };
+        if now.saturating_sub(self.last_lapse) < LAPSE_EVERY_SECS {
+            return;
+        }
+        self.last_lapse = now;
+        let r = view.tip().and_then(|tip| self.ledger.lapse(tip, LAPSE_DEPTH, |t| view.where_is(t)));
+        match r {
+            Ok(0) => {}
+            Ok(n) => (self.log)(&format!("zyn-custodian: {} signed spend(s) lapsed: past expiry and not on Zcash; they stop counting", n)),
+            Err(e) => (self.log)(&format!("zyn-custodian: could not reconcile the outflow ledger with Zcash: {}; every line keeps counting", e)),
+        }
+    }
+
+    /// Exit `index` may be signed for again only by a spend that conflicts
+    /// with every earlier one still able to land (they share a note), so at
+    /// most one of them pays it.
+    fn paid_twice(&self, c: &Checked) -> Option<String> {
+        for i in &c.exits {
+            for e in self.ledger.paying(*i) {
+                if !e.nullifiers.iter().any(|n| c.nullifiers.contains(n)) {
+                    return Some(format!(
+                        "exit {} was already signed for in a payment that can still land (txid {}), and this one spends other notes — an exit is paid once",
+                        i,
+                        e.txid.map(|t| hex(&t)).unwrap_or_else(|| "unknown".into())
+                    ));
+                }
+            }
+        }
+        None
     }
 
     pub fn ledger(&self) -> &Ledger {
@@ -806,7 +1018,7 @@ impl SpendPolicy {
     /// Log a refusal, with every outflow and the approval digest when it is
     /// over a cap.
     fn refusal_lines(&self, c: &Checked, why: &str) -> String {
-        let mut s = format!("zyn-custodian: refused a {} spend: {}", c.kind.name(), why);
+        let mut s = format!("zyn-custodian: refused {} spend: {}", c.kind.a(), why);
         for o in &c.outflows {
             s.push_str(&format!("\n  outflow {} zat to {}", o.value, o.display_to(self.network)));
         }
@@ -829,6 +1041,8 @@ impl SpendPolicy {
             expiry: c.expiry,
             approved,
             lapsed: false,
+            exits: c.exits.clone(),
+            txid: Some(c.txid),
         }
     }
 
@@ -875,12 +1089,10 @@ impl SpendPolicy {
                 return Err(r);
             }
         };
-        let cx = Context { fvk: &self.fvk, network: self.network, chain: self.chain, vault };
-        let verdict = check(&req, &s, &cx)
-            .map_err(|r| Refusal(format!("zyn-custodian: refused a {} spend: {}", req.kind.name(), r)))
-            .and_then(|c| self.coverage(&c, now).map(|_| c));
+        self.reconcile(now);
+        let verdict = self.judge(&req, &s, vault, now);
         match (verdict, self.mode) {
-            (Ok(c), _) => Ok(Admitted { sighash: s.sighash, alphas: s.alphas, checked: Some(c) }),
+            (Ok((c, fence)), _) => Ok(Admitted { sighash: s.sighash, alphas: s.alphas, checked: Some(c), fence }),
             (Err(r), Mode::Enforce) => {
                 self.say(&r.0);
                 Err(r)
@@ -888,10 +1100,36 @@ impl SpendPolicy {
             (Err(r), Mode::Observe) => {
                 self.say(&format!("zyn-custodian: observe mode — would refuse, signing anyway: {}", r));
                 // Signed anyway; recorded if its outflow could be read.
+                let cx = Context { fvk: &self.fvk, network: self.network, chain: self.chain, vault };
                 let checked = check(&req, &s, &cx).ok();
-                Ok(Admitted { sighash: s.sighash, alphas: s.alphas, checked })
+                Ok(Admitted { sighash: s.sighash, alphas: s.alphas, checked, fence: None })
             }
         }
+    }
+
+    /// Every check of round one, in order: the transaction (steps 3–7), its
+    /// outflows against the attested exits, no exit paid twice, the anchor
+    /// against the fence, then the caps.
+    fn judge(&mut self, req: &SpendRequest, s: &Signable, vault: [u8; 32], now: u64) -> Result<(Checked, Option<Vec<u8>>), Refusal> {
+        let kind = req.kind.a();
+        let r = |why: String| Refusal(format!("zyn-custodian: refused {} spend: {}", kind, why));
+        let cx = Context { fvk: &self.fvk, network: self.network, chain: self.chain, vault };
+        let mut c = check(req, s, &cx).map_err(|e| r(e.0))?;
+        let attested = self.trust.admit(self.chain, &req.evidence.attestations, now);
+        c.exits = crate::exit_evidence::match_exits(self.chain, &attested, &c.outflows, &req.evidence.claims, c.fee).map_err(|e| r(e.0))?;
+        if let Some(why) = self.paid_twice(&c) {
+            return Err(r(why));
+        }
+        let fence = match &c.anchor_memo {
+            None => None,
+            Some(memo) => Some(
+                self.fence
+                    .check(memo, req.evidence.anchor.as_ref(), &attested.anchors(), now)
+                    .map_err(|e| r(format!("the anchor is refused: {}", e)))?,
+            ),
+        };
+        self.coverage(&c, now)?;
+        Ok((c, fence))
     }
 
     /// Round two, before any share is released: the caps again against the
@@ -917,6 +1155,14 @@ impl SpendPolicy {
                 return Err(r);
             }
         };
+        if let Some(why) = self.paid_twice(c) {
+            let r = Refusal(format!("zyn-custodian: refused {} spend: {}", c.kind.a(), why));
+            if self.mode == Mode::Enforce {
+                self.say(&r.0);
+                return Err(r);
+            }
+            self.say(&format!("zyn-custodian: observe mode — would refuse at round two, signing anyway: {}", r));
+        }
         let approved = cov != Coverage::Within;
         if let Err(e) = self.ledger.record(self.entry(c, now, approved)) {
             let r = Refusal(format!("zyn-custodian: refused: the outflow could not be recorded, so no share is released: {}", e));
@@ -930,9 +1176,9 @@ impl SpendPolicy {
         if cov == Coverage::ApprovalFile {
             match self.approvals.consume(&c.digest) {
                 Ok(()) => self.say(&format!(
-                    "zyn-custodian: approval {} used for a {} spend of {} zat",
+                    "zyn-custodian: approval {} used for {} spend of {} zat",
                     hex(&c.digest),
-                    c.kind.name(),
+                    c.kind.a(),
                     c.outflow
                 )),
                 Err(e) => {
@@ -944,9 +1190,18 @@ impl SpendPolicy {
                 }
             }
         }
+        if let Some(token) = &a.fence {
+            if let Err(e) = self.fence.commit(token) {
+                let r = Refusal(format!("zyn-custodian: refused: the anchor could not be recorded as co-signed: {}", e));
+                self.say(&r.0);
+                if self.mode == Mode::Enforce {
+                    return Err(r);
+                }
+            }
+        }
         self.say(&format!(
-            "zyn-custodian: signed a {} spend: outflow {} zat (fee {}), {} payment(s){}",
-            c.kind.name(),
+            "zyn-custodian: signed {} spend: outflow {} zat (fee {}), {} payment(s){}",
+            c.kind.a(),
             c.outflow,
             c.fee,
             c.outflows.len(),
@@ -1031,15 +1286,109 @@ pub(crate) mod fixtures {
         Destination::Transparent(TransparentAddress::PublicKeyHash([n; 20]))
     }
 
-    /// A payout from `pool`, and its spend request.
-    pub fn payout(v: &Vault, pool: ValuePool, notes: &[u64], pay: &[Payment], kind: SpendKind) -> (Payout, Vec<u8>) {
+    /// The replica key every fixture custodian trusts.
+    pub fn replica() -> ed25519_dalek::SigningKey {
+        ed25519_dalek::SigningKey::from_bytes(&[77u8; 32])
+    }
+
+    /// Fresh exit indices, so separate payouts pay separate exits.
+    static NEXT_EXIT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1000);
+
+    /// One exit to pay: its ledger index, destination and gross amount.
+    #[derive(Clone)]
+    pub struct Exit {
+        pub index: u32,
+        pub to: Destination,
+        pub gross: u64,
+        pub salt: [u8; 32],
+    }
+
+    pub fn exit(to: Destination, gross: u64) -> Exit {
+        Exit { index: NEXT_EXIT.fetch_add(1, std::sync::atomic::Ordering::SeqCst), to, gross, salt: rand::random() }
+    }
+
+    pub fn to_of(d: &Destination) -> To {
+        match d {
+            Destination::Transparent(a) => To::Transparent(crate::spend_request::script_bytes(a)),
+            Destination::Shielded(a) => To::Shielded(a.to_raw_address_bytes()),
+        }
+    }
+
+    pub fn claim_of(e: &Exit) -> crate::exit_evidence::Claim {
+        crate::exit_evidence::Claim { index: e.index, amount: e.gross, salt: e.salt, to: to_of(&e.to) }
+    }
+
+    /// An attestation by the fixture replica listing `exits` as unpaid.
+    pub fn attest(exits: &[Exit], signed_at: u64) -> Vec<u8> {
+        let leaves = exits
+            .iter()
+            .map(|e| crate::exit_evidence::leaf(CHAIN, e.index, e.gross, &crate::exit_evidence::commitment(&to_of(&e.to), &e.salt).unwrap()))
+            .collect();
+        crate::exit_evidence::Attestation::sign(CHAIN, 9, [1; 32], [2; 32], true, signed_at, leaves, &replica()).encode()
+    }
+
+    /// Pay `exits` (and `own`, payments to the vault itself) from `notes`,
+    /// the fee out of the exits as the node takes it, with `atts` as the
+    /// evidence (`None`: an attestation listing exactly these exits).
+    pub fn pay(v: &Vault, pool: ValuePool, notes: &[u64], exits: &[Exit], own: &[Payment], kind: SpendKind, atts: Option<Vec<Vec<u8>>>) -> (Payout, Vec<u8>) {
         let env = env();
         let version = env.bundle_version_for(pool).unwrap();
         let store = v.store(notes, version.note_version());
-        let p = payout::build(&store, &v.fvk, Some(v.fvk.to_ovk(Scope::External)), pay, v.address(), version, rand::rngs::OsRng)
-            .expect("the vault can pay this");
-        let req = p.to_spend_request(&env, kind, Network::TestNetwork).unwrap();
+        let build = |amounts: &[u64]| {
+            let mut ps: Vec<Payment> = exits.iter().zip(amounts).map(|(e, a)| Payment::new(e.to, *a)).collect();
+            ps.extend_from_slice(own);
+            payout::build(&store, &v.fvk, Some(v.fvk.to_ovk(Scope::External)), &ps, v.address(), version, rand::rngs::OsRng)
+                .expect("the vault can pay this")
+        };
+        let gross: Vec<u64> = exits.iter().map(|e| e.gross).collect();
+        let p = if exits.is_empty() {
+            build(&[])
+        } else {
+            let probe = build(&gross);
+            let net = crate::exit_evidence::net_of_fee(&gross, probe.fee).expect("each exit covers its share");
+            build(&net)
+        };
+        let evidence = crate::exit_evidence::Evidence {
+            attestations: atts.unwrap_or_else(|| vec![attest(exits, NOW)]),
+            claims: exits.iter().map(claim_of).collect(),
+            anchor: own.iter().any(|p| p.memo != [0u8; 512]).then(crate::exit_evidence::AnchorEvidence::default),
+        };
+        let req = p.to_spend_request(&env, kind, Network::TestNetwork, &evidence).unwrap();
         (p, req)
+    }
+
+    /// A payout from `pool`, and its spend request: payments to the vault are
+    /// its own, every other payment is a fresh exit of that gross amount.
+    pub fn payout(v: &Vault, pool: ValuePool, notes: &[u64], pay: &[Payment], kind: SpendKind) -> (Payout, Vec<u8>) {
+        let mine = v.address();
+        let (own, theirs): (Vec<Payment>, Vec<Payment>) =
+            pay.iter().partition(|p| matches!(p.to, Destination::Shielded(a) if a == mine));
+        let exits: Vec<Exit> = theirs.iter().map(|p| exit(p.to, p.zatoshi)).collect();
+        self::pay(v, pool, notes, &exits, &own, kind, None)
+    }
+
+    /// A fence that accepts every anchor and counts what it commits.
+    pub struct OpenFence(pub std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+    impl AnchorFence for OpenFence {
+        fn check(&mut self, _: &[u8; 512], e: Option<&crate::exit_evidence::AnchorEvidence>, _: &[(u64, [u8; 32], [u8; 32])], _: u64) -> Result<Vec<u8>, String> {
+            e.map(|_| vec![1]).ok_or_else(|| "no anchor evidence".to_string())
+        }
+        fn commit(&mut self, _: &[u8]) -> Result<(), String> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    pub fn fixture_trust() -> crate::exit_evidence::Trust {
+        crate::exit_evidence::Trust {
+            keys: vec![replica().verifying_key().to_bytes()],
+            quorum: 1,
+            // Long, so tests that move the clock by days keep their evidence.
+            max_age: 365 * 86_400,
+            require_zcash: true,
+            local: Vec::new(),
+        }
     }
 
     /// A transparent exit from the Orchard pool (restricted).
@@ -1098,7 +1447,9 @@ pub(crate) mod fixtures {
             Approvals::new(dir.join("approvals")),
             Box::new(move |s: &str| l.lock().unwrap().push(s.to_string())),
         )
-        .unwrap();
+        .unwrap()
+        .with_trust(fixture_trust())
+        .with_fence(Box::new(OpenFence(Default::default())));
         (p, logged)
     }
 
@@ -1154,15 +1505,16 @@ mod tests {
     #[test]
     fn change_to_the_vault_is_not_outflow() {
         let v = Vault::new();
+        // The fee comes out of the exit, as the node takes it.
         let (p, req) = orchard_exit(&v, 400_000);
         let c = checked(&v, &req).unwrap();
         assert_eq!(c.outflows.len(), 1, "the exit, not the change");
-        assert_eq!(c.outflows[0].value, 400_000);
-        assert_eq!(c.outflow, 400_000 + p.fee);
+        assert_eq!(c.outflows[0].value, 400_000 - p.fee);
+        assert_eq!(c.outflow, 400_000);
         let (p, req) = ironwood_exit(&v, 250_000);
         let c = checked(&v, &req).unwrap();
-        assert_eq!(c.outflows, vec![Outflow { to: To::Shielded(stranger().to_raw_address_bytes()), value: 250_000 }]);
-        assert_eq!(c.outflow, 250_000 + p.fee);
+        assert_eq!(c.outflows, vec![Outflow { to: To::Shielded(stranger().to_raw_address_bytes()), value: 250_000 - p.fee }]);
+        assert_eq!(c.outflow, 250_000);
     }
 
     #[test]
@@ -1193,7 +1545,7 @@ mod tests {
         let version = env.bundle_version_for(ValuePool::Ironwood).unwrap();
         let store = v.store(&[1_000_000], version.note_version());
         let p = crate::payout::build(&store, &v.fvk, None, &[Payment::new(Destination::Shielded(stranger()), 300_000)], v.address(), version, rand::rngs::OsRng).unwrap();
-        let req = p.to_spend_request(&env, SpendKind::Exit, Network::TestNetwork).unwrap();
+        let req = p.to_spend_request(&env, SpendKind::Exit, Network::TestNetwork, &Default::default()).unwrap();
         assert_eq!(checked(&v, &req).unwrap().outflow, 300_000 + p.fee);
     }
 
@@ -1293,7 +1645,7 @@ mod tests {
         b.add_change_output(v.fvk.clone(), None, v.address(), NoteValue::from_raw(1_000_000 - fee), [0u8; 512]).unwrap();
         let (bundle, _) = b.build_for_pczt(rand::rngs::OsRng).unwrap();
         assert_eq!(bundle.actions().len(), 4);
-        let req = crate::spend_request::encode(&bundle, None, ValuePool::Ironwood, &env, SpendKind::Exit, Network::TestNetwork).unwrap();
+        let req = crate::spend_request::encode(&bundle, None, ValuePool::Ironwood, &env, SpendKind::Exit, Network::TestNetwork, &Default::default()).unwrap();
         assert!(refused(&v, &req).contains("padding beyond the actions needed"));
     }
     use orchard::value::NoteValue;
@@ -1362,7 +1714,7 @@ mod tests {
         let v = Vault::new();
         let (_, req) = payout(&v, ValuePool::Ironwood, &[1_000_000], &[Payment::new(Destination::Shielded(stranger()), 990_000)], SpendKind::Exit);
         let c = checked(&v, &req).unwrap();
-        assert_eq!(c.outflow, 1_000_000, "everything left: the payment and the fee");
+        assert_eq!(c.outflow, 990_000, "everything that left: the payment and the fee it paid");
     }
 
     #[test]
@@ -1459,7 +1811,7 @@ mod tests {
         assert!(e.contains("daily cap"), "{}", e);
         let digest = checked(&v, &c).unwrap().digest;
         assert!(e.contains(&hex(&digest)), "the refusal names the approval digest: {}", e);
-        assert!(e.contains("outflow 300000 zat to tm"), "and each outflow: {}", e);
+        assert!(e.contains("outflow 285000 zat to tm"), "and each outflow: {}", e);
         assert!(logged.lock().unwrap().iter().any(|l| l.contains(&hex(&digest))));
         // An operator approves exactly that spend.
         Approvals::new(dir.join("approvals")).approve(&digest, 24, NOW + 3).unwrap();
@@ -1547,7 +1899,7 @@ mod tests {
             let (_, r) = orchard_exit(&v, 400_000 - i);
             sign(&mut p, &v, &r, NOW + i).unwrap();
         }
-        assert_eq!(p.ledger().sums(NOW + 5, None).outflow, 415_000);
+        assert_eq!(p.ledger().sums(NOW + 5, None).outflow, 400_000);
     }
 
     #[test]
@@ -1568,7 +1920,7 @@ mod tests {
         // Two round ones in flight, each inside the cap alone; the second
         // round two would take the day past it.
         let v = Vault::new();
-        let (mut p, _, _) = policy(&v, Mode::Enforce, caps(500_000, 800_000, ZEC));
+        let (mut p, _, _) = policy(&v, Mode::Enforce, caps(500_000, 799_999, ZEC));
         let (_, a) = payout(&v, ValuePool::Orchard, &[1_000_000], &[Payment::new(t_dest(1), 400_000)], SpendKind::Exit);
         let (_, b) = payout(&v, ValuePool::Orchard, &[2_000_000], &[Payment::new(t_dest(2), 400_000)], SpendKind::Exit);
         let ra = p.round1(&a, v.id, NOW).unwrap();
@@ -1590,7 +1942,7 @@ mod tests {
                 signed += 1;
             }
         }
-        assert_eq!(signed, 3, "300k + fee three times fits a million; a fourth does not");
+        assert_eq!(signed, 3, "300k three times fits a million; a fourth does not");
     }
 
     #[test]
@@ -1610,7 +1962,7 @@ mod tests {
         let (mut p, _, _) = policy(&v, Mode::Enforce, Caps::default());
         let (_, r) = orchard_exit(&v, 400_000);
         sign(&mut p, &v, &r, NOW + 100).unwrap();
-        let (_, r2) = orchard_exit(&v, 10_000);
+        let (_, r2) = orchard_exit(&v, 100_000);
         assert!(sign(&mut p, &v, &r2, NOW).unwrap_err().0.contains("clock"));
     }
 
@@ -1633,6 +1985,177 @@ mod tests {
         assert!(logged.lock().unwrap().iter().any(|s| s.contains("would refuse") && s.contains("ZIP-317")));
         // But a request that cannot be rebuilt has nothing to sign at all.
         assert!(p.round1(b"junk", v.id, NOW + 2).is_err());
+    }
+
+    // ---- round 2: exits the ledger recorded, once; the fence; lapses ----
+
+    #[test]
+    fn a_payout_to_an_exit_the_ledger_never_recorded_is_refused() {
+        // The coordinator invents an exit to its own address: the replicas
+        // list no such leaf.
+        let v = Vault::new();
+        let (mut p, logged, _) = policy(&v, Mode::Enforce, Caps::default());
+        let honest = exit(t_dest(1), 400_000);
+        let mine = Exit { to: t_dest(66), ..honest.clone() };
+        let (_, req) = pay(&v, ValuePool::Orchard, &[1_000_000], &[mine], &[], SpendKind::Exit, Some(vec![attest(&[honest.clone()], NOW)]));
+        let e = sign(&mut p, &v, &req, NOW).unwrap_err().0;
+        assert!(e.contains("not an unpaid exit in the attested ledger"), "{}", e);
+        assert!(logged.lock().unwrap().iter().any(|l| l.contains("zyn-custodian: refused an exit spend:")));
+        // A bigger amount for the real exit, too.
+        let more = Exit { gross: 900_000, ..honest.clone() };
+        let (_, req) = pay(&v, ValuePool::Orchard, &[1_000_000], &[more], &[], SpendKind::Exit, Some(vec![attest(&[honest], NOW)]));
+        assert!(sign(&mut p, &v, &req, NOW).is_err());
+    }
+
+    #[test]
+    fn an_exit_is_refused_while_the_replicas_are_behind_or_down() {
+        let v = Vault::new();
+        let (mut p, _, _) = policy(&v, Mode::Enforce, Caps::default());
+        let e = exit(t_dest(1), 400_000);
+        // No attestation at all.
+        let (_, req) = pay(&v, ValuePool::Orchard, &[1_000_000], &[e.clone()], &[], SpendKind::Exit, Some(vec![]));
+        assert!(sign(&mut p, &v, &req, NOW).unwrap_err().0.contains("no fresh attestation"));
+        // One from before the exit was recorded (the replica behind).
+        let (_, req) = pay(&v, ValuePool::Orchard, &[1_000_000], &[e.clone()], &[], SpendKind::Exit, Some(vec![attest(&[], NOW)]));
+        assert!(sign(&mut p, &v, &req, NOW).unwrap_err().0.contains("replicas are behind"));
+        // One too old.
+        let mut strict = fixture_trust();
+        strict.max_age = 60;
+        let (mut p2, _, _) = policy(&v, Mode::Enforce, Caps::default());
+        p2 = p2.with_trust(strict);
+        let (_, req) = pay(&v, ValuePool::Orchard, &[1_000_000], &[e], &[], SpendKind::Exit, None);
+        assert!(sign(&mut p2, &v, &req, NOW + 61).unwrap_err().0.contains("behind or down"));
+    }
+
+    #[test]
+    fn an_untrusted_replica_cannot_vouch_for_an_exit() {
+        let v = Vault::new();
+        let (mut p, _, _) = policy(&v, Mode::Enforce, Caps::default());
+        let e = exit(t_dest(1), 400_000);
+        let forged = {
+            let leaves = vec![crate::exit_evidence::leaf(CHAIN, e.index, e.gross, &crate::exit_evidence::commitment(&to_of(&e.to), &e.salt).unwrap())];
+            let coordinator = ed25519_dalek::SigningKey::from_bytes(&[3u8; 32]);
+            crate::exit_evidence::Attestation::sign(CHAIN, 9, [1; 32], [2; 32], true, NOW, leaves, &coordinator).encode()
+        };
+        let (_, req) = pay(&v, ValuePool::Orchard, &[1_000_000], &[e], &[], SpendKind::Exit, Some(vec![forged]));
+        assert!(sign(&mut p, &v, &req, NOW).unwrap_err().0.contains("not from a trusted replica"));
+    }
+
+    #[test]
+    fn an_exit_is_not_paid_twice() {
+        let v = Vault::new();
+        let (mut p, _, _) = policy(&v, Mode::Enforce, Caps::default());
+        let e = exit(t_dest(1), 400_000);
+        let (_, first) = pay(&v, ValuePool::Orchard, &[1_000_000], &[e.clone()], &[], SpendKind::Exit, None);
+        sign(&mut p, &v, &first, NOW).unwrap();
+        // The same exit from other notes: both could land.
+        let (_, again) = pay(&v, ValuePool::Orchard, &[2_000_000], &[e.clone()], &[], SpendKind::Exit, None);
+        assert!(sign(&mut p, &v, &again, NOW + 1).unwrap_err().0.contains("an exit is paid once"));
+        // A retry from the same notes conflicts with the first: signed.
+        let (_, retry) = pay(&v, ValuePool::Orchard, &[1_000_000], &[e], &[], SpendKind::Exit, None);
+        sign(&mut p, &v, &retry, NOW + 2).unwrap();
+    }
+
+    /// A Zcash view for tests: a tip and the transactions it has mined.
+    struct View(u32, Vec<[u8; 32]>);
+    impl ZcashView for View {
+        fn tip(&self) -> Result<u32, String> {
+            Ok(self.0)
+        }
+        fn where_is(&self, t: &[u8; 32]) -> Result<Option<Option<u64>>, String> {
+            Ok(self.1.contains(t).then_some(Some(1)))
+        }
+    }
+    struct DeadView;
+    impl ZcashView for DeadView {
+        fn tip(&self) -> Result<u32, String> {
+            Err("connection refused".into())
+        }
+        fn where_is(&self, _: &[u8; 32]) -> Result<Option<Option<u64>>, String> {
+            Err("connection refused".into())
+        }
+    }
+
+    #[test]
+    fn an_exit_whose_first_payment_lapsed_can_be_paid_again_and_its_cap_is_freed() {
+        let v = Vault::new();
+        let dir = tmpdir("lapse");
+        let (p, logged) = policy_in(&v, &dir, Mode::Enforce, caps(500_000, 500_000, ZEC));
+        let e = exit(t_dest(1), 400_000);
+        let (_, first) = pay(&v, ValuePool::Orchard, &[1_000_000], &[e.clone()], &[], SpendKind::Exit, None);
+        let expiry = u32::from(crate::spend_request::decode(&first).unwrap().env.expiry);
+        // The chain past its expiry, and the transaction never mined.
+        let mut p = p.with_view(Box::new(View(expiry + LAPSE_DEPTH + 1, vec![])));
+        let a = p.round1(&first, v.id, NOW).unwrap();
+        p.round2(&a, NOW).unwrap();
+        let (_, again) = pay(&v, ValuePool::Orchard, &[2_000_000], &[e], &[], SpendKind::Exit, None);
+        // The next round one reconciles (a minute later) and finds it lapsed.
+        sign(&mut p, &v, &again, NOW + LAPSE_EVERY_SECS).unwrap();
+        assert!(logged.lock().unwrap().iter().any(|l| l.contains("lapsed")));
+        assert!(p.ledger().entries()[0].lapsed);
+        assert_eq!(p.ledger().sums(NOW + 61, None).outflow, 400_000, "only the second counts");
+    }
+
+    #[test]
+    fn a_mined_payment_never_lapses_and_a_dead_view_marks_nothing() {
+        let v = Vault::new();
+        let (p, logged, _) = policy(&v, Mode::Enforce, Caps::default());
+        let (_, first) = orchard_exit(&v, 400_000);
+        let r = crate::spend_request::decode(&first).unwrap();
+        let (_, txid) = r.sighash_and_txid().unwrap();
+        let expiry = u32::from(r.env.expiry);
+        let mut p = p.with_view(Box::new(View(expiry + 100, vec![txid])));
+        sign(&mut p, &v, &first, NOW).unwrap();
+        p.reconcile(NOW + 120);
+        assert!(!p.ledger().entries()[0].lapsed, "it landed: it counts");
+        let mut p = p.with_view(Box::new(DeadView));
+        p.reconcile(NOW + 240);
+        assert!(!p.ledger().entries()[0].lapsed);
+        assert!(logged.lock().unwrap().iter().any(|l| l.contains("could not reconcile")));
+    }
+
+    #[test]
+    fn an_anchor_needs_a_fence() {
+        let v = Vault::new();
+        let dir = tmpdir("nofence");
+        let ledger = Ledger::open(&dir.join("outflow.jsonl"), true, NOW).unwrap();
+        let mut p = SpendPolicy::new(Mode::Enforce, v.fvk.clone(), &v.group(), CHAIN, Caps::default(), ledger, Approvals::new(dir.join("a")), Box::new(|_| {}))
+            .unwrap()
+            .with_trust(fixture_trust());
+        let (_, a) = anchor(&v);
+        assert!(sign(&mut p, &v, &a, NOW).unwrap_err().0.contains("no anchor fence"));
+        // And an exit needs a trusted replica: none by default.
+        let dir = tmpdir("notrust");
+        let ledger = Ledger::open(&dir.join("outflow.jsonl"), true, NOW).unwrap();
+        let mut p = SpendPolicy::new(Mode::Enforce, v.fvk.clone(), &v.group(), CHAIN, Caps::default(), ledger, Approvals::new(dir.join("a")), Box::new(|_| {})).unwrap();
+        let (_, x) = orchard_exit(&v, 400_000);
+        assert!(sign(&mut p, &v, &x, NOW).is_err());
+    }
+
+    #[test]
+    fn a_transaction_with_two_anchor_memos_is_refused() {
+        let v = Vault::new();
+        let memo = |m| {
+            let mut pm = Payment::new(Destination::Shielded(v.address()), 10_000);
+            pm.memo = m;
+            pm
+        };
+        let (_, two) = pay(&v, ValuePool::Ironwood, &[1_000_000], &[], &[memo(anchor_memo()), memo(anchor_memo())], SpendKind::Anchor, None);
+        assert!(refused(&v, &two).contains("at most one anchor memo"));
+    }
+
+    #[test]
+    fn the_fence_commits_only_when_the_share_is_released() {
+        let v = Vault::new();
+        let dir = tmpdir("fencecommit");
+        let count: std::sync::Arc<std::sync::atomic::AtomicUsize> = Default::default();
+        let (p, _) = policy_in(&v, &dir, Mode::Enforce, Caps::default());
+        let mut p = p.with_fence(Box::new(OpenFence(count.clone())));
+        let (_, a) = anchor(&v);
+        let adm = p.round1(&a, v.id, NOW).unwrap();
+        assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 0, "round one commits nothing");
+        p.round2(&adm, NOW).unwrap();
+        assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     #[test]

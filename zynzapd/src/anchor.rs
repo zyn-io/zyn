@@ -107,6 +107,9 @@ pub struct Rider {
     pub zatoshi: u64,
     /// The exit's ledger index.
     pub index: u32,
+    /// The salt of the reveal that opens its destination commitment: what a
+    /// custodian checks the payment against (CU-1 round 2).
+    pub salt: [u8; 32],
 }
 
 /// Turns an anchor into a transaction. The real one proves and threshold-signs;
@@ -158,6 +161,10 @@ pub struct ZcashBuilder {
     /// deposits waiting for their account — kept current by the node. When
     /// set, no anchor is built whose fee would come out of it.
     backing_floor: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
+    /// CU-1 round 2: the replicas' attestations, carried to the custodians.
+    attest: Option<crate::exit_attest::Source>,
+    /// The anchors since the custodians' base, for the fence.
+    lineage: Option<Lineage>,
 }
 
 /// What an anchor may cost in fees, generously: ZIP-317 for one spend and two
@@ -183,7 +190,24 @@ pub fn covers_backing(held: u64, owed: u64) -> Result<(), String> {
     ))
 }
 
+/// Builds the anchor lineage sent with an anchor's spend request: the anchors
+/// since the custodians' base, and the one being built, with its term
+/// signature.
+pub type Lineage = Box<dyn Fn(&Anchor) -> zyn_custody::exit_evidence::AnchorEvidence + Send>;
+
 impl ZcashBuilder {
+    /// Where the replicas' attestations come from (CU-1 round 2).
+    pub fn with_attestations(mut self, source: crate::exit_attest::Source) -> Self {
+        self.attest = Some(source);
+        self
+    }
+
+    /// How the anchor lineage is read.
+    pub fn with_lineage(mut self, lineage: Lineage) -> Self {
+        self.lineage = Some(lineage);
+        self
+    }
+
     /// Refuse any anchor that would spend below `floor` (see
     /// [`covers_backing`]).
     pub fn with_backing_floor(mut self, floor: std::sync::Arc<std::sync::atomic::AtomicU64>) -> Self {
@@ -244,6 +268,8 @@ impl ZcashBuilder {
             tree_lag,
             proving: None,
             backing_floor: None,
+            attest: None,
+            lineage: None,
         })
     }
 
@@ -443,8 +469,27 @@ impl Builder for ZcashBuilder {
                     } else {
                         zyn_custody::spend_request::SpendKind::Exit
                     };
+                    // The evidence: each rider's exit, the attestations that
+                    // vouch for it, and the lineage this anchor extends.
+                    let attestations = match &self.attest {
+                        Some(src) => src.now(now_secs()).0,
+                        None => Vec::new(),
+                    };
+                    let evidence = zyn_custody::exit_evidence::Evidence {
+                        attestations,
+                        claims: riders
+                            .iter()
+                            .map(|r| zyn_custody::exit_evidence::Claim {
+                                index: r.index,
+                                amount: r.zatoshi,
+                                salt: r.salt,
+                                to: crate::exit_attest::to_of(&r.to),
+                            })
+                            .collect(),
+                        anchor: self.lineage.as_ref().map(|l| l(anchor)),
+                    };
                     let request = payout
-                        .to_spend_request(&env, kind, self.network)
+                        .to_spend_request(&env, kind, self.network, &evidence)
                         .map_err(|e| e.to_string())?;
                     payout::sign_spend_with(
                         &mut payout,
@@ -1360,7 +1405,7 @@ mod tests {
     }
 
     fn rider(index: u32) -> Rider {
-        Rider { to: Destination::Transparent(zcash_transparent::address::TransparentAddress::PublicKeyHash([index as u8; 20])), zatoshi: 50_000, index }
+        Rider { to: Destination::Transparent(zcash_transparent::address::TransparentAddress::PublicKeyHash([index as u8; 20])), zatoshi: 50_000, index, salt: [0; 32] }
     }
 
     /// §159: on demand, a quiet chain does not anchor until it has been idle

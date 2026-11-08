@@ -474,6 +474,26 @@ pub mod solana {
     use crate::signing::Session;
 
     use super::{CustodyError, MAX_OPEN_REQUESTS, REQUEST_TTL_SECS};
+    use crate::spend_policy::{Blind, BLIND_REFUSED};
+
+    /// What a policy decided a request may be signed as (CU-1, the treasury
+    /// and other message signers): the exact message, computed by the
+    /// policy, and whatever it needs to record it.
+    #[derive(Debug)]
+    pub struct Admission {
+        pub message: Vec<u8>,
+        pub note: Vec<u8>,
+    }
+
+    /// A policy over requests whose message the custodian computes itself.
+    /// Implemented where the message's meaning is known (the treasury's in
+    /// `zynzapd::treasury_policy`).
+    pub trait MessagePolicy: Send {
+        /// Decode the request, compute the message, decide. Records nothing.
+        fn admit(&mut self, request: &[u8], now: u64) -> Result<Admission, String>;
+        /// Before the share is released: check again and record. `Ok` releases.
+        fn record(&mut self, admission: &Admission, now: u64) -> Result<(), String>;
+    }
 
     pub type Id = IdentifierFor<Solana>;
     pub type Keys = ThresholdKeys<Solana>;
@@ -482,20 +502,65 @@ pub mod solana {
         message: Vec<u8>,
         session: Option<Session<Solana>>,
         opened_at: u64,
+        /// Set when a policy admitted the request; recorded before release.
+        admission: Option<Admission>,
     }
 
     /// One Solana share, and the requests it has open.
     pub struct Participant {
         keys: Keys,
         live: BTreeMap<u64, Live>,
+        policy: Option<Box<dyn MessagePolicy>>,
+        blind: Blind,
     }
 
     impl Participant {
         pub fn new(keys: Keys) -> Participant {
+            Participant::with_policy(keys, None, Blind::Allow)
+        }
+
+        /// A share judged by `policy`, with opaque messages served or not.
+        pub fn with_policy(keys: Keys, policy: Option<Box<dyn MessagePolicy>>, blind: Blind) -> Participant {
             Participant {
                 keys,
                 live: BTreeMap::new(),
+                policy,
+                blind,
             }
+        }
+
+        pub fn has_policy(&self) -> bool {
+            self.policy.is_some()
+        }
+
+        /// Round one of a request the policy reads: it computes the message
+        /// to sign, and nothing else is signed for this request.
+        pub fn policy_round1<R: rand_core::RngCore + rand_core::CryptoRng>(
+            &mut self,
+            request_id: u64,
+            request: &[u8],
+            now: u64,
+            rng: &mut R,
+        ) -> Result<frost_core::round1::SigningCommitments<Solana>, CustodyError> {
+            self.drop_expired(now);
+            if self.live.contains_key(&request_id) {
+                return Err(CustodyError::AlreadyOpen);
+            }
+            if self.live.len() >= MAX_OPEN_REQUESTS {
+                return Err(CustodyError::TooManyOpen);
+            }
+            let policy = self
+                .policy
+                .as_mut()
+                .ok_or_else(|| CustodyError::Refused("this custodian has no policy for this share; it cannot read requests".into()))?;
+            let admission = policy.admit(request, now).map_err(CustodyError::Refused)?;
+            let s = Session::begin(self.id(), &self.keys, rng);
+            let commitments = s.commitments();
+            self.live.insert(
+                request_id,
+                Live { message: admission.message.clone(), session: Some(s), opened_at: now, admission: Some(admission) },
+            );
+            Ok(commitments)
         }
 
         pub fn id(&self) -> Id {
@@ -514,6 +579,10 @@ pub mod solana {
             now: u64,
             rng: &mut R,
         ) -> Result<frost_core::round1::SigningCommitments<Solana>, CustodyError> {
+            if self.blind == Blind::Refuse {
+                eprintln!("zyn-custodian: refused a blind request: {}", BLIND_REFUSED);
+                return Err(CustodyError::Refused(BLIND_REFUSED.into()));
+            }
             self.drop_expired(now);
             if self.live.contains_key(&request_id) {
                 return Err(CustodyError::AlreadyOpen);
@@ -529,6 +598,7 @@ pub mod solana {
                     message,
                     session: Some(s),
                     opened_at: now,
+                    admission: None,
                 },
             );
             Ok(commitments)
@@ -540,12 +610,29 @@ pub mod solana {
             request_id: u64,
             package: &frost_core::SigningPackage<Solana>,
         ) -> Result<frost_core::round2::SignatureShare<Solana>, CustodyError> {
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+            self.round2_at(request_id, package, now)
+        }
+
+        /// [`Self::round2`] at a given time (the policy's clock).
+        pub fn round2_at(
+            &mut self,
+            request_id: u64,
+            package: &frost_core::SigningPackage<Solana>,
+            now: u64,
+        ) -> Result<frost_core::round2::SignatureShare<Solana>, CustodyError> {
             let mut req = self
                 .live
                 .remove(&request_id)
                 .ok_or(CustodyError::NoSuchRequest)?;
             if package.message().as_slice() != req.message.as_slice() {
                 return Err(CustodyError::WrongMessage);
+            }
+            if let Some(a) = &req.admission {
+                let p = self.policy.as_mut().ok_or_else(|| CustodyError::Refused("no policy".into()))?;
+                p.record(a, now).map_err(CustodyError::Refused)?;
+            } else if self.blind == Blind::Refuse {
+                return Err(CustodyError::Refused(BLIND_REFUSED.into()));
             }
             let session = req.session.take().ok_or(CustodyError::NoSuchRequest)?;
             Ok(session.sign(&self.keys, package)?)
