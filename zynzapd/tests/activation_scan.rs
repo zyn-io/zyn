@@ -90,11 +90,15 @@ fn a_long_ciphertext_in_history_is_found_and_named() {
     for g in Gate::ALL.iter().filter(|g| **g != Gate::Ciphertext) {
         assert!(s.tallies.get(g).map_or(true, |t| t.records == 0), "{g:?} found something");
     }
-    // Before the deposit's epoch nothing was probed past: from epoch 2, nothing.
+    // Probed from epoch 2 only, the deposit is not found, and so the scan
+    // says partial, never clean (C-7).
     let later = scan_journal(&dir, 212, 16, 2, &mut |_, _| {}).unwrap();
-    assert!(later.clean());
+    assert!(later.no_findings());
+    assert!(!later.clean());
+    assert_eq!(later.verdict(3), zynzapd::activation_scan::Verdict::Partial);
+    assert!(later.partial(3).unwrap().contains("--probe-from 2"));
     let input = ProposalInput {
-        tip_epoch: 2,
+        tip_epoch: 3,
         epoch_secs: Some(10),
         seal_times: vec![],
         lead_hours: 72,
@@ -272,5 +276,51 @@ fn evm_signed_records_are_counted_for_the_typed_gate() {
         let _ = zyn_vm::verify::committed_schemes(&bytes[..cut]);
     }
     assert_eq!(zyn_vm::verify::committed_schemes(&seal).unwrap(), (vec![], None));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// C-7: the scan never says clean on a partial view. History skipped with
+/// `--probe-from`, or a journal that does not reach the node's epoch, makes
+/// it "partial"; an end state holding something a rule meets makes it
+/// "review"; and the proposal file carries `probe_from`.
+#[test]
+fn the_verdict_is_partial_or_review_unless_the_scan_saw_everything() {
+    use zynzapd::activation_scan::Verdict;
+    let dir = tmp("verdict");
+    journal(&dir, &[fees(50), Op::Seal, fees(60), Op::Seal, fees(70)]);
+    let input = |tip| ProposalInput {
+        tip_epoch: tip,
+        epoch_secs: Some(10),
+        seal_times: vec![],
+        lead_hours: 72,
+        round_epochs: 1000,
+        zcash_tip: None,
+        bridge_cursor: None,
+        block_secs: 25,
+    };
+    let whole = scan_journal(&dir, 212, 16, 0, &mut |_, _| {}).unwrap();
+    assert_eq!(whole.open_epoch(), 2);
+    assert_eq!(whole.verdict(2), Verdict::Clean);
+    let file = proposal_file(&whole, &input(2), &propose(&input(2)), 0);
+    assert!(file.contains("verdict=clean\n") && file.contains("probe_from=0\n"), "{file}");
+    assert!(file.contains("activation-proposal-212.txt"), "the sequencer's hold is named");
+    // The node is further on than this copy of its journal.
+    assert_eq!(whole.verdict(5), Verdict::Partial);
+    let file = proposal_file(&whole, &input(5), &propose(&input(5)), 0);
+    assert!(file.contains("verdict=partial\n"), "{file}");
+    // History skipped.
+    let skipped = scan_journal(&dir, 212, 16, 1, &mut |_, _| {}).unwrap();
+    assert_eq!(skipped.verdict(2), Verdict::Partial);
+    let file = proposal_file(&skipped, &input(2), &propose(&input(2)), 0);
+    assert!(file.contains("verdict=partial\n") && file.contains("probe_from=1\n"), "{file}");
+    assert!(!zynzapd::activation_scan::report(&skipped, &input(2), &propose(&input(2))).contains("Verdict: clean"));
+    // Something in the end state a rule meets: review, though no record differs.
+    let mut tipped = whole.clone();
+    tipped.tip.offers_over_cap = 1;
+    assert!(tipped.no_findings());
+    assert_eq!(tipped.verdict(2), Verdict::Review);
+    let mut tipped = whole.clone();
+    tipped.tip.witness_empty = false;
+    assert_eq!(tipped.verdict(2), Verdict::Review);
     let _ = std::fs::remove_dir_all(&dir);
 }

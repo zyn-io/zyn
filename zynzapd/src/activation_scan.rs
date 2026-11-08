@@ -96,11 +96,85 @@ pub struct Scan {
     /// Delegations an EVM wallet signed (the intent is the session key's).
     pub evm_delegations: u64,
     pub tip: TipState,
+    /// The first epoch probed (`--probe-from`); records before it were
+    /// replayed and not probed.
+    pub probe_from: u64,
+}
+
+/// What the scan concludes (C-7).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Verdict {
+    /// Every record from genesis was probed, none would have gone otherwise,
+    /// and the end state, which is the node's, holds nothing a rule meets.
+    Clean,
+    /// Something would have gone otherwise, or the end state holds something
+    /// a rule meets: read it before setting the constants.
+    Review,
+    /// The scan did not see the whole chain: history was skipped
+    /// (`--probe-from`), or the journal does not reach the node's epoch, so
+    /// the end state is not the node's. It concludes nothing either way.
+    Partial,
+}
+
+impl Verdict {
+    pub fn name(self) -> &'static str {
+        match self {
+            Verdict::Clean => "clean",
+            Verdict::Review => "review",
+            Verdict::Partial => "partial",
+        }
+    }
+}
+
+impl TipState {
+    /// Nothing in the end state that a rule, once active, meets.
+    pub fn is_clear(&self) -> bool {
+        self.offers_over_cap == 0 && self.unpaid_exits_breaking_rules == 0 && self.unbacked_sales == 0 && self.witness_empty
+    }
 }
 
 impl Scan {
-    pub fn clean(&self) -> bool {
+    /// No historical record would have gone differently.
+    pub fn no_findings(&self) -> bool {
         self.tallies.values().all(|t| t.records == 0) && self.combined_only == 0 && self.evm_signed.records == 0
+    }
+
+    /// The epoch the journal is open in: the one after its last seal.
+    pub fn open_epoch(&self) -> u64 {
+        self.sealed_through.map_or(0, |e| e.saturating_add(1))
+    }
+
+    /// Why the scan saw less than the whole chain at `tip_epoch` (the node's
+    /// current epoch), if it did.
+    pub fn partial(&self, tip_epoch: u64) -> Option<String> {
+        if self.probe_from > 0 {
+            return Some(format!("records before epoch {} were replayed but not probed (--probe-from {})", self.probe_from, self.probe_from));
+        }
+        if self.open_epoch() != tip_epoch {
+            return Some(format!(
+                "the journal is open in epoch {} and the node in epoch {tip_epoch}: the end state scanned is not the node's",
+                self.open_epoch()
+            ));
+        }
+        None
+    }
+
+    /// The verdict at `tip_epoch` (C-7): never `clean` on a partial view.
+    pub fn verdict(&self, tip_epoch: u64) -> Verdict {
+        if self.partial(tip_epoch).is_some() {
+            Verdict::Partial
+        } else if !self.no_findings() || !self.tip.is_clear() {
+            Verdict::Review
+        } else {
+            Verdict::Clean
+        }
+    }
+
+    /// Clean for the journal as scanned: no findings, nothing in the end
+    /// state, and every record probed. [`Scan::verdict`] also checks the
+    /// journal reaches the node's epoch.
+    pub fn clean(&self) -> bool {
+        self.probe_from == 0 && self.no_findings() && self.tip.is_clear()
     }
 }
 
@@ -192,6 +266,7 @@ pub fn scan_journal(
         evm_signed: Tally::default(),
         evm_delegations: 0,
         tip: TipState::default(),
+        probe_from,
     };
     let mut epoch = 0u64;
     loop {
@@ -431,7 +506,12 @@ pub fn proposal_file(scan: &Scan, input: &ProposalInput, p: &Proposal, generated
     }
     s.push_str(&format!("tip_epoch={}\n", input.tip_epoch));
     s.push_str(&format!("lead_hours={}\nassumed_epoch_secs={}\n", input.lead_hours, p.assumed_epoch_secs));
-    s.push_str(&format!("verdict={}\n", if scan.clean() { "clean" } else { "review" }));
+    let verdict = scan.verdict(input.tip_epoch);
+    s.push_str(&format!("verdict={}\n", verdict.name()));
+    s.push_str(&format!("probe_from={}\n", scan.probe_from));
+    if let Some(why) = scan.partial(input.tip_epoch) {
+        s.push_str(&format!("# partial: {why}. Rerun from genesis on the node's own journal.\n"));
+    }
     for g in Gate::ALL {
         let t = scan.tallies.get(&g).cloned().unwrap_or_default();
         s.push_str(&format!("findings_{}={}\n", g.name().replace('-', "_"), t.records));
@@ -443,6 +523,14 @@ pub fn proposal_file(scan: &Scan, input: &ProposalInput, p: &Proposal, generated
         scan.tip.offers_over_cap, scan.tip.unpaid_exits_breaking_rules, scan.tip.unbacked_sales, scan.tip.witness_empty
     ));
     s.push_str(&format!("proposed_epoch={}\n", p.epoch));
+    s.push_str(&format!(
+        "# C-6: before the first follower of phase 5 takes the new build, copy this file to the\n\
+         # sequencer's data directory as activation-proposal-{}.txt (or name it in\n\
+         # ZYN_ACTIVATION_PROPOSAL). The old build then stops at epoch {} however fast epochs\n\
+         # seal, and waits for the build that carries these constants.\n",
+        scan.chain,
+        p.epoch.saturating_sub(1)
+    ));
     s.push_str(&format!("{net}_HARDENING_FROM={}\n", p.epoch));
     s.push_str(&format!("{net}_EXIT_RULES_FROM={}\n", p.epoch));
     s.push_str("# Offline payments stay off unless you decide to run witnesses (a money and operator\n");
@@ -516,10 +604,13 @@ pub fn report(scan: &Scan, input: &ProposalInput, p: &Proposal) -> String {
     s.push_str(&format!("  witness state empty:                 {}\n", scan.tip.witness_empty));
     s.push_str(&format!(
         "\nVerdict: {}\n",
-        if scan.clean() {
-            "clean. No historical record would have gone differently; activation at any later epoch moves no old root."
-        } else {
-            "review. Old roots still do not move (a rule applies only from its epoch), but the records above show what the rule now refuses. Read them before you set the constants."
+        match scan.verdict(input.tip_epoch) {
+            Verdict::Clean => "clean. No historical record would have gone differently and the end state holds nothing the rules meet; activation at any later epoch moves no old root.".to_string(),
+            Verdict::Review => "review. Old roots still do not move (a rule applies only from its epoch), but the records and end state above show what the rules now meet. Read them before you set the constants.".to_string(),
+            Verdict::Partial => format!(
+                "partial. {}. This scan concludes nothing; rerun it from genesis on the node's own journal.",
+                scan.partial(input.tip_epoch).unwrap_or_default()
+            ),
         }
     ));
     s.push_str(&format!(
