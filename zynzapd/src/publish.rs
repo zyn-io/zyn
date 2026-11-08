@@ -583,12 +583,51 @@ pub mod http {
         /// From accept to the end of the request head. A body or a file then
         /// gets this again plus its size at `conn::MIN_BYTES_PER_SEC`.
         pub head_deadline: Duration,
+        /// The fence keys a handoff must be signed by to be written
+        /// (`ZYN_FENCE_KEYS`). Empty: `terms/` is not written at all, so no
+        /// token can squat the next term's write-once name (review S-4).
+        pub fence_keys: Vec<[u8; 32]>,
+        /// A second bearer token that may write only replica attestations
+        /// (`chain-<id>/attest/<key>.bin|.leaves`), so a custodian host's
+        /// replica never holds the sequencer's write token.
+        pub attest_token: Option<String>,
     }
 
     impl Default for Options {
         fn default() -> Options {
-            Options { put_token: None, allow_plaintext: false, head_deadline: Duration::from_secs(30) }
+            Options { put_token: None, allow_plaintext: false, head_deadline: Duration::from_secs(30), fence_keys: Vec::new(), attest_token: None }
         }
+    }
+
+    /// `chain-<id>/terms/term-<n>.bin`, as `(chain, term)`.
+    fn term_path(rel: &str) -> Option<(u32, u64)> {
+        let mut p = rel.split('/');
+        let chain = p.next()?.strip_prefix("chain-")?.parse().ok()?;
+        if p.next()? != "terms" {
+            return None;
+        }
+        let term = p.next()?.strip_prefix("term-")?.strip_suffix(".bin")?.parse().ok()?;
+        p.next().is_none().then_some((chain, term))
+    }
+
+    /// `chain-<id>/attest/<64 hex>.bin` or `.leaves`: whether it is one, and
+    /// whether it is the leaves.
+    fn attest_path(rel: &str) -> Option<bool> {
+        let mut p = rel.split('/');
+        p.next()?.strip_prefix("chain-")?.parse::<u32>().ok()?;
+        if p.next()? != "attest" {
+            return None;
+        }
+        let f = p.next()?;
+        if p.next().is_some() {
+            return None;
+        }
+        let (k, leaves) = match (f.strip_suffix(".bin"), f.strip_suffix(".leaves")) {
+            (Some(k), _) => (k, false),
+            (_, Some(k)) => (k, true),
+            _ => return None,
+        };
+        (k.len() == 64 && k.bytes().all(|b| b.is_ascii_hexdigit())).then_some(leaves)
     }
 
     /// A strict mirror: confidential files only when sealed.
@@ -772,11 +811,16 @@ pub mod http {
                 Ok(())
             }
             "PUT" => {
-                let Some(t) = opts.put_token.as_deref() else {
+                if opts.put_token.is_none() && opts.attest_token.is_none() {
                     return respond(&mut s, by, 405, "Method Not Allowed", b"read-only mirror");
-                };
-                if !token_ok(auth.as_deref(), t) {
+                }
+                let full = opts.put_token.as_deref().is_some_and(|t| token_ok(auth.as_deref(), t));
+                let attest_only = !full && opts.attest_token.as_deref().is_some_and(|t| token_ok(auth.as_deref(), t));
+                if !full && !attest_only {
                     return respond(&mut s, by, 401, "Unauthorized", b"");
+                }
+                if attest_only && attest_path(&rel_text).is_none() {
+                    return respond(&mut s, by, 403, "Forbidden", b"the attestation token writes attestations only");
                 }
                 if content_length > MAX_BODY {
                     return respond(&mut s, by, 413, "Payload Too Large", b"");
@@ -793,7 +837,30 @@ pub mod http {
                 if !allowed(&rel_text, &body, opts) {
                     return respond(&mut s, by, 422, "Unprocessable Entity", b"this file carries ownership and is not sealed");
                 }
+                if let Some(leaves) = attest_path(&rel_text) {
+                    let ok = if leaves {
+                        zyn_custody::exit_evidence::Leaves::decode(&body).is_ok()
+                    } else {
+                        zyn_custody::exit_evidence::Attestation::decode(&body).is_ok_and(|a| a.verify_signature())
+                    };
+                    if !ok {
+                        return respond(&mut s, by, 422, "Unprocessable Entity", b"not a signed attestation or its leaves");
+                    }
+                }
                 if is_append_only(&rel_text) {
+                    // Only a handoff for exactly this chain and term, signed
+                    // by a fence key this mirror holds: junk cannot squat
+                    // the write-once name (review S-4).
+                    if opts.fence_keys.is_empty() {
+                        return respond(&mut s, by, 403, "Forbidden", b"this mirror holds no fence keys, so it writes no handoffs");
+                    }
+                    let valid = term_path(&rel_text).is_some_and(|(chain, term)| {
+                        crate::standby::Handoff::decode(&body)
+                            .is_some_and(|h| h.chain == chain && h.term == term && h.check_signature(&opts.fence_keys).is_ok())
+                    });
+                    if !valid {
+                        return respond(&mut s, by, 422, "Unprocessable Entity", b"not this term's handoff signed by a fence key");
+                    }
                     // A handoff, once here, stays as it is: the same bytes
                     // again are a retry; anything else is someone rolling
                     // the fence back with a token the old sequencer held.
@@ -1179,23 +1246,41 @@ mod tests {
     /// Handoffs are written once. A mirror token the retired sequencer still
     /// holds must not be able to replace one (or blank it), which would roll
     /// every follower that reads this mirror back to the earlier term.
+    fn handoff(chain: u32, term: u64, fence: &ed25519_dalek::SigningKey, seq: u8) -> crate::standby::Handoff {
+        crate::standby::Handoff {
+            chain,
+            term,
+            from_epoch: 10,
+            base_root: [1; 32],
+            base_seq: 3,
+            anchor_root: [2; 32],
+            sequencer: ed25519_dalek::SigningKey::from_bytes(&[seq; 32]).verifying_key().to_bytes(),
+            previous: [0; 32],
+            issued_at: 0,
+            signer: [0; 32],
+            signature: [0; 64],
+        }
+        .signed(fence)
+    }
+
     #[test]
     fn a_mirror_never_replaces_a_handoff() {
         let dir = tmp("terms-once");
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let d = dir.clone();
-        std::thread::spawn(move || http::serve(d, listener, Some("tok".into())));
+        let fence = ed25519_dalek::SigningKey::from_bytes(&[1; 32]);
+        let opts = http::Options { put_token: Some("tok".into()), fence_keys: vec![fence.verifying_key().to_bytes()], ..http::Options::default() };
+        std::thread::spawn(move || http::serve_with(d, listener, opts));
         let rel = "chain-4/terms/term-1.bin";
-        assert!(put_raw(port, rel, b"handoff one").starts_with(b"HTTP/1.1 201"));
+        let one = handoff(4, 1, &fence, 5).encode();
+        assert!(put_raw(port, rel, &one).starts_with(b"HTTP/1.1 201"));
         // The same bytes again: a publisher's retry, accepted.
-        assert!(put_raw(port, rel, b"handoff one").starts_with(b"HTTP/1.1 201"));
-        // Different bytes, or none: refused, and the file is unchanged.
-        for body in [&b"handoff two"[..], &b""[..]] {
-            let got = put_raw(port, rel, body);
-            assert!(got.starts_with(b"HTTP/1.1 409"), "{}", String::from_utf8_lossy(&got));
-        }
-        assert_eq!(fs::read(dir.join(rel)).unwrap(), b"handoff one");
+        assert!(put_raw(port, rel, &one).starts_with(b"HTTP/1.1 201"));
+        // Another valid handoff for the same term: refused, file unchanged.
+        let got = put_raw(port, rel, &handoff(4, 1, &fence, 6).encode());
+        assert!(got.starts_with(b"HTTP/1.1 409"), "{}", String::from_utf8_lossy(&got));
+        assert_eq!(fs::read(dir.join(rel)).unwrap(), one);
         // There is no DELETE.
         let got = raw(port, format!("DELETE /{rel} HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer tok\r\n\r\n").as_bytes());
         assert!(got.starts_with(b"HTTP/1.1 405"), "{}", String::from_utf8_lossy(&got));
@@ -1207,6 +1292,57 @@ mod tests {
         assert!(!http::is_append_only("chain-26460/7/anchor.bin"));
         assert!(!http::is_append_only("chain-26460/terms"));
         assert!(!http::is_append_only("other/terms/term-1.bin"));
+    }
+
+    /// Review S-4 (the reviewer's PoC, now a regression test): one PUT of
+    /// junk at the next term's name used to squat it for good, pausing the
+    /// live sequencer and blocking the promotion. Only a handoff for exactly
+    /// that chain and term, under the mirror's fence keys, is written; a
+    /// mirror without fence keys writes none; and the attestation token
+    /// writes attestations only.
+    #[test]
+    fn junk_cannot_squat_the_next_terms_handoff() {
+        let dir = tmp("terms-squat");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let d = dir.clone();
+        let fence = ed25519_dalek::SigningKey::from_bytes(&[1; 32]);
+        let stranger = ed25519_dalek::SigningKey::from_bytes(&[2; 32]);
+        let opts = http::Options {
+            put_token: Some("tok".into()),
+            attest_token: Some("att".into()),
+            fence_keys: vec![fence.verifying_key().to_bytes()],
+            ..http::Options::default()
+        };
+        std::thread::spawn(move || http::serve_with(d, listener, opts));
+        let rel = "chain-26460/terms/term-1.bin";
+        for body in [b"x".to_vec(), Vec::new(), handoff(26460, 1, &stranger, 5).encode(), handoff(26460, 2, &fence, 5).encode(), handoff(7, 1, &fence, 5).encode()] {
+            let got = put_raw(port, rel, &body);
+            assert!(got.starts_with(b"HTTP/1.1 422"), "{}", String::from_utf8_lossy(&got));
+        }
+        assert!(!dir.join(rel).exists(), "nothing squats the name");
+        assert!(put_raw(port, rel, &handoff(26460, 1, &fence, 5).encode()).starts_with(b"HTTP/1.1 201"), "the real handoff still goes in");
+        // The attestation token: attestations only, and only real ones.
+        let put_as = |token: &str, rel: &str, body: &[u8]| {
+            let mut req = format!("PUT /{rel} HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {token}\r\nContent-Length: {}\r\n\r\n", body.len()).into_bytes();
+            req.extend_from_slice(body);
+            raw(port, &req)
+        };
+        assert!(put_as("att", "chain-26460/index", b"rewritten").starts_with(b"HTTP/1.1 403"));
+        assert!(put_as("att", "chain-26460/terms/term-2.bin", &handoff(26460, 2, &fence, 6).encode()).starts_with(b"HTTP/1.1 403"));
+        let key = ed25519_dalek::SigningKey::from_bytes(&[9; 32]);
+        let att = zyn_custody::exit_evidence::Attestation::sign(26460, 1, [0; 32], [0; 32], true, 1, vec![[3; 32]], &key);
+        let arel = format!("chain-26460/attest/{}.bin", hex(&key.verifying_key().to_bytes()));
+        assert!(put_as("att", &arel, b"junk").starts_with(b"HTTP/1.1 422"));
+        assert!(put_as("att", &arel, &att.encode()).starts_with(b"HTTP/1.1 201"));
+        let lrel = format!("chain-26460/attest/{}.leaves", hex(&key.verifying_key().to_bytes()));
+        assert!(put_as("att", &lrel, &[3u8; 32]).starts_with(b"HTTP/1.1 201"));
+        // A mirror with no fence keys writes no handoffs at all.
+        let dir2 = tmp("terms-nokeys");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port2 = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || http::serve(dir2, listener, Some("tok".into())));
+        assert!(put_raw(port2, rel, &handoff(26460, 1, &fence, 5).encode()).starts_with(b"HTTP/1.1 403"));
     }
 
     /// A client sending a byte every few hundred milliseconds beats any
