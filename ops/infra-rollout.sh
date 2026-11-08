@@ -19,7 +19,10 @@
 #                  round-one-only check on mainnet (spends nothing). The Air: printed.
 #   2air           mainnet, after the Air was done by hand: all three answer round one
 #   2e  enforce    the spend policy to enforce, after ENFORCE_AFTER_DAYS of clean observe
-#   3  sequencer   fencing on the node (term 0), then ZynScan
+#   3  sequencer   fencing on the node (term 0, no ZYN_FENCE_TERM pin), then ZynScan
+#   3b backup      zyn-backup on the sequencer host (hourly, sealed to an offline
+#                  key, off the box); passes once one backup opens here and
+#                  matches its manifest (--backup-from, --backup-identity)
 #   4  alerts      ops/alerts-setup.sh for this net's host
 #   5  activate    the consensus build (constants from the activation scan's
 #                  proposal): every follower first, the sequencer last
@@ -34,6 +37,9 @@
 #   --yes                  answer yes to every step question (YES=1 does the same)
 #   --proposal <file>      phase 5: the activation proposal (default $STATE_DIR/proposal-<net>.txt)
 #   --findings-reviewed    phase 5: the proposal's verdict is "review" and you read it
+#   --backup-from <loc>    phase 3b: where backups land, as reached from here (a directory,
+#                          rclone:<remote>:<path> or scp:<user>@<host>:<path>)
+#   --backup-identity <f>  phase 3b: the offline key file (zyn-seal keygen) that opens them
 #
 # Files outside the repo, in $STATE_DIR (default ~/.zyn-rollout, mode 700):
 #   state.log              what passed, failed or was restored, per net, phase and commit
@@ -133,13 +139,15 @@ ANCHOR_WAIT_TESTNET=1800 ANCHOR_WAIT_MAINNET=3600
 phase=${1:-}
 case $phase in status) ;; *) net=${2:-} ;; esac
 shift $(( $# < 2 ? $# : 2 ))
-DRY=1 YES=${YES:-0} PROPOSAL="" REVIEWED=0
+DRY=1 YES=${YES:-0} PROPOSAL="" REVIEWED=0 BACKUP_FROM="" BACKUP_IDENTITY=""
 while [ $# -gt 0 ]; do
   case $1 in
     --execute) DRY=0 ;;
     --yes) YES=1 ;;
     --proposal) PROPOSAL=${2:?}; shift ;;
     --findings-reviewed) REVIEWED=1 ;;
+    --backup-from) BACKUP_FROM=${2:?}; shift ;;
+    --backup-identity) BACKUP_IDENTITY=${2:?}; shift ;;
     *) die "unknown option $1" ;;
   esac
   shift
@@ -149,7 +157,7 @@ if [ "$phase" = status ]; then
   [ -f "$(state_file)" ] && cat "$(state_file)" || say "nothing recorded in $(state_file)"
   exit 0
 fi
-case $phase in 0|1|2|2air|2e|3|4|5|5c) ;; *) sed -n '2,45p' "$0"; exit 2 ;; esac
+case $phase in 0|1|2|2air|2e|3|3b|4|5|5c) ;; *) sed -n '2,45p' "$0"; exit 2 ;; esac
 topology "${net:-}"
 STAGE=/root/zyn-rollout-$STAMP
 if [ "$DRY" = 1 ]; then
@@ -206,7 +214,7 @@ need_prior() { # need_prior <phase>
       prereq_fail "phase 0 on $NET is older than $((PREFLIGHT_MAX_AGE / 3600)) h: run it again"
     fi
   fi
-  case $p in 1) prev=0 ;; 2) prev=1 ;; 2air|2e) prev=2 ;; 3) prev=2 ;; 4) prev=3 ;; 5) prev=3 ;; 5c) prev=5 ;; *) prev="" ;; esac
+  case $p in 1) prev=0 ;; 2) prev=1 ;; 2air|2e) prev=2 ;; 3) prev=2 ;; 3b) prev=3 ;; 4) prev=3 ;; 5) prev=3 ;; 5c) prev=5 ;; *) prev="" ;; esac
   if [ -n "$prev" ]; then
     if [ "$prev" = 5 ]; then
       l=$(state_last "$NET" 5)
@@ -346,7 +354,7 @@ fail_phase() { # fail_phase <why>: restore, record, stop
 
 seq_health() { ro "$(host_of "$SEQ")" "$R_SEQ_HEALTH" "$(unit_of "$SEQ")" "$SEQ_RPC" "$SEQ_DATA" "$CHAIN"; }
 seq_facts() { # sets SEQ_INFO, SEQ_DATA
-  SEQ_INFO=$(ro "$(host_of "$SEQ")" "$R_PROBE_UNIT" "$(unit_of "$SEQ")" ZYN_DATA_DIR ZYN_EPOCH_SECS ZYN_MAX_IO ZYN_CUSTODIANS ZYN_CUSTODY_THRESHOLD ZYN_VAULT_PUBLIC ZYN_CUSTODY_CLIENT_KEY ZYN_CUSTODY_CHAIN ZYN_FENCE_KEYS ZYN_CUSTODY_SPEND_OPS) || die "cannot read $SEQ"
+  SEQ_INFO=$(ro "$(host_of "$SEQ")" "$R_PROBE_UNIT" "$(unit_of "$SEQ")" ZYN_DATA_DIR ZYN_EPOCH_SECS ZYN_MAX_IO ZYN_CUSTODIANS ZYN_CUSTODY_THRESHOLD ZYN_VAULT_PUBLIC ZYN_CUSTODY_CLIENT_KEY ZYN_CUSTODY_CHAIN ZYN_FENCE_KEYS ZYN_CUSTODY_SPEND_OPS ZYN_FENCE_TERM ZYN_EXIT_REVEALS ZYN_ZEBRA_REVEALS) || die "cannot read $SEQ"
   SEQ_DATA=$(kv env.ZYN_DATA_DIR "$SEQ_INFO")
   [ -n "$SEQ_DATA" ] || SEQ_DATA=$(kv envfiles "$SEQ_INFO" | sed 's/.*/unknown/')
 }
@@ -404,6 +412,10 @@ custodian_changes() {
     treasury=yes
     [ "$(kv treasury_ledger "$TREASURY_FACTS")" = present ] || init=yes
   fi
+  # The init switch is for the first start in observe (phase 2) only. A
+  # custodian restarted later with it would start an empty ledger and forget
+  # what it signed, which resets the caps: enforce never sets it.
+  [ "$mode" = "$POLICY_MODE_FIRST" ] || init=no
   echo "ZYN_CUSTODY_COORDINATORS=$COORD_PUB${EXTRA_COORDINATORS:+,$EXTRA_COORDINATORS}"
   echo "ZYN_CUSTODY_CHAIN=$CHAIN"
   policy_custodian_env "$mode" "$dir" "$init" "$REPLICA_KEYS" "$REPLICA_QUORUM" "$FK" "$(zebra_for "$host")" "$(own_attestation "$host")" "$treasury"
@@ -427,6 +439,20 @@ custodian_ready() {
   return 0
 }
 
+# ledger_off <host> <env file>: ZYN_CUSTODY_LEDGER_INIT out of the file, checked.
+IFS= read -r -d '' R_ENV_HAS <<'REMOTE' || true
+# zyn-rollout:env-has
+grep -q "^$2=" "$1" && echo "has=yes" || echo "has=no"
+REMOTE
+ledger_off() {
+  local h=$1 f=$2 out
+  mut "$h" "unset ZYN_CUSTODY_LEDGER_INIT in $f (the first start made the ledger)" "$R_ENV_EDIT" "$f" "$STAMP" -ZYN_CUSTODY_LEDGER_INIT || return 1
+  if [ "$DRY" = 1 ]; then say "  [dry-run] $h: gate: $f no longer holds ZYN_CUSTODY_LEDGER_INIT"; return 0; fi
+  out=$(ro "$h" "$R_ENV_HAS" "$f" ZYN_CUSTODY_LEDGER_INIT) || return 1
+  [ "$out" = has=no ] || return 1
+  say "  ok    $f no longer holds ZYN_CUSTODY_LEDGER_INIT"
+}
+
 # ================================================================ phase 0
 phase0() {
   need_prior 0
@@ -438,7 +464,8 @@ phase0() {
   seq_facts
   check "$([ "$(kv active "$SEQ_INFO")" = active ] && echo 0 || echo 1)" "$SEQ is active, runs $(kv bin "$SEQ_INFO") sha256 $(kv sha "$SEQ_INFO" | cut -c1-16)"
   check "$([ -n "$(kv env.ZYN_DATA_DIR "$SEQ_INFO")" ] && echo 0 || echo 1)" "its data directory is $SEQ_DATA"
-  check "$([ -z "$(kv unsafe "$SEQ_INFO")" ] && echo 0 || echo 1)" "no $POLICY_FORBIDDEN"
+  check "$([ -z "$(kv unsafe "$SEQ_INFO")" ] && echo 0 || echo 1)" "no ZYN_CUSTODY_UNSAFE_BLIND_* override"
+  check "$([ -z "$(kv env.ZYN_FENCE_TERM "$SEQ_INFO")" ] && echo 0 || echo 1)" "no ZYN_FENCE_TERM pin (the rollout is at term 0, where it stays unset)"
   s=$(seq_health) && check 0 "sealing, books reconciled, not halted or fenced (epoch $(kv epoch "$s"), anchored $(kv anchored_epoch "$s"))" \
     || { printf '%s\n' "$s" | grep FAIL | sed 's/^/        /'; check 1 "the sequencer is healthy"; }
   local entries
@@ -509,7 +536,13 @@ phase0() {
   fi
   say "== backups (on each host, under /root, owner-only)"
   step "take backups on every host of $NET"
-  mut "$(host_of "$SEQ")" "back up the sequencer's env and state (not the journal)" "$R_BACKUP" "$STAMP-$(unit_of "$SEQ")" "$(kv envfiles "$SEQ_INFO" | tr ',' ' ')" "$SEQ_DATA"
+  # The data directory without the journal holds chain-<id>.deposit-accounts (the
+  # issued register), .exits-inflight, .bridge, .pending, .bridge-reveals,
+  # .deposit-watch, .unattributed, .anchor-demand, .history and the note trees;
+  # beside it: the exit reveals, the attributions and public.bin.
+  # shellcheck disable=SC2046
+  mut "$(host_of "$SEQ")" "back up the sequencer's env and state (not the journal)" "$R_BACKUP" "$STAMP-$(unit_of "$SEQ")" \
+    $(kv envfiles "$SEQ_INFO" | tr ',' ' ') "$SEQ_DATA" $(kv env.ZYN_EXIT_REVEALS "$SEQ_INFO") $(kv env.ZYN_ZEBRA_REVEALS "$SEQ_INFO") "$(kv env.ZYN_VAULT_PUBLIC "$SEQ_INFO" | sed 's#^$#/var/lib/zyn/vault-public#')"
   for e in $CUSTODIANS $REPLICAS $SCAN $MIRRORS; do
     h=$(host_of "$e") u=$(unit_of "$e")
     info=$(ro "$h" "$R_PROBE_UNIT" "$u" ZYN_CUSTODY_SHARE ZYN_REPLICA_DIR) || continue
@@ -626,7 +659,10 @@ phase2() {
     [ -n "$id" ] || fail_phase "$e did not say its share identifier"
     say "  ok    $e is share $id"
     ids="$ids $id"
-    [ "$ledger" = no ] && ledger_unset="$ledger_unset $h|$(kv envfiles "$info")"
+    if [ "$ledger" = no ]; then
+      # The ledger now exists: take the init switch out at once, and prove it.
+      ledger_off "$h" "$(kv envfiles "$info")" || fail_phase "ZYN_CUSTODY_LEDGER_INIT is still in $(kv envfiles "$info") on $h"
+    fi
   done
   # The coordinator: pin every address to what answers there.
   if [ "$DRY" = 1 ]; then
@@ -678,9 +714,6 @@ phase2() {
   fi
   ro "$(host_of "$SCAN")" "$R_SCAN_AGREES" "$(unit_of "$SCAN")" "$SCAN_PORT" 600 >/dev/null || [ "$DRY" = 1 ] || fail_phase "ZynScan stopped agreeing"
   rollback_plan
-  for e in $ledger_unset; do
-    mut "${e%%|*}" "unset ZYN_CUSTODY_LEDGER_INIT (first start done)" "$R_ENV_EDIT" "${e#*|}" "$STAMP" -ZYN_CUSTODY_LEDGER_INIT || warn "unset ZYN_CUSTODY_LEDGER_INIT in ${e#*|} on ${e%%|*} by hand"
-  done
   state_record "$NET" 2 passed "pub=$COORD_PUB" "air=$([ -n "$AIR_ADDR" ] && echo pending || echo none)"
   [ -z "$AIR_ADDR" ] || air_steps
   say "== phase 2 done on $NET"
@@ -748,6 +781,9 @@ phase2e() {
     custodian_ready "$e" "$info" || fail_phase "$READY_WHY"
     dir=$(kv env.ZYN_CUSTODY_SHARE "$info")
     facts=$(ro "$h" "$R_CUSTODIAN_FILES" "$dir" "$(kv user "$info")") || fail_phase "cannot read $dir on $h"
+    if ! grep -q '^ledger=present' <<<"$facts" || { [ -n "$TREASURY_FACTS" ] && [ "$(kv treasury_ledger "$TREASURY_FACTS")" != present ]; }; then
+      fail_phase "$e has no outflow ledger (or no treasury ledger) at enforce time: run phase 2 again (observe makes it), or restore it from the backup. It is never made afresh here: an empty ledger forgets what was signed"
+    fi
     changes=()
     while IFS= read -r c; do changes+=("$c"); done < <(custodian_changes enforce "$h" "$info" "$facts")
     apply_unit "$h" "$u" - "share zcash [0-9a-f]{64} serving on" "WARNING|refusing|cannot|does not start" 90 "${changes[@]}" \
@@ -804,6 +840,88 @@ phase3() {
   rollback_plan
   state_record "$NET" 3 passed "fence_lease=$FENCE_LEASE"
   say "== phase 3 done on $NET"
+}
+
+# =============================================================== phase 3b
+# The off-box backup of what the DA mirror does not carry (operators stream,
+# RUNBOOK 5h-ter). A standby without it rebuilds the vault note trees for
+# about 11 days, so this runs before anyone relies on the standby.
+IFS= read -r -d '' R_BACKUP_ENV_CHECK <<'REMOTE' || true
+# zyn-rollout:backup-env-check
+set -u
+f=$1 chain=$2
+[ -f "$f" ] || { echo "FAIL no $f"; exit 1; }
+m=$(stat -c %a "$f"); [ "$m" = 600 ] || { echo "FAIL $f is mode $m, not 600"; exit 1; }
+grep -q "<" "$f" && { echo "FAIL $f still holds a <placeholder>"; exit 1; }
+grep -qx "ZYN_BACKUP_CHAIN=$chain" "$f" || { echo "FAIL $f is not for chain $chain"; exit 1; }
+grep -q "^ZYN_BACKUP_TO=zynseal1:" "$f" || { echo "FAIL $f has no ZYN_BACKUP_TO=zynseal1:<offline public key>"; exit 1; }
+echo "OK $f"
+REMOTE
+IFS= read -r -d '' R_INSTALL_BACKUP <<'REMOTE' || true
+# zyn-rollout:install-backup
+set -eu
+stage=$1 stamp=$2
+for b in zyn-backup zyn-seal; do
+  [ ! -e "/usr/local/bin/$b" ] || cp -p "/usr/local/bin/$b" "/usr/local/bin/$b.bak-$stamp"
+  install -m 755 "$stage/$b" "/usr/local/bin/$b"
+done
+for u in zyn-backup@.service zyn-backup@.timer; do install -m 644 "$stage/$u" "/etc/systemd/system/$u"; done
+systemctl daemon-reload
+echo "OK backup installed"
+REMOTE
+IFS= read -r -d '' R_BACKUP_RUN <<'REMOTE' || true
+# zyn-rollout:backup-run
+set -u
+c=$1
+/usr/local/bin/zyn-backup --env "/etc/zyn/backup-$c.env" --dry-run || { echo "FAIL the dry run of zyn-backup failed"; exit 1; }
+systemctl start "zyn-backup@$c.service" || { journalctl -u "zyn-backup@$c.service" -n 15 --no-pager -o cat; echo "FAIL the first backup failed"; exit 1; }
+line=$(journalctl -u "zyn-backup@$c.service" -n 30 --no-pager -o cat | grep -E "sealed, sent to .* as " | tail -1)
+[ -n "$line" ] || { echo "FAIL zyn-backup did not say where it sent the backup"; exit 1; }
+echo "SENT ${line##* as }" | cut -d" " -f1-2
+systemctl enable --now "zyn-backup@$c.timer" >/dev/null && echo "OK timer zyn-backup@$c.timer"
+REMOTE
+IFS= read -r -d '' R_BACKUP_OFF <<'REMOTE' || true
+# zyn-rollout:backup-off
+systemctl disable --now "zyn-backup@$1.timer" 2>/dev/null || true
+echo "backup timer off"
+REMOTE
+phase3b() {
+  need_prior 3b
+  local sh su f name tmp
+  sh=$(host_of "$SEQ") su=$(unit_of "$SEQ")
+  f=/etc/zyn/backup-$CHAIN.env
+  if ! ro "$sh" "$R_BACKUP_ENV_CHECK" "$f" "$CHAIN"; then
+    prereq_fail "on $sh, copy ops/backup/backup.env.example to $f (mode 600) and fill it: ZYN_BACKUP_TO is the PUBLIC half of an offline key (zyn-seal keygen on a machine that is not a server), ZYN_BACKUP_DEST somewhere off this box"
+  fi
+  build "$sh" zyn-seal
+  step "3b: install zyn-backup on $sh, take one backup, and open it here with the offline key"
+  upload "$sh" "$(bin_path "$sh" zyn-seal)" "$STAGE/zyn-seal" || die "upload"
+  for name in zyn-backup zyn-backup@.service zyn-backup@.timer; do upload "$sh" "ops/backup/$name" "$STAGE/$name" || die "upload"; done
+  mut "$sh" "install zyn-backup, zyn-seal and the hourly timer" "$R_INSTALL_BACKUP" "$STAGE" "$STAMP" || die "the install failed"
+  if [ "$DRY" = 1 ]; then
+    mut "$sh" "one backup now (dry run first), then the hourly timer" "$R_BACKUP_RUN" "$CHAIN"
+    say "  [dry-run] here: zyn-restore stage --from <--backup-from>/<that backup> --identity <--backup-identity>: every file against its manifest"
+    return 0
+  fi
+  name=$(rsh "$sh" "$R_BACKUP_RUN" "$CHAIN" | tee /dev/stderr | sed -n 's/^SENT //p') || true
+  [ -n "$name" ] || { mut "$sh" "backup timer off" "$R_BACKUP_OFF" "$CHAIN"; state_record "$NET" 3b restored; die "the first backup did not complete; the timer is off again"; }
+  if [ -z "$BACKUP_FROM" ] || [ -z "$BACKUP_IDENTITY" ]; then
+    state_record "$NET" 3b installed "backup=$name"
+    die "backup $name taken and the timer runs. The round trip is not proven yet: run this phase again with --backup-from <where $name went, as reached from here> --backup-identity <offline key file>"
+  fi
+  [ -r "$BACKUP_IDENTITY" ] || die "cannot read $BACKUP_IDENTITY"
+  "$ZYN_CARGO" build --release -p zynzapd --bin zyn-seal || die "the local build of zyn-seal failed"
+  tmp=$(mktemp -d)
+  if ZYN_SEAL=$PWD/target/release/zyn-seal bash ops/backup/zyn-restore stage --from "$BACKUP_FROM/$name" --identity "$BACKUP_IDENTITY" --stage "$tmp/stage"; then
+    ls "$tmp/stage/data/"notes-"$CHAIN"-*.tree >/dev/null 2>&1 || warn "the backup holds no vault note trees: a standby would rebuild them for days"
+    rm -rf "$tmp"
+    state_record "$NET" 3b passed "backup=$name"
+    say "== phase 3b done on $NET: $name opens with the offline key and matches its manifest"
+  else
+    rm -rf "$tmp"
+    state_record "$NET" 3b failed "backup=$name"
+    die "$name did not open or did not match its manifest; the timer keeps running, fix the destination or the key"
+  fi
 }
 
 # ================================================================ phase 4
@@ -958,7 +1076,7 @@ fail_confirm() {
 
 case $phase in
   0) phase0 ;; 1) phase1 ;; 2) phase2 ;; 2air) phase2air ;; 2e) phase2e ;;
-  3) phase3 ;; 4) phase4 ;; 5) phase5 ;; 5c) phase5c ;;
+  3) phase3 ;; 3b) phase3b ;; 4) phase4 ;; 5) phase5 ;; 5c) phase5c ;;
 esac
 if [ "$DRY" = 0 ]; then
   for e in $SEQ $SCAN $MIRRORS $REPLICAS $CUSTODIANS; do

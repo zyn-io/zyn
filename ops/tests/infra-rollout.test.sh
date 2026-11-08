@@ -8,7 +8,7 @@ set -uo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 repo=$(cd "$here/../.." && pwd)
 work=$(mktemp -d "${TMPDIR:-/tmp}/zyn-rollout-test.XXXXXX")
-trap 'rm -rf "$work"' EXIT
+trap '[ -n "${KEEP:-}" ] || rm -rf "$work"' EXIT
 pass=0 failn=0
 ok() { pass=$((pass + 1)); printf '  ok   %s\n' "$1"; }
 no() { failn=$((failn + 1)); printf '  FAIL %s\n' "$1"; [ -n "${2:-}" ] && printf '%s\n' "$2" | sed 's/^/       /' | head -30; }
@@ -16,9 +16,18 @@ expect() { if eval "$2"; then ok "$1"; else no "$1" "${3:-}"; fi; }
 
 # ---- a sandbox: a git repo holding the scripts, fakes first on PATH
 sb=$work/repo
-mkdir -p "$sb/ops/lib" "$sb/ops/tests" "$work/bin" "$work/home"
+mkdir -p "$sb/ops/lib" "$sb/ops/tests" "$sb/ops/backup" "$work/bin" "$work/home"
 cp "$repo/ops/infra-rollout.sh" "$repo/ops/infra-activation-scan.sh" "$repo/ops/alerts-setup.sh" "$sb/ops/"
 cp "$repo/ops/lib/infra-rollout-lib.sh" "$sb/ops/lib/"
+cp "$repo/ops/backup/zyn-backup" "$repo/ops/backup/zyn-backup@.service" "$repo/ops/backup/zyn-backup@.timer" "$sb/ops/backup/"
+# zyn-restore itself is tested by the operators stream; here a stand-in that records its call.
+cat > "$sb/ops/backup/zyn-restore" <<'EOF'
+#!/usr/bin/env bash
+printf 'zyn-restore\t%s\n' "$*" >> "$FAKE_DIR/restore.log"
+st=""; while [ $# -gt 0 ]; do [ "$1" = --stage ] && st=$2; shift; done
+[ -n "${RESTORE_FAILS:-}" ] && exit 1
+mkdir -p "$st/data" && : > "$st/data/notes-212-orchard.tree"
+EOF
 ( cd "$sb" && git init -q && git -c user.email=t@t -c user.name=t add -A && git -c user.email=t@t -c user.name=t commit -qm sandbox )
 cp "$here/fake-ssh" "$work/bin/ssh"
 cat > "$work/bin/scp" <<'EOF'
@@ -42,13 +51,20 @@ fresh() {
   export FAKE_DIR=$work/fake-$1 ZYN_ROLLOUT_STATE=$work/state-$1
   rm -rf "$FAKE_DIR"; mkdir -p "$FAKE_DIR" "$ZYN_ROLLOUT_STATE"; : > "$FAKE_DIR/log"
 }
-run() { ( cd "$sb" && bash ops/infra-rollout.sh "$@" ) > "$FAKE_DIR/out" 2>&1; echo $? > "$FAKE_DIR/rc"; }
+INIT_LEFT=""
+run() {
+  ( cd "$sb" && bash ops/infra-rollout.sh "$@" ) > "$FAKE_DIR/out" 2>&1; echo $? > "$FAKE_DIR/rc"
+  # After every run, finished or stopped: no unit's env file keeps the ledger init switch.
+  local left
+  left=$(cd "$FAKE_DIR" && ls init.* 2>/dev/null | grep -vE '\.(set|unset)$' || true)
+  [ -z "$left" ] || INIT_LEFT="$INIT_LEFT [$*: $left]"
+}
 rc() { cat "$FAKE_DIR/rc"; }
 out() { cat "$FAKE_DIR/out"; }
 tags() { cut -f2 "$FAKE_DIR/log"; }
 calls_with() { grep -F -- "$1" "$FAKE_DIR/log" || true; }
 fence() { printf '%s\n' "$(printf 'f0%.0s' $(seq 32))" > "$ZYN_ROLLOUT_STATE/fence-$1.pub"; }
-RO_TAGS=" probe-unit host-facts seq-health scan-agrees replica-gate mirror-gate custodian-files log-wait zcash-facts log-count mirror-file "
+RO_TAGS=" probe-unit host-facts seq-health scan-agrees replica-gate mirror-gate custodian-files log-wait zcash-facts log-count mirror-file backup-env-check env-has "
 # The tags of scripts that reached a host and are not read-only (bash 3.2
 # cannot parse a case inside $( ), hence a function).
 mutating_tags() {
@@ -72,7 +88,7 @@ fi
 
 echo "== a dry run changes nothing, on every phase"
 for net in testnet mainnet; do
-  for ph in 0 1 2 2air 2e 3 4 5 5c; do
+  for ph in 0 1 2 2air 2e 3 3b 4 5 5c; do
     [ "$net" = testnet ] && [ "$ph" = 2air ] && continue
     fresh "dry-$net-$ph"; fence "$net"
     if [ "$ph" = 5 ]; then printf 'format=1\nchain=%s\nverdict=clean\nassumed_epoch_secs=2\n%s_HARDENING_FROM=900000\n%s_EXIT_RULES_FROM=900000\n%s_WITNESS_FROM=18446744073709551615\n' \
@@ -133,6 +149,26 @@ expect "phase 2: no call ever sets the unsafe override" "! grep -rq 'ZYN_CUSTODY
 expect "phase 2: the staged binaries are checked by sha256 on the host" "[ \"\$(calls_with sha-check | wc -l)\" -ge 3 ]"
 run 3 testnet --execute --yes
 expect "phase 3: ZynScan replays first, then the node gets fencing, then ZynScan" "[ \"\$(rc)\" = 0 ] && calls_with env-stage | grep -q 'ZYN_FENCE_KEYS=f0f0.* ZYN_FENCE_LEASE_SECS=120' && tags | grep -n 'scan-preflight' >/dev/null" "$(out | tail -8)"
+
+: > "$FAKE_DIR/log"
+NO_BACKUP_ENV=1 run 3b testnet --execute --yes
+expect "phase 3b refuses without a filled, owner-only backup env on the host" "[ \"\$(rc)\" != 0 ] && grep -q 'backup.env.example' \"\$FAKE_DIR/out\" && ! tags | grep -q install-backup"
+run 3b testnet --execute --yes
+expect "phase 3b without the offline key: installs, takes a backup, but does not pass" "[ \"\$(rc)\" != 0 ] && grep -q 'testnet 3b installed' \"\$ZYN_ROLLOUT_STATE/state.log\" && ! grep -q 'testnet 3b passed' \"\$ZYN_ROLLOUT_STATE/state.log\""
+echo key > "$work/offline.key"
+RESTORE_FAILS=1 run 3b testnet --execute --yes --backup-from scp:me@nas:/b --backup-identity "$work/offline.key"
+expect "phase 3b: a backup that does not open is a failure" "[ \"\$(rc)\" != 0 ] && grep -q 'testnet 3b failed' \"\$ZYN_ROLLOUT_STATE/state.log\""
+run 3b testnet --execute --yes --backup-from scp:me@nas:/b --backup-identity "$work/offline.key"
+expect "phase 3b: the backup the host sent opens here with the offline key" "[ \"\$(rc)\" = 0 ] && grep -q -- '--from scp:me@nas:/b/zyn-backup-212-20261108T120000Z.zsl --identity' \"\$FAKE_DIR/restore.log\" && grep -q 'testnet 3b passed' \"\$ZYN_ROLLOUT_STATE/state.log\"" "$(out | tail -5)"
+
+echo "== the spend policy to enforce (2e)"
+fresh enf; cp "$work/state-tn/"* "$ZYN_ROLLOUT_STATE/"
+# phase 2 ran more than ENFORCE_AFTER_DAYS ago
+sed 's/^[0-9-]*T[0-9:]*Z \(testnet 2 passed\)/2026-10-01T00:00:00Z \1/' "$work/state-tn/state.log" > "$ZYN_ROLLOUT_STATE/state.log"
+run 2e testnet --execute --yes
+expect "2e with no outflow ledger on a custodian: refused, it never makes one afresh" "[ \"\$(rc)\" != 0 ] && grep -q 'no outflow ledger' \"\$FAKE_DIR/out\" && ! calls_with env-stage | grep -q 'LEDGER_INIT=yes'" "$(out | tail -4)"
+LEDGER_PRESENT=1 run 2e testnet --execute --yes
+expect "2e: enforce on every custodian, the init switch always unset, never set" "[ \"\$(rc)\" = 0 ] && [ \"\$(calls_with env-stage | grep -c 'ZYN_CUSTODY_POLICY=enforce.*-ZYN_CUSTODY_BLIND -ZYN_CUSTODY_LEDGER_INIT')\" = 3 ] && ! calls_with env-stage | grep -q 'LEDGER_INIT=yes'" "$(out | tail -6)"
 
 echo "== a failed gate restores the phase"
 cp -r "$ZYN_ROLLOUT_STATE" "$work/state-tn-after3"
@@ -240,6 +276,9 @@ for k in ZYN_CUSTODY_UNSAFE_BLIND_TREASURY_MAINNET ZYN_CUSTODY_UNSAFE_BLIND_SOL_
   o=$(bash -c "set -- $(qargs "$work/y.env" S6 "$k=yes-sign-anything-the-coordinator-sends")"'; '"$R_ENV_STAGE" 2>&1)
   expect "env-stage refuses $k" "grep -q 'FAIL' <<<\"\$o\""
 done < <(printf 'ZYN_A=1\n' > "$work/y.env"; echo)
+
+expect "no unit keeps ZYN_CUSTODY_LEDGER_INIT after any phase, passed or stopped" "[ -z \"\$INIT_LEFT\" ]" "$INIT_LEFT"
+expect "phase 2 proves the switch is gone on each custodian it set it on (mainnet: two by script)" "[ \"\$(cut -f2 \"\$work/fake-mn/log\" | grep -c '^env-has$')\" = 2 ] && [ \"\$(cut -f2 \"\$work/fake-mn/log\" | grep -c '^env-edit$')\" = 2 ]"
 
 echo
 echo "$pass passed, $failn failed"

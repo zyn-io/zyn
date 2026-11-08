@@ -25,6 +25,9 @@ bin_of() {
     *) echo "/usr/local/bin/$1" ;;
   esac
 }
+# Whether a unit's env file holds ZYN_CUSTODY_LEDGER_INIT, as the host would have it:
+# staged by env-stage, made real by a successful apply, removed by env-edit or a restore.
+initf() { echo "$FAKE_DIR/init.$(printf '%s|%s' "$1" "$2" | tr '/:@|' '____')"; }
 P="0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 
 respond() {
@@ -60,11 +63,18 @@ respond() {
       echo "anchor=4990:$P" ;;
     scan-agrees|replica-gate|mirror-gate|mirror-file|mkdir-owned) echo "OK $1" ;;
     custodian-files)
-      echo "share=share-1.bin owner=root mode=600"; echo "viewing=present mode=600 chars=192"; echo "ledger=none"; echo "treasury_ledger=none" ;;
+      echo "share=share-1.bin owner=root mode=600"; echo "viewing=present mode=600 chars=192"
+      if [ -n "${LEDGER_PRESENT:-}" ]; then echo "ledger=present"; else echo "ledger=none"; fi; echo "treasury_ledger=none" ;;
     env-stage)
       local f=$1 st=$2 c
       shift 2
-      for c in "$@"; do case $c in -*) ;; *) echo "SET $c" ;; esac; done
+      for c in "$@"; do
+        case $c in
+          ZYN_CUSTODY_LEDGER_INIT=yes) touch "$(initf "$where" "$f").set" ;;
+          -ZYN_CUSTODY_LEDGER_INIT) touch "$(initf "$where" "$f").unset" ;;
+        esac
+        case $c in -*) ;; *) echo "SET $c" ;; esac
+      done
       echo "STAGED $f.new-$st" ;;
     keygen) echo "PUB $P" ;;
     custody-check)
@@ -93,13 +103,23 @@ respond() {
         printf 'RC 1\nMODE inplace\nBACKUP x\nFAILED %s stopped\nRESTORED %s runs its previous binary and env\n' "$u" "$u"
         return 0
       fi
+      local k
+      k=$(initf "$where" "/etc/zyn/$u.env")
+      [ -e "$k.set" ] && touch "$k"
+      [ -e "$k.unset" ] && rm -f "$k"
+      rm -f "$k.set" "$k.unset"
       echo "RC 0"; echo "MODE inplace"; echo "BACKUP $(bin_of "$u").bak"
       case $u in
         zyn-custodian*) echo "GATE share zcash $(id_of "$u" "$where") serving on"; echo "GATE answering only chain 1 requests signed by coordinator $P" ;;
         zyn-object-node|zyn-object-mainnet) echo "GATE sealed epoch" ;;
       esac
       echo "OK $u" ;;
-    restore-unit) echo "RESTORED $1" ;;
+    restore-unit) rm -f "$(initf "$where" "/etc/zyn/$1.env")"; echo "RESTORED $1" ;;
+    env-edit) for c in "$@"; do [ "$c" = -ZYN_CUSTODY_LEDGER_INIT ] && rm -f "$(initf "$where" "$1")"; done; echo "UNSET" ;;
+    env-has) [ -e "$(initf "$where" "$1")" ] && echo has=yes || echo has=no ;;
+    backup-env-check) [ -n "${NO_BACKUP_ENV:-}" ] && { echo "FAIL no $1"; return 1; }; echo "OK $1" ;;
+    install-backup) echo "OK backup installed" ;;
+    backup-run) echo "SENT zyn-backup-$1-20261108T120000Z.zsl"; echo "OK timer zyn-backup@$1.timer" ;;
     consts)
       local e=${CONSTS_E:-18446744073709551615} m=18446744073709551615
       for k in HARDENING_FROM EXIT_RULES_FROM; do echo "MAINNET_$k=${CONSTS_MAIN_E:-$m}"; echo "TESTNET_$k=$e"; done
