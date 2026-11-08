@@ -23,6 +23,10 @@
 //!   ZYN_FENCE_KEYS     fence keys that sign sequencer handoffs (hex, comma-
 //!                      separated); with them, an anchor past a handoff must be
 //!                      signed by that term's sequencer (unset = terms not checked)
+//!   ZYN_FENCE_TERM     <term>:<handoff id>, the latest handoff, given here so
+//!                      a mirror that lost or withholds it cannot roll this
+//!                      replica back to an earlier term (`zyn-standby promote`
+//!                      prints it)                    (unset = none)
 //! ```
 //!
 //! # A second history
@@ -172,6 +176,9 @@ struct Follow {
     seen: zynzapd::standby::Seen,
     dir: Option<std::path::PathBuf>,
     terms: Option<zynzapd::standby::Terms>,
+    /// The term this follower must hold (`ZYN_FENCE_TERM`), whatever the
+    /// mirrors serve.
+    pin: Option<zynzapd::standby::TermPin>,
 }
 
 impl Follow {
@@ -185,6 +192,10 @@ impl Follow {
             }
             None => zynzapd::standby::Seen::default(),
         };
+        let pin = zynzapd::standby::TermPin::from_env()?;
+        if pin.is_some() && keys.is_empty() {
+            return Err("ZYN_FENCE_TERM is set and ZYN_FENCE_KEYS is not: a pinned term cannot be checked without the fence keys".into());
+        }
         let terms = if keys.is_empty() {
             eprintln!("zyn-object-replica: no ZYN_FENCE_KEYS — sequencer handoffs are not followed, so anchors are not checked for who published them");
             None
@@ -203,7 +214,10 @@ impl Follow {
                 seen.len()
             );
         }
-        Ok(Follow { seen, dir, terms })
+        if let Some(p) = &pin {
+            eprintln!("zyn-object-replica: ZYN_FENCE_TERM pins term {}; nothing is followed until that handoff is held", p.term);
+        }
+        Ok(Follow { seen, dir, terms, pin })
     }
 
     fn cache_root(&self) -> Option<std::path::PathBuf> {
@@ -265,6 +279,12 @@ fn pass(
                 write_file(&root.join(zynzapd::standby::terms_rel(chain, h.term)), &h.encode())?;
             }
         }
+    }
+    if let (Some(pin), Some(terms)) = (follow.pin.as_ref(), follow.terms.as_ref()) {
+        pin.check(terms).map_err(|e| {
+            eprintln!("zyn-object-replica: {e}");
+            format!("chain {chain} rejected: {e}")
+        })?;
     }
     let index = fetch(agent, mirrors, &zynzapd::publish::index_rel(chain))
         .map_err(|e| format!("cannot read the index: {e}"))?;

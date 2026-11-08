@@ -2639,7 +2639,9 @@ Contabo means a chain that is stopped.
 | a replica that keeps | the standby | `zyn-object-replica` with `ZYN_REPLICA_DIR`, `ZYN_DA_KEY`, `ZYN_FENCE_KEYS`, `ZYN_VAULT_FVK` and its own Zebra |
 | fencing on | Contabo, every replica | `ZYN_FENCE_KEYS=<fence pub>`; on the node also `ZYN_FENCE_LEASE_SECS` (120) |
 | mirrors | Hetzner mirror | upgraded first: an old `zyn-mirror` refuses `sequencer.bin` and `terms/term-<n>.bin` as unsealed files |
-| backups | off Contabo | `chain-26460.issued`, `ZYN_EXIT_REVEALS`, the attributions file, the env file without secrets |
+| backups | off Contabo | `ops/backup-offbox.sh` (§5h-ter): the register, reveals, attributions, vault note trees and the rest, encrypted to an offline key |
+| mirror tokens | your password manager | every mirror's current `ZYN_MIRROR_TOKEN`: promotion proves each mirror now refuses the old box's one (`ZYN_DA_MIRRORS_RETIRED`) |
+| standby tunnels | the standby + each custodian | §5h-quater: installed, keys pinned, **stopped** |
 
 Roll out in the usual order: mirrors, replicas and signers first, then the sequencer
 (§59.5). A node with `ZYN_FENCE_KEYS` and no `ZYN_DA_MIRRORS` refuses to start; one
@@ -2667,8 +2669,28 @@ ops/standby-promote.sh --env ~/standby-26460.env --execute --custody-rotated
 Preflight refuses if the replica is not at the top of every mirror's index, if a mirror
 has no PUT token, if the data directory is not empty, or if the old RPC still answers
 (override: `--old-answers-ok`, only for an old node running this release with fencing).
+
+**Rotate every mirror token first.** The old box holds a PUT token for each mirror, and
+with it can overwrite the index after the handoff. On each mirror, set a new
+`ZYN_MIRROR_TOKEN` and restart it. Put the new tokens in `ZYN_DA_MIRRORS` and the old
+ones in `ZYN_DA_MIRRORS_RETIRED`. `--execute` (and `zyn-standby promote` itself) checks
+that every mirror refuses the old token and takes the new one, and refuses to promote
+otherwise. The check sends an empty file to `probe/` and writes nothing on a strict
+mirror. Mirrors keep `chain-<id>/terms/` append-only: a handoff, once written, cannot be
+replaced or blanked by any token (HTTP 409).
+
+**Pin the new term everywhere.** `promote` prints `ZYN_FENCE_TERM=<term>:<handoff id>`.
+It is public. Put it in every replica's, signer's and node's env, including the old
+sequencer's. A follower with a pin follows nothing until it holds that handoff, so a
+mirror that loses or withholds `term-<N>.bin` cannot roll it back to an earlier term. A
+node whose own term is below the pin refuses to start.
 `plan` replays the whole chain from genesis and scans Zcash from the last anchor for vault
-sends that this history does not explain. One unexplained send stops the promotion: an
+sends that this history does not explain. A vault send is found by the vault's own
+change (outgoing viewing key) **or** by a revealed nullifier of a note the vault holds,
+so an exact payment with no change is found too. That needs the vault note trees
+(`ZYN_VAULT_NOTES`, from the backup, §5h-ter); the scan starts where they stop if that
+is before the last anchor. Any transaction in range that does not parse stops the
+promotion: it cannot be ruled out as a vault spend. One unexplained send stops the promotion: an
 anchor whose bundle never reached a mirror, or an exit paid on its own, is money the
 standby would pay again. The fix is the old disk: mount it, set
 `ZYN_EXTRA_JOURNAL=<old>/journal/chain-26460`, and run plan again. Its sealed epochs past
@@ -2679,8 +2701,8 @@ the last anchor are adopted.
 sequencer's key and restart it. Do at least two of three before the new node starts
 (all three is the goal). With one sequencer key per custodian, two keys can never both
 reach the threshold. Rotate every other coordinator key that lived on the old box
-(bridges, `zyn-claim`, `zyn-team-vote`). The custody tunnels end on Contabo today (§5h),
-so the standby needs its own tunnels from each custodian.
+(bridges, `zyn-claim`, `zyn-team-vote`). The custody tunnels end on Contabo (§5h), so
+bring up the standby's own, which sit idle until now: §5h-quater.
 
 Then start the node with the old env plus `ZYN_DATA_DIR=<new>` and
 `ZYN_SEQUENCER_KEY=<file>`. It logs `promoted to term N: no intent is taken and nothing
