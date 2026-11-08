@@ -139,10 +139,61 @@ pub enum Blind {
     Refuse,
 }
 
-/// What a refusal says of an exit that pays the vault's own address
-/// (`exit <i> pays the vault's own address: …`), so a coordinator can park
-/// that exit by index.
+/// What a refusal says of an exit that pays the vault's own address.
 pub const PAYS_THE_VAULT: &str = "pays the vault's own address";
+
+/// Why one exit of a request was refused, in a form a coordinator can act on
+/// without reading prose: `[zyn-refusal <code> exit=<index>]`, appended to the
+/// sentence. A coordinator treats it as a claim by one custodian — grounds for
+/// a time-limited backoff of that exit, never for setting it aside for good
+/// (that needs the coordinator's own check).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RefusalCode {
+    /// The exit pays one of the vault's own addresses.
+    ExitToVault,
+    /// The exit is not an unpaid exit the trusted replicas attest.
+    ExitNotAttested,
+    /// The exit was already signed for in a payment that can still land.
+    ExitPaid,
+}
+
+impl RefusalCode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RefusalCode::ExitToVault => "exit-to-vault",
+            RefusalCode::ExitNotAttested => "exit-not-attested",
+            RefusalCode::ExitPaid => "exit-paid",
+        }
+    }
+
+    fn parse(s: &str) -> Option<RefusalCode> {
+        [RefusalCode::ExitToVault, RefusalCode::ExitNotAttested, RefusalCode::ExitPaid].into_iter().find(|c| c.as_str() == s)
+    }
+}
+
+/// The tag for one refused exit.
+pub fn refusal_tag(code: RefusalCode, exit: u32) -> String {
+    format!("[zyn-refusal {} exit={}]", code.as_str(), exit)
+}
+
+/// Every well-formed tag in `text`, strictly: a known code, `exit=` and a
+/// decimal index, and the closing bracket. Anything else is prose.
+pub fn refusal_tags(text: &str) -> Vec<(RefusalCode, u32)> {
+    let mut out = Vec::new();
+    for part in text.split("[zyn-refusal ").skip(1) {
+        let Some((body, _)) = part.split_once(']') else { continue };
+        let mut f = body.split(' ');
+        let (Some(code), Some(exit), None) = (f.next(), f.next(), f.next()) else { continue };
+        let Some(code) = RefusalCode::parse(code) else { continue };
+        let Some(n) = exit.strip_prefix("exit=").filter(|n| !n.is_empty() && n.len() <= 10 && n.bytes().all(|b| b.is_ascii_digit())) else { continue };
+        if let Ok(i) = n.parse::<u32>() {
+            if !out.contains(&(code, i)) {
+                out.push((code, i));
+            }
+        }
+    }
+    out
+}
 
 /// What a custodian says to a blind op it no longer serves.
 pub const BLIND_REFUSED: &str =
@@ -1098,9 +1149,10 @@ impl SpendPolicy {
             for e in self.ledger.paying(*i) {
                 if !e.nullifiers.iter().any(|n| c.nullifiers.contains(n)) {
                     return Some(format!(
-                        "exit {} was already signed for in a payment that can still land (txid {}), and this one spends other notes — an exit is paid once",
+                        "exit {} was already signed for in a payment that can still land (txid {}), and this one spends other notes — an exit is paid once {}",
                         i,
-                        e.txid.map(|t| hex(&t)).unwrap_or_else(|| "unknown".into())
+                        e.txid.map(|t| hex(&t)).unwrap_or_else(|| "unknown".into()),
+                        refusal_tag(RefusalCode::ExitPaid, *i)
                     ));
                 }
             }
@@ -1234,8 +1286,10 @@ impl SpendPolicy {
                     .is_some_and(|a| self.fvk.scope_for_address(&a).is_some());
                 if own {
                     return Err(r(format!(
-                        "exit {} {}: its payment would be change, so it can never be paid — park it",
-                        cl.index, PAYS_THE_VAULT
+                        "exit {} {}: its payment would be change, so it can never be paid {}",
+                        cl.index,
+                        PAYS_THE_VAULT,
+                        refusal_tag(RefusalCode::ExitToVault, cl.index)
                     )));
                 }
             }
@@ -2669,6 +2723,20 @@ mod exactly_once {
         // Both list it, the second one anchor ahead: signed.
         let (_, req) = pay(&v, ValuePool::Orchard, &[1_000_000], &[e.clone()], &[], crate::spend_request::SpendKind::Exit, Some(vec![attest(&[e.clone()], NOW), by_second(12, vec![leaf(&e)])]));
         sign(&mut p, &v, &req, NOW).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod refusal_tags_tests {
+    use super::*;
+
+    #[test]
+    fn tags_parse_strictly() {
+        let t = format!("refused: x {} y {}", refusal_tag(RefusalCode::ExitToVault, 5), refusal_tag(RefusalCode::ExitPaid, 7));
+        assert_eq!(refusal_tags(&t), vec![(RefusalCode::ExitToVault, 5), (RefusalCode::ExitPaid, 7)]);
+        for junk in ["[zyn-refusal exit-to-vault exit=]", "[zyn-refusal nope exit=1]", "[zyn-refusal exit-paid exit=1 more]", "[zyn-refusal exit-paid exit=-1]", "[zyn-refusal exit-paid exit=99999999999]", "[zyn-refusal exit-paid exit=1", "exit 5 pays the vault's own address"] {
+            assert!(refusal_tags(junk).is_empty(), "{junk}");
+        }
     }
 }
 

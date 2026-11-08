@@ -729,6 +729,26 @@ impl Attested {
         self.atts.iter().map(|a| a.key).collect::<BTreeSet<_>>().len()
     }
 
+    /// Each key's newest fresh attestation (by epoch, then signing time).
+    fn newest(&self) -> BTreeMap<[u8; 32], &Attestation> {
+        let mut newest: BTreeMap<[u8; 32], &Attestation> = BTreeMap::new();
+        for a in &self.atts {
+            let keep = newest.get(&a.key).is_none_or(|old| (a.epoch, a.signed_at) > (old.epoch, old.signed_at));
+            if keep {
+                newest.insert(a.key, a);
+            }
+        }
+        newest
+    }
+
+    /// Whether `a` says what its key's newest attestation says: the same
+    /// epoch, root and leaves (a mirror's copy signed at another time). An
+    /// older statement from the same key never counts for an exit — it may
+    /// list one the key has since dropped, paid.
+    fn current(&self, a: &Attestation, newest: &BTreeMap<[u8; 32], &Attestation>) -> bool {
+        newest.get(&a.key).is_some_and(|n| (n.epoch, n.root, n.leaves_root, n.leaf_count) == (a.epoch, a.root, a.leaves_root, a.leaf_count))
+    }
+
     fn lists(&self, a: &Attestation, l: &[u8; 32], claim: Option<u16>, proofs: &[Proof]) -> bool {
         self.known.iter().any(|k| a.commits_to(k) && k.contains(l))
             || claim.is_some_and(|c| {
@@ -739,7 +759,13 @@ impl Attested {
     /// How many distinct trusted keys list `l`, from known leaves or from
     /// the proofs for claim `claim`.
     fn count(&self, l: &[u8; 32], claim: Option<u16>, proofs: &[Proof]) -> usize {
-        self.atts.iter().filter(|a| self.lists(a, l, claim, proofs)).map(|a| a.key).collect::<BTreeSet<_>>().len()
+        let newest = self.newest();
+        self.atts
+            .iter()
+            .filter(|a| self.current(a, &newest) && self.lists(a, l, claim, proofs))
+            .map(|a| a.key)
+            .collect::<BTreeSet<_>>()
+            .len()
     }
 
     /// Whether enough trusted replicas list this exit (from known leaves).
@@ -768,13 +794,7 @@ impl Attested {
     /// Anchors at least `quorum` replicas verified, as `(epoch, root, id)`:
     /// each key's newest.
     pub fn anchors(&self) -> Vec<(u64, [u8; 32], [u8; 32])> {
-        let mut newest: BTreeMap<[u8; 32], &Attestation> = BTreeMap::new();
-        for a in &self.atts {
-            let keep = newest.get(&a.key).is_none_or(|old| (a.epoch, a.signed_at) > (old.epoch, old.signed_at));
-            if keep {
-                newest.insert(a.key, a);
-            }
-        }
+        let newest = self.newest();
         let mut seen: BTreeMap<(u64, [u8; 32], [u8; 32]), usize> = BTreeMap::new();
         for a in newest.values() {
             *seen.entry((a.epoch, a.root, a.anchor_id)).or_default() += 1;
@@ -837,8 +857,12 @@ pub fn match_exits(chain: u32, attested: &Attested, outflows: &[Outflow], claims
         if n < attested.quorum {
             return Err(Refusal(format!(
                 "exit {} ({} zat) is not an unpaid exit in the attested ledger ({} of {} replica(s) list it) — \
-                 not recorded, already paid, a different amount or destination, or the replicas are behind",
-                c.index, c.amount, n, attested.quorum
+                 not recorded, already paid, a different amount or destination, or the replicas are behind {}",
+                c.index,
+                c.amount,
+                n,
+                attested.quorum,
+                crate::spend_policy::refusal_tag(crate::spend_policy::RefusalCode::ExitNotAttested, c.index)
             )));
         }
     }
@@ -1008,6 +1032,27 @@ pub(crate) mod tests {
         // Leaves that do not match the signed root are not learned.
         let att = trust(&[&k], 1).admit(212, &[a.encode()], T).knowing(Leaves::new(vec![mine]));
         assert!(!att.attests(&mine));
+    }
+
+    /// Coordinator review: a key's older attestation that still lists an
+    /// exit its newer one dropped (paid since) does not count.
+    #[test]
+    fn only_a_keys_newest_attestation_counts_for_an_exit() {
+        let k = replica_key(1);
+        let claims = vec![Claim { index: 3, amount: 400_000, salt: [1; 32], to: pkh(7) }];
+        let e = leaves_of(&claims)[0];
+        let at10 = Attestation::sign(212, 10, [1; 32], [2; 32], true, T, vec![e], &k);
+        let at11 = Attestation::sign(212, 11, [3; 32], [4; 32], true, T + 5, vec![], &k);
+        let att = trust(&[&k], 1).admit(212, &[at10.encode(), at11.encode()], T + 10).knowing(Leaves::new(vec![e])).knowing(Leaves::new(vec![]));
+        let proofs = vec![Leaves::new(vec![e]).prove(&e, 0).unwrap()];
+        let outs = [Outflow { to: pkh(7), value: 385_000 }];
+        let err = match_exits(212, &att, &outs, &claims, &proofs, 15_000).unwrap_err();
+        assert!(err.0.contains("0 of 1"), "{err}");
+        assert!(!att.attests(&e));
+        // A mirror's copy of the same statement, signed at another time, does.
+        let again = Attestation::sign(212, 10, [1; 32], [2; 32], true, T + 1, vec![e], &k);
+        let att = trust(&[&k], 1).admit(212, &[at10.encode(), again.encode()], T + 10);
+        assert_eq!(match_exits(212, &att, &outs, &claims, &proofs, 15_000).unwrap(), vec![3]);
     }
 
     #[test]
