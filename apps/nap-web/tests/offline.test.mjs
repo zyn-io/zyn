@@ -395,3 +395,9 @@ test('WAL-7: Lock takes exactly the amount asked when the notes allow it, and sa
   assert.equal(lockPlan(held, 61n), null);
   assert.equal(lockPlan(held, 0n), null);
 });
+
+test('WAL-5: Nap counts at the seal floor the node holds (zynzapd::epoch_floor)', async () => {
+  const { MIN_EPOCH_MS, MAX_ROOTS_AGE_MS } = await import('../src/offline.js');
+  for (const chain of ['7', '212', '26460']) assert.equal(MIN_EPOCH_MS, v.min_epoch_ms[chain], chain);
+  assert.equal(MAX_ROOTS_AGE_MS, Number(MARGIN) * MIN_EPOCH_MS);
+});
