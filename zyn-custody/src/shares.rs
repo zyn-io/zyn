@@ -93,7 +93,7 @@ fn write_new_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 /// Refuse a share another user on this machine could read. A share file is
 /// the whole authority of one custodian; two readable ones on two hosts are
 /// the vault, taken offline, with no signing request anyone could notice.
-fn check_private(path: &Path) -> std::io::Result<()> {
+pub(crate) fn check_private(path: &Path) -> std::io::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;

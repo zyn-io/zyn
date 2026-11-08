@@ -379,6 +379,27 @@ pub trait Quorum {
     ) -> BTreeMap<Identifier, Vec<frost_core::round2::SignatureShare<Zcash>>>;
 }
 
+/// A quorum asked to sign a **spend request** (CU-1): each custodian
+/// receives the whole unsigned transaction and computes the sighash itself.
+/// Same two rounds and the same answers as [`Quorum`].
+pub trait SpendQuorum {
+    fn spend_round1(
+        &mut self,
+        request_id: u64,
+        request: &[u8],
+        actions: usize,
+        now: u64,
+    ) -> BTreeMap<Identifier, Vec<frost_core::round1::SigningCommitments<Zcash>>>;
+
+    fn spend_round2(
+        &mut self,
+        request_id: u64,
+        chosen: &[Identifier],
+        packages: &[frost_core::SigningPackage<Zcash>],
+        now: u64,
+    ) -> BTreeMap<Identifier, Vec<frost_core::round2::SignatureShare<Zcash>>>;
+}
+
 /// The share-holders in this process: the V0 posture, and what every test
 /// drives. Holds the shares; a `RemoteQuorum` holds only addresses.
 pub struct LocalQuorum {
@@ -393,6 +414,57 @@ impl LocalQuorum {
                 .map(crate::custodian::Participant::new)
                 .collect(),
         }
+    }
+
+    /// Participants as given — each with its own spend policy, for tests.
+    pub fn of(participants: Vec<crate::custodian::Participant>) -> LocalQuorum {
+        LocalQuorum { participants }
+    }
+
+    pub fn participants(&self) -> &[crate::custodian::Participant] {
+        &self.participants
+    }
+}
+
+impl SpendQuorum for LocalQuorum {
+    fn spend_round1(
+        &mut self,
+        request_id: u64,
+        request: &[u8],
+        _actions: usize,
+        now: u64,
+    ) -> BTreeMap<Identifier, Vec<frost_core::round1::SigningCommitments<Zcash>>> {
+        let mut out = BTreeMap::new();
+        for p in &mut self.participants {
+            match p.spend_round1(request_id, request, now, &mut rand::rngs::OsRng) {
+                Ok(c) => {
+                    out.insert(p.id(), c);
+                }
+                Err(e) => eprintln!("zyn-custody: spend round one: {}", e),
+            }
+        }
+        out
+    }
+
+    fn spend_round2(
+        &mut self,
+        request_id: u64,
+        chosen: &[Identifier],
+        packages: &[frost_core::SigningPackage<Zcash>],
+        now: u64,
+    ) -> BTreeMap<Identifier, Vec<frost_core::round2::SignatureShare<Zcash>>> {
+        let mut out = BTreeMap::new();
+        for p in &mut self.participants {
+            if chosen.contains(&p.id()) {
+                match p.spend_round2(request_id, packages, now) {
+                    Ok(shares) => {
+                        out.insert(p.id(), shares);
+                    }
+                    Err(e) => eprintln!("zyn-custody: spend round two: {}", e),
+                }
+            }
+        }
+        out
     }
 }
 

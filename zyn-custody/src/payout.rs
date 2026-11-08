@@ -67,8 +67,6 @@ use zcash_transparent::address::TransparentAddress;
 use zcash_transparent::builder::{TransparentBuilder, Unauthorized as TransparentUnauthorized};
 use zcash_transparent::bundle::{Authorized as TransparentAuthorized, Bundle as TransparentBundle};
 
-use zcash_primitives::transaction::sighash::{signature_hash, SignableInput};
-use zcash_primitives::transaction::txid::TxIdDigester;
 use zcash_primitives::transaction::{
     Authorization, Authorized as TxAuthorized, TransactionData, TxVersion,
 };
@@ -256,6 +254,11 @@ impl Payout {
 
     pub fn bundle(&self) -> &orchard::pczt::Bundle {
         &self.bundle
+    }
+
+    /// The transparent outputs this payout pays, if any.
+    pub fn transparent(&self) -> Option<&TransparentBundle<TransparentUnauthorized>> {
+        self.transparent.as_ref()
     }
 }
 
@@ -572,34 +575,10 @@ impl Payout {
     /// The sighash every signer authorises: ZIP-244 over the whole v5
     /// transaction.
     pub fn sighash(&self, env: &Envelope) -> Result<[u8; 32], PayoutError> {
-        let effects = self
-            .bundle
-            .extract_effects::<ZatBalance>()
-            .map_err(|e| PayoutError::Envelope(format!("{:?}", e)))?;
-        let tx = match self.pool {
-            ValuePool::Orchard => TransactionData::<Effects>::from_parts(
-                TxVersion::V5,
-                env.branch,
-                0,
-                env.expiry,
-                self.transparent.clone(),
-                None,
-                None,
-                effects,
-            ),
-            // Ironwood exists only in v6 transactions.
-            ValuePool::Ironwood => TransactionData::<Effects>::from_parts_v6(
-                env.branch,
-                0,
-                env.expiry,
-                self.transparent.clone(),
-                None,
-                None,
-                effects,
-            ),
-        };
-        let digests = tx.digest(TxIdDigester);
-        Ok(*signature_hash(&tx, &SignableInput::Shielded, &digests).as_ref())
+        // The same function a custodian computes it with from a spend
+        // request (CU-1), so the two cannot drift.
+        crate::spend_request::tx_sighash(&self.bundle, self.transparent.clone(), self.pool, env)
+            .map_err(PayoutError::Envelope)
     }
 
     /// Fix the bundle's value balance and sign its **dummy** spends.
@@ -805,18 +784,85 @@ pub fn sign_all_with(
     public: &reddsa::frost::redpallas::keys::PublicKeyPackage,
     now: u64,
 ) -> Result<usize, PayoutError> {
+    let request_id: u64 = rand::RngCore::next_u64(&mut rand::rngs::OsRng);
+    struct Blind<'a> {
+        q: &'a mut dyn crate::signing::Quorum,
+        id: u64,
+        sighash: [u8; 32],
+        now: u64,
+    }
+    impl Rounds for Blind<'_> {
+        fn one(&mut self, alphas: &[Randomizer<PallasBlake2b512>]) -> R1 {
+            self.q.round1(self.id, self.sighash, alphas, self.now)
+        }
+        fn two(&mut self, chosen: &[Identifier], packages: &[frost_core::SigningPackage<crate::ceremony::Zcash>]) -> R2 {
+            self.q.round2(self.id, chosen, packages)
+        }
+    }
+    sign_rounds(payout, sighash, threshold, group, public, &mut Blind { q: quorum, id: request_id, sighash, now })
+}
+
+/// [`sign_all_with`] through the **spend-request** ops (CU-1): every
+/// custodian is sent `request` — this payout as
+/// [`Payout::to_spend_request`] encodes it — checks it, and computes the
+/// sighash itself. `sighash` is the coordinator's own, from
+/// [`Payout::sighash`]; a custodian that computed another would sign a
+/// package the coordinator cannot aggregate, so nothing lands.
+#[allow(clippy::too_many_arguments)]
+pub fn sign_spend_with(
+    payout: &mut Payout,
+    request: &[u8],
+    sighash: [u8; 32],
+    quorum: &mut dyn crate::signing::SpendQuorum,
+    threshold: u16,
+    group: &reddsa::frost::redpallas::VerifyingKey,
+    public: &reddsa::frost::redpallas::keys::PublicKeyPackage,
+    now: u64,
+) -> Result<usize, PayoutError> {
+    let request_id: u64 = rand::RngCore::next_u64(&mut rand::rngs::OsRng);
+    struct Spend<'a> {
+        q: &'a mut dyn crate::signing::SpendQuorum,
+        id: u64,
+        request: &'a [u8],
+        now: u64,
+    }
+    impl Rounds for Spend<'_> {
+        fn one(&mut self, alphas: &[Randomizer<PallasBlake2b512>]) -> R1 {
+            self.q.spend_round1(self.id, self.request, alphas.len(), self.now)
+        }
+        fn two(&mut self, chosen: &[Identifier], packages: &[frost_core::SigningPackage<crate::ceremony::Zcash>]) -> R2 {
+            self.q.spend_round2(self.id, chosen, packages, self.now)
+        }
+    }
+    sign_rounds(payout, sighash, threshold, group, public, &mut Spend { q: quorum, id: request_id, request, now })
+}
+
+type R1 = std::collections::BTreeMap<Identifier, Vec<frost_core::round1::SigningCommitments<crate::ceremony::Zcash>>>;
+type R2 = std::collections::BTreeMap<Identifier, Vec<frost_core::round2::SignatureShare<crate::ceremony::Zcash>>>;
+
+/// The two rounds, whichever ops carry them.
+trait Rounds {
+    fn one(&mut self, alphas: &[Randomizer<PallasBlake2b512>]) -> R1;
+    fn two(&mut self, chosen: &[Identifier], packages: &[frost_core::SigningPackage<crate::ceremony::Zcash>]) -> R2;
+}
+
+fn sign_rounds(
+    payout: &mut Payout,
+    sighash: [u8; 32],
+    threshold: u16,
+    group: &reddsa::frost::redpallas::VerifyingKey,
+    public: &reddsa::frost::redpallas::keys::PublicKeyPackage,
+    rounds: &mut dyn Rounds,
+) -> Result<usize, PayoutError> {
     use crate::signing::orchard::{aggregate, params_for, to_spend_auth};
     let needed = payout.needs_signatures(group);
     if needed.is_empty() {
         return Ok(0);
     }
     let alphas: Vec<_> = needed.iter().map(|n| n.alpha).collect();
-    // A request id fresh per attempt, so a retry never collides with nonces a
-    // custodian may still hold from a previous one.
-    let request_id: u64 = rand::RngCore::next_u64(&mut rand::rngs::OsRng);
 
     // Round one: collect commitments; keep a threshold of whoever answered.
-    let r1 = quorum.round1(request_id, sighash, &alphas, now);
+    let r1 = rounds.one(&alphas);
     if r1.len() < usize::from(threshold) {
         return Err(PayoutError::TooFewSigners { round: 1, answered: r1.len(), needed: threshold });
     }
@@ -834,7 +880,7 @@ pub fn sign_all_with(
     }
 
     // Round two: the chosen participants each return a share per action.
-    let r2 = quorum.round2(request_id, &chosen, &packages);
+    let r2 = rounds.two(&chosen, &packages);
     if r2.len() < usize::from(threshold) {
         return Err(PayoutError::TooFewSigners { round: 2, answered: r2.len(), needed: threshold });
     }
@@ -1387,8 +1433,12 @@ mod tests {
             None,
             effects,
         );
-        let digests = again_tx.digest(TxIdDigester);
-        let again = signature_hash(&again_tx, &SignableInput::Shielded, &digests);
+        let digests = again_tx.digest(zcash_primitives::transaction::txid::TxIdDigester);
+        let again = zcash_primitives::transaction::sighash::signature_hash(
+            &again_tx,
+            &zcash_primitives::transaction::sighash::SignableInput::Shielded,
+            &digests,
+        );
         assert_eq!(
             *again.as_ref(),
             sighash,

@@ -44,6 +44,13 @@ pub const OP_TREASURY_ROUND2: u8 = 6;
 /// that output key and no other.
 pub const OP_BTC_ROUND1: u8 = 7;
 pub const OP_BTC_ROUND2: u8 = 8;
+/// CU-1: the Zcash vault's two rounds over a **spend request** — the whole
+/// unsigned transaction, which the custodian checks and computes the sighash
+/// of itself ([`crate::spend_request`], [`crate::spend_policy`]). Round two
+/// has the same shape as [`OP_ROUND2`]; the custodian records the outflow
+/// before it releases a share.
+pub const OP_SPEND_ROUND1: u8 = 9;
+pub const OP_SPEND_ROUND2: u8 = 10;
 pub const STATUS_OK: u8 = 0;
 pub const STATUS_ERR: u8 = 1;
 const MAX_FRAME: usize = 4 << 20;
@@ -124,6 +131,21 @@ pub fn encode_round1(
         put_bytes(&mut out, a.serialize().as_ref());
     }
     out
+}
+
+/// `OP_SPEND_ROUND1 ‖ request_id ‖ spend request` (length-prefixed).
+pub fn encode_spend_round1(request_id: u64, request: &[u8]) -> Vec<u8> {
+    let mut out = vec![OP_SPEND_ROUND1];
+    out.extend_from_slice(&request_id.to_be_bytes());
+    put_bytes(&mut out, request);
+    out
+}
+
+/// `OP_SPEND_ROUND2 ‖ request_id ‖ n ‖ (package serialize)*`
+pub fn encode_spend_round2(request_id: u64, packages: &[Package]) -> Result<Vec<u8>, String> {
+    let mut out = encode_round2(request_id, packages)?;
+    out[0] = OP_SPEND_ROUND2;
+    Ok(out)
 }
 
 /// `OP_ROUND2 ‖ request_id ‖ n ‖ (package serialize)*`
@@ -221,10 +243,10 @@ fn zcash_op(
             }
             let commitments = participant
                 .round1(request_id, sighash, alphas, now, &mut rand::rngs::OsRng)
-                .map_err(|e| format!("{:?}", e))?;
+                .map_err(|e| e.to_string())?;
             encode_commitments(participant.id(), &commitments)
         }
-        OP_ROUND2 => {
+        OP_ROUND2 | OP_SPEND_ROUND2 => {
             let request_id = r.u64().ok_or("request id")?;
             let n = actions(r)?;
             let mut packages = Vec::with_capacity(n);
@@ -234,10 +256,21 @@ fn zcash_op(
                         .map_err(|_| "package".to_string())?,
                 );
             }
-            let shares = participant
-                .round2(request_id, &packages)
-                .map_err(|e| format!("{:?}", e))?;
+            let shares = if op == OP_ROUND2 {
+                participant.round2(request_id, &packages)
+            } else {
+                participant.spend_round2(request_id, &packages, now)
+            }
+            .map_err(|e| e.to_string())?;
             encode_shares(participant.id(), &shares)
+        }
+        OP_SPEND_ROUND1 => {
+            let request_id = r.u64().ok_or("request id")?;
+            let request = r.bytes().ok_or("spend request")?;
+            let commitments = participant
+                .spend_round1(request_id, request, now, &mut rand::rngs::OsRng)
+                .map_err(|e| e.to_string())?;
+            encode_commitments(participant.id(), &commitments)
         }
         _ => Err("unknown op".into()),
     }
@@ -328,7 +361,7 @@ impl Custodian {
         let mut r = Reader::new(frame);
         let op = r.u8().ok_or("empty")?;
         match op {
-            OP_ROUND1 | OP_ROUND2 => {
+            OP_ROUND1 | OP_ROUND2 | OP_SPEND_ROUND1 | OP_SPEND_ROUND2 => {
                 let p = self.zcash.as_mut().ok_or("no zcash share here")?;
                 zcash_op(p, op, &mut r, now)
             }
@@ -355,7 +388,9 @@ impl Custodian {
     /// daemon holds it.
     fn share_for(&self, op: u8) -> Option<([u8; 32], [u8; 32])> {
         match op {
-            OP_ROUND1 | OP_ROUND2 => self.zcash.as_ref().map(|p| (p.vault_id(), audience_of(&p.id()))),
+            OP_ROUND1 | OP_ROUND2 | OP_SPEND_ROUND1 | OP_SPEND_ROUND2 => {
+                self.zcash.as_ref().map(|p| (p.vault_id(), audience_of(&p.id())))
+            }
             OP_SOL_ROUND1 | OP_SOL_ROUND2 => self.solana.as_ref().map(|p| (p.vault_id(), audience_of(&p.id()))),
             OP_BTC_ROUND1 | OP_BTC_ROUND2 => self.bitcoin.as_ref().map(|p| (p.vault_id(), audience_of(&p.id()))),
             OP_TREASURY_ROUND1 | OP_TREASURY_ROUND2 => {
@@ -1112,6 +1147,54 @@ impl Quorum for RemoteQuorum {
                 if chosen.contains(&id) && shares.len() == packages.len() {
                     out.insert(id, shares);
                 }
+            }
+        }
+        out
+    }
+}
+
+impl crate::signing::SpendQuorum for RemoteQuorum {
+    fn spend_round1(
+        &mut self,
+        request_id: u64,
+        request: &[u8],
+        actions: usize,
+        _now: u64,
+    ) -> BTreeMap<Identifier, Vec<Commitments>> {
+        let frame = encode_spend_round1(request_id, request);
+        let mut out = BTreeMap::new();
+        for addr in self.custodians.clone() {
+            match self.call(&addr, &frame).map(|b| decode_commitments(&b)) {
+                Ok(Some((id, commitments))) if commitments.len() == actions => {
+                    out.insert(id, commitments);
+                }
+                Ok(_) => eprintln!("zyn-custody: {} answered spend round one with the wrong shape", addr),
+                // A refusal names its reason; the coordinator's log is where
+                // the operator reads it.
+                Err(e) => eprintln!("zyn-custody: spend round one: {}", e),
+            }
+        }
+        out
+    }
+
+    fn spend_round2(
+        &mut self,
+        request_id: u64,
+        chosen: &[Identifier],
+        packages: &[Package],
+        _now: u64,
+    ) -> BTreeMap<Identifier, Vec<Share>> {
+        let Ok(frame) = encode_spend_round2(request_id, packages) else {
+            return BTreeMap::new();
+        };
+        let mut out = BTreeMap::new();
+        for addr in self.custodians.clone() {
+            match self.call(&addr, &frame).map(|b| decode_shares(&b)) {
+                Ok(Some((id, shares))) if chosen.contains(&id) && shares.len() == packages.len() => {
+                    out.insert(id, shares);
+                }
+                Ok(_) => {}
+                Err(e) => eprintln!("zyn-custody: spend round two: {}", e),
             }
         }
         out

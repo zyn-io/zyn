@@ -24,6 +24,7 @@ use reddsa::frost::redpallas::PallasBlake2b512;
 
 use crate::ceremony::{Identifier, VaultKeys};
 use crate::signing::orchard::sign_share;
+use crate::spend_policy::{Admitted, Blind, SpendPolicy, BLIND_REFUSED};
 use crate::signing::{SigningError, SigningSession};
 
 /// How long an opened request may wait for round two before its nonces are
@@ -41,12 +42,21 @@ struct Live {
     /// One session per action, taken as each is signed.
     sessions: Vec<Option<SigningSession>>,
     opened_at: u64,
+    /// What the spend policy admitted, for a request opened by
+    /// [`Participant::spend_round1`]; `None` for a blind one. Each finishes
+    /// only through its own round two, so a spend is never released without
+    /// being recorded.
+    spend: Option<Admitted>,
 }
 
 /// A single share, and the requests it has open.
 pub struct Participant {
     keys: VaultKeys,
     live: BTreeMap<u64, Live>,
+    /// CU-1: how spend requests are judged. `None`: spend ops are refused.
+    policy: Option<SpendPolicy>,
+    /// Whether the blind ops (a bare sighash) are served.
+    blind: Blind,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -67,6 +77,23 @@ pub enum CustodyError {
     /// [`MAX_OPEN_REQUESTS`] are already waiting for round two.
     TooManyOpen,
     Crypto,
+    /// The spend policy (or the blind switch) refused, and says why.
+    Refused(String),
+    /// A round two for a request opened by the other kind of round one: a
+    /// spend request is finished only by `OP_SPEND_ROUND2`, which records it.
+    WrongRound,
+}
+
+impl std::fmt::Display for CustodyError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            CustodyError::Refused(why) => f.write_str(why),
+            CustodyError::WrongRound => f.write_str(
+                "this request was opened by the other kind of round one; a spend request is finished only by a spend round two",
+            ),
+            other => write!(f, "{:?}", other),
+        }
+    }
 }
 
 impl From<SigningError> for CustodyError {
@@ -76,11 +103,136 @@ impl From<SigningError> for CustodyError {
 }
 
 impl Participant {
+    /// A share with no spend policy, serving the blind ops: the behaviour
+    /// before CU-1, and what the in-process quorum and tests use.
     pub fn new(keys: VaultKeys) -> Participant {
+        Participant::with_policy(keys, None, Blind::Allow)
+    }
+
+    /// A share judged by `policy`, with the blind ops served or not.
+    pub fn with_policy(keys: VaultKeys, policy: Option<SpendPolicy>, blind: Blind) -> Participant {
         Participant {
             keys,
             live: BTreeMap::new(),
+            policy,
+            blind,
         }
+    }
+
+    pub fn policy(&self) -> Option<&SpendPolicy> {
+        self.policy.as_ref()
+    }
+
+    pub fn blind(&self) -> Blind {
+        self.blind
+    }
+
+    /// The vault's group key, which the policy's viewing key must match.
+    pub fn group_key(&self) -> reddsa::frost::redpallas::VerifyingKey {
+        *self.keys.public_package.verifying_key()
+    }
+
+    fn open(
+        &mut self,
+        request_id: u64,
+        sighash: [u8; 32],
+        alphas: Vec<Randomizer<PallasBlake2b512>>,
+        spend: Option<Admitted>,
+        now: u64,
+        rng: &mut (impl rand_core::RngCore + rand_core::CryptoRng),
+    ) -> Vec<frost_core::round1::SigningCommitments<crate::ceremony::Zcash>> {
+        let id = self.id();
+        let mut sessions = Vec::with_capacity(alphas.len());
+        let mut commitments = Vec::with_capacity(alphas.len());
+        for _ in &alphas {
+            let s = SigningSession::begin(id, &self.keys, rng);
+            commitments.push(s.commitments());
+            sessions.push(Some(s));
+        }
+        self.live.insert(
+            request_id,
+            Live {
+                sighash,
+                alphas,
+                sessions,
+                opened_at: now,
+                spend,
+            },
+        );
+        commitments
+    }
+
+    fn can_open(&mut self, request_id: u64, now: u64) -> Result<(), CustodyError> {
+        self.drop_expired(now);
+        if self.live.contains_key(&request_id) {
+            return Err(CustodyError::AlreadyOpen);
+        }
+        if self.live.len() >= MAX_OPEN_REQUESTS {
+            return Err(CustodyError::TooManyOpen);
+        }
+        Ok(())
+    }
+
+    /// Round one of a **spend request** (CU-1): the custodian decodes the
+    /// whole unsigned transaction, computes its sighash, checks every output
+    /// and the caps, and commits one nonce per vault spend it found. Nothing
+    /// is recorded until round two.
+    pub fn spend_round1<R: rand_core::RngCore + rand_core::CryptoRng>(
+        &mut self,
+        request_id: u64,
+        request: &[u8],
+        now: u64,
+        rng: &mut R,
+    ) -> Result<Vec<frost_core::round1::SigningCommitments<crate::ceremony::Zcash>>, CustodyError> {
+        self.can_open(request_id, now)?;
+        let vault = self.vault_id();
+        let policy = self.policy.as_mut().ok_or_else(|| {
+            CustodyError::Refused(format!(
+                "this custodian has no spend policy configured ({}); it cannot read spend requests",
+                crate::spend_policy::ENV_POLICY
+            ))
+        })?;
+        let admitted = policy.round1(request, vault, now).map_err(|r| CustodyError::Refused(r.0))?;
+        let (sighash, alphas) = (admitted.sighash, admitted.alphas.clone());
+        Ok(self.open(request_id, sighash, alphas, Some(admitted), now, rng))
+    }
+
+    /// Round two of a spend request: each package must be over the sighash
+    /// this custodian computed; then the caps are checked again, the outflow
+    /// is recorded (fsync), and only then are the shares released.
+    pub fn spend_round2(
+        &mut self,
+        request_id: u64,
+        packages: &[frost_core::SigningPackage<crate::ceremony::Zcash>],
+        now: u64,
+    ) -> Result<Vec<frost_core::round2::SignatureShare<crate::ceremony::Zcash>>, CustodyError> {
+        let mut req = self
+            .live
+            .remove(&request_id)
+            .ok_or(CustodyError::NoSuchRequest)?;
+        let Some(admitted) = req.spend.take() else {
+            return Err(CustodyError::WrongRound);
+        };
+        if packages.len() != req.sessions.len() {
+            return Err(CustodyError::ShapeMismatch);
+        }
+        if packages
+            .iter()
+            .any(|p| p.message().as_slice() != req.sighash.as_slice())
+        {
+            return Err(CustodyError::WrongMessage);
+        }
+        let policy = self
+            .policy
+            .as_mut()
+            .ok_or_else(|| CustodyError::Refused("no spend policy".into()))?;
+        policy.round2(&admitted, now).map_err(|r| CustodyError::Refused(r.0))?;
+        let mut shares = Vec::with_capacity(packages.len());
+        for (i, package) in packages.iter().enumerate() {
+            let session = req.sessions[i].take().ok_or(CustodyError::NoSuchRequest)?;
+            shares.push(sign_share(session, &self.keys, package, req.alphas[i])?);
+        }
+        Ok(shares)
     }
 
     pub fn id(&self) -> Identifier {
@@ -103,31 +255,18 @@ impl Participant {
         rng: &mut R,
     ) -> Result<Vec<frost_core::round1::SigningCommitments<crate::ceremony::Zcash>>, CustodyError>
     {
-        self.drop_expired(now);
-        if self.live.contains_key(&request_id) {
-            return Err(CustodyError::AlreadyOpen);
+        if self.blind == Blind::Refuse {
+            return Err(CustodyError::Refused(BLIND_REFUSED.into()));
         }
-        if self.live.len() >= MAX_OPEN_REQUESTS {
-            return Err(CustodyError::TooManyOpen);
+        self.can_open(request_id, now)?;
+        if self.policy.is_some() {
+            eprintln!(
+                "zyn-custodian: signing a blind request (a bare sighash this custodian cannot read) — \
+                 set {}=refuse once the coordinator sends spend requests",
+                crate::spend_policy::ENV_BLIND
+            );
         }
-        let id = self.id();
-        let mut sessions = Vec::with_capacity(alphas.len());
-        let mut commitments = Vec::with_capacity(alphas.len());
-        for _ in &alphas {
-            let s = SigningSession::begin(id, &self.keys, rng);
-            commitments.push(s.commitments());
-            sessions.push(Some(s));
-        }
-        self.live.insert(
-            request_id,
-            Live {
-                sighash,
-                alphas,
-                sessions,
-                opened_at: now,
-            },
-        );
-        Ok(commitments)
+        Ok(self.open(request_id, sighash, alphas, None, now, rng))
     }
 
     /// Round two: sign each action's package with the nonce it committed to,
@@ -141,6 +280,14 @@ impl Participant {
             .live
             .remove(&request_id)
             .ok_or(CustodyError::NoSuchRequest)?;
+        if req.spend.is_some() {
+            // Opened as a spend request: releasing it here would skip the
+            // record, and the caps with it.
+            return Err(CustodyError::WrongRound);
+        }
+        if self.blind == Blind::Refuse {
+            return Err(CustodyError::Refused(BLIND_REFUSED.into()));
+        }
         if packages.len() != req.sessions.len() {
             return Err(CustodyError::ShapeMismatch);
         }
