@@ -311,6 +311,18 @@ fn describe(op: &Op, receipts: &[Receipt]) -> (&'static str, bool, Value) {
         // Insurance is public (rounded) and protocol-owned; who added to it,
         // and how much, is not shown.
         Op::LendInsure { asset, .. } => ("Insurance added", false, json!({ "asset": hex(asset) })),
+        // Offline payments. A witness and a bond are public; who locked,
+        // paid or was paid is not.
+        Op::WitnessBond { keys, threshold, asset, until_epoch, .. } => (
+            "Witness bonded",
+            false,
+            json!({ "witness": hex(&objectvm::witness::set_id(keys, *threshold)), "asset": hex(asset), "until_epoch": until_epoch }),
+        ),
+        Op::ReleaseBond { witness, .. } => ("Witness bond released", false, json!({ "witness": hex(witness) })),
+        Op::Lock { witness, notes, .. } => ("Locked to a witness", false, json!({ "witness": hex(witness), "notes": notes.len() })),
+        Op::Unlock { notes, .. } => ("Unlocked", false, json!({ "notes": notes.len() })),
+        Op::WitnessedSpend { body, .. } => ("Offline payment", false, json!({ "witness": hex(&body.witness) })),
+        Op::ClaimEquivocation { body, .. } => ("Witness bond claim", false, json!({ "witness": hex(&body.witness) })),
         Op::Seal => ("Seal", true, Value::Null),
     }
 }
