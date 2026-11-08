@@ -1911,12 +1911,58 @@ fee included — against caps it keeps itself. Design:
      refused by default). Hetzner first.
   Rollback at any step: back to `observe` with `ZYN_CUSTODY_BLIND=allow`; no
   key or address changes.
-- **Still trusted:** which exits are owed (a compromised coordinator can pay
-  itself up to the caps — the custodian checks where money goes and how much,
-  not that the ledger owes it); the custodian hosts and their clocks; each
-  host's `outflow.jsonl`. The treasury, Solana and Bitcoin custodians still
-  sign blind (no mainnet funds behind SOL/BTC; the treasury policy is not
-  built).
+- **Round 2 (8 Nov): every payout is an exit the ledger recorded.**
+  - `zyn-object-replica` with `ZYN_REPLICA_ATTEST_KEY=<key file>` (make one
+    with `zyn-standby keygen`) signs, after every pass that verified, the
+    unpaid ZEC exits of its newest verified anchor. It writes
+    `<ZYN_REPLICA_DIR>/chain-<id>.exits.att` and, with
+    `ZYN_REPLICA_ATTEST_MIRRORS=url|token`, PUTs it to
+    `chain-<id>/attest/<key>.bin` (a public file: mirrors must run this
+    release). It prints its key at start.
+  - Custodians: `ZYN_CUSTODY_REPLICA_KEYS=<hex>[,…]` (required on mainnet
+    with a policy), `ZYN_CUSTODY_REPLICA_QUORUM` (1),
+    `ZYN_CUSTODY_ATTEST_MAX_AGE_SECS` (3600),
+    `ZYN_CUSTODY_ATTEST_REQUIRE_ZCASH` (yes on mainnet: the replica must have
+    checked the anchor on Zcash), `ZYN_CUSTODY_ATTESTATIONS=<file>[,…]` (the
+    host's own replica's file, optional). Each outflow must match an
+    attested unpaid exit by index, amount less its fee share, and
+    destination commitment; an exit already signed for in a payment that
+    can still land is not signed for again from other notes.
+  - The node, with `ZYN_CUSTODY_SPEND_OPS=on`, needs the same
+    `ZYN_CUSTODY_REPLICA_KEYS` and fetches the attestations from
+    `ZYN_DA_MIRRORS`; it pays (and lets ride an anchor) only attested exits,
+    so an exit waits for the anchor after the one that records it.
+  - **Anchors** go through the fence: the memo id must be the lineage's last
+    anchor, the lineage must contain the newest anchor the custodian trusts
+    (the last it co-signed, `<share>/fence/anchors.seen`, or the newest one
+    its replicas attest) and link from there, and with `ZYN_FENCE_KEYS` each
+    anchor past a handoff must carry that term's signature. Handoffs seen
+    once are kept in `<share>/fence/terms/`; `ZYN_CUSTODY_TERMS_DIR` may
+    point at the host replica's `da/chain-<id>/terms`.
+  - **Lapses:** `ZYN_CUSTODY_ZEBRA=host:port` (+ `_USER`/`_PASSWORD`): a
+    Zcash node the custodian host trusts — never Contabo's. Lines whose
+    transaction is unknown to it 30 blocks past expiry stop counting. Only
+    WSL has a mainnet Zebra today (`127.0.0.1:8232`); Hetzner (testnet only)
+    and the Air run without one, which only means their lines count 24 h.
+  - **Treasury:** `ZYN_TREASURY_POLICY=observe|enforce`,
+    `ZYN_TREASURY_BLIND` (refuse under enforce), `ZYN_TREASURY_COLLECTIONS`,
+    `ZYN_TREASURY_MAX_ITEMS_DAY` (50), `ZYN_TREASURY_MAX_SERIAL` (10000),
+    `ZYN_CUSTODY_LEDGER_INIT=yes` once (creates `treasury.jsonl` beside the
+    treasury share). Allowed: item claims, the treasury's team votes,
+    registering its viewing key once; anything else needs
+    `zyn-custodian approve --treasury <digest>`. A mainnet treasury share
+    with no policy does not start unless
+    `ZYN_CUSTODY_UNSAFE_BLIND_TREASURY_MAINNET=yes-sign-anything-the-coordinator-sends`.
+  - **SOL/BTC shares** do not start on mainnet unless
+    `ZYN_CUSTODY_UNSAFE_BLIND_SOL_BTC_MAINNET=yes-sign-anything-the-coordinator-sends`
+    (the mainnet SOL vault is the owners' Squads multisig; BTC is signet).
+  - **Alerts:** every refusal line starts `zyn-custodian: refused `; observe
+    lines start `zyn-custodian: observe mode — would refuse`. Add both to
+    `ZYN_ALERT_PATTERNS`.
+- **Still trusted:** the replicas named in `ZYN_CUSTODY_REPLICA_KEYS` (a
+  replica key and the coordinator together can invent exits, up to the caps);
+  deposits (the backing signers, not the custodians, check them); the
+  custodian hosts and their clocks; each host's `outflow.jsonl` and `fence/`.
 
 ## 4w. Keeping the signer set up (8 Sep 2026)
 

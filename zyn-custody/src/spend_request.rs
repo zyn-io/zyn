@@ -24,6 +24,7 @@
 //!            ‖ rho[32] ‖ rseed[32] ‖ dummy u8 (0|1) ‖ (dummy_sk[32] if dummy = 1)
 //!   output = cmx[32] ‖ ephemeral_key[32] ‖ enc_ciphertext[580]
 //!            ‖ out_ciphertext[80] ‖ recipient[43] ‖ value u64 ‖ rseed[32]
+//! evidence len u32 ‖ evidence (crate::exit_evidence::Evidence)
 //! ```
 //!
 //! There is **no place for a viewing key**: every `Spend` is parsed with
