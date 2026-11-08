@@ -434,16 +434,41 @@ impl Builder for ZcashBuilder {
                     addrs.clone(),
                     zyn_custody::custody_auth::vault_id(&self.public),
                 );
-                payout::sign_all_with(
-                    &mut payout,
-                    sighash,
-                    &mut q,
-                    self.threshold,
-                    &group,
-                    &self.public,
-                    now_secs(),
-                )
-                .map_err(|e| e.to_string())?;
+                if zyn_custody::spend_policy::spend_ops_from_env()? {
+                    // CU-1: the custodians are sent the transaction. With
+                    // riders it pays exits, so it is one; alone it is an
+                    // anchor, which may pay out nothing but its fee.
+                    let kind = if riders.is_empty() {
+                        zyn_custody::spend_request::SpendKind::Anchor
+                    } else {
+                        zyn_custody::spend_request::SpendKind::Exit
+                    };
+                    let request = payout
+                        .to_spend_request(&env, kind, self.network)
+                        .map_err(|e| e.to_string())?;
+                    payout::sign_spend_with(
+                        &mut payout,
+                        &request,
+                        sighash,
+                        &mut q,
+                        self.threshold,
+                        &group,
+                        &self.public,
+                        now_secs(),
+                    )
+                    .map_err(|e| e.to_string())?;
+                } else {
+                    payout::sign_all_with(
+                        &mut payout,
+                        sighash,
+                        &mut q,
+                        self.threshold,
+                        &group,
+                        &self.public,
+                        now_secs(),
+                    )
+                    .map_err(|e| e.to_string())?;
+                }
             }
             None => {
                 let quorum: Vec<(ZcashId, &ZcashKeys)> = self

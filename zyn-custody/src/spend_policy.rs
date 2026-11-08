@@ -199,6 +199,24 @@ pub fn settings(get: &dyn Fn(&str) -> Option<String>, chain: u32) -> Result<Sett
     Ok(Settings { policy, blind, unsafe_blind_mainnet: unsafe_blind_mainnet && chain == MAINNET_CHAIN })
 }
 
+/// The coordinator's switch: `ZYN_CUSTODY_SPEND_OPS=on` sends spend requests
+/// (ops 9/10) for anchors and exits; unset or `off`, the blind ops as before.
+pub const ENV_SPEND_OPS: &str = "ZYN_CUSTODY_SPEND_OPS";
+
+pub fn spend_ops_from_env() -> Result<bool, String> {
+    match std::env::var(ENV_SPEND_OPS).ok().map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        None | Some("") | Some("off") => Ok(false),
+        Some("on") => Ok(true),
+        Some(other) => Err(format!("{} must be on or off, not {:?}; nothing is signed until it is", ENV_SPEND_OPS, other)),
+    }
+}
+
+/// The per-transaction cap as the coordinator reads it, to keep each payout
+/// under what the custodians will sign without an approval.
+pub fn max_tx_from_env() -> Result<u64, String> {
+    zat_env(&|k| std::env::var(k).ok(), ENV_MAX_TX, DEFAULT_MAX_TX_ZAT)
+}
+
 // ---- refusals ----
 
 /// Why a spend was refused. Always said, always logged.

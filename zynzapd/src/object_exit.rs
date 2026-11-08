@@ -146,11 +146,38 @@ pub fn settled(index: u32, txid: Hash) -> objectvm::Op {
 pub const MAX_EXITS_PER_PAYMENT: usize = 8;
 
 /// The exits one payment takes: the oldest payable ones, at most
-/// [`MAX_EXITS_PER_PAYMENT`].
-pub fn next_batch(exits: &[objectvm::PendingExit], asset: &Hash, reveals: &[Reveal]) -> Vec<Payable> {
-    let mut ready = payable_from(exits, asset, reveals).0;
-    ready.truncate(MAX_EXITS_PER_PAYMENT);
-    ready
+/// [`MAX_EXITS_PER_PAYMENT`], whose amounts together stay within `cap` —
+/// the custodians' per-transaction cap (CU-1), so a payment never needs an
+/// approval just for carrying many exits. An exit's fee share comes out of
+/// its amount, so what leaves the vault is the sum of the amounts taken.
+/// An exit larger than the cap is passed over while others fit; alone, it
+/// goes by itself, and the custodians refuse it until it is approved.
+pub fn next_batch(exits: &[objectvm::PendingExit], asset: &Hash, reveals: &[Reveal], cap: u64) -> Vec<Payable> {
+    let ready = payable_from(exits, asset, reveals).0;
+    let mut batch = Vec::new();
+    let mut total: u64 = 0;
+    for r in &ready {
+        if batch.len() == MAX_EXITS_PER_PAYMENT {
+            break;
+        }
+        if let Some(t) = total.checked_add(r.zatoshi).filter(|t| *t <= cap) {
+            total = t;
+            batch.push(r.clone());
+        }
+    }
+    if batch.is_empty() {
+        if let Some(first) = ready.into_iter().next() {
+            eprintln!(
+                "zyn-object-node: exit {} ({} zat) is above the custodians' per-transaction cap of {} zat ({}); it is sent alone and waits for an approval",
+                first.index,
+                first.zatoshi,
+                cap,
+                zyn_custody::spend_policy::ENV_MAX_TX
+            );
+            batch.push(first);
+        }
+    }
+    batch
 }
 
 /// Split `fee` over the payments it pays for: `fee / n` each, the remainder
@@ -281,6 +308,8 @@ pub struct ExitSettler {
     path: PathBuf,
     proving: Option<(BundleVersion, orchard::circuit::ProvingKey)>,
     warned: bool,
+    /// `ZYN_CUSTODY_MAX_TX_ZAT`: each payment's outflow stays within it.
+    tx_cap: u64,
 }
 
 impl ExitSettler {
@@ -310,6 +339,13 @@ impl ExitSettler {
                 inflight.len()
             );
         }
+        let tx_cap = zyn_custody::spend_policy::max_tx_from_env().unwrap_or_else(|e| {
+            eprintln!(
+                "zyn-object-node: {e}; batching exits under the default {} zat",
+                zyn_custody::spend_policy::DEFAULT_MAX_TX_ZAT
+            );
+            zyn_custody::spend_policy::DEFAULT_MAX_TX_ZAT
+        });
         ExitSettler {
             zebra,
             network,
@@ -325,6 +361,7 @@ impl ExitSettler {
             path,
             proving: None,
             warned: false,
+            tx_cap,
         }
     }
 
@@ -335,7 +372,7 @@ impl ExitSettler {
         if !self.inflight.is_empty() {
             return Vec::new();
         }
-        next_batch(exits, &self.asset, &self.reveals)
+        next_batch(exits, &self.asset, &self.reveals, self.tx_cap)
             .into_iter()
             .map(|r| crate::anchor::Rider { to: r.to, zatoshi: r.zatoshi, index: r.index })
             .collect()
@@ -440,7 +477,7 @@ impl ExitSettler {
     /// Build, sign and broadcast one payment covering what can be paid.
     fn pay_next(&mut self, exits: &[objectvm::PendingExit]) -> Result<(), String> {
         let (_, blocked) = payable_from(exits, &self.asset, &self.reveals);
-        let ready = next_batch(exits, &self.asset, &self.reveals);
+        let ready = next_batch(exits, &self.asset, &self.reveals, self.tx_cap);
         if !blocked.is_empty() && !self.warned {
             eprintln!(
                 "zyn-object-node: {} exit(s) cannot be paid yet: {:?}",
@@ -570,10 +607,21 @@ impl ExitSettler {
             self.custodians.clone(),
             zyn_custody::custody_auth::vault_id(&self.public),
         );
-        payout::sign_all_with(
-            &mut built, sighash, &mut q, self.threshold, &group, &self.public, now,
-        )
-        .map_err(|e| e.to_string())?;
+        if zyn_custody::spend_policy::spend_ops_from_env()? {
+            // CU-1: the custodians are sent the transaction, not a sighash.
+            let request = built
+                .to_spend_request(&env, zyn_custody::spend_request::SpendKind::Exit, self.network)
+                .map_err(|e| e.to_string())?;
+            payout::sign_spend_with(
+                &mut built, &request, sighash, &mut q, self.threshold, &group, &self.public, now,
+            )
+            .map_err(|e| e.to_string())?;
+        } else {
+            payout::sign_all_with(
+                &mut built, sighash, &mut q, self.threshold, &group, &self.public, now,
+            )
+            .map_err(|e| e.to_string())?;
+        }
 
         let fee = built.fee;
         let sealed = built
@@ -801,8 +849,38 @@ mod tests {
             })
             .collect();
         assert_eq!(payable_from(&exits, &ZEC, &reveals).0.len(), 20);
-        let batch = next_batch(&exits, &ZEC, &reveals);
+        let batch = next_batch(&exits, &ZEC, &reveals, u64::MAX);
         assert_eq!(batch.iter().map(|p| p.index).collect::<Vec<_>>(), (0..8).collect::<Vec<u32>>(), "the oldest eight");
+    }
+
+    /// CU-1: a batch over the custodians' per-transaction cap becomes two
+    /// payments, and one exit above the cap goes alone.
+    #[test]
+    fn a_batch_over_the_cap_becomes_two_payouts() {
+        let reveals: Vec<Reveal> = (0..4u8).map(|i| reveal(i, i)).collect();
+        // 0.4, 0.4, 0.4 and 0.1 ZEC, under a 1 ZEC cap.
+        let amounts = [40_000_000u64, 40_000_000, 40_000_000, 10_000_000];
+        let mut exits: Vec<PendingExit> = amounts
+            .iter()
+            .zip(&reveals)
+            .map(|(z, r)| {
+                let mut e = pending(ZEC, 1, crate::settle::zcash_commitment(&r.address, &r.salt));
+                e.amount = from_zatoshi(*z);
+                e
+            })
+            .collect();
+        let cap = 100_000_000;
+        let first = next_batch(&exits, &ZEC, &reveals, cap);
+        assert_eq!(first.iter().map(|p| p.index).collect::<Vec<_>>(), vec![0, 1, 3], "0.9 ZEC; the third 0.4 waits");
+        assert!(first.iter().map(|p| p.zatoshi).sum::<u64>() <= cap);
+        for p in &first {
+            exits[p.index as usize].paid_by = Some([1u8; 32]);
+        }
+        let second = next_batch(&exits, &ZEC, &reveals, cap);
+        assert_eq!(second.iter().map(|p| p.index).collect::<Vec<_>>(), vec![2]);
+        // One exit above the cap is sent by itself (and waits for approval).
+        let big = next_batch(&exits, &ZEC, &reveals, 10_000_000);
+        assert_eq!(big.iter().map(|p| p.index).collect::<Vec<_>>(), vec![2]);
     }
 
     #[test]
