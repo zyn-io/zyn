@@ -2,6 +2,7 @@ export * from './bytes.ts';
 export * from './ids.ts';
 export * from './ops.ts';
 export * from './auth.ts';
+export * from './checkpoints.ts';
 export * from './typed.ts';
 export * from './receipts.ts';
 export * from './notes.ts';

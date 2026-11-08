@@ -160,7 +160,17 @@ taken at, and the node checks that root right after sealing (S7).
    the note is still locked. The rule for recipients is to sync before expiry.
    - Nap shows "Sync before epoch N" on every received payment.
    - Nap refuses a payment whose lock expires within `MIN_MARGIN` epochs of the
-     recipient's latest known epoch.
+     latest epoch the chain can be at. Offline, neither Nap nor a witness can
+     ask the chain, so both take the chain's own epoch at the last sync (not
+     the newest root's, which lags a snapshot) plus the time since, counted at
+     the fastest an epoch can seal. The object node holds that rate: it never
+     seals by count sooner than `zynzapd::epoch_floor::min_epoch_secs` after
+     the last seal (2 s of its clock, so at least 1 s apart in real time).
+     Roots older than the margin covers at that rate are refused: "Sync first".
+   - **That bound holds only against an honest sequencer.** A dishonest one
+     could seal faster than the floor and run a lock out from under a payment
+     the recipient checked offline. This asks nothing new of it: the
+     sequencer is already trusted for ordering.
    - A spend lost to an `Unlock` is not equivocation. It cannot be claimed
      against the bond, because the witness did nothing wrong.
 4. **Fresh locks.** A lock made after the recipient's last sync is not under

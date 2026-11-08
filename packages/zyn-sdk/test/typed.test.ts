@@ -134,3 +134,10 @@ test('a label written to look like the badge or an id is cleaned or refused', ()
   assert.equal(safeName(`a${'0'.repeat(64)}`), null);
   assert.equal(safeName('Official Zcash'), null);
 });
+
+test('safeName matches the vectors Nap is held to (zero-width, Cyrillic and Greek look-alikes)', () => {
+  const V = JSON.parse(readFileSync(join(here, 'fixtures', 'safe-name-vectors.json'), 'utf8')) as { cases: { name: string; safe: string | null }[] };
+  for (const c of V.cases) assert.equal(safeName(c.name), c.safe, JSON.stringify(c.name));
+  const nap = join(here, '..', '..', '..', 'apps', 'nap-web', 'tests', 'safe-name-vectors.json');
+  try { assert.equal(readFileSync(nap, 'utf8'), readFileSync(join(here, 'fixtures', 'safe-name-vectors.json'), 'utf8')); } catch (e) { if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e; }
+});

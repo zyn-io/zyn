@@ -156,6 +156,8 @@ pub struct Node<V: MicrochainVm> {
     manual_anchoring: bool,
     /// Whether only accepted intents count toward `intents_per_epoch`.
     refusals_uncounted: bool,
+    /// The fewest seconds between two seals by count (0: none).
+    min_seconds_per_epoch: u64,
     /// The anchor in flight under manual anchoring, and how many of `pending`
     /// it covers.
     proposed: Option<(Anchor, usize)>,
@@ -192,6 +194,7 @@ impl<V: MicrochainVm> Node<V> {
             recorder: None,
             manual_anchoring: false,
             refusals_uncounted: false,
+            min_seconds_per_epoch: 0,
             proposed: None,
             unattributed: 0,
         }
@@ -216,6 +219,15 @@ impl<V: MicrochainVm> Node<V> {
     /// clock to a seal; it just cannot bring one closer — for a VM whose
     /// rules count epochs, where free refusals would let anyone end them.
     /// Seals are journaled, so a replica replays them wherever they fell.
+    /// Never seal by count sooner than `secs` after the last seal: a full
+    /// batch waits for the floor, so the epoch can be bounded by the clock
+    /// (an offline payment's "now" counts on it). Seals are journaled, so a
+    /// replica replays them wherever they fell.
+    pub fn with_min_seconds_per_epoch(mut self, secs: u64) -> Self {
+        self.min_seconds_per_epoch = secs;
+        self
+    }
+
     pub fn with_refusals_uncounted(mut self) -> Self {
         self.refusals_uncounted = true;
         self
@@ -364,6 +376,7 @@ impl<V: MicrochainVm> Node<V> {
             recorder: None,
             manual_anchoring: false,
             refusals_uncounted: false,
+            min_seconds_per_epoch: 0,
             proposed: None,
             unattributed: 0,
         }
@@ -573,7 +586,11 @@ impl<V: MicrochainVm> Node<V> {
 
     /// The policy's verdict, with only accepted intents in its count.
     fn due(&self, now: u64) -> bool {
-        self.policy.should_seal_counting(self.since_seal, self.accepted_since_seal, now.saturating_sub(self.sealed_at))
+        let since = now.saturating_sub(self.sealed_at);
+        if since < self.min_seconds_per_epoch {
+            return false;
+        }
+        self.policy.should_seal_counting(self.since_seal, self.accepted_since_seal, since)
     }
 
     /// Seal on the clock alone, even an epoch nobody wrote to, once the
@@ -898,6 +915,34 @@ mod tests {
         assert_eq!(cp.epoch, 0);
         assert!(n.seal_on_clock(200).is_none(), "and the clock restarts");
         assert!(n.seal_on_clock(220).is_some());
+    }
+
+    /// A full batch does not seal sooner than the floor after the last seal;
+    /// it seals on the first action (or tick) once the floor has passed.
+    #[test]
+    fn count_sealing_waits_for_the_floor() {
+        let mut s = SwapState::new(1, Params::v1());
+        s.tokens.get_mut(&XZEC).unwrap().vault.as_mut().unwrap().observed = Fixed::whole(1_000_000_000);
+        let p = EpochPolicy { intents_per_epoch: 2, ..policy() };
+        let mut n: Chain = Node::resume(s, p, Economics::flat(1_000), 100).with_min_seconds_per_epoch(2);
+        for _ in 0..5 {
+            let d = deposit(&n, 1);
+            assert!(n.submit_operator(d, 101).sealed.is_none(), "sealed inside the floor");
+        }
+        assert!(n.seal_if_due(101).is_none());
+        assert!(n.seal_if_due(102).is_some(), "seals once the floor has passed");
+        let d = deposit(&n, 1);
+        assert!(n.submit_operator(d, 103).sealed.is_none());
+        let d = deposit(&n, 1);
+        assert!(n.submit_operator(d, 104).sealed.is_some());
+        // With no floor, the count seals at once.
+        let mut s = SwapState::new(1, Params::v1());
+        s.tokens.get_mut(&XZEC).unwrap().vault.as_mut().unwrap().observed = Fixed::whole(1_000_000_000);
+        let mut m: Chain = Node::resume(s, p, Economics::flat(1_000), 100);
+        let d = deposit(&m, 1);
+        m.submit_operator(d, 100);
+        let d = deposit(&m, 1);
+        assert!(m.submit_operator(d, 100).sealed.is_some());
     }
 
     #[test]

@@ -34,6 +34,7 @@ pub mod object_bridge;
 pub mod object_exit;
 pub mod object_verify;
 pub mod activation_scan;
+pub mod epoch_floor;
 pub mod custody_check;
 pub mod object_receipts;
 pub mod object_ingress;

@@ -5,9 +5,10 @@
 // from `params`; `call` sends them that way. See docs/RPC.md.
 
 import { hex, h32, ZynInputError, type Bytes32Like } from './bytes.ts';
-import { accountOfSigner, signFrame, type Signer } from './auth.ts';
+import { accountOfSigner, signFrameBytes, type Signer } from './auth.ts';
 import { ZynProtocolError, ZynRejected, ZynRpcError, ZynTransportError } from './errors.ts';
-import { DOOR_LIMITS, doorProblem, encodeOp, type Op } from './ops.ts';
+import { checkpointCeiling, EPOCH_CHECKPOINTS } from './checkpoints.ts';
+import { DOOR_LIMITS, decodeOp, doorProblem, encodeOp, type Op } from './ops.ts';
 import { assertAccepted, receiptsOf, type Receipt } from './receipts.ts';
 import { claimId, orderId } from './ids.ts';
 import type { Published } from './notes.ts';
@@ -38,6 +39,14 @@ export interface ClientOptions {
   epochSeconds?: number;
   /// Epochs allowed above the time-based ceiling. Default 2,000.
   epochSlack?: number;
+  /// A checkpoint of the chain's clock (WAL-8): an epoch the chain had not
+  /// passed at `atMs`. It can only tighten the bound: the one shipped for
+  /// `chain` (`EPOCH_CHECKPOINTS`) always applies too. For a chain the SDK
+  /// does not ship, it is the bound.
+  checkpoint?: { epoch: string; atMs: number };
+  /// Sign with no checkpoint, anchor or ceiling, trusting the node's first
+  /// epoch. Only for a local devnet; without it `submit` refuses.
+  trustFirstEpoch?: boolean;
   /// Clock for the ceiling; tests replace it.
   now?: () => number;
   timeoutMs?: number;
@@ -79,6 +88,8 @@ export class ZynClient {
   readonly #slack: number;
   readonly #now: () => number;
   readonly #anchor: { epoch: number; atMs: number } | undefined;
+  readonly #checkpoints: { epoch: string; atMs: number }[];
+  readonly #trustFirst: boolean;
   #first: { epoch: number; atMs: number } | undefined;
   readonly #timeout: number;
   readonly #validity: number;
@@ -106,6 +117,11 @@ export class ZynClient {
     this.#slack = o.epochSlack ?? 2_000;
     this.#now = o.now ?? Date.now;
     this.#anchor = o.trustedAnchor;
+    this.#checkpoints = [EPOCH_CHECKPOINTS[o.chain], o.checkpoint].filter((c): c is { epoch: string; atMs: number } => c !== undefined);
+    for (const c of this.#checkpoints) {
+      try { checkpointCeiling(c, 0); } catch (e) { throw new ZynInputError((e as Error).message); }
+    }
+    this.#trustFirst = o.trustFirstEpoch === true;
     this.#timeout = o.timeoutMs ?? 15_000;
     this.#validity = o.validityEpochs ?? 100;
     if (!Number.isInteger(this.#validity) || this.#validity < 1 || this.#validity > DOOR_LIMITS.maxFrameWindowEpochs) {
@@ -167,6 +183,10 @@ export class ZynClient {
     const limits: number[] = [];
     if (this.#ceiling !== undefined) limits.push(this.#ceiling);
     if (from) limits.push(from.epoch + Math.floor(Math.max(0, this.#now() - from.atMs) / 1000 / this.#epochSecs) + this.#slack);
+    for (const cp of this.#checkpoints) {
+      const c = checkpointCeiling(cp, this.#now());
+      limits.push(c > BigInt(Number.MAX_SAFE_INTEGER) ? Number.MAX_SAFE_INTEGER : Number(c));
+    }
     return limits.length ? Math.min(...limits) : undefined;
   }
 
@@ -251,7 +271,14 @@ export class ZynClient {
     intent: Op,
     o: { throwOnRefusal?: boolean; validUntilEpoch?: bigint | number; review?: (shown: Described, typed: TypedStruct) => boolean | Promise<boolean> } = {},
   ): Promise<SubmitResult> {
-    const problem = doorProblem(intent);
+    // Encoded once, here: the review shows these bytes and these bytes are
+    // signed, so nothing the caller holds can change between the two (WAL-11).
+    const bytes = encodeOp(intent);
+    // Nothing is signed over an epoch nothing outside the node bounds.
+    if (!this.#checkpoints.length && !this.#anchor && this.#ceiling === undefined && !this.#trustFirst) {
+      throw new ZynInputError(`no epoch checkpoint for chain ${this.chain}: pass checkpoint, trustedAnchor or epochCeiling (or trustFirstEpoch on a local devnet)`);
+    }
+    const problem = doorProblem(decodeOp(bytes));
     if (problem) throw new ZynInputError(`the node would refuse this: ${problem}`);
     const status = await this.status();
     // The window counts from the highest epoch seen, but never past the
@@ -264,14 +291,14 @@ export class ZynClient {
       throw new ZynInputError(`validUntilEpoch must be between ${status.epoch} and ${latest}`);
     }
     if (o.review) {
-      const typed = typedIntent(intent);
+      const typed = typedIntent(bytes.slice());
       const shown = describe(typed, { me: await accountOfSigner(signer), validUntilEpoch });
       if ((await o.review(shown, typed)) !== true) throw new ZynRejected('the holder did not approve the intent; nothing was signed');
     }
-    const frame = await signFrame(signer, { chain: this.chain, validUntilEpoch }, intent);
+    const frame = await signFrameBytes(signer, { chain: this.chain, validUntilEpoch }, bytes);
     const result = await this.submitFrame(frame);
     if (o.throwOnRefusal !== false) assertAccepted(result);
-    return { receipts: result, intent: hex(encodeOp(intent)), validUntilEpoch };
+    return { receipts: result, intent: hex(bytes), validUntilEpoch };
   }
 
   /// Submit an already signed frame. The node applies it synchronously, so the

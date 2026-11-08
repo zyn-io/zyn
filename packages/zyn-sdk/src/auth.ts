@@ -4,7 +4,7 @@
 import { ed25519 } from '@noble/curves/ed25519.js';
 import { concat, u32be, u64be, u8, utf8, ZynInputError } from './bytes.ts';
 import { accountOf, vmId } from './ids.ts';
-import { encodeOp, authorities, type Op } from './ops.ts';
+import { encodeOp, decodeOp, authorities, type Op } from './ops.ts';
 
 const AUTH_DOMAIN = utf8('zyn.auth.v1');
 const FRAME_MAGIC = utf8('ZYNAUTH1');
@@ -67,7 +67,15 @@ export async function accountOfSigner(s: Signer): Promise<Uint8Array> {
 /// credential, the intent. Ed25519 is deterministic, so the same key and
 /// intent give the same frame.
 export async function signFrame(signer: Signer, envelope: Envelope, intent: Op): Promise<Uint8Array> {
-  const bytes = encodeOp(intent);
+  return signFrameBytes(signer, envelope, encodeOp(intent));
+}
+
+/// `signFrame` over an intent already encoded: these exact bytes are signed
+/// and sent, so what a holder reviewed (`typedIntent(bytes)`) is what is
+/// signed (WAL-11). The bytes must be a canonical encoding (`decodeOp`).
+export async function signFrameBytes(signer: Signer, envelope: Envelope, intentBytes: Uint8Array): Promise<Uint8Array> {
+  const bytes = Uint8Array.from(intentBytes);
+  const intent = decodeOp(bytes);
   const pub = await signer.publicKey();
   if (pub.length !== 32) throw new ZynInputError('signer returned a public key that is not 32 bytes');
   const account = accountOf(pub);

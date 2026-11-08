@@ -3883,7 +3883,11 @@ fn main() {
     };
     // Refused intents do not hurry a seal (§160): lending counts time, and
     // nobody should be able to end epochs with intents that do nothing.
-    let node = Arc::new(Mutex::new(vm.with_manual_anchoring().with_refusals_uncounted()));
+    // A full batch seals no sooner than the floor after the last seal, so an
+    // offline witness or wallet can bound the epoch by its clock (WAL-5).
+    let node = Arc::new(Mutex::new(
+        vm.with_manual_anchoring().with_refusals_uncounted().with_min_seconds_per_epoch(zynzapd::epoch_floor::min_epoch_secs(chain)),
+    ));
     // The public lending figures as the last run left them; or, from a state
     // saved at a seal, taken now.
     let _ = LEND_SNAPSHOT_PATH.set(std::path::Path::new(&dir).join(format!("chain-{chain}.lend-snapshot.json")));

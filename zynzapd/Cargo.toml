@@ -66,4 +66,6 @@ path = "src/bin/zyn-tgbot.rs"
 [dev-dependencies]
 zcash_note_encryption = "0.4.2"
 serde_json = "1"
+# Torsioned signatures for the offline vectors (WAL-1); already in the tree via ed25519-dalek.
+curve25519-dalek = { version = "4", default-features = false, features = ["alloc"] }
 zcash_primitives = "0.30.1"

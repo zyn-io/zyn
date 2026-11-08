@@ -209,8 +209,9 @@ impl Store {
     }
 }
 
-/// The snapshot roots a witness accepts proofs against, and the latest
-/// epoch it knows of. Read from a file of `epoch root` lines that the
+/// The snapshot roots a witness accepts proofs against, and the chain's
+/// epoch when they were fetched. Read from a file of `epoch root` lines and
+/// one `now <epoch> <unix secs>` line that the
 /// operator refreshes whenever the witness is online (from the node's
 /// `zyn_witnessRoots`), so a witness that has been offline keeps working
 /// from the roots it last saw.
@@ -221,6 +222,19 @@ pub struct Roots {
 }
 
 impl Roots {
+    /// The chain's own epoch when the roots were fetched, and when (unix
+    /// seconds, this machine's clock): the file's `now <epoch> <secs>` line,
+    /// which `ops/witness-roots.sh` writes from `zyn_witnessRoots`. None for
+    /// roots fixed in code, or a file without the line.
+    pub fn clock(&self) -> Option<(u64, u64)> {
+        let text = std::fs::read_to_string(self.file.as_ref()?).ok()?;
+        text.lines().find_map(|line| {
+            let mut it = line.split_whitespace();
+            (it.next()? == "now").then_some(())?;
+            Some((it.next()?.parse().ok()?, it.next()?.parse().ok()?))
+        })
+    }
+
     pub fn load(&self) -> Vec<(u64, Hash)> {
         let mut v = self.fixed.clone();
         if let Some(f) = &self.file {
@@ -249,6 +263,16 @@ pub struct Witness {
     pub margin: u64,
     /// The chain's notes-per-intent limit.
     pub max_io: u32,
+    /// The shortest an epoch can take, in milliseconds: the epochs since the
+    /// roots were fetched are counted at this, the fastest rate. An epoch
+    /// seals after 10 s or as soon as 64 intents fill it, so the nominal
+    /// rate would undercount a busy chain. Default: the floor the node holds
+    /// (`epoch_floor::min_epoch_ms`).
+    pub min_epoch_ms: u64,
+    /// Roots fetched longer ago than this are too old: the witness refuses
+    /// until they are refreshed. None: `margin` epochs at the fastest rate,
+    /// so the worst-case advance in that time stays inside the margin.
+    pub max_roots_age_secs: Option<u64>,
     key: SigningKey,
     store: Mutex<Store>,
 }
@@ -259,11 +283,38 @@ impl Witness {
         set.check().map_err(|e| e.to_string())?;
         let public = key.verifying_key().to_bytes();
         let index = set.keys.iter().position(|k| k == &public).ok_or("this key is not in the witness set")? as u8;
-        Ok(Witness { chain_id, set, index, roots, margin: 100, max_io: 16, key, store: Mutex::new(store) })
+        Ok(Witness { chain_id, set, index, roots, margin: 100, max_io: 16, min_epoch_ms: crate::epoch_floor::min_epoch_ms(chain_id), max_roots_age_secs: None, key, store: Mutex::new(store) })
     }
 
     pub fn id(&self) -> Hash {
         self.set.id()
+    }
+
+    /// The epoch to judge expiries by (WAL-5), at the latest the chain can be:
+    /// its epoch when the roots were fetched (not the newest root's, which
+    /// lags a snapshot), plus the time since at the fastest an epoch can
+    /// seal (`min_epoch_ms`). A roots file without that reading, one older
+    /// than the roots age limit, or a clock behind the fetch, refuses: an
+    /// old "now" would countersign for a lock that has already ended. Roots
+    /// fixed in code carry no time and are taken as now.
+    pub fn now(&self, known: &[(u64, Hash)]) -> Result<u64, String> {
+        if self.roots.file.is_none() {
+            return Ok(known.iter().map(|(e, _)| *e).max().unwrap_or(0));
+        }
+        let Some((epoch, at)) = self.roots.clock() else {
+            return Err("the roots file does not say the chain's epoch when it was fetched; refresh it with ops/witness-roots.sh".into());
+        };
+        let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        let Some(age) = secs.checked_sub(at) else {
+            return Err("this machine's clock is behind the time its roots were fetched; check the clock, then refresh the roots".into());
+        };
+        let min_ms = self.min_epoch_ms.max(1);
+        let limit = self.max_roots_age_secs.unwrap_or(self.margin.saturating_mul(min_ms) / 1000);
+        if age > limit {
+            return Err(format!("this witness's snapshot roots were fetched {age} s ago (the limit is {limit} s); refresh them from the node first"));
+        }
+        // Rounded up, and the second under way counted too.
+        Ok(epoch.saturating_add((age.saturating_add(1).saturating_mul(1000)).div_ceil(min_ms)))
     }
 
     pub fn public(&self) -> [u8; 32] {
@@ -275,7 +326,10 @@ impl Witness {
             return Response::Refused("this witness serves another chain".into());
         }
         let known = self.roots.load();
-        let now = known.iter().map(|(e, _)| *e).max().unwrap_or(0);
+        let now = match self.now(&known) {
+            Ok(n) => n,
+            Err(why) => return Response::Refused(why),
+        };
         let roots: Vec<Hash> = known.iter().map(|(_, r)| *r).collect();
         let (nullifiers, digest) = match verify_request(req, &self.set, &roots, now, self.margin, self.max_io) {
             Ok(v) => v,
