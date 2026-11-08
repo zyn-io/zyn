@@ -9,3 +9,4 @@ export * from './errors.ts';
 export { ZynClient, type ClientOptions, type Status, type SubmitResult, type FetchLike } from './client.ts';
 export * from './nap.ts';
 export * from './rpc-methods.ts';
+export * from './quote.ts';

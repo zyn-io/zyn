@@ -83,7 +83,7 @@ test('doorProblem sees what the holder door would refuse, before anything is sig
   const list = (price: bigint) => build.List({ seller: new Uint8Array(32), item: new Uint8Array(32), itemNullifier: new Uint8Array(32), priceAsset: new Uint8Array(32), priceAmount: price, expiresAtEpoch: 1, nonce: new Uint8Array(32) });
   assert.equal(doorProblem(list(DOOR_LIMITS.maxListingPrice)), null);
   assert.match(doorProblem(list(DOOR_LIMITS.maxListingPrice + 1n))!, /price/);
-  await assert.rejects(new ZynClient({ url: 'http://127.0.0.1:1' }).submit(new RawKeySigner(new Uint8Array(32).fill(1)), mk(200)), /would refuse/);
-  assert.throws(() => new ZynClient({ url: 'http://127.0.0.1:1', validityEpochs: 1441 }), ZynInputError);
-  assert.throws(() => new ZynClient({ url: 'http://127.0.0.1:1', validityEpochs: 0 }), ZynInputError);
+  await assert.rejects(new ZynClient({ chain: 212, url: 'http://127.0.0.1:1' }).submit(new RawKeySigner(new Uint8Array(32).fill(1)), mk(200)), /would refuse/);
+  assert.throws(() => new ZynClient({ chain: 212, url: 'http://127.0.0.1:1', validityEpochs: 1441 }), ZynInputError);
+  assert.throws(() => new ZynClient({ chain: 212, url: 'http://127.0.0.1:1', validityEpochs: 0 }), ZynInputError);
 });

@@ -31,7 +31,7 @@ const status = { chain: 212, epoch: 50, seq: 1, accounts: 0, commitments: 0, liv
 test('status, market and params travel at the top level, as the node reads them', async () => {
   const n = await node(({ method, body }, res) => ok(res, body.id, method === 'zyn_status' ? status : { pools: [] }));
   try {
-    const c = new ZynClient({ url: n.url, chain: 212 });
+    const c = new ZynClient({ chain: 212, url: n.url });
     assert.equal((await c.status()).epoch, 50);
     assert.deepEqual(await c.market(), { pools: [] });
     await c.call('zyn_claims', { ids: 'ab' });
@@ -42,7 +42,7 @@ test('status, market and params travel at the top level, as the node reads them'
 
 test('a node on another chain is refused, not trusted', async () => {
   const n = await node(({ body }, res) => ok(res, body.id, { ...status, chain: 11 }));
-  try { await assert.rejects(new ZynClient({ url: n.url, chain: 212 }).status(), /wrong chain/); } finally { await n.close(); }
+  try { await assert.rejects(new ZynClient({ chain: 212, url: n.url }).status(), /wrong chain/); } finally { await n.close(); }
 });
 
 test('malformed answers are protocol errors, JSON-RPC errors keep their message, transport failures say so', async () => {
@@ -63,9 +63,9 @@ test('malformed answers are protocol errors, JSON-RPC errors keep their message,
   ];
   for (const [what, h, E, re] of cases) {
     const n = await node(h);
-    try { await assert.rejects(new ZynClient({ url: n.url }).status(), (e: Error) => e instanceof E && re.test(e.message), what); } finally { await n.close(); }
+    try { await assert.rejects(new ZynClient({ chain: 212, url: n.url }).status(), (e: Error) => e instanceof E && re.test(e.message), what); } finally { await n.close(); }
   }
-  await assert.rejects(new ZynClient({ url: 'http://127.0.0.1:1', timeoutMs: 2000 }).status(), ZynTransportError, 'nothing listening');
+  await assert.rejects(new ZynClient({ chain: 212, url: 'http://127.0.0.1:1', timeoutMs: 2000 }).status(), ZynTransportError, 'nothing listening');
 });
 
 test('published, claims and the viewing key reject rows they cannot trust', async () => {
@@ -75,7 +75,7 @@ test('published, claims and the viewing key reject rows they cannot trust', asyn
     ok(res, body.id, replies[method]);
   });
   try {
-    const c = new ZynClient({ url: n.url });
+    const c = new ZynClient({ chain: 212, url: n.url });
     replies.zyn_published = { outputs: [{ commitment: 'aa', epk: 'bb', ciphertext: 'cc' }], nullifiers: ['dd'] };
     assert.equal((await c.published()).outputs.length, 1);
     for (const bad of [null, {}, { outputs: 1, nullifiers: [] }, { outputs: [{}], nullifiers: [] }, { outputs: [], nullifiers: [1] }, { outputs: [null], nullifiers: [] }]) {
@@ -109,7 +109,7 @@ test('submit signs for the node\'s epoch and chain, posts a frame, and returns p
     ok(res, body.id, { receipts: `[Registered { account: [${Array(32).fill(5).join(', ')}] }]` });
   });
   try {
-    const c = new ZynClient({ url: n.url, chain: 212 });
+    const c = new ZynClient({ chain: 212, url: n.url });
     const r = await c.submit(signer, op);
     assert.equal(r.receipts[0].variant, 'Registered');
     assert.equal(r.validUntilEpoch, 150n);
@@ -125,7 +125,7 @@ test('a refusal inside the receipts throws ZynRejected, or is returned when aske
   const op = build.Register({ account: signer.account, viewing: new Uint8Array(32).fill(1) });
   const n = await node(({ method, body }, res) => ok(res, body.id, method === 'zyn_status' ? status : { receipts: '[Refused("insufficient funds")]' }));
   try {
-    const c = new ZynClient({ url: n.url });
+    const c = new ZynClient({ chain: 212, url: n.url });
     await assert.rejects(c.submit(signer, op), (e) => e instanceof ZynRejected && e.reason === 'insufficient funds');
     const r = await c.submit(signer, op, { throwOnRefusal: false });
     assert.equal(r.receipts[0].variant, 'Refused');
@@ -137,7 +137,7 @@ test('malformed submit answers are protocol errors', async () => {
   const op = build.Register({ account: signer.account, viewing: new Uint8Array(32).fill(1) });
   for (const result of [null, 'x', {}, { receipts: 5 }, { receipts: 'not a list' }, { receipts: '[Registered {' }]) {
     const n = await node(({ method, body }, res) => ok(res, body.id, method === 'zyn_status' ? status : result));
-    try { await assert.rejects(new ZynClient({ url: n.url }).submit(signer, op), ZynProtocolError, JSON.stringify(result)); } finally { await n.close(); }
+    try { await assert.rejects(new ZynClient({ chain: 212, url: n.url }).submit(signer, op), ZynProtocolError, JSON.stringify(result)); } finally { await n.close(); }
   }
 });
 
@@ -146,9 +146,9 @@ test('a write that times out says it may have been applied; a read does not', as
   const op = build.Register({ account: signer.account, viewing: new Uint8Array(32).fill(1) });
   const n = await node(({ method, body }, res) => { if (method === 'zyn_status') return ok(res, body.id, status); /* never answers the write */ });
   try {
-    const c = new ZynClient({ url: n.url, timeoutMs: 300 });
+    const c = new ZynClient({ chain: 212, url: n.url, timeoutMs: 300 });
     await assert.rejects(c.submit(signer, op), (e) => e instanceof ZynTransportError && e.mayHaveApplied && /may have been applied/.test(e.message));
-    const quiet = new ZynClient({ url: n.url, timeoutMs: 300 });
+    const quiet = new ZynClient({ chain: 212, url: n.url, timeoutMs: 300 });
     await assert.rejects(quiet.call('zyn_anything'), (e) => e instanceof ZynTransportError && !e.mayHaveApplied);
   } finally { await n.close(); }
 });
@@ -156,14 +156,14 @@ test('a write that times out says it may have been applied; a read does not', as
 test('a gateway 429 is retried, even for a write, because the chain never saw it', async () => {
   let n429 = 0;
   const n = await node(({ body }, res) => { if (n429++ < 2) { res.statusCode = 429; res.setHeader('retry-after', '0'); return res.end(); } ok(res, body.id, status); });
-  try { assert.equal((await new ZynClient({ url: n.url }).status()).epoch, 50); assert.equal(n429, 3); } finally { await n.close(); }
+  try { assert.equal((await new ZynClient({ chain: 212, url: n.url }).status()).epoch, 50); assert.equal(n429, 3); } finally { await n.close(); }
 });
 
 test('waitForClaims returns when every id is there, and gives up at the deadline', async () => {
   let polls = 0;
   const n = await node(({ body }, res) => ok(res, body.id, ++polls < 3 ? [] : [{ id: 'aa', asset: 'bb', amount: '5' }]));
   try {
-    const c = new ZynClient({ url: n.url });
+    const c = new ZynClient({ chain: 212, url: n.url });
     const rows = await c.waitForClaims([new Uint8Array(32)], { intervalMs: 10, timeoutMs: 5000 });
     assert.equal(rows.length, 1);
     polls = -1000;
@@ -172,7 +172,42 @@ test('waitForClaims returns when every id is there, and gives up at the deadline
 });
 
 test('constructor refuses what is not an http(s) URL', () => {
-  for (const u of ['', 'nope', 'file:///etc/passwd', 'ftp://x']) assert.throws(() => new ZynClient({ url: u }), ZynInputError, u);
+  for (const u of ['', 'nope', 'file:///etc/passwd', 'ftp://x']) assert.throws(() => new ZynClient({ chain: 212, url: u }), ZynInputError, u);
 });
 
 test('unhex is exported for apps that parse ids', () => assert.equal(unhex('ff')[0], 255));
+
+test('a lying node cannot get a signature for another chain', async () => {
+  const signer = new RawKeySigner(new Uint8Array(32).fill(7));
+  const op = build.Register({ account: signer.account, viewing: new Uint8Array(32).fill(1) });
+  const n = await node(({ method, body }, res) => ok(res, body.id, method === 'zyn_status' ? { ...status, chain: 26460 } : { receipts: '[]' }));
+  try {
+    await assert.rejects(new ZynClient({ chain: 212, url: n.url }).submit(signer, op), /wrong chain/);
+    assert.ok(!n.seen.some((s) => s.method === 'zyn_submitSigned'), 'nothing was signed or sent');
+  } finally { await n.close(); }
+  assert.throws(() => new ZynClient({ url: 'http://127.0.0.1:1' } as never), ZynInputError, 'chain is required');
+  assert.throws(() => new ZynClient({ url: 'http://127.0.0.1:1', chain: -1 }), ZynInputError);
+});
+
+test('a node cannot stretch the validity window with a wild epoch', async () => {
+  const signer = new RawKeySigner(new Uint8Array(32).fill(7));
+  const op = build.Register({ account: signer.account, viewing: new Uint8Array(32).fill(1) });
+  let epoch = 50;
+  const n = await node(({ method, body }, res) => ok(res, body.id, method === 'zyn_status' ? { ...status, epoch } : { receipts: '[]' }));
+  try {
+    const c = new ZynClient({ chain: 212, url: n.url });
+    assert.equal((await c.submit(signer, op)).validUntilEpoch, 150n);
+    epoch = 2 ** 40; // jumps implausibly
+    await assert.rejects(c.submit(signer, op), /jumped/);
+    epoch = 20; // a node behind never lowers the baseline
+    assert.equal((await c.submit(signer, op)).validUntilEpoch, 150n);
+    // an explicit expiry is honoured within the door's window, refused beyond it
+    epoch = 60;
+    assert.equal((await c.submit(signer, op, { validUntilEpoch: 70 })).validUntilEpoch, 70n);
+    await assert.rejects(c.submit(signer, op, { validUntilEpoch: 60 + 1441 }), ZynInputError);
+    await assert.rejects(c.submit(signer, op, { validUntilEpoch: 10 }), ZynInputError);
+  } finally { await n.close(); }
+  // the very first epoch is checked against a ceiling when the caller has one
+  const far = await node(({ body }, res) => ok(res, body.id, { ...status, epoch: 1e12 }));
+  try { await assert.rejects(new ZynClient({ chain: 212, url: far.url, epochCeiling: 1_000_000 }).status(), /ceiling/); } finally { await far.close(); }
+});

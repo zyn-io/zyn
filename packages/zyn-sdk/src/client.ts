@@ -17,9 +17,17 @@ export type FetchLike = (url: string, init: { method: string; headers: Record<st
 export interface ClientOptions {
   /// The node's JSON-RPC URL, e.g. `http://127.0.0.1:8399`.
   url: string;
-  /// The chain id you expect. If set, every `status()` is checked against it
-  /// and `submit` refuses to sign for a different chain.
-  chain?: number;
+  /// The chain id you expect. Required: it is what gets signed, never what the
+  /// node reports, and every `status()` is checked against it.
+  chain: number;
+  /// Largest epoch advance accepted between two observations of the node
+  /// (default 10,000, about two days at 15-second epochs). A bigger jump is
+  /// refused as implausible rather than signed over.
+  maxEpochJump?: number;
+  /// An epoch the chain cannot have passed yet, if you know one (for example
+  /// from a block explorer). The first epoch the node reports is checked
+  /// against it, since there is nothing earlier to compare with.
+  epochCeiling?: number;
   timeoutMs?: number;
   /// Epochs a signature stays valid after the current one. Default 100.
   validityEpochs?: number;
@@ -51,7 +59,10 @@ const isObj = (v: unknown): v is Record<string, unknown> => typeof v === 'object
 
 export class ZynClient {
   readonly url: string;
-  readonly chain: number | undefined;
+  readonly chain: number;
+  readonly #maxJump: number;
+  readonly #ceiling: number | undefined;
+  #highest = -1;
   readonly #timeout: number;
   readonly #validity: number;
   readonly #fetch: FetchLike;
@@ -62,7 +73,10 @@ export class ZynClient {
     try { u = new URL(o.url); } catch { throw new ZynInputError(`not a URL: ${String(o.url).slice(0, 80)}`); }
     if (u.protocol !== 'http:' && u.protocol !== 'https:') throw new ZynInputError('the node URL must be http or https');
     this.url = u.toString();
+    if (!Number.isSafeInteger(o.chain) || o.chain < 0 || o.chain > 0xffff_ffff) throw new ZynInputError('chain is required: the chain id to sign for');
     this.chain = o.chain;
+    this.#maxJump = o.maxEpochJump ?? 10_000;
+    this.#ceiling = o.epochCeiling;
     this.#timeout = o.timeoutMs ?? 15_000;
     this.#validity = o.validityEpochs ?? 100;
     if (!Number.isInteger(this.#validity) || this.#validity < 1 || this.#validity > DOOR_LIMITS.maxFrameWindowEpochs) {
@@ -122,9 +136,17 @@ export class ZynClient {
     if (!isObj(s) || !Number.isSafeInteger(s.chain) || !Number.isSafeInteger(s.epoch) || (s.epoch as number) < 0) {
       throw new ZynProtocolError('zyn_status: chain and epoch are not integers');
     }
-    if (this.chain !== undefined && s.chain !== this.chain) {
+    if (s.chain !== this.chain) {
       throw new ZynProtocolError(`wrong chain: expected ${this.chain}, the node is on ${String(s.chain)}`);
     }
+    const epoch = s.epoch as number;
+    if (this.#highest < 0 && this.#ceiling !== undefined && epoch > this.#ceiling) {
+      throw new ZynProtocolError(`the node reports epoch ${epoch}, past the ceiling ${this.#ceiling}`);
+    }
+    if (this.#highest >= 0 && epoch > this.#highest + this.#maxJump) {
+      throw new ZynProtocolError(`the node's epoch jumped from ${this.#highest} to ${epoch}; refusing to trust it`);
+    }
+    if (epoch > this.#highest) this.#highest = epoch;
     return s as unknown as Status;
   }
 
@@ -174,13 +196,20 @@ export class ZynClient {
   /// Sign `intent` with `signer` for the node's current epoch and submit it to
   /// the holders' door (`zyn_submitSigned`). Returns the receipts. A refusal
   /// by the VM throws `ZynRejected`; pass `{ throwOnRefusal: false }` to get
-  /// the receipts instead.
-  async submit(signer: Signer, intent: Op, o: { throwOnRefusal?: boolean } = {}): Promise<SubmitResult> {
+  /// the receipts instead. The chain id signed is the one you configured; the
+  /// window counts from the highest epoch seen; `validUntilEpoch` overrides it.
+  async submit(signer: Signer, intent: Op, o: { throwOnRefusal?: boolean; validUntilEpoch?: bigint | number } = {}): Promise<SubmitResult> {
     const problem = doorProblem(intent);
     if (problem) throw new ZynInputError(`the node would refuse this: ${problem}`);
     const status = await this.status();
-    const validUntilEpoch = BigInt(status.epoch) + BigInt(this.#validity);
-    const frame = await signFrame(signer, { chain: status.chain, validUntilEpoch }, intent);
+    // The window counts from the highest epoch seen, capped by what the door takes.
+    const base = BigInt(this.#highest);
+    const latest = base + BigInt(DOOR_LIMITS.maxFrameWindowEpochs);
+    const validUntilEpoch = o.validUntilEpoch === undefined ? base + BigInt(this.#validity) : BigInt(o.validUntilEpoch);
+    if (validUntilEpoch < BigInt(status.epoch) || validUntilEpoch > latest) {
+      throw new ZynInputError(`validUntilEpoch must be between ${status.epoch} and ${latest}`);
+    }
+    const frame = await signFrame(signer, { chain: this.chain, validUntilEpoch }, intent);
     const result = await this.submitFrame(frame);
     if (o.throwOnRefusal !== false) assertAccepted(result);
     return { receipts: result, intent: hex(encodeOp(intent)), validUntilEpoch };
