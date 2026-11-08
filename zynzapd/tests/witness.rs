@@ -414,3 +414,35 @@ fn the_zyn_witness_binary_keeps_its_nullifiers_through_a_kill() {
     p.wait().unwrap();
     let _ = unhex;
 }
+
+/// WAL-5: a witness offline for a while judges expiry by its own clock, not
+/// by the epoch of the roots it last saw, and refuses once those are old.
+#[test]
+fn a_witness_counts_the_time_since_its_roots_and_refuses_old_ones() {
+    let s = Scene::new();
+    let dir = tmp("clock");
+    let mut w = s.witness(&dir, 0);
+    let roots = dir.join("roots");
+    let ago = |secs: u64| {
+        let f = std::fs::File::options().write(true).open(&roots).unwrap();
+        f.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(secs)).unwrap();
+    };
+    // The lock ends at 10,000. With fresh roots "now" is the root's epoch;
+    // a margin that leaves 300 epochs to spare signs.
+    w.margin = 10_000 - s.root.0 - 300;
+    let body = s.body(0, [0xB0; 32], 0x61);
+    assert_eq!(w.now(&[s.root]).unwrap(), s.root.0);
+    // An hour later (360 epochs) the same request is too close to expiry.
+    ago(3_600);
+    assert!(w.now(&[s.root]).unwrap() >= s.root.0 + 360);
+    assert!(matches!(w.countersign(&s.request(0, &body)), Response::Refused(_)), "an hour-old now");
+    assert_eq!(w.recorded(), 0);
+    // Two days without a refresh: refused, whatever the request.
+    w.margin = 100;
+    ago(2 * 86_400);
+    let Response::Refused(why) = w.countersign(&s.request(0, &body)) else { panic!("old roots countersigned") };
+    assert!(why.contains("refresh"), "{why}");
+    // Refreshed: it signs.
+    ago(0);
+    assert!(matches!(w.countersign(&s.request(0, &body)), Response::Signed(_)));
+}

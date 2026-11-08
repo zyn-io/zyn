@@ -221,6 +221,12 @@ pub struct Roots {
 }
 
 impl Roots {
+    /// When the roots file was last refreshed: its modification time. None
+    /// for roots fixed in code, which carry no time.
+    pub fn refreshed(&self) -> Option<std::time::SystemTime> {
+        self.file.as_ref().and_then(|f| std::fs::metadata(f).ok()?.modified().ok())
+    }
+
     pub fn load(&self) -> Vec<(u64, Hash)> {
         let mut v = self.fixed.clone();
         if let Some(f) = &self.file {
@@ -249,6 +255,11 @@ pub struct Witness {
     pub margin: u64,
     /// The chain's notes-per-intent limit.
     pub max_io: u32,
+    /// Seconds per epoch, to count the epochs since the roots were refreshed.
+    pub epoch_secs: u64,
+    /// Roots refreshed longer ago than this are too old to judge a lock's
+    /// expiry by: the witness refuses until they are refreshed.
+    pub max_roots_age_secs: u64,
     key: SigningKey,
     store: Mutex<Store>,
 }
@@ -259,11 +270,30 @@ impl Witness {
         set.check().map_err(|e| e.to_string())?;
         let public = key.verifying_key().to_bytes();
         let index = set.keys.iter().position(|k| k == &public).ok_or("this key is not in the witness set")? as u8;
-        Ok(Witness { chain_id, set, index, roots, margin: 100, max_io: 16, key, store: Mutex::new(store) })
+        Ok(Witness { chain_id, set, index, roots, margin: 100, max_io: 16, epoch_secs: 10, max_roots_age_secs: 86_400, key, store: Mutex::new(store) })
     }
 
     pub fn id(&self) -> Hash {
         self.set.id()
+    }
+
+    /// The epoch to judge expiries by (WAL-5): the newest root's epoch plus
+    /// the epochs this machine's clock says have passed since the roots file
+    /// was refreshed. Roots the clock says are too old, or a clock behind the
+    /// file, refuse: an old "now" would countersign for a lock that has
+    /// already ended. Roots fixed in code carry no time and are taken as now.
+    pub fn now(&self, known: &[(u64, Hash)]) -> Result<u64, String> {
+        let newest = known.iter().map(|(e, _)| *e).max().unwrap_or(0);
+        let Some(at) = self.roots.refreshed() else {
+            return Ok(newest);
+        };
+        let Ok(age) = std::time::SystemTime::now().duration_since(at) else {
+            return Err("this machine's clock is behind its roots file; check the clock, then refresh the roots".into());
+        };
+        if age.as_secs() > self.max_roots_age_secs {
+            return Err(format!("this witness's snapshot roots are {} hours old; refresh them from the node first", age.as_secs() / 3600));
+        }
+        Ok(newest.saturating_add(age.as_secs() / self.epoch_secs.max(1)))
     }
 
     pub fn public(&self) -> [u8; 32] {
@@ -275,7 +305,10 @@ impl Witness {
             return Response::Refused("this witness serves another chain".into());
         }
         let known = self.roots.load();
-        let now = known.iter().map(|(e, _)| *e).max().unwrap_or(0);
+        let now = match self.now(&known) {
+            Ok(n) => n,
+            Err(why) => return Response::Refused(why),
+        };
         let roots: Vec<Hash> = known.iter().map(|(_, r)| *r).collect();
         let (nullifiers, digest) = match verify_request(req, &self.set, &roots, now, self.margin, self.max_io) {
             Ok(v) => v,

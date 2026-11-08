@@ -19,6 +19,9 @@
 //!   ZYN_WITNESS_ROOTS       file of `epoch root` lines: snapshot roots it accepts (serve; required)
 //!   ZYN_WITNESS_MARGIN      epochs of lock a payment must have left (serve; default 100)
 //!   ZYN_WITNESS_MAX_IO      the chain's notes per intent           (serve; default 16)
+//!   ZYN_WITNESS_EPOCH_SECS  seconds per epoch                      (serve; default 10)
+//!   ZYN_WITNESS_MAX_ROOTS_AGE  seconds the roots file may go unrefreshed before
+//!                           the witness refuses to countersign     (serve; default 86400)
 //!   ZYN_WITNESS_ORIGINS     browser origins allowed, comma-separated (serve; default none)
 //!   ZYN_WITNESS_PEERS       peer base URLs, comma-separated        (cosign)
 //! ```
@@ -102,6 +105,12 @@ fn run() -> Result<(), String> {
             }
             if let Ok(m) = std::env::var("ZYN_WITNESS_MAX_IO") {
                 w.max_io = m.parse().map_err(|_| "ZYN_WITNESS_MAX_IO is not a number")?;
+            }
+            if let Ok(m) = std::env::var("ZYN_WITNESS_EPOCH_SECS") {
+                w.epoch_secs = m.parse().ok().filter(|n| *n > 0).ok_or("ZYN_WITNESS_EPOCH_SECS is not a positive number")?;
+            }
+            if let Ok(m) = std::env::var("ZYN_WITNESS_MAX_ROOTS_AGE") {
+                w.max_roots_age_secs = m.parse().map_err(|_| "ZYN_WITNESS_MAX_ROOTS_AGE is not a number")?;
             }
             let limits = ServeLimits {
                 origins: std::env::var("ZYN_WITNESS_ORIGINS").unwrap_or_default().split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect(),
