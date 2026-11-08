@@ -804,48 +804,21 @@ impl ObjectVm {
         Ok(Receipt::Unlocked { notes: notes.len() as u32 })
     }
 
-    /// Everything about a body that does not depend on the ledger moving:
-    /// the certificate, the outputs, and conservation against `inputs`.
+    /// The certificate, every rule [`check_shape`] holds a body to, and the
+    /// rules that depend on the ledger: output commitments and nullifiers
+    /// that are not already in use.
     fn check_body(&self, body: &Body, cert: &[Cosig], set: &WitnessSet, in_amount: i128, asset: &Address) -> Result<Vec<(Hash, Note)>, &'static str> {
-        if body.outputs.is_empty() || body.outputs.len() as u32 > self.limits.max_io {
-            return Err("a witnessed spend creates between one and max_io notes");
-        }
+        let created = check_shape(body, self.limits.max_io, in_amount, asset)?;
         let digest = body.digest(self.chain_id);
         quorum(set, cert, &cosign_message(self.chain_id, &body.witness, &body.nullifiers(), &digest))?;
-        let mut created: Vec<(Hash, Note)> = Vec::with_capacity(body.outputs.len());
-        let mut declared: Vec<Hash> = Vec::new();
-        let mut out_amount: i128 = 0;
-        for o in &body.outputs {
-            if o.output.enc.ciphertext.is_empty() {
-                return Err("an output needs an encrypted note");
-            }
-            if &o.output.note.asset != asset {
-                return Err("a witnessed spend moves one asset");
-            }
-            let c = match commitment(&o.output.note) {
-                Ok(c) => c,
-                Err(ObjectError::ZeroNonce) => return Err("an output needs a nonce"),
-                Err(ObjectError::NotPositive) => return Err("an output must be worth something"),
-            };
-            if self.live.contains_key(&c) || created.iter().any(|(x, _)| x == &c) {
+        for ((c, _), o) in created.iter().zip(&body.outputs) {
+            if self.live.contains_key(c) {
                 return Err("output already exists");
             }
             let n = o.nullifier;
-            if n == [0u8; 32]
-                || self.nullifiers.contains(&n)
-                || self.witness.declarer(&n).is_some()
-                || self.witness.retired.contains_key(&n)
-                || declared.contains(&n)
-                || body.inputs.iter().any(|(_, x)| x == &n)
-            {
+            if self.nullifiers.contains(&n) || self.witness.declarer(&n).is_some() || self.witness.retired.contains_key(&n) {
                 return Err("an output's nullifier is spent or declared");
             }
-            declared.push(n);
-            out_amount = out_amount.checked_add(o.output.note.amount.0).ok_or("output overflow")?;
-            created.push((c, o.output.note));
-        }
-        if out_amount != in_amount {
-            return Err("value not conserved");
         }
         Ok(created)
     }
@@ -981,6 +954,63 @@ impl ObjectVm {
     }
 }
 
+/// Every rule a witnessed spend's body is held to that needs no ledger: the
+/// on-chain rule ([`ObjectVm::apply`]) and the offline check
+/// ([`verify_package`]) both call this, so a recipient never accepts a body
+/// the chain would refuse for its shape.
+///
+/// One to `max_io` inputs and outputs; no note or nullifier twice among the
+/// inputs; every output a committable note in `asset` with a sealed note of
+/// at most [`crate::MAX_NOTE_CIPHERTEXT`] bytes, distinct from the others,
+/// with a non-zero declared nullifier that no other output or input uses;
+/// and outputs summing to `in_amount`. Returns each output's commitment.
+pub fn check_shape(body: &Body, max_io: u32, in_amount: i128, asset: &Address) -> Result<Vec<(Hash, Note)>, &'static str> {
+    if body.inputs.is_empty() || body.inputs.len() as u32 > max_io {
+        return Err("a witnessed spend consumes between one and max_io notes");
+    }
+    if body.outputs.is_empty() || body.outputs.len() as u32 > max_io {
+        return Err("a witnessed spend creates between one and max_io notes");
+    }
+    for (i, (c, n)) in body.inputs.iter().enumerate() {
+        if body.inputs[..i].iter().any(|(x, y)| x == c || y == n) {
+            return Err("the same note or nullifier twice in one spend");
+        }
+    }
+    let mut created: Vec<(Hash, Note)> = Vec::with_capacity(body.outputs.len());
+    let mut declared: Vec<Hash> = Vec::with_capacity(body.outputs.len());
+    let mut out_amount: i128 = 0;
+    for o in &body.outputs {
+        if o.output.enc.ciphertext.is_empty() {
+            return Err("an output needs an encrypted note");
+        }
+        if o.output.enc.ciphertext.len() > crate::MAX_NOTE_CIPHERTEXT {
+            return Err("a note's ciphertext is at most 144 bytes");
+        }
+        if &o.output.note.asset != asset {
+            return Err("a witnessed spend moves one asset");
+        }
+        let c = match commitment(&o.output.note) {
+            Ok(c) => c,
+            Err(ObjectError::ZeroNonce) => return Err("an output needs a nonce"),
+            Err(ObjectError::NotPositive) => return Err("an output must be worth something"),
+        };
+        if created.iter().any(|(x, _)| x == &c) {
+            return Err("output already exists");
+        }
+        let n = o.nullifier;
+        if n == [0u8; 32] || declared.contains(&n) || body.inputs.iter().any(|(_, x)| x == &n) {
+            return Err("an output's nullifier is spent or declared");
+        }
+        declared.push(n);
+        out_amount = out_amount.checked_add(o.output.note.amount.0).ok_or("output overflow")?;
+        created.push((c, o.output.note));
+    }
+    if out_amount != in_amount {
+        return Err("value not conserved");
+    }
+    Ok(created)
+}
+
 /// A note's lock, proven against a snapshot root.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct LockProof {
@@ -1073,8 +1103,14 @@ pub enum Refusal {
     BadSignature,
     /// No output pays the recipient what they asked, under their nullifier.
     NotPaid,
-    /// The lock expires too soon to sync safely.
+    /// The lock or a frame expires too soon to sync safely.
     ExpiresTooSoon,
+    /// A frame closes well before the lock it spends expires.
+    FrameTooShort,
+    /// A frame is open longer than the node's door takes.
+    FrameTooLong,
+    /// A body the chain would refuse for its shape (`check_shape`).
+    Shape(&'static str),
 }
 
 /// One offline payment step: the body, its certificate, and the payer's
@@ -1110,11 +1146,21 @@ pub struct Expected {
 }
 
 /// Check a payment offline. `roots` are snapshot roots the recipient holds;
-/// `now` is the latest epoch they know of, and `margin` how many epochs of
-/// lock they need left to sync in time.
-pub fn verify_package(chain_id: u32, pkg: &Package, roots: &[Hash], expected: &Expected, now: u64, margin: u64) -> Result<(), Refusal> {
+/// `now` is the latest epoch they know of, `margin` how many epochs they need
+/// to sync in time, and `max_io` the chain's limit on notes per intent.
+///
+/// Each body is held to [`check_shape`], the same function the chain applies,
+/// and to what the chain would check against the notes this package itself
+/// creates and retires. Every hop's frame must still be open at
+/// `now + margin`, run to within `margin` of its lock's expiry, and fit the
+/// node door's window.
+pub fn verify_package(chain_id: u32, pkg: &Package, roots: &[Hash], expected: &Expected, now: u64, margin: u64, max_io: u32) -> Result<(), Refusal> {
     // Notes available to spend: commitment → (note, lock).
     let mut avail: BTreeMap<Hash, (Note, Lock)> = BTreeMap::new();
+    // Every commitment and nullifier the package has named so far, which the
+    // chain would hold as live, spent or declared by the time a hop applies.
+    let mut commitments: Vec<Hash> = Vec::new();
+    let mut nullifiers: Vec<Hash> = Vec::new();
     let mut set: Option<WitnessSet> = None;
     for (p, note) in &pkg.proofs {
         if !roots.contains(&p.root) {
@@ -1132,12 +1178,18 @@ pub fn verify_package(chain_id: u32, pkg: &Package, roots: &[Hash], expected: &E
             Some(s) if s.id() != p.lock.witness => return Err(Refusal::WrongWitness),
             _ => {}
         }
+        if commitments.contains(&p.commitment) || nullifiers.contains(&p.lock.nullifier) {
+            return Err(Refusal::Shape("the same note twice"));
+        }
+        commitments.push(p.commitment);
+        nullifiers.push(p.lock.nullifier);
         avail.insert(p.commitment, (*note, p.lock));
     }
     let set = set.ok_or(Refusal::UnprovenInput)?;
     let witness = set.id();
     let mut paid = false;
     let last = pkg.hops.len().checked_sub(1).ok_or(Refusal::NotPaid)?;
+    let soon = now.saturating_add(margin);
     for (h, hop) in pkg.hops.iter().enumerate() {
         let body = &hop.body;
         if body.witness != witness {
@@ -1146,8 +1198,14 @@ pub fn verify_package(chain_id: u32, pkg: &Package, roots: &[Hash], expected: &E
         let mut amount: i128 = 0;
         let mut expiry = u64::MAX;
         let mut asset = None;
-        for (c, n) in &body.inputs {
-            let (note, lock) = avail.remove(c).ok_or(Refusal::UnprovenInput)?;
+        if body.inputs.len() as u32 > max_io {
+            return Err(Refusal::Shape("a witnessed spend consumes between one and max_io notes"));
+        }
+        for (i, (c, n)) in body.inputs.iter().enumerate() {
+            if body.inputs[..i].iter().any(|(x, y)| x == c || y == n) {
+                return Err(Refusal::Shape("the same note or nullifier twice in one spend"));
+            }
+            let (note, lock) = avail.get(c).copied().ok_or(Refusal::UnprovenInput)?;
             if lock.owner != body.spender {
                 return Err(Refusal::NotTheOwner);
             }
@@ -1158,15 +1216,29 @@ pub fn verify_package(chain_id: u32, pkg: &Package, roots: &[Hash], expected: &E
             expiry = expiry.min(lock.expires_at_epoch);
             asset = Some(note.asset);
         }
-        let mut out: i128 = 0;
-        for o in &body.outputs {
-            if Some(o.output.note.asset) != asset {
-                return Err(Refusal::NotConserved);
+        let asset = asset.ok_or(Refusal::Shape("a witnessed spend consumes between one and max_io notes"))?;
+        let created = check_shape(body, max_io, amount, &asset).map_err(|e| match e {
+            "value not conserved" | "a witnessed spend moves one asset" | "output overflow" => Refusal::NotConserved,
+            other => Refusal::Shape(other),
+        })?;
+        for ((c, _), o) in created.iter().zip(&body.outputs) {
+            if commitments.contains(c) {
+                return Err(Refusal::Shape("output already exists"));
             }
-            out = out.checked_add(o.output.note.amount.0).ok_or(Refusal::NotConserved)?;
+            if nullifiers.contains(&o.nullifier) {
+                return Err(Refusal::Shape("an output's nullifier is spent or declared"));
+            }
         }
-        if out != amount || body.outputs.is_empty() {
-            return Err(Refusal::NotConserved);
+        // The frame has to survive until someone syncs, and to the end of
+        // the lock it spends, and the node's door has to take it.
+        if expiry < soon || hop.valid_until_epoch < soon {
+            return Err(Refusal::ExpiresTooSoon);
+        }
+        if hop.valid_until_epoch < expiry.saturating_sub(margin) {
+            return Err(Refusal::FrameTooShort);
+        }
+        if hop.valid_until_epoch > now.saturating_add(MAX_LOCK_EPOCHS) {
+            return Err(Refusal::FrameTooLong);
         }
         let digest = body.digest(chain_id);
         quorum(&set, &hop.cert, &cosign_message(chain_id, &witness, &body.nullifiers(), &digest)).map_err(Refusal::BadCertificate)?;
@@ -1179,19 +1251,20 @@ pub fn verify_package(chain_id: u32, pkg: &Package, roots: &[Hash], expected: &E
             Ok(a) if a == body.spender => {}
             _ => return Err(Refusal::BadSignature),
         }
-        for o in &body.outputs {
-            let c = commitment(&o.output.note).map_err(|_| Refusal::NotConserved)?;
-            let lock = Lock { owner: o.output.note.owner, witness, expires_at_epoch: expiry, nullifier: o.nullifier };
-            if h == last && o.output.note == expected.note {
+        for (c, _) in &body.inputs {
+            avail.remove(c);
+        }
+        for ((c, note), o) in created.into_iter().zip(&body.outputs) {
+            let lock = Lock { owner: note.owner, witness, expires_at_epoch: expiry, nullifier: o.nullifier };
+            if h == last && note == expected.note {
                 if o.nullifier != expected.nullifier {
                     return Err(Refusal::WrongNullifier);
                 }
-                if expiry < now.saturating_add(margin) || hop.valid_until_epoch < now.saturating_add(margin) {
-                    return Err(Refusal::ExpiresTooSoon);
-                }
                 paid = true;
             }
-            avail.insert(c, (o.output.note, lock));
+            commitments.push(c);
+            nullifiers.push(o.nullifier);
+            avail.insert(c, (note, lock));
         }
     }
     if !paid {

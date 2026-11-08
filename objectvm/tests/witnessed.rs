@@ -276,7 +276,7 @@ fn a_locked_note_is_paid_offline_checked_offline_and_settles() {
     let hop = c.hop(&c.alice, &body, &[0, 2], 10_000);
     let to_bob = Expected { note: body.outputs[0].output.note, nullifier: body.outputs[0].nullifier };
     let pkg = Package { proofs: vec![(proof.clone(), note)], hops: vec![hop.clone()] };
-    assert_eq!(witness::verify_package(CHAIN, &pkg, &roots, &to_bob, c.vm.epoch, 100), Ok(()));
+    assert_eq!(witness::verify_package(CHAIN, &pkg, &roots, &to_bob, c.vm.epoch, 100, 16), Ok(()));
 
     // Bob pays Carol 1 onward from the note he has not synced yet.
     let bob_note = commitment(&body.outputs[0].output.note).unwrap();
@@ -284,7 +284,7 @@ fn a_locked_note_is_paid_offline_checked_offline_and_settles() {
     let hop2 = c.hop(&c.bob, &onward, &[1, 2], 10_000);
     let to_carol = Expected { note: onward.outputs[0].output.note, nullifier: onward.outputs[0].nullifier };
     let chained = Package { proofs: vec![(proof, note)], hops: vec![hop, hop2] };
-    assert_eq!(witness::verify_package(CHAIN, &chained, &roots, &to_carol, c.vm.epoch, 100), Ok(()));
+    assert_eq!(witness::verify_package(CHAIN, &chained, &roots, &to_carol, c.vm.epoch, 100, 16), Ok(()));
 
     // Sync: anyone submits both, in order.
     match c.ok(c.spend(&body, &[0, 2])) {
@@ -783,7 +783,7 @@ fn a_recipient_refuses_a_package_that_does_not_hold_up() {
     let hop = c.hop(&c.alice, &body, &[0, 1], 10_000);
     let expected = Expected { note: body.outputs[0].output.note, nullifier: body.outputs[0].nullifier };
     let pkg = Package { proofs: vec![(proof.clone(), note)], hops: vec![hop.clone()] };
-    let check = |p: &Package, roots: &[Hash], e: &Expected, now: u64| witness::verify_package(CHAIN, p, roots, e, now, 100);
+    let check = |p: &Package, roots: &[Hash], e: &Expected, now: u64| witness::verify_package(CHAIN, p, roots, e, now, 100, 16);
     assert_eq!(check(&pkg, &roots, &expected, 0), Ok(()));
 
     // A root the recipient does not hold.
@@ -862,4 +862,92 @@ fn old_ops_keep_their_opaque_signing_rendering_and_witness_ops_name_their_fields
     let mut moved = body.clone();
     moved.outputs[0].output.note.owner = c.c();
     assert_ne!(ObjectVm::typed_intent(&c.spend(&moved, &[0, 1])).struct_hash(), typed.struct_hash());
+}
+
+/// The offline check and the chain agree on every malformed body: what the
+/// chain would refuse, a recipient refuses too (both call `check_shape`).
+#[test]
+fn the_offline_check_refuses_every_body_the_chain_refuses() {
+    let (base_chain, note_c, note) = Chain::alice_locked(10_000, 20_000);
+    let (a, b) = (base_chain.a(), base_chain.b());
+    let mut cases: Vec<(&str, Box<dyn Fn(&mut Chain, &mut Body)>)> = vec![
+        ("valid", Box::new(|_, _| {})),
+        ("empty ciphertext", Box::new(|_, b| b.outputs[0].output.enc.ciphertext.clear())),
+        ("long ciphertext", Box::new(|_, b| b.outputs[0].output.enc.ciphertext = vec![7; objectvm::MAX_NOTE_CIPHERTEXT + 1])),
+        ("zero nonce", Box::new(|_, b| b.outputs[0].output.note.nonce = [0; 32])),
+        ("zero amount", Box::new(|_, b| {
+            b.outputs[1].output.note.amount = Fixed(b.outputs[1].output.note.amount.0 + b.outputs[0].output.note.amount.0);
+            b.outputs[0].output.note.amount = Fixed(0);
+        })),
+        ("negative amount", Box::new(|_, b| {
+            b.outputs[1].output.note.amount = Fixed(b.outputs[1].output.note.amount.0 + z(1).0 + b.outputs[0].output.note.amount.0);
+            b.outputs[0].output.note.amount = Fixed(-z(1).0);
+        })),
+        ("duplicate output", Box::new(|_, b| {
+            b.outputs[0].output.note.amount = z(5);
+            b.outputs[1] = b.outputs[0].clone();
+        })),
+        ("zero output nullifier", Box::new(|_, b| b.outputs[1].nullifier = [0; 32])),
+        ("repeated output nullifier", Box::new(|_, b| b.outputs[1].nullifier = b.outputs[0].nullifier)),
+        ("output nullifier is an input's", Box::new(|_, b| b.outputs[1].nullifier = b.inputs[0].1)),
+        ("two assets", Box::new(|_, b| b.outputs[1].output.note.asset = USD)),
+        ("not conserved", Box::new(|_, b| b.outputs[1].output.note.amount = z(8))),
+        ("repeated input", Box::new(|_, b| {
+            let i = b.inputs[0];
+            b.inputs.push(i);
+        })),
+        ("too many outputs", Box::new(|c, b| {
+            let me = b.spender;
+            b.outputs.truncate(1);
+            b.outputs[0].output.note.amount = Fixed(z(10).0 - 16);
+            for _ in 0..16 {
+                let output = c.out(me, ZEC, Fixed(1));
+                let cm = commitment(&output.note).unwrap();
+                b.outputs.push(LockedOutput { output, nullifier: nullifier(&nk(&me), &cm) });
+            }
+        })),
+    ];
+    for (name, mutate) in cases.drain(..) {
+        let (mut c, _, _) = Chain::alice_locked(10_000, 20_000);
+        let mut body = c.body(a, &[note_c], &[(b, 3), (a, 7)]);
+        mutate(&mut c, &mut body);
+        let proof = witness::prove_lock(&c.vm, &note_c).unwrap();
+        let roots: Vec<Hash> = c.vm.witness.roots.iter().map(|(_, r)| *r).collect();
+        let hop = c.hop(&c.alice, &body, &[0, 1], 10_000);
+        let expected = Expected { note: body.outputs[0].output.note, nullifier: body.outputs[0].nullifier };
+        let offline = witness::verify_package(CHAIN, &Package { proofs: vec![(proof, note)], hops: vec![hop] }, &roots, &expected, 0, 100, c.vm.limits.max_io);
+        c.seq += 1;
+        let on_chain = c.vm.apply(c.seq, &c.spend(&body, &[0, 1]));
+        let chain_ok = !ObjectVm::rejected(&on_chain[0]);
+        assert_eq!(offline.is_ok(), chain_ok, "{name}: offline {offline:?}, chain {on_chain:?}");
+        assert_eq!(chain_ok, name == "valid", "{name}: {on_chain:?}");
+    }
+}
+
+/// Every hop's frame must outlive the margin and run to its lock's expiry,
+/// not only the last one: a chain fails whole if a middle hop has expired.
+#[test]
+fn a_chained_package_with_a_short_middle_frame_is_refused() {
+    let (mut c, note_c, note) = Chain::alice_locked(10_000, 20_000);
+    let (a, b, carol) = (c.a(), c.b(), c.c());
+    let proof = witness::prove_lock(&c.vm, &note_c).unwrap();
+    let roots: Vec<Hash> = c.vm.witness.roots.iter().map(|(_, r)| *r).collect();
+    let first = c.body(a, &[note_c], &[(b, 3), (a, 7)]);
+    let bob_note = commitment(&first.outputs[0].output.note).unwrap();
+    let second = c.body(b, &[bob_note], &[(carol, 1), (b, 2)]);
+    let to_carol = Expected { note: second.outputs[0].output.note, nullifier: second.outputs[0].nullifier };
+    let pkg = |c: &Chain, first_until: u64| Package {
+        proofs: vec![(proof.clone(), note)],
+        hops: vec![c.hop(&c.alice, &first, &[0, 1], first_until), c.hop(&c.bob, &second, &[1, 2], 10_000)],
+    };
+    let check = |p: &Package| witness::verify_package(CHAIN, p, &roots, &to_carol, 0, 100, 16);
+    assert_eq!(check(&pkg(&c, 10_000)), Ok(()));
+    assert_eq!(check(&pkg(&c, 50)), Err(Refusal::ExpiresTooSoon));
+    assert_eq!(check(&pkg(&c, 5_000)), Err(Refusal::FrameTooShort));
+    assert_eq!(check(&pkg(&c, witness::MAX_LOCK_EPOCHS + 1)), Err(Refusal::FrameTooLong));
+    // And it is the middle hop's own frame the chain would refuse.
+    c.seal_until(51);
+    let late = pkg(&c, 50);
+    let auth = Authorization { chain_id: CHAIN, vm_id: zyn_vm::zvm::vm_id::<ObjectVm>(), valid_until_epoch: late.hops[0].valid_until_epoch };
+    assert!(auth.is_live(&c.vm).is_err());
 }
