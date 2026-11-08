@@ -5,9 +5,9 @@
 // from `params`; `call` sends them that way. See docs/RPC.md.
 
 import { hex, h32, ZynInputError, type Bytes32Like } from './bytes.ts';
-import { accountOfSigner, signFrame, type Signer } from './auth.ts';
+import { accountOfSigner, signFrameBytes, type Signer } from './auth.ts';
 import { ZynProtocolError, ZynRejected, ZynRpcError, ZynTransportError } from './errors.ts';
-import { DOOR_LIMITS, doorProblem, encodeOp, type Op } from './ops.ts';
+import { DOOR_LIMITS, decodeOp, doorProblem, encodeOp, type Op } from './ops.ts';
 import { assertAccepted, receiptsOf, type Receipt } from './receipts.ts';
 import { claimId, orderId } from './ids.ts';
 import type { Published } from './notes.ts';
@@ -251,7 +251,10 @@ export class ZynClient {
     intent: Op,
     o: { throwOnRefusal?: boolean; validUntilEpoch?: bigint | number; review?: (shown: Described, typed: TypedStruct) => boolean | Promise<boolean> } = {},
   ): Promise<SubmitResult> {
-    const problem = doorProblem(intent);
+    // Encoded once, here: the review shows these bytes and these bytes are
+    // signed, so nothing the caller holds can change between the two (WAL-11).
+    const bytes = encodeOp(intent);
+    const problem = doorProblem(decodeOp(bytes));
     if (problem) throw new ZynInputError(`the node would refuse this: ${problem}`);
     const status = await this.status();
     // The window counts from the highest epoch seen, but never past the
@@ -264,14 +267,14 @@ export class ZynClient {
       throw new ZynInputError(`validUntilEpoch must be between ${status.epoch} and ${latest}`);
     }
     if (o.review) {
-      const typed = typedIntent(intent);
+      const typed = typedIntent(bytes.slice());
       const shown = describe(typed, { me: await accountOfSigner(signer), validUntilEpoch });
       if ((await o.review(shown, typed)) !== true) throw new ZynRejected('the holder did not approve the intent; nothing was signed');
     }
-    const frame = await signFrame(signer, { chain: this.chain, validUntilEpoch }, intent);
+    const frame = await signFrameBytes(signer, { chain: this.chain, validUntilEpoch }, bytes);
     const result = await this.submitFrame(frame);
     if (o.throwOnRefusal !== false) assertAccepted(result);
-    return { receipts: result, intent: hex(encodeOp(intent)), validUntilEpoch };
+    return { receipts: result, intent: hex(bytes), validUntilEpoch };
   }
 
   /// Submit an already signed frame. The node applies it synchronously, so the

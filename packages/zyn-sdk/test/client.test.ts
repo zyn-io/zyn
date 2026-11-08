@@ -283,3 +283,30 @@ test('submit reads receipts_json when the node sends it, and shows the typed fie
     assert.equal(n.seen.filter((s) => s.method === 'zyn_submitSigned').length, before);
   } finally { await n.close(); }
 });
+
+test('WAL-11: submit signs exactly the bytes the holder reviewed, even if the caller changes the intent meanwhile', async () => {
+  const signer = new RawKeySigner(new Uint8Array(32).fill(7));
+  const viewing = new Uint8Array(32).fill(1);
+  const op = build.Register({ account: signer.account, viewing });
+  const n = await node(({ method, body }, res) => {
+    if (method === 'zyn_status') return ok(res, body.id, status);
+    ok(res, body.id, { receipts_json: { version: 1, items: [{ type: 'Registered', account: hex(signer.account) }] } });
+  });
+  try {
+    const c = new ZynClient({ chain: 212, url: n.url });
+    let shown = '';
+    await c.submit(signer, op, {
+      review: async (d) => {
+        shown = Object.fromEntries(describeText(d)).viewing;
+        // App code still holds the buffer it built the intent from.
+        viewing.fill(0xee);
+        return true;
+      },
+    });
+    assert.equal(shown, '01'.repeat(32));
+    const sent = n.seen.find((s) => s.method === 'zyn_submitSigned')!.body.frame as string;
+    // The frame ends with the intent: the bytes the review showed.
+    const reviewed = encodeOp(build.Register({ account: signer.account, viewing: new Uint8Array(32).fill(1) }));
+    assert.ok(sent.endsWith(hex(reviewed)), 'the signed intent is not the reviewed one');
+  } finally { await n.close(); }
+});

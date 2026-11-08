@@ -86,7 +86,9 @@ fixed point: `parseAmount('1.5')`, `formatAmount(n)`. Ids: `poolId`, `lpAsset`, 
 
 ### Signing
 
-`signingPayload(envelope, op)` is the exact bytes signed; `signFrame(signer, envelope, op)` makes the frame. A `Signer` is
+`signingPayload(envelope, op)` is the exact bytes signed; `signFrame(signer, envelope, op)` makes the frame.
+`signFrameBytes(signer, envelope, bytes)` signs an intent already encoded (`encodeOp`): show `typedIntent(bytes)` and sign
+those same bytes, as `client.submit` does, so nothing changes between review and signature. A `Signer` is
 `{ publicKey(), sign(payload) }`. `RawKeySigner` is for tests, scripts and servers that own the key.
 
 **Nap Connect is not a signer.** It does not sign payloads for a site. A site asks Nap to do something
