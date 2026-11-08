@@ -159,7 +159,11 @@ state_record() {
   shift 3
   [ "${DRY:-1}" = 1 ] && { say "  [dry-run] would record: $net $phase $result $*"; return 0; }
   mkdir -p "$STATE_DIR"; chmod 700 "$STATE_DIR"
-  printf '%s %s %s %s commit=%s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$net" "$phase" "$result" "$(git_commit)" "$*" >> "$(state_file)"
+  # One line, whatever a host printed into the values: no newline can start a
+  # forged record, and every field stays one word.
+  local extra
+  extra=$(printf '%s' "$*" | tr '\n\r\t' '   ' | tr -cd 'A-Za-z0-9 _.,:=@/<>+-')
+  printf '%s %s %s %s commit=%s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$net" "$phase" "$result" "$(git_commit)" "$extra" >> "$(state_file)"
 }
 # state_last <net> <phase>: the last line for it, or nothing.
 state_last() {
@@ -181,6 +185,14 @@ state_age_secs() { # <line>: seconds since it was written
   t=$(awk '{print $1}' <<<"$1")
   echo $(( $(date -u +%s) - $(date -u -j -f %Y-%m-%dT%H:%M:%SZ "$t" +%s 2>/dev/null || date -u -d "$t" +%s) ))
 }
+
+# Values a host printed are untrusted: these say whether one has the one shape
+# the script may use it as (a number, a path, an address, a hex key).
+isnum() { [[ ${1:-} =~ ^[0-9]+$ ]]; }
+ispath() { [[ ${1:-} =~ ^/[A-Za-z0-9._/-]+$ ]] && [[ $1 != *..* ]]; }
+isaddr() { [[ ${1:-} =~ ^[A-Za-z0-9.-]+:[0-9]{1,5}$ ]]; }
+ishex64() { [[ ${1:-} =~ ^[0-9a-f]{64}$ ]]; }
+numor() { if isnum "${1:-}"; then echo "$1"; else echo "${2:-}"; fi; }
 
 git_commit() { git rev-parse --short=12 HEAD 2>/dev/null || echo unknown; }
 git_clean() { git diff --quiet HEAD -- 2>/dev/null; }

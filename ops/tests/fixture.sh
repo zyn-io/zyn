@@ -40,7 +40,7 @@ respond() {
       echo "envfiles=/etc/zyn/$u.env"; echo "pid=4242"
       for v in "$@"; do
         case $v in
-          ZYN_DATA_DIR) echo "env.$v=/var/lib/zyn/$u" ;;
+          ZYN_DATA_DIR) if [ -n "${HOSTILE_DATA:-}" ]; then echo "env.$v=$HOSTILE_DATA"; else echo "env.$v=/var/lib/zyn/$u"; fi ;;
           ZYN_EPOCH_SECS) echo "env.$v=10" ;;
           ZYN_CUSTODY_SHARE) echo "env.$v=/var/zyn/$u" ;;
           ZYN_CUSTODY_SOLANA_SHARE) [ -n "${SOL_SHARE:-}" ] && [ "$u" = zyn-custodian-main ] && echo "env.$v=/var/zyn/sol" || echo "env.$v=" ;;
@@ -49,14 +49,14 @@ respond() {
           \?*) [ -n "${NO_ATTEST_MIRRORS:-}" ] && echo "set.${v#\?}=no" || echo "set.${v#\?}=yes" ;;
           ZYN_CUSTODIANS)
             case $u in
-              zyn-object-node) echo "env.$v=127.0.0.1:8210,127.0.0.1:8311,127.0.0.1:8411" ;;
+              zyn-object-node) if [ -n "${HOSTILE_ADDR:-}" ]; then echo "env.$v=$HOSTILE_ADDR"; else echo "env.$v=127.0.0.1:8210,127.0.0.1:8311,127.0.0.1:8411"; fi ;;
               zyn-object-mainnet) echo "env.$v=127.0.0.1:8212,127.0.0.1:8211,127.0.0.1:8213" ;;
             esac ;;
           *) echo "env.$v=" ;;
         esac
       done ;;
     host-facts)
-      echo "now=$(date +%s)"
+      if [ -n "${HOSTILE_NUM:-}" ]; then echo "now=$HOSTILE_NUM"; else echo "now=$(date +%s)"; fi
       for p in "$@"; do echo "free_kb.$p=99999999"; echo "used_kb.$p=1000"; done ;;
     seq-health)
       echo "epoch=${TIP_EPOCH:-5000}"; echo "seq=99"; echo "anchored_epoch=4990"; echo "term=0"; echo "fence=${FENCE_STATE:-held}"
@@ -119,11 +119,14 @@ respond() {
     env-has) [ -e "$(initf "$where" "$1")" ] && echo has=yes || echo has=no ;;
     backup-env-check) [ -n "${NO_BACKUP_ENV:-}" ] && { echo "FAIL no $1"; return 1; }; echo "OK $1" ;;
     install-backup) echo "OK backup installed" ;;
-    backup-run) echo "SENT zyn-backup-$1-20261108T120000Z.zsl"; echo "OK timer zyn-backup@$1.timer" ;;
+    backup-run)
+      if [ -n "${HOSTILE_NAME:-}" ]; then echo "SENT $HOSTILE_NAME"; else echo "SENT zyn-backup-$1-20261108T120000Z.zsl"; fi
+      echo "OK timer zyn-backup@$1.timer" ;;
     consts)
       local e=${CONSTS_E:-18446744073709551615} m=18446744073709551615
       for k in HARDENING_FROM EXIT_RULES_FROM; do echo "MAINNET_$k=${CONSTS_MAIN_E:-$m}"; echo "TESTNET_$k=$e"; done
       echo "MAINNET_WITNESS_FROM=$m"; echo "TESTNET_WITNESS_FROM=$m"
+      echo "MAINNET_TYPED_FROM=$m"; echo "TESTNET_TYPED_FROM=${CONSTS_T:-$m}"
       echo "MAINNET_OUTPUT_REFS_FROM=${CONSTS_MAIN_H:-$m}"; echo "TESTNET_OUTPUT_REFS_FROM=${CONSTS_H:-$m}" ;;
     zcash-facts) echo "zcash_tip=3600000"; echo "bridge_cursor=3599990" ;;
     run-scan) echo "chain 212: 99 records replayed from genesis"; echo "Verdict: clean." ;;

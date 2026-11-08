@@ -88,12 +88,19 @@ pub struct Scan {
     pub tallies: BTreeMap<Gate, Tally>,
     /// Records that differed only with every gate on at once.
     pub combined_only: u64,
+    /// EVM-signed records (`objectvm::typed::typed_from`): their signatures
+    /// cover the opaque rendering, so under the typed one each would stop
+    /// verifying. Activation applies only from its epoch, so old ones keep
+    /// replaying; the count says how many wallets signed this way.
+    pub evm_signed: Tally,
+    /// Delegations an EVM wallet signed (the intent is the session key's).
+    pub evm_delegations: u64,
     pub tip: TipState,
 }
 
 impl Scan {
     pub fn clean(&self) -> bool {
-        self.tallies.values().all(|t| t.records == 0) && self.combined_only == 0
+        self.tallies.values().all(|t| t.records == 0) && self.combined_only == 0 && self.evm_signed.records == 0
     }
 }
 
@@ -182,6 +189,8 @@ pub fn scan_journal(
         seal_times: Vec::new(),
         tallies: BTreeMap::new(),
         combined_only: 0,
+        evm_signed: Tally::default(),
+        evm_delegations: 0,
         tip: TipState::default(),
     };
     let mut epoch = 0u64;
@@ -211,6 +220,17 @@ pub fn scan_journal(
             let op = zyn_vm::verify::decode_authorized::<ObjectVm>(record, &vm)
                 .map_err(|e| format!("seq {seq} does not verify: {e:?}"))?
                 .into_intent();
+            let (schemes, owner) = zyn_vm::verify::committed_schemes(record).map_err(|e| format!("seq {seq}: {e:?}"))?;
+            if schemes.contains(&zyn_vm::auth::Scheme::Secp256k1Eip712) {
+                let t = &mut scan.evm_signed;
+                t.records += 1;
+                t.receipt_differs += 1;
+                t.first_epoch.get_or_insert(epoch);
+                t.last_epoch = Some(epoch);
+            }
+            if owner == Some(zyn_vm::auth::Scheme::Secp256k1Eip712) {
+                scan.evm_delegations += 1;
+            }
             let mut next = vm.clone();
             let live = next.apply_committed(*seq, &op, record);
             if epoch >= probe_from {
@@ -372,6 +392,8 @@ pub fn compiled_consts() -> Vec<(&'static str, u64)> {
         ("TESTNET_EXIT_RULES_FROM", objectvm::TESTNET_EXIT_RULES_FROM),
         ("MAINNET_WITNESS_FROM", objectvm::witness::MAINNET_WITNESS_FROM),
         ("TESTNET_WITNESS_FROM", objectvm::witness::TESTNET_WITNESS_FROM),
+        ("MAINNET_TYPED_FROM", objectvm::typed::MAINNET_TYPED_FROM),
+        ("TESTNET_TYPED_FROM", objectvm::typed::TESTNET_TYPED_FROM),
         ("MAINNET_OUTPUT_REFS_FROM", crate::object_ingress::MAINNET_OUTPUT_REFS_FROM),
         ("TESTNET_OUTPUT_REFS_FROM", crate::object_ingress::TESTNET_OUTPUT_REFS_FROM),
     ]
@@ -381,6 +403,8 @@ pub fn compiled_consts() -> Vec<(&'static str, u64)> {
 pub fn const_file(name: &str) -> &'static str {
     if name.contains("WITNESS") {
         "objectvm/src/witness.rs"
+    } else if name.contains("TYPED") {
+        "objectvm/src/typed.rs"
     } else if name.contains("OUTPUT_REFS") {
         "zynzapd/src/object_ingress.rs"
     } else {
@@ -413,6 +437,7 @@ pub fn proposal_file(scan: &Scan, input: &ProposalInput, p: &Proposal, generated
         s.push_str(&format!("findings_{}={}\n", g.name().replace('-', "_"), t.records));
     }
     s.push_str(&format!("findings_combined_only={}\n", scan.combined_only));
+    s.push_str(&format!("evm_signed_records={}\nevm_delegations={}\n", scan.evm_signed.records, scan.evm_delegations));
     s.push_str(&format!(
         "tip_offers_over_cap={}\ntip_unpaid_exits_breaking_rules={}\ntip_unbacked_sales={}\ntip_witness_empty={}\n",
         scan.tip.offers_over_cap, scan.tip.unpaid_exits_breaking_rules, scan.tip.unbacked_sales, scan.tip.witness_empty
@@ -423,6 +448,9 @@ pub fn proposal_file(scan: &Scan, input: &ProposalInput, p: &Proposal, generated
     s.push_str("# Offline payments stay off unless you decide to run witnesses (a money and operator\n");
     s.push_str(&format!("# decision). To turn them on, set {net}_WITNESS_FROM to {} instead.\n", p.epoch));
     s.push_str(&format!("{net}_WITNESS_FROM={}\n", u64::MAX));
+    s.push_str("# EVM signatures are checked against the typed rendering from this epoch. Every\n");
+    s.push_str("# replica must run the build first: an old one would refuse a new EVM signature.\n");
+    s.push_str(&format!("{net}_TYPED_FROM={}\n", p.epoch));
     match p.output_refs_height {
         Some(h) => s.push_str(&format!(
             "# A Zcash height, not an epoch: above the bridge cursor ({}) and the tip ({}).\n{net}_OUTPUT_REFS_FROM={h}\n",
@@ -467,6 +495,20 @@ pub fn report(scan: &Scan, input: &ProposalInput, p: &Proposal) -> String {
     if scan.combined_only > 0 {
         s.push_str(&format!("  {} record(s) differ only with every gate on together\n", scan.combined_only));
     }
+    if scan.evm_signed.records == 0 {
+        s.push_str(&format!("  {:<24} none (no EVM-signed record)\n", "typed-evm-signatures"));
+    } else {
+        s.push_str(&format!(
+            "  {:<24} {} EVM-signed record(s), epochs {}..{}: each signed the opaque rendering and would not verify under the typed one; they keep replaying, since the rule starts at its epoch. Wallets that signed this way must re-sign after it.\n",
+            "typed-evm-signatures",
+            scan.evm_signed.records,
+            scan.evm_signed.first_epoch.unwrap_or(0),
+            scan.evm_signed.last_epoch.unwrap_or(0)
+        ));
+    }
+    if scan.evm_delegations > 0 {
+        s.push_str(&format!("  {} delegation(s) signed by an EVM wallet (their intents are signed by session keys)\n", scan.evm_delegations));
+    }
     s.push_str("\nAlready in the state the rules will meet:\n");
     s.push_str(&format!("  live listings above the price cap:   {}\n", scan.tip.offers_over_cap));
     s.push_str(&format!("  unpaid exits the exit rules refuse:  {}\n", scan.tip.unpaid_exits_breaking_rules));
@@ -490,6 +532,7 @@ pub fn report(scan: &Scan, input: &ProposalInput, p: &Proposal) -> String {
         Some(h) => s.push_str(&format!("  2. In {}: {net}_OUTPUT_REFS_FROM = {h} (a Zcash height)\n", const_file("OUTPUT_REFS"))),
         None => s.push_str(&format!("  2. {net}_OUTPUT_REFS_FROM: not proposed (no Zcash tip or bridge cursor given)\n")),
     }
+    s.push_str(&format!("     {net}_TYPED_FROM in {} = {} (replicas upgrade first; phase 5 does)\n", const_file("TYPED"), p.epoch));
     s.push_str(&format!(
         "  3. {net}_WITNESS_FROM in {}: leave u64::MAX unless you decide to run witnesses; then {}\n",
         const_file("WITNESS"),

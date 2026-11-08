@@ -219,7 +219,7 @@ fn the_proposal_is_never_too_soon() {
 #[test]
 fn the_consts_this_build_carries_are_listed() {
     let c = zynzapd::activation_scan::compiled_consts();
-    assert_eq!(c.len(), 8);
+    assert_eq!(c.len(), 10);
     for (k, v) in c {
         assert!(k.ends_with("_FROM"));
         if k.starts_with("MAINNET") || k.starts_with("TESTNET") {
@@ -227,4 +227,50 @@ fn the_consts_this_build_carries_are_listed() {
             assert_eq!(v, u64::MAX, "{k}");
         }
     }
+}
+
+/// An EVM-signed record is counted for the typed-rendering gate: it signed the
+/// opaque rendering, which is what 212 checks today, so it replays; under the
+/// typed one it would not verify.
+#[test]
+fn evm_signed_records_are_counted_for_the_typed_gate() {
+    use k256::ecdsa::SigningKey;
+    use zyn_vm::auth::{account_of, Authorization, Scheme};
+    use zyn_vm::eip712::{keccak, TypedData, Value};
+    use zyn_vm::verify::{authorize_intent, encode_authorized, Credential};
+
+    let dir = tmp("evm");
+    let key = SigningKey::from_slice(&[0x42; 32]).unwrap();
+    let point = key.verifying_key().to_encoded_point(false);
+    let account = account_of(Scheme::Secp256k1Eip712, &keccak(&[&point.as_bytes()[1..]])[12..]);
+    let mut vm = zynzapd::object_verify::fresh(212, 16);
+    let op = Op::Spend { spender: account, program: program::private_transfer(), inputs: vec![], outputs: vec![] };
+    let auth = Authorization::for_vm::<ObjectVm>(212, vm.epoch, 10);
+    let (domain, _) = zyn_vm::auth::typed_data::<ObjectVm>(&auth, &op);
+    let msg = TypedData::new("ZynIntent")
+        .field("intent", Value::Struct(objectvm::typed::opaque(&op)))
+        .field("validUntilEpoch", Value::uint(auth.valid_until_epoch));
+    let (sig, rid) = key.sign_prehash_recoverable(&zyn_vm::eip712::digest(&domain, &msg)).unwrap();
+    let mut signature = [0u8; 65];
+    signature[..64].copy_from_slice(&sig.to_bytes());
+    signature[64] = 27 + rid.to_byte();
+    let authorized = authorize_intent::<ObjectVm>(&[Credential::Evm { signature }], &auth, op.clone(), &vm).expect("212 checks the opaque rendering");
+    let bytes = encode_authorized::<ObjectVm>(&authorized);
+    assert_eq!(zyn_vm::verify::committed_schemes(&bytes).unwrap(), (vec![Scheme::Secp256k1Eip712], None));
+    let mut j = zyn::journal::Journal::open(&dir, 212).unwrap();
+    j.record(0, 1, &bytes).unwrap();
+    vm.apply_committed(1, &op, &bytes);
+    let seal = zyn_vm::verify::encode_authorized::<ObjectVm>(&zyn_vm::verify::Authorized::operator(Op::Seal));
+    j.record(0, 2, &seal).unwrap();
+    j.sync().unwrap();
+    let s = scan_journal(&dir, 212, 16, 0, &mut |_, _| {}).unwrap();
+    assert_eq!(s.evm_signed.records, 1);
+    assert_eq!(s.evm_signed.first_epoch, Some(0));
+    assert!(!s.clean(), "an EVM-signed record makes the verdict review");
+    // Malformed frames: refused, never a panic.
+    for cut in 0..bytes.len() {
+        let _ = zyn_vm::verify::committed_schemes(&bytes[..cut]);
+    }
+    assert_eq!(zyn_vm::verify::committed_schemes(&seal).unwrap(), (vec![], None));
+    let _ = std::fs::remove_dir_all(&dir);
 }

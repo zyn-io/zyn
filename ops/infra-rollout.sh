@@ -258,6 +258,7 @@ apply_unit() {
   if [ $# -gt 0 ]; then
     envfile=$(kv envfiles "$info")
     case $envfile in ""|*,*) say "  FAIL  $host: $unit has ${envfile:-no} EnvironmentFile; one is needed to change its env"; return 1 ;; esac
+    ispath "$envfile" || { say "  FAIL  $host: $unit's EnvironmentFile is not a plain absolute path"; return 1; }
     if [ "$DRY" = 1 ]; then
       mut "$host" "stage env for $unit in $envfile" "$R_ENV_STAGE" "$envfile" "$STAMP" "$@"
       envnew=$envfile.new-$STAMP
@@ -356,7 +357,7 @@ seq_health() { ro "$(host_of "$SEQ")" "$R_SEQ_HEALTH" "$(unit_of "$SEQ")" "$SEQ_
 seq_facts() { # sets SEQ_INFO, SEQ_DATA
   SEQ_INFO=$(ro "$(host_of "$SEQ")" "$R_PROBE_UNIT" "$(unit_of "$SEQ")" ZYN_DATA_DIR ZYN_EPOCH_SECS ZYN_MAX_IO ZYN_CUSTODIANS ZYN_CUSTODY_THRESHOLD ZYN_VAULT_PUBLIC ZYN_CUSTODY_CLIENT_KEY ZYN_CUSTODY_CHAIN ZYN_FENCE_KEYS ZYN_CUSTODY_SPEND_OPS ZYN_FENCE_TERM ZYN_EXIT_REVEALS ZYN_ZEBRA_REVEALS) || die "cannot read $SEQ"
   SEQ_DATA=$(kv env.ZYN_DATA_DIR "$SEQ_INFO")
-  [ -n "$SEQ_DATA" ] || SEQ_DATA=$(kv envfiles "$SEQ_INFO" | sed 's/.*/unknown/')
+  ispath "$SEQ_DATA" || SEQ_DATA=""
 }
 FK=""
 fence_keys() { # sets FK; refuses (or, in a dry run, says it would) without a valid key file
@@ -463,7 +464,7 @@ phase0() {
   say "== sequencer $SEQ"
   seq_facts
   check "$([ "$(kv active "$SEQ_INFO")" = active ] && echo 0 || echo 1)" "$SEQ is active, runs $(kv bin "$SEQ_INFO") sha256 $(kv sha "$SEQ_INFO" | cut -c1-16)"
-  check "$([ -n "$(kv env.ZYN_DATA_DIR "$SEQ_INFO")" ] && echo 0 || echo 1)" "its data directory is $SEQ_DATA"
+  check "$(ispath "$SEQ_DATA" && echo 0 || echo 1)" "its data directory is ${SEQ_DATA:-not a plain absolute path}"
   check "$([ -z "$(kv unsafe "$SEQ_INFO")" ] && echo 0 || echo 1)" "no ZYN_CUSTODY_UNSAFE_BLIND_* override"
   check "$([ -z "$(kv env.ZYN_FENCE_TERM "$SEQ_INFO")" ] && echo 0 || echo 1)" "no ZYN_FENCE_TERM pin (the rollout is at term 0, where it stays unset)"
   s=$(seq_health) && check 0 "sealing, books reconciled, not halted or fenced (epoch $(kv epoch "$s"), anchored $(kv anchored_epoch "$s"))" \
@@ -519,13 +520,13 @@ phase0() {
     [ "$h" = "$(host_of "$SEQ")" ] && p="/ $SEQ_DATA"
     # shellcheck disable=SC2086
     facts=$(ro "$h" "$R_HOST_FACTS" $p) || { check 1 "$h answers"; continue; }
-    now=$(kv now "$facts") skew=$(( $(date +%s) - ${now:-0} ))
+    now=$(numor "$(kv now "$facts")" 0) skew=$(( $(date +%s) - now ))
     skew=${skew#-}
     check "$([ "$skew" -le $MAX_SKEW_SECS ] && echo 0 || echo 1)" "$h clock within $MAX_SKEW_SECS s of this machine (off by $skew s; on WSL after sleep: hwclock -s)"
-    free=$(kv "free_kb./" "$facts")
+    free=$(numor "$(kv "free_kb./" "$facts")" 0)
     check "$([ "${free:-0}" -ge $MIN_FREE_KB ] && echo 0 || echo 1)" "$h has $(( ${free:-0} / 1048576 )) GB free on / ($((MIN_FREE_KB / 1048576)) GB needed)"
     if [ "$h" = "$(host_of "$SEQ")" ] && [ -n "$SEQ_DATA" ]; then
-      used=$(kv "used_kb.$SEQ_DATA" "$facts") free=$(kv "free_kb.$SEQ_DATA" "$facts")
+      used=$(numor "$(kv "used_kb.$SEQ_DATA" "$facts")" 0) free=$(numor "$(kv "free_kb.$SEQ_DATA" "$facts")" 0)
       check "$([ "${free:-0}" -ge $(( ${used:-0} / 4 + MIN_FREE_KB )) ] && echo 0 || echo 1)" "$h has room beside $SEQ_DATA for its backup"
     fi
   done
@@ -581,6 +582,7 @@ phase1() {
     info=$(ro "$h" "$R_PROBE_UNIT" "$u" ZYN_REPLICA_DIR) || fail_phase "cannot read $e"
     dir=$(kv env.ZYN_REPLICA_DIR "$info")
     [ -n "$dir" ] || dir=/var/lib/zyn/replica-$CHAIN
+    ispath "$dir" || fail_phase "$e's ZYN_REPLICA_DIR is not a plain absolute path"
     build "$h" zyn-object-replica zyn-standby
     upload "$h" "$(bin_path "$h" zyn-standby)" "$STAGE/zyn-standby" || fail_phase "upload to $h"
     key=$REPLICA_ATTEST_KEY_DIR/replica-attest-$CHAIN-$u.key
@@ -642,7 +644,7 @@ phase2() {
     # shellcheck disable=SC2086
     info=$(ro "$h" "$R_PROBE_UNIT" "$u" $CUSTODIAN_VARS) || fail_phase "cannot read $e"
     dir=$(kv env.ZYN_CUSTODY_SHARE "$info")
-    [ -n "$dir" ] || fail_phase "$e has no ZYN_CUSTODY_SHARE"
+    ispath "$dir" || fail_phase "$e has no ZYN_CUSTODY_SHARE that is a plain absolute path"
     custodian_ready "$e" "$info" || fail_phase "$READY_WHY"
     facts=$(ro "$h" "$R_CUSTODIAN_FILES" "$dir" "$(kv user "$info")") || fail_phase "cannot read $dir on $h"
     ! grep -q '^FAIL' <<<"$facts" || fail_phase "$e: $(grep '^FAIL' <<<"$facts" | head -1)"
@@ -675,6 +677,7 @@ phase2() {
     local seen=""
     for addr in $(kv env.ZYN_CUSTODIANS "$SEQ_INFO" | tr ',' ' '); do
       addr=${addr%%@*}
+      isaddr "$addr" || fail_phase "the node's ZYN_CUSTODIANS holds something that is not host:port"
       line=$(grep -E "^$addr " <<<"$who" | head -1)
       id=$(awk '{print $2}' <<<"$line")
       if [ -n "$AIR_ADDR" ] && [ "$addr" = "$AIR_ADDR" ]; then
@@ -903,7 +906,14 @@ phase3b() {
     say "  [dry-run] here: zyn-restore stage --from <--backup-from>/<that backup> --identity <--backup-identity>: every file against its manifest"
     return 0
   fi
-  name=$(rsh "$sh" "$R_BACKUP_RUN" "$CHAIN" | tee /dev/stderr | sed -n 's/^SENT //p') || true
+  name=$(rsh "$sh" "$R_BACKUP_RUN" "$CHAIN" | tee /dev/stderr | sed -n 's/^SENT //p' | head -1) || true
+  # The name comes from the host and becomes part of a local path: only
+  # zyn-backup's own shape is taken (zyn-backup-<chain>-<UTC %Y%m%dT%H%M%SZ>.zsl).
+  if [ -n "$name" ] && ! [[ $name =~ ^zyn-backup-$CHAIN-[0-9]{8}T[0-9]{6}Z\.zsl$ ]]; then
+    mut "$sh" "backup timer off" "$R_BACKUP_OFF" "$CHAIN"
+    state_record "$NET" 3b restored "why=the_host_named_its_backup_out_of_shape"
+    die "the host named its backup '$(printf '%s' "$name" | tr -cd 'A-Za-z0-9._/-' | cut -c1-80)', which is not zyn-backup's name for chain $CHAIN; nothing was fetched, the timer is off"
+  fi
   [ -n "$name" ] || { mut "$sh" "backup timer off" "$R_BACKUP_OFF" "$CHAIN"; state_record "$NET" 3b restored; die "the first backup did not complete; the timer is off again"; }
   if [ -z "$BACKUP_FROM" ] || [ -z "$BACKUP_IDENTITY" ]; then
     state_record "$NET" 3b installed "backup=$name"
@@ -967,14 +977,17 @@ phase4() {
 pkey() { sed -n "s/^$1=//p" "$PROPOSAL" | tail -1; }
 phase5() {
   need_prior 5
-  local P E H W commit consts k v want s now left e h u sh su facts tip cur
+  local P E H W T commit consts k v want s now left e h u sh su facts tip cur
   P=$(NET_PREFIX "$NET")
   PROPOSAL=${PROPOSAL:-$STATE_DIR/proposal-$NET.txt}
   [ -f "$PROPOSAL" ] || die "no proposal $PROPOSAL: run ops/infra-activation-scan.sh $NET first"
   [ "$(pkey format)" = 1 ] || die "$PROPOSAL is not a format 1 proposal"
   [ "$(pkey chain)" = "$CHAIN" ] || die "$PROPOSAL is for chain $(pkey chain), not $CHAIN"
-  E=$(pkey "${P}_HARDENING_FROM") H=$(pkey "${P}_OUTPUT_REFS_FROM") W=$(pkey "${P}_WITNESS_FROM")
-  [[ $E =~ ^[0-9]+$ ]] || die "$PROPOSAL has no ${P}_HARDENING_FROM"
+  E=$(pkey "${P}_HARDENING_FROM") H=$(pkey "${P}_OUTPUT_REFS_FROM") W=$(pkey "${P}_WITNESS_FROM") T=$(pkey "${P}_TYPED_FROM")
+  isnum "$E" || die "$PROPOSAL has no ${P}_HARDENING_FROM"
+  [ -z "$H" ] || isnum "$H" || die "$PROPOSAL: ${P}_OUTPUT_REFS_FROM is not a number"
+  isnum "$W" || die "$PROPOSAL: ${P}_WITNESS_FROM is not a number"
+  [ -z "$T" ] || isnum "$T" || die "$PROPOSAL: ${P}_TYPED_FROM is not a number"
   [ "$(pkey "${P}_EXIT_RULES_FROM")" = "$E" ] || die "the proposal's exit rules epoch differs from its hardening epoch"
   if [ "$(pkey verdict)" != clean ] && [ $REVIEWED = 0 ]; then
     die "the proposal's verdict is $(pkey verdict): read its findings (ops/infra-activation-scan.sh printed them), then pass --findings-reviewed"
@@ -1002,9 +1015,14 @@ phase5() {
     fi
     v=$(kv "${P}_WITNESS_FROM" "$consts")
     [ "$v" = "$W" ] || [ "$v" = "$E" ] || die "the build has ${P}_WITNESS_FROM=$v: it must stay $W (off) or be $E"
+    if [ -n "$T" ]; then
+      # EVM signatures move to the typed rendering at T. The replicas take this
+      # build below before the sequencer, so none is left checking the old one.
+      [ "$(kv "${P}_TYPED_FROM" "$consts")" = "$T" ] || die "the build has ${P}_TYPED_FROM=$(kv "${P}_TYPED_FROM" "$consts"), the proposal $T"
+    fi
     [ $want = 1 ] || die "every constant is still u64::MAX: nothing to activate"
     if [ "$NET" = mainnet ]; then
-      for k in HARDENING_FROM EXIT_RULES_FROM OUTPUT_REFS_FROM WITNESS_FROM; do
+      for k in HARDENING_FROM EXIT_RULES_FROM OUTPUT_REFS_FROM WITNESS_FROM TYPED_FROM; do
         v=$(state_field "$(state_last testnet 5)" "TESTNET_$k")
         [ "$(kv "TESTNET_$k" "$consts")" = "$v" ] || die "this build's TESTNET_$k is $(kv "TESTNET_$k" "$consts"), testnet runs $v: the mainnet build must not change testnet's rules"
       done
@@ -1025,9 +1043,10 @@ phase5() {
   if [ -n "$H" ]; then
     facts=$(ro "$sh" "$R_ZCASH_FACTS" "$ZEBRA_PORT" "$SEQ_DATA" "$CHAIN" || true)
     tip=$(kv zcash_tip "$facts") cur=$(kv bridge_cursor "$facts")
-    [[ $tip =~ ^[0-9]+$ ]] || prereq_fail "cannot read the Zcash tip on $sh"
+    isnum "$tip" || { prereq_fail "cannot read the Zcash tip on $sh"; tip=$H; }
+    [ -z "$cur" ] || isnum "$cur" || { prereq_fail "the bridge cursor on $sh is not a number"; cur=""; }
     [ -z "$cur" ] || [ "$cur" -lt "$H" ] || prereq_fail "the bridge cursor $cur is past $H"
-    [ $(( (H - ${tip:-H}) * 25 )) -ge $((MIN_LEAD_HOURS * 3600)) ] || prereq_fail "Zcash height $H is under $MIN_LEAD_HOURS h away (tip $tip)"
+    [ $(( (H - tip) * 25 )) -ge $((MIN_LEAD_HOURS * 3600)) ] || prereq_fail "Zcash height $H is under $MIN_LEAD_HOURS h away (tip $tip)"
     say "  ok    Zcash height $H is above the tip ($tip) and the bridge cursor (${cur:-none})"
   fi
   for e in $REPLICAS; do
@@ -1044,7 +1063,7 @@ phase5() {
   [ "$DRY" = 1 ] || seq_health >/dev/null || fail_phase "$SEQ unhealthy on the activation build"
   rollback_plan
   local rec="epoch=$E"
-  for k in HARDENING_FROM EXIT_RULES_FROM OUTPUT_REFS_FROM WITNESS_FROM; do rec="$rec ${P}_$k=$(kv "${P}_$k" "$consts")"; done
+  for k in HARDENING_FROM EXIT_RULES_FROM OUTPUT_REFS_FROM WITNESS_FROM TYPED_FROM; do rec="$rec ${P}_$k=$(kv "${P}_$k" "$consts")"; done
   state_record "$NET" 5 installed "$rec"
   say "== phase 5 installed on $NET. When epoch $E has passed: ops/infra-rollout.sh 5c $NET --execute"
 }

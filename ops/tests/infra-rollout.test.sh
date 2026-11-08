@@ -170,8 +170,25 @@ expect "2e with no outflow ledger on a custodian: refused, it never makes one af
 LEDGER_PRESENT=1 run 2e testnet --execute --yes
 expect "2e: enforce on every custodian, the init switch always unset, never set" "[ \"\$(rc)\" = 0 ] && [ \"\$(calls_with env-stage | grep -c 'ZYN_CUSTODY_POLICY=enforce.*-ZYN_CUSTODY_BLIND -ZYN_CUSTODY_LEDGER_INIT')\" = 3 ] && ! calls_with env-stage | grep -q 'LEDGER_INIT=yes'" "$(out | tail -6)"
 
+echo "== values a host prints are never trusted as paths, numbers or addresses"
+fresh hostile; cp "$work/state-tn/"* "$ZYN_ROLLOUT_STATE/"
+grep -v ' testnet 3b ' "$work/state-tn/state.log" > "$ZYN_ROLLOUT_STATE/state.log"
+for evil in '../../.ssh/authorized_keys' 'zyn-backup-212-20261108T120000Z.zsl/../../x' 'zyn-backup-26460-20261108T120000Z.zsl' '/etc/passwd'; do
+  rm -f "$FAKE_DIR/restore.log"
+  HOSTILE_NAME=$evil run 3b testnet --execute --yes --backup-from scp:me@nas:/b --backup-identity "$work/offline.key"
+  expect "a backup named '$evil' by the host: refused, nothing fetched, the timer off" "[ \"\$(rc)\" != 0 ] && [ ! -s \"\$FAKE_DIR/restore.log\" ] && grep -q 'not zyn-backup' \"\$FAKE_DIR/out\" && tags | grep -q backup-off"
+done
+expect "no hostile name reached the state file" "! grep -q 'ssh\\|passwd\\|\\.\\./' \"\$ZYN_ROLLOUT_STATE/state.log\""
+HOSTILE_NUM='a[$(touch "$work/pwned")]' run 0 testnet
+expect "a clock printed as shell arithmetic is not evaluated" "[ ! -e \"\$work/pwned\" ]"
+HOSTILE_DATA='/var/lib/x;touch /tmp/p' run 0 testnet
+expect "a data directory that is not a plain path is not used" "grep -q 'FAIL  its data directory' \"\$FAKE_DIR/out\""
+fresh hostaddr; cp "$work/state-tn/"* "$ZYN_ROLLOUT_STATE/"; grep -v ' testnet 2 \| testnet 3' "$work/state-tn/state.log" > "$ZYN_ROLLOUT_STATE/state.log"
+HOSTILE_ADDR='127.0.0.1:8210,$(id):1,127.0.0.1:8411' run 2 testnet --execute --yes
+expect "a custodian address that is not host:port stops phase 2 and restores it" "[ \"\$(rc)\" != 0 ] && grep -q 'not host:port' \"\$FAKE_DIR/out\" && tags | grep -q restore-unit"
+
 echo "== a failed gate restores the phase"
-cp -r "$ZYN_ROLLOUT_STATE" "$work/state-tn-after3"
+cp -r "$work/state-tn" "$work/state-tn-after3"
 for scen in second-custodian coordinator who; do
   fresh "fail-$scen"; cp "$work/state-tn-after3/"* "$ZYN_ROLLOUT_STATE/"
   # Phase 2 has passed in this state: drop it so the phase runs again.
@@ -231,10 +248,15 @@ expect "an epoch too near is refused" "[ \"\$(rc)\" != 0 ] && grep -q 'under 12 
 prop review 900000
 CONSTS_E=900000 CONSTS_H=3700000 run 5 testnet --execute --yes
 expect "a proposal with findings needs --findings-reviewed" "[ \"\$(rc)\" != 0 ] && grep -q 'findings-reviewed' \"\$FAKE_DIR/out\""
-prop clean 900000; : > "$FAKE_DIR/log"
+prop clean 900000; echo 'TESTNET_TYPED_FROM=900000' >> "$ZYN_ROLLOUT_STATE/proposal-testnet.txt"
 CONSTS_E=900000 CONSTS_H=3700000 run 5 testnet --execute --yes
-expect "a matching build installs: replicas, ZynScan, the sequencer last" "[ \"\$(rc)\" = 0 ] && [ \"\$(grep \"\$(printf '\t')apply-start\" \"\$FAKE_DIR/log\" | cut -f4 | sed 's/.*apply-\(zyn[a-z-]*\)-[0-9].*/\1/' | tr '\n' ' ')\" = 'zyn-object-replica zynscan zyn-object-node ' ] && grep -q 'testnet 5 installed commit=[0-9a-f]* epoch=900000 TESTNET_HARDENING_FROM=900000' \"\$ZYN_ROLLOUT_STATE/state.log\"" "$(out | tail -8)
+expect "a build without the typed-rendering epoch the proposal names is refused" "[ \"\$(rc)\" != 0 ] && grep -q 'TESTNET_TYPED_FROM' \"\$FAKE_DIR/out\" && ! tags | grep -q apply"
+prop clean 900000; echo 'TESTNET_TYPED_FROM=900000' >> "$ZYN_ROLLOUT_STATE/proposal-testnet.txt"; : > "$FAKE_DIR/log"
+export CONSTS_T=900000
+CONSTS_E=900000 CONSTS_H=3700000 run 5 testnet --execute --yes
+expect "a matching build installs: replicas, ZynScan, the sequencer last" "[ \"\$(rc)\" = 0 ] && [ \"\$(grep \"\$(printf '\t')apply-start\" \"\$FAKE_DIR/log\" | cut -f4 | sed 's/.*apply-\(zyn[a-z-]*\)-[0-9].*/\1/' | tr '\n' ' ')\" = 'zyn-object-replica zynscan zyn-object-node ' ] && grep -q 'testnet 5 installed commit=[0-9a-f]* epoch=900000 TESTNET_HARDENING_FROM=900000 .*TESTNET_TYPED_FROM=900000' \"\$ZYN_ROLLOUT_STATE/state.log\"" "$(out | tail -8)
 $(grep apply-start "$FAKE_DIR/log")"
+unset CONSTS_T
 TIP_EPOCH=5000 run 5c testnet --execute --yes
 expect "5c before the epoch: not yet, nothing recorded" "[ \"\$(rc)\" = 3 ] && ! grep -q 'testnet 5c' \"\$ZYN_ROLLOUT_STATE/state.log\""
 TIP_EPOCH=900100 run 5c testnet --execute --yes

@@ -57,8 +57,9 @@ info=$(ro "$sh" "$R_PROBE_UNIT" "$su" ZYN_DATA_DIR ZYN_EPOCH_SECS ZYN_MAX_IO) ||
 [ "$(kv active "$info")" = active ] || die "$SEQ is not active"
 data=$(kv env.ZYN_DATA_DIR "$info")
 [ -n "$data" ] || die "$SEQ has no ZYN_DATA_DIR in its environment: cannot tell where its journal is"
-epoch_secs=$(kv env.ZYN_EPOCH_SECS "$info"); [ -n "$epoch_secs" ] || epoch_secs=10
-max_io=$(kv env.ZYN_MAX_IO "$info"); [ -n "$max_io" ] || max_io=16
+ispath "$data" || die "$SEQ's ZYN_DATA_DIR is not a plain absolute path"
+epoch_secs=$(numor "$(kv env.ZYN_EPOCH_SECS "$info")" 10)
+max_io=$(numor "$(kv env.ZYN_MAX_IO "$info")" 16)
 health=$(ro "$sh" "$R_SEQ_HEALTH" "$su" "$SEQ_RPC" "$data" "$CHAIN") || { printf '%s\n' "$health" | grep FAIL >&2; die "$SEQ is not healthy; scan a healthy chain"; }
 tip=$(kv epoch "$health")
 anchor=$(kv anchor "$health")
@@ -69,7 +70,8 @@ if [ -z "$anchor" ] || [ "${anchor#*:}" = None ]; then
   anchor=""
 fi
 zf=$(ro "$sh" "$R_ZCASH_FACTS" "$ZEBRA_PORT" "$data" "$CHAIN" || true)
-ztip=$(kv zcash_tip "$zf") cursor=$(kv bridge_cursor "$zf")
+ztip=$(numor "$(kv zcash_tip "$zf")") cursor=$(numor "$(kv bridge_cursor "$zf")")
+[ -z "$anchor" ] || [[ $anchor =~ ^[0-9]+:[0-9a-f]{64}$ ]] || die "the node's latest anchor is not <epoch>:<64 hex>: $(printf '%s' "$anchor" | cut -c1-80)"
 say "  node $SEQ: epoch $tip, data $data, ZYN_EPOCH_SECS $epoch_secs, latest anchor ${anchor:-none}"
 say "  Zcash tip ${ztip:-unknown}, bridge cursor ${cursor:-none}"
 

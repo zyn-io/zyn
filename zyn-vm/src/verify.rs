@@ -870,6 +870,50 @@ pub fn decode_authorized<V: MicrochainVm>(
     Ok(authorized)
 }
 
+/// The signature schemes a committed record carries on the intent itself
+/// (empty for the operator's own records), read without verifying anything.
+/// For scans asking which historical records an activation would check
+/// differently, such as the rendering EVM signatures cover
+/// (`objectvm::typed::typed_from`). A delegated record's intent is signed by
+/// its session key (Ed25519); its owner's scheme is the second value.
+pub fn committed_schemes(bytes: &[u8]) -> Result<(Vec<Scheme>, Option<Scheme>), CommittedError> {
+    let mut d = Decoder::new(bytes);
+    if d.take_bytes(COMMITTED_MAGIC.len()).map_err(|_| CommittedError::Malformed)? != COMMITTED_MAGIC {
+        return Err(CommittedError::Malformed);
+    }
+    match d.u8().map_err(|_| CommittedError::Malformed)? {
+        COMMITTED_OPERATOR => Ok((Vec::new(), None)),
+        COMMITTED_SIGNED => {
+            decode_authorization(&mut d)?;
+            let count = d.u8().map_err(|_| CommittedError::Malformed)? as usize;
+            if count == 0 || count > MAX_CREDENTIALS {
+                return Err(CommittedError::Malformed);
+            }
+            let mut out = Vec::with_capacity(count);
+            for _ in 0..count {
+                out.push(decode_credential(&mut d)?.scheme());
+            }
+            Ok((out, None))
+        }
+        COMMITTED_DELEGATED => {
+            decode_authorization(&mut d)?;
+            d.array::<32>().map_err(|_| CommittedError::Malformed)?;
+            d.array::<32>().map_err(|_| CommittedError::Malformed)?;
+            d.u32().map_err(|_| CommittedError::Malformed)?;
+            decode_ids(&mut d)?;
+            decode_ids(&mut d)?;
+            decode_limits(&mut d)?;
+            d.u16().map_err(|_| CommittedError::Malformed)?;
+            d.u64().map_err(|_| CommittedError::Malformed)?;
+            d.array::<32>().map_err(|_| CommittedError::Malformed)?;
+            d.u64().map_err(|_| CommittedError::Malformed)?;
+            let owner = decode_credential(&mut d)?.scheme();
+            Ok((vec![Scheme::Ed25519], Some(owner)))
+        }
+        _ => Err(CommittedError::Malformed),
+    }
+}
+
 /// Read the application intent from a committed record without making an
 /// authorization decision. Use only after [`decode_authorized`] has already
 /// succeeded for the same record, such as indexing a verified journal.
