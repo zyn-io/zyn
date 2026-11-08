@@ -11,6 +11,8 @@
 //!                               and start its lease wait (after a failed publish)
 //!   zyn-standby check-mirrors   every mirror refuses the retired sequencer's token
 //!                               and takes the new one (promote and publish run it)
+//!   zyn-standby check-notes     restored vault note trees (ZYN_VAULT_NOTES) against
+//!                               a Zcash node's roots: resume from them, or not
 //!
 //!   ZYN_CHAIN_ID          the chain                                   (required)
 //!   ZYN_REPLICA_DIR       the replica's ZYN_REPLICA_DIR: its verified anchors,
@@ -77,7 +79,8 @@ fn main() {
         Some("promote") => promote(),
         Some("publish") => publish_cmd(),
         Some("check-mirrors") => check_mirrors().map(|s| println!("{s}")),
-        _ => Err("usage: zyn-standby keygen <file> | pubkey <file> | terms | plan | promote | publish | check-mirrors".into()),
+        Some("check-notes") => check_notes().map(|s| println!("{s}")),
+        _ => Err("usage: zyn-standby keygen <file> | pubkey <file> | terms | plan | promote | publish | check-mirrors | check-notes".into()),
     };
     if let Err(e) = r {
         eprintln!("zyn-standby: {e}");
@@ -341,6 +344,43 @@ fn zcash_check(chain: u32, bundles: &[standby::Bundled]) -> Result<String, Strin
         scan.transactions,
         scan.notes_known(),
         sends.len()
+    ))
+}
+
+fn zebra_from_env(chain: u32) -> Result<zyn_custody::zebra::Zebra, String> {
+    use zyn_custody::zebra::{Network, Zebra};
+    let network = if chain == 26460 || matches!(env("ZYN_NETWORK", "testnet").as_str(), "mainnet" | "main") { Network::Mainnet } else { Network::Testnet };
+    let port: u16 = env("ZYN_ZEBRA_PORT", if network == Network::Mainnet { "8232" } else { "18232" }).parse().map_err(|_| "ZYN_ZEBRA_PORT")?;
+    let auth = match (std::env::var("ZYN_ZEBRA_USER"), std::env::var("ZYN_ZEBRA_PASSWORD")) {
+        (Ok(u), Ok(p)) => Some((u, p)),
+        _ => None,
+    };
+    let zebra = Zebra::connect_reader(&env("ZYN_ZEBRA_HOST", "127.0.0.1"), port, auth.as_ref().map(|(u, p)| (u.as_str(), p.as_str())), network)
+        .map_err(|e| format!("the Zcash node: {e:?}"))?;
+    zebra.verify_network().map_err(|e| format!("the Zcash node is not on this network: {e:?}"))?;
+    Ok(zebra)
+}
+
+/// Restored note trees, checked against Zcash: what a promoted node resumes
+/// from instead of a rebuild from the vault's birth.
+fn check_notes() -> Result<String, String> {
+    let chain = chain()?;
+    let dir = need("ZYN_VAULT_NOTES")?;
+    let read = |pool: orchard::ValuePool| -> Result<zyn_custody::notes::NoteStore, String> {
+        let p = zynzapd::boot::note_tree_path(Path::new(&dir), chain, pool);
+        let bytes = std::fs::read(&p).map_err(|e| format!("{}: {e}", p.display()))?;
+        zyn_custody::notes::NoteStore::decode(&bytes).ok_or_else(|| format!("{} is not a note tree", p.display()))
+    };
+    let (o, i) = (read(orchard::ValuePool::Orchard)?, read(orchard::ValuePool::Ironwood)?);
+    let zebra = zebra_from_env(chain)?;
+    let c = standby::check_trees(&o, &i, |h, pool| zebra.tree_state_of(h, pool).map(|t| t.final_root).map_err(|e| format!("{e:?}")))?;
+    let tip = zebra.block_count().map_err(|e| format!("the Zcash tip: {e:?}"))?;
+    Ok(format!(
+        "note trees at height {}: both roots match Zcash; {} vault note(s), {} zat held; {} block(s) behind the tip ({tip}). A node started on them resumes there",
+        c.synced_to,
+        c.notes,
+        c.held_zat,
+        tip.saturating_sub(c.synced_to)
     ))
 }
 

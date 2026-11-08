@@ -2747,6 +2747,91 @@ and once as an old binary (its history is refused). The second test adopts an ol
 shows the lease stopping a node whose mirrors go dark. `standby_promote.rs` covers the same
 rules in process.
 
+## 5h-ter. Off-box backups: what the DA mirror does not carry (8 Nov 2026)
+
+Built on `infra-operators`, **not deployed**. A standby rebuilds the ledger from its
+replica's copy of the DA (§5h-bis). These files are not on the mirror, and a promoted
+node without them loses something:
+
+| file (in the node's data dir) | without it |
+|---|---|
+| `chain-<id>.deposit-accounts` | deposit addresses handed out to accounts that never registered are not recognised; their deposits are held as unattributed |
+| `chain-<id>.exits-inflight` | exits broadcast and not yet confirmed are forgotten (the promotion's Zcash scan still stops on a vault send it cannot explain) |
+| `chain-<id>.bridge`, `.pending` | the deposit bridge's cursor and pending credits |
+| `chain-<id>.bridge-reveals`, `.deposit-watch` | watched deposit codes |
+| `chain-<id>.unattributed` | the list of vault money held for a human |
+| `chain-<id>.anchor-demand`, `.history`, `sale-*.json`, `forced-<id>-*.pending` | anchor requests, market history, sale state, pending forced intents |
+| `notes-<id>-orchard.tree`, `notes-<id>-ironwood.tree` | **the vault's note trees.** See below: without them the vault's older notes are not spendable |
+| outside it: `ZYN_EXIT_REVEALS`, the attributions file, `ZYN_VAULT_PUBLIC`, `ZYN_SOL_STATE` / `ZYN_ETH_STATE` / `ZYN_BTC_STATE` | where exits pay, operator attributions, the vault's public package, the bridges' in-flight exits and proposals |
+
+Note: the standby report called the register `chain-26460.issued`. It is
+`chain-26460.deposit-accounts` (`issued_path` in `zyn-object-node`).
+
+### The note trees: restore a verified snapshot, never rebuild
+
+A rebuild from the vault's birth is not hours, it is days. The node's own comment
+says a 200-block scan step "can run for the better part of an hour" on Contabo, about
+13 s a block. The mainnet vault was born at 3,479,600. Since NU7 (3,543,405) Zcash
+makes about 3,456 blocks a day, so the tip on 8 Nov is around 3,553,000: some 74,000
+blocks, or about 11 days at that rate, and growing by about half a day each day.
+
+There is a second reason. Mainnet's trees were **copied from the AMM chain at the
+tip** (§5f-quinquies), and a fresh node seeds them from Zebra's frontier at
+`ZYN_BRIDGE_FROM_HEIGHT`. A rebuild from there does not hold the vault notes received
+before that height, so they could not be spent.
+
+So the trees come back from the backup and are **checked, not trusted**:
+`zyn-standby check-notes` compares each tree's root at its height with
+`z_gettreestate` from the standby's own Zebra. The node makes the same check when it
+starts (`boot::open_note_trees`) and resumes from the trees only if the roots match.
+From an hourly backup it then walks at most about 150 blocks.
+
+### Set it up (on Contabo, for 26460)
+
+1. **The offline key**, on a machine that is not a server (your laptop):
+   `zyn-seal keygen ~/zyn-backup-26460.key`. Keep the file on a USB stick and on
+   paper (64 hex characters). Give the servers only the public line it prints.
+2. `install -m 755 zyn-seal ops/backup/zyn-backup ops/backup/zyn-restore /usr/local/bin/`
+3. `/etc/zyn/backup-26460.env` (mode 600) from `ops/backup/backup.env.example`: the
+   data dir, the extras, `ZYN_BACKUP_TO=<the public line>`, and `ZYN_BACKUP_DEST`.
+   `dir:` is for a mounted disk, `rclone:` for object storage, `scp:` for another
+   host with a key that can only write there (`command="internal-sftp"` in a chroot)
+   and a pinned host key.
+4. `zyn-backup --env /etc/zyn/backup-26460.env --dry-run` lists what it would send.
+   Then install `zyn-backup@.service` and `zyn-backup@.timer`, and run
+   `systemctl enable --now zyn-backup@26460.timer` (hourly).
+5. Watch `/var/lib/zyn/backup/last-ok-26460`: one line per successful run (time,
+   name, files, bytes). An alert on its age belongs in the dead-man checks.
+
+Env files hold secrets (the DA key, bridge seeds) and are **not** backed up by
+default (`ZYN_BACKUP_INCLUDE_ENV=no`). Keep them in your password manager. Set it to
+`yes` with `ZYN_BACKUP_ENV_FILES` if you want them in the sealed backup as well.
+
+### Restore into a standby
+
+```
+# where the offline key is (or bring the key to the standby for this one command):
+zyn-restore stage --from rclone:<remote>:<path>/zyn-backup-26460-<time>.zsl \
+    --identity ~/zyn-backup-26460.key --stage /var/lib/zyn/restore-26460
+# on the standby, with its own Zebra:
+ZYN_CHAIN_ID=26460 ZYN_VAULT_NOTES=/var/lib/zyn/restore-26460/data zyn-standby check-notes
+# the promotion reads the trees for its Zcash scan (ZYN_VAULT_NOTES in its env file):
+ops/standby-promote.sh --env ~/standby-26460.env --execute --custody-rotated
+# then into what the promotion wrote:
+zyn-restore into --stage /var/lib/zyn/restore-26460 --data-dir <ZYN_DATA_DIR> --chain 26460 --extras-root /
+```
+
+`stage` opens the backup with the offline key and checks every file against the
+manifest. A wrong key, an altered file, or a file not in the manifest stops it.
+`into` restores only into a promoted data directory, never overwrites a file the
+promotion wrote, never restores a halt file, and refuses a backup for another chain.
+The backup may be up to an hour older than the crash. Deposit addresses handed out in
+that hour are missing (their deposits are held, not lost), and exits paid in that hour
+are what the promotion's Zcash scan exists to catch.
+
+Rehearsed by `cargo test -p zynzapd --test backup_restore` (the real scripts and
+`zyn-seal`).
+
 ## 5f. The mainnet vault, generated distributed (10 Sep 2026)
 
 DECISIONS §42. The key was never whole on any machine, at creation or since —

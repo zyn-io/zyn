@@ -1191,6 +1191,46 @@ impl VaultSpendScan {
     }
 }
 
+/// What a vault note-tree snapshot holds, once checked against Zcash.
+#[derive(Debug, PartialEq, Eq)]
+pub struct TreeCheck {
+    pub synced_to: u64,
+    pub notes: usize,
+    pub held_zat: u64,
+}
+
+/// Check restored note trees (`notes-<chain>-<pool>.tree`, from a backup)
+/// against Zcash: both stop at the same height, and each tree's root there is
+/// the root a Zcash node reports for that pool at that height. A tree that
+/// passes is the chain's tree, so the node resumes from it instead of
+/// rebuilding from the vault's birth (`boot::open_note_trees` makes the same
+/// check at start). What it holds, the vault's own notes, is only as good as
+/// the backup: a held note the chain later shows spent is dropped then.
+pub fn check_trees(
+    orchard: &zyn_custody::notes::NoteStore,
+    ironwood: &zyn_custody::notes::NoteStore,
+    root_at: impl Fn(u64, orchard::ValuePool) -> Result<[u8; 32], String>,
+) -> Result<TreeCheck, String> {
+    let (Some(a), Some(b)) = (orchard.synced_to(), ironwood.synced_to()) else {
+        return Err("a note tree has no synced height".into());
+    };
+    if a != b {
+        return Err(format!("the Orchard tree stops at {a} and the Ironwood tree at {b}: they are fed together and must stop together"));
+    }
+    for (pool, store) in [(orchard::ValuePool::Orchard, orchard), (orchard::ValuePool::Ironwood, ironwood)] {
+        let want = root_at(a, pool).map_err(|e| format!("the {pool:?} root at {a}: {e}"))?;
+        match store.root_bytes() {
+            // An empty tree below a pool's activation has no root to compare.
+            None if store.appended() == 0 => {}
+            Some(r) if r == want => {}
+            Some(r) => return Err(format!("the {pool:?} tree's root at {a} is {}, and Zcash says {}: not this chain's tree", hex(&r), hex(&want))),
+            None => return Err(format!("the {pool:?} tree has commitments and no root")),
+        }
+    }
+    let held: Vec<&zyn_custody::notes::HeldNote> = orchard.held().chain(ironwood.held()).collect();
+    Ok(TreeCheck { synced_to: a, notes: held.len(), held_zat: held.iter().map(|h| h.value()).sum() })
+}
+
 /// Vault spends past the base that this history does not explain. Anything
 /// here is money the old sequencer moved that the standby does not know
 /// about: an anchor whose bundle never reached a mirror (and any exits it
@@ -1525,5 +1565,26 @@ mod tests {
         let h2 = handoff(2, 20, h1.id(), 0x52, 0xF1);
         t.accept(h2).unwrap();
         pin.check(&t).unwrap();
+    }
+
+    /// Restored trees are checked against Zcash's roots before anything
+    /// resumes from them.
+    #[test]
+    fn restored_note_trees_must_have_zcashs_root() {
+        let keys = zyn_custody::shielded::VaultKeys::from_spending_key([7u8; 32]).unwrap();
+        let (store, _) = vault_with_note(keys.fvk(), 50_000, 3);
+        let root = store.root_bytes().unwrap();
+        let empty = zyn_custody::notes::NoteStore::empty_at(100);
+        let empty_root = empty.root_bytes().unwrap_or([0; 32]);
+        let good = |_: u64, p: orchard::ValuePool| Ok(if p == orchard::ValuePool::Orchard { root } else { empty_root });
+        let c = check_trees(&store, &empty, good).unwrap();
+        assert_eq!(c, TreeCheck { synced_to: 100, notes: 1, held_zat: 50_000 });
+        let e = check_trees(&store, &empty, |_, _| Ok([9; 32])).unwrap_err();
+        assert!(e.contains("not this chain's tree"), "{e}");
+        let e = check_trees(&store, &zyn_custody::notes::NoteStore::empty_at(90), good).unwrap_err();
+        assert!(e.contains("must stop together"), "{e}");
+        let e = check_trees(&store, &empty, |_, _| Err("no answer".into())).unwrap_err();
+        assert!(e.contains("no answer"), "{e}");
+        assert!(check_trees(&zyn_custody::notes::NoteStore::new(), &empty, good).is_err());
     }
 }
