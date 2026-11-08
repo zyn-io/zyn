@@ -9,6 +9,7 @@ import { clockedEpoch } from './core.js';
 import { hex, rpcPost, scan, signedFrame, submitSigned, unhex } from './object.js';
 import * as mk from './market.js';
 import { officialSet, unverifiedBridged } from './official.js';
+import { lockedCommitmentsOf } from './offline.js';
 
 /// Epochs a signature stays valid. Long enough to survive a slow submit,
 /// short enough that a frame found later is useless.
@@ -502,7 +503,14 @@ export async function loadOffers(config) {
 /// items (asked by asset, which says nothing a listing does not).
 export async function loadHoldings(config, identity, offers) {
   const published = await call(config, 'zyn_published');
-  const { held, balances, gone } = scan(published, { secret: identity.viewing, nkey: identity.nullifier, owner: identity.account });
+  const scanned = scan(published, { secret: identity.viewing, nkey: identity.nullifier, owner: identity.account });
+  const { gone } = scanned;
+  // A note locked to a witness for offline payments moves only through the
+  // witness: never an input here, nor counted as spendable (WAL-10).
+  const locked = lockedCommitmentsOf(globalThis.localStorage, config.chain, identity.accountHex);
+  const held = scanned.held.filter((h) => !locked.has(h.commitment));
+  const balances = new Map();
+  for (const h of held) balances.set(h.asset, (balances.get(h.asset) || 0n) + h.amount);
   const items = new Map();
   for (const o of offers) if (o.serial >= 0) items.set(o.asset, { collection: o.collection, serial: o.serial });
   const unknown = [...new Set(held.map((h) => h.asset))].filter((a) => a !== config.zecAsset && !items.has(a));

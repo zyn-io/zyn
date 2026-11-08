@@ -550,6 +550,23 @@ export function lockPlan(held, want, { maxNotes = 16, budget = 20_000 } = {}) {
   return sum >= want ? { picked, sum, exact: false } : null;
 }
 
+// --- What is locked, for every page of this wallet (WAL-10) ---------------------
+
+/// Where this wallet's offline state lives: one key per chain and account,
+/// read by the wallet page, Connect and the native browser alike (one origin).
+export const offlineKey = (chain, account) => `nap.offline.${chain}.${account}`;
+
+/// The commitments locked to a witness, from that store: never inputs to an
+/// ordinary spend (the chain refuses them: "that note is locked to a witness").
+export function lockedCommitmentsOf(storage, chain, account) {
+  try {
+    const s = JSON.parse(storage?.getItem(offlineKey(chain, account)) || '{}');
+    return new Set((Array.isArray(s.coins) ? s.coins : []).map((c) => c?.commitment).filter((c) => typeof c === 'string'));
+  } catch {
+    return new Set();
+  }
+}
+
 // --- The queue -----------------------------------------------------------------
 
 /// Payments signed or received offline, waiting for a connection. Kept in

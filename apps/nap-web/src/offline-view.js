@@ -8,7 +8,7 @@ import QRCode from 'qrcode';
 import { x25519 } from '@noble/curves/ed25519.js';
 import { hex, nullifierOf, unhex } from './object.js';
 import {
-  MARGIN, askWitnesses, buildBody, fetchLockProof, lockIntent, noteCommitment, offlineQueue, openReceived,
+  MARGIN, offlineKey, askWitnesses, buildBody, fetchLockProof, lockIntent, noteCommitment, offlineQueue, openReceived,
   paymentRequest, signPayment, signedRequest, syncQueue, syncRoots, verifyPackage,
 } from './offline.js';
 
@@ -61,7 +61,7 @@ export function offlineSection() {
 /// parseAmount(text) → WAD bigint, wadText(wad), storage.
 export function bindOffline(ctx) {
   const { config, identity, root, storage } = ctx;
-  const base = `nap.offline.${config.chain}.${identity.accountHex}`;
+  const base = offlineKey(config.chain, identity.accountHex);
   const queue = offlineQueue(storage, `${base}.queue`);
   const load = () => { try { return JSON.parse(storage.getItem(base) || '{}'); } catch { return {}; } };
   const save = (s) => { try { storage.setItem(base, JSON.stringify(s)); } catch { /* this tab only */ } };
