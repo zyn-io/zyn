@@ -14,8 +14,10 @@ import * as ed from '@noble/ed25519';
 import { sha256 } from '@noble/hashes/sha2.js';
 import {
   accountOf, commitment, concatBytes, hex, i128Bytes, leaf, nullifierOf, objectCall,
-  openNote, sealNote, signingPayload, submitSigned, u32be, u64be, vmId,
+  openNote, rpcPost, sealNote, signingPayload, u32be, u64be, vmId,
 } from './object.js';
+import { decodeIntent, describe, typedIntent } from './typed-intent.js';
+import { checkedUrl } from './secure-url.js';
 import { verifyStrict } from './ed25519-strict.js';
 
 const te = new TextEncoder();
@@ -300,6 +302,43 @@ async function walk({ chain, proofs, steps, roots, now, margin, maxIo, expected 
   return { expiresAt: lastExpiry, witness: set.id, bond: set.bond, threshold: set.threshold, keys: set.keys.length };
 }
 
+// --- The clock offline (WAL-5) ------------------------------------------------
+
+/// The shortest an epoch can take, in milliseconds. An epoch seals after 10 s
+/// or as soon as 64 intents fill it, so time since a sync is counted at this,
+/// the fastest rate: the chain can be no further on than that.
+export const MIN_EPOCH_MS = 1_000;
+/// The nominal epoch, for showing a local time.
+export const EPOCH_MS = 10_000;
+/// Roots synced longer ago than this are too old to judge a payment by: the
+/// margin, at the fastest rate, so the worst-case advance stays inside it.
+export const MAX_ROOTS_AGE_MS = Number(MARGIN) * MIN_EPOCH_MS;
+
+/// The latest epoch the chain can be at now, offline: its epoch at the last
+/// sync (the node's own, not the newest root's) plus the time since at the
+/// fastest rate. `{ now }`, or `{ stale }` with why the holder must sync
+/// first: never synced, synced too long ago, or a clock behind the sync.
+export function offlineNow(synced, nowMs = Date.now(), { maxAgeMs = MAX_ROOTS_AGE_MS, minEpochMs = MIN_EPOCH_MS } = {}) {
+  const epoch = Number(synced?.epoch);
+  const at = Number(synced?.at);
+  if (!Array.isArray(synced?.roots) || !synced.roots.length || !Number.isSafeInteger(epoch) || epoch < 0 || !Number.isFinite(at)) {
+    return { stale: 'This wallet has not synced. Sync first.' };
+  }
+  const age = nowMs - at;
+  if (age < 0) return { stale: 'This device\'s clock is behind its last sync. Check the clock, then sync first.' };
+  if (age > maxAgeMs) return { stale: `Last synced ${Math.round(age / 60_000)} min ago; a payment is checked against a sync from the last ${Math.round(maxAgeMs / 60_000)} min. Sync first.` };
+  return { now: BigInt(epoch) + BigInt(Math.ceil((age + 1000) / minEpochMs)) };
+}
+
+/// About when epoch `e` falls, on this device's clock, from the last sync at
+/// the nominal rate (it may come sooner). A Date, or null.
+export function epochTime(synced, e, epochMs = EPOCH_MS) {
+  const epoch = Number(synced?.epoch);
+  const at = Number(synced?.at);
+  if (!Number.isFinite(epoch) || !Number.isFinite(at)) return null;
+  return new Date(at + (Number(e) - epoch) * epochMs);
+}
+
 // --- Paying -------------------------------------------------------------------
 
 /// What a recipient shows to be paid: the note they want, the nullifier
@@ -389,6 +428,9 @@ export async function askWitnesses(urls, requestBytes, threshold, { fetchImpl = 
   for (const url of urls) {
     let r = null;
     try {
+      // The request carries each note's opening: never over plain http to
+      // another machine (WAL-12).
+      checkedUrl(url, 'A witness address');
       const res = await fetchImpl(`${url.replace(/\/$/, '')}/cosign`, { method: 'POST', headers: { 'content-type': 'application/octet-stream' }, body: requestBytes, signal: AbortSignal.timeout(5000) });
       r = decodeResponse(new Uint8Array(await res.arrayBuffer()));
     } catch (e) { why.push(`${url}: ${e.message}`); continue; }
@@ -407,6 +449,105 @@ export async function signPayment({ chain, identity, body, cert, validUntil }) {
   const payload = signingPayload(chain, validUntil, intent);
   const signature = await ed.signAsync(payload, identity.secretKey);
   return hex(concatBytes(te.encode('ZYNAUTH1'), u8(1), u32be(chain), vmId(), u64be(validUntil), u8(1), u8(1), identity.publicKey, signature, u32be(intent.length), intent));
+}
+
+/// A pasted payment request, checked before anything is built from it
+/// (WAL-3): this chain, the witness set here, ZEC, an amount above zero and
+/// well-formed ids. Returns it, or throws a plain sentence.
+export function checkRequest(req, { chain, zecAsset, witness }) {
+  const h = (x) => typeof x === 'string' && /^[0-9a-f]{64}$/.test(x);
+  if (!req || typeof req !== 'object' || req.v !== 1) throw new Error('That is not a payment request.');
+  if (req.chain !== chain) throw new Error('That request is for another chain.');
+  if (req.witness !== witness) throw new Error('That request names another witness.');
+  const n = req.note;
+  if (!n || typeof n !== 'object' || ![n.asset, n.owner, n.nonce, req.nullifier, req.viewing].every(h)) throw new Error('That request is malformed.');
+  if (n.asset !== zecAsset) throw new Error('That request asks for an asset other than ZEC.');
+  if (typeof n.amount !== 'string' || !/^[1-9]\d{0,37}$/.test(n.amount)) throw new Error('That request\'s amount is not above zero.');
+  if (/^0+$/.test(n.nonce)) throw new Error('That request is malformed.');
+  return req;
+}
+
+/// The S13 card for an offline payment: every field of the witnessed spend
+/// it will sign (`typedIntent`, the countersignatures still to come), and the
+/// facts a holder decides on, in full.
+export function payCard({ identity, body, validUntil, labels = {}, wadText = String, synced }) {
+  const bytes = witnessedSpendIntent(body, []);
+  const shown = describe(typedIntent(bytes), { me: identity.accountHex, ...labels, validUntilEpoch: validUntil });
+  const [to, change] = body.outputs;
+  const when = epochTime(synced, validUntil);
+  return {
+    title: 'Pay offline',
+    facts: [
+      ['Amount', `${wadText(BigInt(to.note.amount))} ZEC`],
+      ['To Zyn account', to.note.owner],
+      ['Witness', body.witness],
+      ['Change back to you', change ? `${wadText(BigInt(change.note.amount))} ZEC, locked to the same witness` : 'none'],
+      ['Valid until', `epoch ${validUntil}${when ? ` (about ${when.toLocaleString()})` : ''}`],
+    ],
+    rows: shown.rows,
+    note: 'Once the witness countersigns, this payment cannot be taken back. It is final once anyone syncs it before it expires.',
+    body: bodyBytes(body),
+  };
+}
+
+/// Pay a request offline (WAL-3, WAL-11): build the body, show the holder
+/// `payCard` through `review`, and only if it answers true sign the request,
+/// gather the witness quorum and sign the final frame, over exactly the body
+/// shown. Returns `{ frame, pkg, body, picked, validUntil }`.
+export async function payOffline({ chain, identity, ownViewing, coins, request, witnessUrls, review, labels, wadText, synced, fetchImpl }) {
+  const { body, picked } = buildBody({ identity, ownViewing, coins, request });
+  const validUntil = BigInt(Math.min(...picked.map((c) => Number(c.lock.expires_at_epoch))));
+  const card = payCard({ identity, body, validUntil, labels, wadText, synced });
+  if ((await review(card)) !== true) throw new Error('Not paid. Nothing was signed.');
+  if (hex(bodyBytes(body)) !== hex(card.body)) throw new Error('The payment changed after you reviewed it. Nothing was signed.');
+  const proofs = [];
+  const hops = [];
+  for (const c of picked) {
+    if (c.proof) proofs.push({ proof: c.proof, note: c.note });
+    for (const p of c.origin?.proofs || []) if (!proofs.some((x) => x.proof.commitment === p.proof.commitment)) proofs.push(p);
+    for (const h of c.origin?.hops || []) if (!hops.some((x) => x.frame === h.frame)) hops.push(h);
+  }
+  const threshold = (proofs[0]?.proof?.bond?.threshold) || 1;
+  const signed = await signedRequest({ chain, identity, proofs, hops, body });
+  const cert = await askWitnesses(witnessUrls, signed, threshold, fetchImpl ? { fetchImpl } : {});
+  const frame = await signPayment({ chain, identity, body, cert, validUntil });
+  if (hex(parseFrame(frame).intent) !== hex(witnessedSpendIntent(body, cert))) throw new Error('The signed payment is not the one reviewed.');
+  return { frame, pkg: { proofs, hops: [...hops, { body, cert, frame }] }, body, picked, validUntil };
+}
+
+/// Which notes to lock for `want` (WAL-7): exactly `want` when some notes add
+/// up to it (fewest notes first), else the smallest total above it. Returns
+/// `{ picked, sum, exact }`, or null when the notes do not reach `want`.
+export function lockPlan(held, want, { maxNotes = 16, budget = 20_000 } = {}) {
+  want = big(want);
+  if (want <= 0n) return null;
+  const notes = [...held].filter((h) => big(h.amount) > 0n).sort((a, b) => (big(b.amount) > big(a.amount) ? 1 : big(b.amount) < big(a.amount) ? -1 : 0));
+  const total = notes.reduce((t, h) => t + big(h.amount), 0n);
+  if (total < want) return null;
+  const single = notes.filter((h) => big(h.amount) === want);
+  if (single.length) return { picked: [single[0]], sum: want, exact: true };
+  // A bounded search for an exact sum, fewest notes first.
+  let steps = 0;
+  let found = null;
+  const search = (from, left, chosen, size) => {
+    if (found || ++steps > budget) return;
+    if (left === 0n) { found = [...chosen]; return; }
+    if (chosen.length >= size) return;
+    for (let i = from; i < notes.length && !found; i++) {
+      const a = big(notes[i].amount);
+      if (a > left) continue;
+      chosen.push(notes[i]); search(i + 1, left - a, chosen, size); chosen.pop();
+    }
+  };
+  for (let size = 2; size <= Math.min(maxNotes, notes.length) && !found && steps <= budget; size++) search(0, want, [], size);
+  if (found) return { picked: found, sum: want, exact: true };
+  // No exact sum: the smallest single note above, else the largest first.
+  const above = notes.filter((h) => big(h.amount) > want);
+  if (above.length) { const h = above[above.length - 1]; return { picked: [h], sum: big(h.amount), exact: false }; }
+  const picked = [];
+  let sum = 0n;
+  for (const h of notes) { if (sum >= want || picked.length >= maxNotes) break; picked.push(h); sum += big(h.amount); }
+  return sum >= want ? { picked, sum, exact: false } : null;
 }
 
 // --- The queue -----------------------------------------------------------------
@@ -430,40 +571,170 @@ export function offlineQueue(storage, key) {
   };
 }
 
+/// No answer from the chain: no connection, a gateway error, an unreadable
+/// reply. The payment stays queued and is sent again on the next sync.
+export class OfflineError extends Error {}
+/// The chain answered and said no. `reason` is its words.
+export class RefusedError extends Error {
+  constructor(reason) { super(reason); this.reason = reason; }
+}
+
+/// Send one signed frame through the holders' door, telling "no answer"
+/// (`OfflineError`) apart from "refused" (`RefusedError`). Resolves to the
+/// node's result (`{ receipts_json, receipts }`).
+export async function submitQueued(rpcUrl, frame, { post = rpcPost } = {}) {
+  let response;
+  try {
+    response = await post(rpcUrl, { jsonrpc: '2.0', id: 1, method: 'zyn_submitSigned', frame: hex(frame) });
+  } catch (e) {
+    throw new OfflineError(e?.message || 'No connection');
+  }
+  if (!response?.ok) throw new OfflineError(`The chain answered HTTP ${response?.status}`);
+  let body;
+  try { body = await response.json(); } catch { throw new OfflineError('The chain sent an answer that is not JSON'); }
+  if (body?.error) throw new RefusedError(String(body.error.message || 'refused'));
+  if (!body || typeof body.result !== 'object' || body.result === null) throw new OfflineError('The chain sent no result');
+  return body.result;
+}
+
+/// The node answered "already applied": it has taken this exact frame before
+/// and keeps no receipt to read back, so whether it applied is not known here.
+const REPLAYED = /^already applied/;
+/// A door that will take it later: rate limits, a paused lending clock.
+const BUSY = /try again/;
+const isOffline = (err) => !(err instanceof RefusedError) && err?.refused !== true;
+const reasonOf = (err) => String(err?.reason ?? err?.message ?? '');
+
+/// The receipt items in a node's answer: `receipts_json` (version 1), else
+/// the older Debug text, read for the two receipts a witnessed spend gives.
+/// Null when neither can be read.
+export function receiptItems(result) {
+  const j = result?.receipts_json;
+  if (j !== undefined) return j?.version === 1 && Array.isArray(j.items) ? j.items : null;
+  const text = typeof result?.receipts === 'string' ? result.receipts : null;
+  if (text === null) return null;
+  const items = [];
+  for (const m of text.matchAll(/Refused\("((?:[^"\\]|\\.)*)"\)/g)) items.push({ type: 'Refused', reason: m[1] });
+  const list = (s) => [...s.matchAll(/\[([\d, ]+)\]/g)].map((g) => g[1].split(',').map((x) => Number(x.trim())))
+    .filter((b) => b.length === 32 && b.every((x) => Number.isInteger(x) && x >= 0 && x < 256)).map((b) => hex(Uint8Array.from(b)));
+  for (const m of text.matchAll(/WitnessSpent \{ spent: (\[(?:\[[\d, ]*\](?:, )?)*\]), created: (\[(?:\[[\d, ]*\](?:, )?)*\]) \}/g)) {
+    items.push({ type: 'WitnessSpent', spent: list(m[1]), created: list(m[2]) });
+  }
+  return items;
+}
+
+/// What this frame's witnessed spend retires and creates, read from the
+/// frame itself: the receipt that settles it must name exactly these.
+export function frameEffects(frame) {
+  const f = parseFrame(frame);
+  if (!f) return null;
+  try {
+    const { name, fields } = decodeIntent(f.intent);
+    if (name !== 'WitnessedSpend') return null;
+    return {
+      spent: fields.body.inputs.map((i) => i.nullifier),
+      created: fields.body.outputs.map((o) => commitOf(o.output.note)),
+    };
+  } catch { return null; }
+}
+
+/// The chain's verdict on `frame` from its answer: refused (with why), synced
+/// only when a WitnessSpent receipt names exactly this frame's nullifiers and
+/// notes, else unconfirmed.
+export function verdict(frame, result) {
+  const items = receiptItems(result);
+  if (!items) return { state: 'unconfirmed', why: 'the chain\'s answer carries no receipt Nap can read' };
+  const refused = items.find((x) => x?.type === 'Refused');
+  if (refused) return { state: 'refused', why: String(refused.reason ?? '') };
+  const want = frameEffects(frame);
+  const same = (a, b) => Array.isArray(a) && a.length === b.length && a.every((x, i) => x === b[i]);
+  if (want && items.some((x) => x?.type === 'WitnessSpent' && same(x.spent, want.spent) && same(x.created, want.created))) return { state: 'synced' };
+  return { state: 'unconfirmed', why: 'the receipt does not name this payment' };
+}
+
 /// Submit every queued payment, in the order it was queued: a hop that
-/// spends a note an earlier hop made must follow it. A rejection is kept
-/// with its reason; it is not retried.
-export async function syncQueue(queue, rpcUrl, { submit = submitSigned } = {}) {
+/// spends a note an earlier hop made must follow it.
+/// - No answer stops the sync; everything stays queued for the next one.
+/// - A refusal is kept with the chain's reason and stops blocking: the next
+///   payment is sent. A payment built on a refused one is refused with it.
+/// - A busy door ("try again") leaves that one queued and goes on.
+/// - "Synced" needs the chain's receipt for that exact frame. "Already
+///   applied" has none, so it reads unconfirmed, never synced (WAL-2, WAL-4).
+export async function syncQueue(queue, rpcUrl, { submit = submitQueued } = {}) {
   const done = [];
+  const refusedFrames = new Set(queue.list().filter((e) => e.state === 'refused').map((e) => e.frame));
+  const mark = (e, patch) => {
+    queue.set(e.frame, patch);
+    if (patch.state === 'refused') refusedFrames.add(e.frame);
+    done.push({ frame: e.frame, ...patch });
+  };
+  const frameBytes = (f) => { try { return parseFrame(f) ? unhexStrict(f) : null; } catch { return null; } };
   for (const e of queue.list()) {
     if (e.state !== 'queued') continue;
+    const main = frameBytes(e.frame);
+    const before = (e.before || []).map(frameBytes);
+    if (!main || before.some((b) => !b)) { mark(e, { state: 'refused', why: 'this is not a signed payment Nap can send' }); continue; }
+    const dead = (e.before || []).find((f) => refusedFrames.has(f));
+    if (dead) { mark(e, { state: 'refused', why: 'a payment it builds on was refused' }); continue; }
     try {
       // The hops this payment builds on go first. Each is someone's own
-      // queued payment too, so one that already landed is no error here.
-      for (const f of e.before || []) {
-        try { await submit(rpcUrl, unhexStrict(f)); } catch (err) { if (!/already applied/.test(err.message)) throw err; }
+      // queued payment too, so one that already landed is no error here;
+      // this payment's own receipt shows whether they did.
+      let blocked = null;
+      for (const f of before) {
+        try {
+          const v = verdict(hex(f), await submit(rpcUrl, f));
+          if (v.state === 'refused') { blocked = { state: 'refused', why: `a payment it builds on was refused: ${v.why}` }; break; }
+        } catch (err) {
+          if (isOffline(err)) throw err;
+          const why = reasonOf(err);
+          if (REPLAYED.test(why)) continue;
+          blocked = BUSY.test(why) ? { state: 'queued', why } : { state: 'refused', why: `a payment it builds on was refused: ${why}` };
+          break;
+        }
       }
-      let receipts = '';
+      if (blocked) { mark(e, blocked); continue; }
+      let result;
       try {
-        receipts = String((await submit(rpcUrl, unhexStrict(e.frame)))?.receipts || '');
+        result = await submit(rpcUrl, main);
       } catch (err) {
-        if (!/already applied/.test(err.message)) throw err;
-      }
-      const refused = /Refused\("([^"]*)"\)/.exec(receipts);
-      if (refused) {
-        queue.set(e.frame, { state: 'refused', why: refused[1] });
-        done.push({ frame: e.frame, state: 'refused', why: refused[1] });
+        if (isOffline(err)) throw err;
+        const why = reasonOf(err);
+        if (REPLAYED.test(why)) mark(e, { state: 'unconfirmed', why: 'the chain had already taken this payment and keeps no receipt to read back' });
+        else if (BUSY.test(why)) mark(e, { state: 'queued', why });
+        else mark(e, { state: 'refused', why });
         continue;
       }
-      queue.set(e.frame, { state: 'synced', syncedAt: Date.now() });
-      done.push({ frame: e.frame, state: 'synced' });
+      const v = verdict(e.frame, result);
+      mark(e, v.state === 'synced' ? { state: 'synced', syncedAt: Date.now() } : v);
     } catch (err) {
-      // No connection: stays queued, and so does everything after it.
-      done.push({ frame: e.frame, state: 'queued', why: err.message });
+      // No answer: this stays queued, and so does everything after it.
+      done.push({ frame: e.frame, state: 'queued', why: err.message, offline: true });
       break;
     }
   }
   return done;
+}
+
+/// Bring the locked notes in line with what the queue learned (WAL-7). A
+/// payment this wallet sent that the chain refused spent nothing: its notes
+/// come back, and the change it would have made goes. A received payment the
+/// chain refused made nothing: its note goes. Returns the new coin list and
+/// the entries it settled (to mark, so it happens once).
+export function settleCoins(coins, entries) {
+  let out = [...(coins || [])];
+  const settled = [];
+  for (const e of entries || []) {
+    if (e.state !== 'refused' || e.settled) continue;
+    if (e.role === 'sent') {
+      if (e.change) out = out.filter((c) => c.commitment !== e.change);
+      for (const c of e.restore || []) if (!out.some((x) => x.commitment === c.commitment)) out.push(c);
+    } else if (e.role === 'received' && e.commitment) {
+      out = out.filter((c) => c.commitment !== e.commitment);
+    }
+    settled.push(e.frame);
+  }
+  return { coins: out, settled };
 }
 
 /// The snapshot roots to check payments against, synced while online.

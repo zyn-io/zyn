@@ -9,10 +9,11 @@ import { dirname, join } from 'node:path';
 import * as ed from '@noble/ed25519';
 
 import { hex, unhex } from '../src/object.js';
+import { checkedUrl } from '../src/secure-url.js';
 import {
-  WITNESS_PROGRAM, askWitnesses, bodyBytes, bodyDigest, buildBody, checkShape, cosignMessage, decodeResponse,
-  lockIntent, offlineQueue, openReceived, parseFrame, paymentRequest, requestMessage, signPayment, signedRequest,
-  syncQueue, unlockIntent, verifyLockProof, verifyPackage, witnessId, witnessedSpendIntent,
+  OfflineError, RefusedError, WITNESS_PROGRAM, askWitnesses, bodyBytes, bodyDigest, buildBody, checkShape, cosignMessage, decodeResponse,
+  lockIntent, noteCommitment, offlineQueue, openReceived, parseFrame, paymentRequest, requestMessage, settleCoins, signPayment, signedRequest,
+  MARGIN, checkRequest, lockPlan, offlineNow, payOffline, submitQueued, syncQueue, unlockIntent, verifyLockProof, verifyPackage, witnessId, witnessedSpendIntent,
 } from '../src/offline.js';
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -132,43 +133,124 @@ test('witness answers decode, and a quorum is gathered from local peers', async 
   const seen = [];
   const fetchImpl = async (url, init) => {
     seen.push(init.headers['content-type']);
-    if (url.startsWith('http://down')) throw new Error('unreachable');
-    return { arrayBuffer: async () => answers[url[7]].buffer.slice(0) };
+    if (url.startsWith('https://down')) throw new Error('unreachable');
+    return { arrayBuffer: async () => answers[url[8]].buffer.slice(0) };
   };
-  const cert = await askWitnesses(['http://down', 'http://a', 'http://b'], new Uint8Array(3), 2, { fetchImpl });
+  const cert = await askWitnesses(['https://down', 'https://a', 'https://b'], new Uint8Array(3), 2, { fetchImpl });
   assert.deepEqual(cert.map((c) => c.index), [0, 2]);
   assert.ok(seen.every((t) => t === 'application/octet-stream'), 'a type browsers preflight');
-  await assert.rejects(askWitnesses(['http://a'], new Uint8Array(3), 2, { fetchImpl }), /Only 1 of 2/);
+  await assert.rejects(askWitnesses(['https://a'], new Uint8Array(3), 2, { fetchImpl }), /Only 1 of 2/);
   answers.c = conflict;
-  await assert.rejects(askWitnesses(['http://c'], new Uint8Array(3), 1, { fetchImpl }), /already countersigned/);
+  await assert.rejects(askWitnesses(['https://c'], new Uint8Array(3), 1, { fetchImpl }), /already countersigned/);
 });
 
-test('queued payments submit in order on reconnect, and a refusal is kept with its reason', async () => {
-  const store = new Map();
-  const storage = { getItem: (k) => store.get(k) ?? null, setItem: (k, x) => store.set(k, x) };
-  const q = offlineQueue(storage, 'q');
-  q.add({ frame: 'aa', role: 'received' });
-  q.add({ frame: 'bb', role: 'received', before: ['aa'] });
-  q.add({ frame: 'cc', role: 'sent' });
-  q.add({ frame: 'aa', role: 'received' });
+// Distinct real frames over the fixture's body, and the receipt the chain
+// gives when one applies.
+const frames = await Promise.all([10000n, 9999n, 9998n].map((validUntil) => signPayment({ chain: v.chain, identity: payer, body: v.body, cert: v.cert, validUntil })));
+const applied = { receipts_json: { version: 1, items: [{ type: 'WitnessSpent', spent: [v.nullifier], created: v.body.outputs.map((o) => noteCommitment(o.note)) }] } };
+const memStore = () => { const m = new Map(); return { getItem: (k) => m.get(k) ?? null, setItem: (k, x) => m.set(k, x) }; };
+
+test('WAL-2: one frame the chain refuses does not stall the payments queued after it', async () => {
+  // The reviewer's PoC: a refused head of the queue (a torsioned signature,
+  // an expired frame) used to be retried first forever.
+  const q = offlineQueue(memStore(), 'q');
+  q.add({ frame: frames[0], role: 'received' });
+  q.add({ frame: frames[1], role: 'received' });
+  const sent = [];
+  const submit = async (_u, f) => {
+    sent.push(hex(f));
+    if (hex(f) === frames[0]) throw new RefusedError('refused: BadSignature');
+    return applied;
+  };
+  for (let i = 0; i < 5; i++) await syncQueue(q, 'rpc', { submit });
+  assert.deepEqual([...new Set(sent)], [frames[0], frames[1]], 'the second payment is sent');
+  assert.equal(sent.filter((f) => f === frames[0]).length, 1, 'a refusal is not retried');
+  assert.deepEqual(q.list().map((e) => e.state), ['refused', 'synced']);
+  assert.equal(q.list()[0].why, 'refused: BadSignature');
+  // The holder can remove it.
+  q.remove(frames[0]);
+  assert.deepEqual(q.list().map((e) => e.frame), [frames[1]]);
+});
+
+test('WAL-4: "already applied" reads unconfirmed, never synced', async () => {
+  // The node records a frame's replay key before it applies, so a frame
+  // the chain refused answers "already applied" the next time.
+  const q = offlineQueue(memStore(), 'q');
+  q.add({ frame: frames[0], role: 'received', amount: '5' });
+  const submit = async () => { throw new RefusedError('already applied: this exact authorization has been used'); };
+  await syncQueue(q, 'rpc', { submit });
+  assert.equal(q.list()[0].state, 'unconfirmed');
+  // A receipt that does not name this exact frame's notes is no settlement either.
+  for (const result of [{ receipts: 'WitnessSpent' }, { receipts_json: { version: 1, items: [{ type: 'WitnessSpent', spent: ['07'.repeat(32)], created: [] }] } }, { receipts_json: { version: 2, items: [] } }, {}]) {
+    const r = offlineQueue(memStore(), 'q');
+    r.add({ frame: frames[0], role: 'received' });
+    await syncQueue(r, 'rpc', { submit: async () => result });
+    assert.equal(r.list()[0].state, 'unconfirmed', JSON.stringify(result));
+  }
+  // Only the chain's receipt for this exact frame reads synced, in either form.
+  const debug = (h) => `[${h.match(/../g).map((x) => parseInt(x, 16)).join(', ')}]`;
+  const text = `[WitnessSpent { spent: [${debug(v.nullifier)}], created: [${v.body.outputs.map((o) => debug(noteCommitment(o.note))).join(', ')}] }]`;
+  for (const result of [applied, { receipts: text }]) {
+    const r = offlineQueue(memStore(), 'q');
+    r.add({ frame: frames[0], role: 'received' });
+    await syncQueue(r, 'rpc', { submit: async () => result });
+    assert.equal(r.list()[0].state, 'synced');
+  }
+});
+
+test('queued payments: offline stops the sync, a busy door waits, a refused hop refuses what builds on it', async () => {
+  const q = offlineQueue(memStore(), 'q');
+  q.add({ frame: frames[0], role: 'received' });
+  q.add({ frame: frames[1], role: 'received', before: [frames[0]] });
+  q.add({ frame: frames[2], role: 'sent' });
+  q.add({ frame: frames[0], role: 'received' });
   assert.equal(q.list().length, 3, 'one entry per frame');
   let online = false;
   const sent = [];
   const submit = async (_url, f) => {
     if (!online) throw new Error('Failed to fetch');
     sent.push(hex(f));
-    if (hex(f) === 'cc') return { receipts: 'Refused("not locked")' };
-    if (sent.filter((x) => x === hex(f)).length > 1) throw new Error('already applied: this exact authorization has been used');
-    return { receipts: 'WitnessSpent' };
+    if (hex(f) === frames[0]) return { receipts: '[Refused("that note is not locked")]' };
+    if (hex(f) === frames[2]) throw new RefusedError('this account has sent its share of this epoch\'s intents; try again next epoch');
+    return applied;
   };
   let r = await syncQueue(q, 'rpc', { submit });
-  assert.equal(r[0].state, 'queued');
+  assert.equal(r.length, 1, 'no answer stops at the first');
   assert.ok(q.list().every((e) => e.state === 'queued'), 'nothing changes offline');
   online = true;
   r = await syncQueue(q, 'rpc', { submit });
-  assert.deepEqual(q.list().map((e) => e.state), ['synced', 'synced', 'refused']);
-  assert.equal(q.list()[2].why, 'not locked');
-  assert.deepEqual(sent.slice(0, 3), ['aa', 'aa', 'bb']);
+  assert.deepEqual(q.list().map((e) => e.state), ['refused', 'refused', 'queued']);
+  assert.equal(q.list()[0].why, 'that note is not locked');
+  assert.match(q.list()[1].why, /builds on was refused/);
+  assert.match(q.list()[2].why, /try again/);
+  assert.deepEqual(sent, [frames[0], frames[2]], 'what builds on a refused frame is not sent');
+  // Junk in storage is refused, not a stall.
+  const j = offlineQueue(memStore(), 'q');
+  j.add({ frame: 'zz', role: 'received' }); j.add({ frame: frames[1], role: 'received' });
+  await syncQueue(j, 'rpc', { submit: async () => applied });
+  assert.deepEqual(j.list().map((e) => e.state), ['refused', 'synced']);
+});
+
+test('submitQueued tells no answer apart from a refusal', async () => {
+  const f = unhex(frames[0]);
+  const reply = (body, ok = true, status = 200) => async () => ({ ok, status, json: async () => body });
+  await assert.rejects(submitQueued('rpc', f, { post: async () => { throw new TypeError('Failed to fetch'); } }), OfflineError);
+  await assert.rejects(submitQueued('rpc', f, { post: reply({}, false, 503) }), OfflineError);
+  await assert.rejects(submitQueued('rpc', f, { post: async () => ({ ok: true, json: async () => { throw new SyntaxError('x'); } }) }), OfflineError);
+  await assert.rejects(submitQueued('rpc', f, { post: reply({ error: { message: 'refused: BadSignature' } }) }), (e) => e instanceof RefusedError && e.reason === 'refused: BadSignature');
+  assert.deepEqual(await submitQueued('rpc', f, { post: reply({ result: applied }) }), applied);
+});
+
+test('WAL-7: a refused payment gives its notes back, and a refused receipt takes its note away', () => {
+  const coin = (c) => ({ commitment: c, note: {}, lock: {} });
+  const { coins, settled } = settleCoins([coin('change'), coin('other'), coin('got')], [
+    { frame: 'a', role: 'sent', state: 'refused', restore: [coin('spent1'), coin('spent2')], change: 'change' },
+    { frame: 'b', role: 'received', state: 'refused', commitment: 'got' },
+    { frame: 'c', role: 'sent', state: 'synced', restore: [coin('kept')], change: 'other' },
+    { frame: 'd', role: 'sent', state: 'refused', settled: true, restore: [coin('again')] },
+  ]);
+  assert.deepEqual(coins.map((c) => c.commitment), ['other', 'spent1', 'spent2']);
+  assert.deepEqual(settled, ['a', 'b']);
 });
 
 test('a frame parses to its chain, expiry, key and intent', () => {
@@ -218,4 +300,98 @@ test('WAL-1: a payer frame the chain refuses (torsioned or non-canonical R) is n
   assert.equal((await check(p)).ok, false);
   // The honest frame still passes.
   assert.equal((await check(pkg())).ok, true);
+});
+
+test('WAL-12: a witness or chain address on plain http is refused unless it is this device', async () => {
+  const fetched = [];
+  const fetchImpl = async (url) => { fetched.push(url); throw new Error('unreachable'); };
+  await assert.rejects(askWitnesses(['http://192.168.1.20:8740', 'http://shop.local'], new Uint8Array(3), 1, { fetchImpl }), /https:\/\//);
+  assert.deepEqual(fetched, [], 'nothing was sent');
+  for (const ok of ['https://w.example', 'http://localhost:8740', 'http://127.0.0.1:8740', 'http://[::1]:8740']) assert.ok(checkedUrl(ok));
+  for (const bad of ['http://10.0.0.2', 'ftp://w.example', 'javascript:alert(1)', 'https://u:p@w.example', 'not a url']) assert.throws(() => checkedUrl(bad), undefined, bad);
+  const { rpcPost } = await import('../src/object.js');
+  await assert.rejects(rpcPost('http://node.example/rpc', {}), /https:\/\//);
+});
+
+test('WAL-5: "now" offline is the chain\'s epoch at sync plus the time since at the fastest rate', () => {
+  const at = 1_000_000;
+  const synced = { epoch: 9_000, at, roots: ['00'.repeat(32)] };
+  // 50 s after the sync: at 10 s an epoch that is 5, but full batches can
+  // seal an epoch a second, so the chain may be 50 on.
+  const { now } = offlineNow(synced, at + 50_000);
+  assert.ok(now >= 9_050n, String(now));
+  // Older than the margin at that rate (360 s), never synced, or a clock
+  // behind the sync: sync first.
+  assert.match(offlineNow(synced, at + (Number(MARGIN) + 1) * 1000).stale, /Sync first/);
+  assert.match(offlineNow({ epoch: 0, roots: [] }, at).stale, /Sync first/);
+  assert.match(offlineNow(synced, at - 1).stale, /clock/);
+  assert.match(offlineNow({ ...synced, at: undefined }, at).stale, /Sync first/);
+});
+
+test('WAL-5: a payment checked against a stale "now" is refused where a fresh clock says so', async () => {
+  // The fixture's lock ends at 10,000 and the margin is 100: with "now"
+  // the synced epoch the payment passes; 60 fast epochs later it does not.
+  const synced = { epoch: 9_850, at: 0, roots: v.roots };
+  assert.equal((await check(pkg(), { now: 9_850n })).ok, true);
+  const { now } = offlineNow(synced, 60_000);
+  assert.equal((await check(pkg(), { now })).ok, false);
+});
+
+test('WAL-3: offline Pay shows the typed card and signs nothing until approved', async () => {
+  const recipient = { accountHex: v.recipient.account, nullifier: unhex(v.recipient.nullifier_key) };
+  const req = paymentRequest({ chain: v.chain, witness: v.witness.id, asset: v.note.asset, amount: 3n * 10n ** 18n, identity: recipient, viewing: unhex('11'.repeat(32)) });
+  const coins = [{ note: v.note, lock: v.proof.lock, proof: v.proof }];
+  const asked = [];
+  const fetchImpl = async (url) => { asked.push(url); throw new Error('unreachable'); };
+  let card = null;
+  const args = { chain: v.chain, identity: payer, ownViewing: unhex('22'.repeat(32)), coins, request: req, witnessUrls: ['https://w.example'], fetchImpl, wadText: (x) => String(x / 10n ** 18n) };
+  await assert.rejects(payOffline({ ...args, review: async (c) => { card = c; return false; } }), /Nothing was signed/);
+  assert.deepEqual(asked, [], 'no request went to the witness');
+  const facts = Object.fromEntries(card.facts);
+  assert.equal(facts.Amount, '3 ZEC');
+  assert.equal(facts['To Zyn account'], v.recipient.account, 'the recipient in full');
+  assert.equal(facts.Witness, v.witness.id);
+  assert.match(facts['Change back to you'], /^7 ZEC/);
+  assert.match(facts['Valid until'], /epoch 10000/);
+  // The typed rows are the witnessed spend's own S13 fields.
+  const labels = card.rows.map((r) => r.label);
+  for (const l of ['spender', 'rule', 'witness', 'inputs', 'outputs 1', 'outputs 2', 'valid until epoch']) assert.ok(labels.includes(l), l);
+  // Approved, it goes on to the witness (unreachable here).
+  await assert.rejects(payOffline({ ...args, review: async () => true }), /witness signatures/);
+  assert.equal(asked.length, 1);
+});
+
+test('WAL-3: a request is checked before anything is built from it', () => {
+  const ctx = { chain: v.chain, zecAsset: v.note.asset, witness: v.witness.id };
+  const good = { v: 1, chain: v.chain, witness: v.witness.id, note: { ...v.expected.note }, nullifier: v.expected.nullifier, viewing: '11'.repeat(32) };
+  assert.equal(checkRequest(good, ctx), good);
+  const bad = {
+    'another chain': { ...good, chain: 8 },
+    'another witness': { ...good, witness: '00'.repeat(32) },
+    'another asset': { ...good, note: { ...good.note, asset: '0d'.repeat(32) } },
+    'zero': { ...good, note: { ...good.note, amount: '0' } },
+    'negative': { ...good, note: { ...good.note, amount: '-5' } },
+    'a number': { ...good, note: { ...good.note, amount: 5 } },
+    'short owner': { ...good, note: { ...good.note, owner: 'ab' } },
+    'upper-case nullifier': { ...good, nullifier: good.nullifier.toUpperCase() },
+    'no viewing key': { ...good, viewing: undefined },
+    'not a request': null,
+  };
+  for (const [name, r] of Object.entries(bad)) assert.throws(() => checkRequest(r, ctx), undefined, name);
+});
+
+test('WAL-7: Lock takes exactly the amount asked when the notes allow it, and says when they do not', () => {
+  const n = (amount, c) => ({ amount: BigInt(amount), commitment: c });
+  const held = [n(50, 'a'), n(3, 'b'), n(2, 'c'), n(5, 'd')];
+  assert.deepEqual(lockPlan(held, 5n), { picked: [held[3]], sum: 5n, exact: true });
+  const seven = lockPlan(held, 7n);
+  assert.equal(seven.exact, true); assert.equal(seven.sum, 7n);
+  assert.deepEqual(seven.picked.map((h) => h.commitment).sort(), ['c', 'd']);
+  // 0.1 against one 50 note used to lock all 50 with no word.
+  const over = lockPlan([n(50, 'a')], 1n);
+  assert.deepEqual({ sum: over.sum, exact: over.exact }, { sum: 50n, exact: false });
+  // Not exact: the smallest note above, not the largest.
+  assert.equal(lockPlan(held, 4n).picked[0].commitment, 'd');
+  assert.equal(lockPlan(held, 61n), null);
+  assert.equal(lockPlan(held, 0n), null);
 });
