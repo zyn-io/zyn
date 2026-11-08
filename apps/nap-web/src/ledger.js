@@ -8,7 +8,7 @@
 import { checkedEpoch } from './core.js';
 import { hex, rpcPost, scan, signedFrame, submitSigned, unhex } from './object.js';
 import * as mk from './market.js';
-import { b58decode } from './solana.js';
+import { officialSet, unverifiedBridged } from './official.js';
 
 /// Epochs a signature stays valid. Long enough to survive a slow submit,
 /// short enough that a frame found later is useless.
@@ -226,25 +226,12 @@ const derivesTo = (r) => {
   try { return hex(mk.bridgedAsset(r.network, unhex(r.origin || ''))) === r.asset; } catch { return false; }
 };
 
-/// A bridged asset's name from its origin (§146): the network's own coin is
-/// SOL.zy, ETH.zy, BTC.zy or mzBTC.zy; a token bridged from it takes the symbol the deployment
-/// gives its mint or contract (BOLD.zy), else its short address.
+/// A bridged asset's name (§146, WAL-6): the name the shipped official set
+/// gives it, else its short address marked unverified. Never a name read from
+/// the node's row: a node could list any token under any network.
 export function bridgedName(config, b) {
-  const short = (h) => `${h.slice(0, 8)}…`;
-  if (b.origin) {
-    const token = b.network.startsWith('solana') && (config.bridges?.sol?.tokens || []).find((t) => {
-      try { return hex(b58decode(String(t.mint))) === b.origin; } catch { return false; }
-    });
-    // An ERC-20 into the EVM vault (BOLD, §68), by the symbol the deployment gives it.
-    const erc20 = b.network === `eip155:${config.bridges?.eth?.chainId}` && (config.bridges?.eth?.tokens || []).find((t) => String(t.address || '').slice(2).toLowerCase() === b.origin);
-    return `${token ? String(token.symbol) : erc20 ? String(erc20.symbol) : short(b.origin)}.zy`;
-  }
-  if (b.network.startsWith('solana')) return 'SOL.zy';
-  // BTC through Mezo (testnet 31611, mainnet 31612) is its own asset (§158).
-  if (b.network === 'eip155:31611' || b.network === 'eip155:31612') return 'mzBTC.zy';
-  if (b.network.startsWith('eip155:')) return 'ETH.zy';
-  if (b.network.startsWith('bitcoin')) return 'BTC.zy';
-  return short(b.asset);
+  if (b.asset === config.zecAsset) return 'ZEC.zy';
+  return officialSet(config.chain).get(b.asset) ?? unverifiedBridged(b.asset);
 }
 
 const bridgeKey = (config, identity) => `nap.bridge.${config.chain}.${identity.accountHex}`;

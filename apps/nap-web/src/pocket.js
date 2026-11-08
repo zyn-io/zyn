@@ -9,6 +9,7 @@ import { claimIntent, decodeMeta, fund, lendAsset, redeem, WAD } from './market.
 import { bridgedName, call, loadBridged, loadOwed, loadWaiting, PER_CLAIM, submitIntent } from './ledger.js';
 import { objectCall, PROGRAM, registerIntent, scan, sealNote, spendIntent } from './object.js';
 import { endpoint } from './origin.js';
+import { displayName } from './official.js';
 import { CAVE_Z, itemName } from './items.js';
 import { pinDepositAddress } from './bridges.js';
 
@@ -81,7 +82,8 @@ export async function loadPocket(config, identity) {
     const market = await objectCall(config.rpcUrl, 'zyn_market');
     for (const c of market.curves || []) {
       const m = /^[0-9a-f]{64}$/.test(c.token) && typeof c.meta === 'string' ? decodeMeta(c.meta) : null;
-      if (m) { names.set(c.token, m.symbol); origin.set(c.token, 'Launchpad'); }
+      // A ticker that could pass for an official coin is shown as the address, unverified (WAL-6).
+      if (m) { names.set(c.token, displayName(config.chain, c.token, m.symbol, { zecAsset: zec }) || `${c.token.slice(0, 8)}…`); origin.set(c.token, 'Launchpad'); }
     }
     for (const b of await loadBridged(config)) {
       names.set(b.asset, bridgedName(config, b));

@@ -47,3 +47,28 @@ export function officialLabels(chain) {
   const set = officialSet(chain);
   return { name: (a) => set.get(a), official: (a) => set.has(a) };
 }
+
+const short = (a) => `${String(a).slice(0, 8)}…`;
+
+/// Whether a name someone else chose could pass for an official coin: a
+/// `.zy` ticker, or an official name, after NFKC and in any case.
+export function looksOfficial(name) {
+  if (typeof name !== 'string') return false;
+  const n = name.normalize('NFKC').trim().toLowerCase();
+  if (/\.\s*zy$/.test(n)) return true;
+  return Object.values(OFFICIAL).some((set) => Object.values(set).some((o) => o.toLowerCase() === n || o.toLowerCase().replace(/\.zy$/, '') === n));
+}
+
+/// The name Nap shows for `asset` (WAL-6): the shipped set's when it is
+/// official, else `offered` (a launch ticker the node relayed) if it cannot
+/// pass for an official coin, else the short address marked unverified.
+export function displayName(chain, asset, offered, { zecAsset } = {}) {
+  if (zecAsset && asset === zecAsset) return 'ZEC.zy';
+  const set = officialSet(chain);
+  if (set.has(asset)) return set.get(asset);
+  if (typeof offered === 'string' && offered && !looksOfficial(offered)) return offered;
+  return offered ? `${short(asset)} (unverified)` : undefined;
+}
+
+/// A bridged asset the node lists that Nap does not ship: never a `.zy` name.
+export const unverifiedBridged = (asset) => `${short(asset)} (unverified bridged)`;

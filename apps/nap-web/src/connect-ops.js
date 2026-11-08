@@ -23,7 +23,7 @@ import { keccak_256 } from '@noble/hashes/sha3.js';
 import { sha256 } from '@noble/hashes/sha2.js';
 import { parsePaymentRequest, zatoshiOf } from './zip321.js';
 import { CAVE_Z, itemName } from './items.js';
-import { officialSet } from './official.js';
+import { displayName, looksOfficial, officialSet } from './official.js';
 
 export { itemName };
 
@@ -218,7 +218,9 @@ async function namer(ctx, market) {
     if (receipts.has(a)) return receipts.get(a);
     const c = (market.curves || []).find((x) => x.token === a);
     const meta = c && isHex(c.meta) ? mk.decodeMeta(c.meta) : null;
-    return meta?.symbol || `${a.slice(0, 8)}…`;
+    // A launch ticker is anyone's pick: one that could pass for an official
+    // coin shows as the short address, marked unverified.
+    return displayName(ctx.config.chain, a, meta?.symbol) || `${a.slice(0, 8)}…`;
   };
 }
 
@@ -354,7 +356,7 @@ async function signLabels(ctx) {
   const coin = (a) => {
     const c = (market?.curves || []).find((x) => x.token === a);
     const meta = c && isHex(c.meta) ? mk.decodeMeta(c.meta) : null;
-    return meta?.symbol || undefined;
+    return meta?.symbol && !looksOfficial(meta.symbol) ? meta.symbol : undefined;
   };
   return { name: (a) => official.get(a) ?? coin(a), official: (a) => official.has(a) };
 }

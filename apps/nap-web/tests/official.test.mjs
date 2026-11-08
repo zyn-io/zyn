@@ -7,12 +7,12 @@ import { dirname, join } from 'node:path';
 import { x25519 } from '@noble/curves/ed25519.js';
 import { deriveIdentity } from '../src/core.js';
 import { signReviewer } from '../src/connect-ops.js';
-import { loadBridged, submitIntent, withReviewer } from '../src/ledger.js';
+import { bridgedName, loadBridged, submitIntent, withReviewer } from '../src/ledger.js';
 import { bridgedAsset } from '../src/market.js';
 import { bridgesOf } from '../src/bridges.js';
 import { b58decode } from '../src/solana.js';
 import { hex, PROGRAM, sealNote, spendIntent } from '../src/object.js';
-import { OFFICIAL, officialSet } from '../src/official.js';
+import { OFFICIAL, displayName, looksOfficial, officialSet } from '../src/official.js';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const shipped = JSON.parse(readFileSync(join(here, '../public/config.json'), 'utf8'));
@@ -68,4 +68,26 @@ test('a token the node lists as ETH.zy is neither badged nor named so', async ()
 
 test('a bridged row whose address is not its derivation is dropped', async () => {
   assert.deepEqual((await loadBridged(config)).map((r) => r.asset), [ETH]);
+});
+
+test('a fake ETH.zy the RPC lists is never named with a .zy ticker', async () => {
+  // A row that derives correctly, for a network Nap does not ship: the old
+  // namer called anything on eip155:* "ETH.zy".
+  const fake = hex(bridgedAsset('eip155:99999'));
+  const row = { asset: fake, network: 'eip155:99999', origin: '', decimals: 18 };
+  assert.equal(bridgedName(config, row), `${fake.slice(0, 8)}… (unverified bridged)`);
+  assert.equal(bridgedName(config, { asset: ETH, network: 'eip155:1', origin: '', decimals: 18 }), 'ETH.zy');
+  bridged.push(row);
+  try {
+    assert.ok((await loadBridged(config)).some((r) => r.asset === fake), 'the row itself holds');
+    const part = await cardFor(fake);
+    assert.equal(part.official, false);
+    assert.ok(!/\.zy/i.test(String(part.name)), String(part.name));
+  } finally { bridged.pop(); }
+  // A launch ticker is anyone's: one dressed as an official coin is not shown.
+  for (const t of ['ETH.zy', 'eth.ZY', 'ETH', 'ＥＴＨ.zy', 'BOLD', 'SOL. zy']) assert.ok(looksOfficial(t), t);
+  for (const t of ['CAVE', 'ZYNNY', 'ETHER']) assert.ok(!looksOfficial(t), t);
+  assert.equal(displayName(26460, ATTACKER, 'ETH.zy'), `${ATTACKER.slice(0, 8)}… (unverified)`);
+  assert.equal(displayName(26460, ATTACKER, 'CAVE'), 'CAVE');
+  assert.equal(displayName(26460, ETH, 'anything'), 'ETH.zy');
 });
