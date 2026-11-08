@@ -6,6 +6,8 @@
 #   CONSTS_E      the activation constants the uploaded build reports (default: none set)
 #   TIP_EPOCH     the node's epoch (default 5000)
 #   FENCE_STATE   the node's fence field (default held)
+#   SOL_SHARE     the mainnet custodians also hold a Solana share
+#   NO_ATTEST_MIRRORS  the replicas' env files lack ZYN_REPLICA_ATTEST_MIRRORS
 
 id_of() {
   case $1 in
@@ -38,6 +40,10 @@ respond() {
           ZYN_DATA_DIR) echo "env.$v=/var/lib/zyn/$u" ;;
           ZYN_EPOCH_SECS) echo "env.$v=10" ;;
           ZYN_CUSTODY_SHARE) echo "env.$v=/var/zyn/$u" ;;
+          ZYN_CUSTODY_SOLANA_SHARE) [ -n "${SOL_SHARE:-}" ] && [ "$u" = zyn-custodian-main ] && echo "env.$v=/var/zyn/sol" || echo "env.$v=" ;;
+          ZYN_REPLICA_DIR)
+            case $u in zyn-object-replica) echo "env.$v=/var/lib/zyn/replica-212" ;; zyn-object-replica-main) echo "env.$v=/var/lib/zyn/replica-26460" ;; *) echo "env.$v=" ;; esac ;;
+          \?*) [ -n "${NO_ATTEST_MIRRORS:-}" ] && echo "set.${v#\?}=no" || echo "set.${v#\?}=yes" ;;
           ZYN_CUSTODIANS)
             case $u in
               zyn-object-node) echo "env.$v=127.0.0.1:8210,127.0.0.1:8311,127.0.0.1:8411" ;;
@@ -52,9 +58,9 @@ respond() {
     seq-health)
       echo "epoch=${TIP_EPOCH:-5000}"; echo "seq=99"; echo "anchored_epoch=4990"; echo "term=0"; echo "fence=${FENCE_STATE:-held}"
       echo "anchor=4990:$P" ;;
-    scan-agrees|replica-gate|mirror-gate|mkdir-owned) echo "OK $1" ;;
+    scan-agrees|replica-gate|mirror-gate|mirror-file|mkdir-owned) echo "OK $1" ;;
     custodian-files)
-      echo "share=share-1.bin owner=root mode=600"; echo "viewing=present mode=600 chars=192"; echo "ledger=none" ;;
+      echo "share=share-1.bin owner=root mode=600"; echo "viewing=present mode=600 chars=192"; echo "ledger=none"; echo "treasury_ledger=none" ;;
     env-stage)
       local f=$1 st=$2 c
       shift 2

@@ -49,7 +49,8 @@ cd "$(dirname "$0")/.."
 # ============================================================================
 # POLICY BLOCK: the custodian spend policy (CU-1). Every policy env var and
 # file lives here, so a new round of the spend-policy stream changes only this
-# block. Source: <brief dir>/spend-policy-report.md (round 1, b2205aa).
+# block. Source: <brief dir>/spend-policy-report.md, "Env vars and files"
+# (final, rounds 1 and 2; merged into infra at 8259974).
 # ============================================================================
 POLICY_MODE_FIRST=observe          # phase 2. observe signs and logs what it would refuse
 POLICY_MAX_TX_ZAT=100000000        # 1 ZEC outflow per transaction (outputs + fee). User decision
@@ -59,33 +60,63 @@ POLICY_FVK_FILE=viewing.hex        # ZYN_CUSTODY_VAULT_FVK = <share dir>/<this>,
 POLICY_FVK_CHARS=192
 NODE_SPEND_OPS=on                  # the node sends spend requests (ops 9/10) instead of blind sighashes
 ENFORCE_AFTER_DAYS=7               # phase 2e waits this long after phase 2 (a week of observe logs)
+# Which replicas' exit attestations the custodians and the node trust, and how
+# many must agree (ZYN_CUSTODY_REPLICA_KEYS / _QUORUM). Default: every replica
+# phase 1 keyed on that net, all of them required. USER DECISION. On mainnet
+# that is the WSL replica alone today, which lives beside share 03: WSL plus
+# Contabo could then forge the attestation and sign with share 03. Add a
+# second mainnet replica on another share host (REPLICAS in the topology
+# block) and keep the quorum at all of them.
+POLICY_REPLICA_QUORUM=all          # "all" or a number <= the number of keys
+POLICY_ATTEST_MAX_AGE_SECS=        # empty = the binary's default (3600)
+# A trusted Zcash view for lapses (ZYN_CUSTODY_ZEBRA), per custodian host:
+# only WSL has a mainnet Zebra. Set from the topology block (CUSTODY_ZEBRA).
+# The treasury share (ZYN_CUSTODY_TREASURY_SHARE, if a custodian holds one):
+POLICY_TREASURY_COLLECTIONS=       # hex[,hex]; empty = no item claims allowed. User decision
 # Files the policy keeps beside the share. Backed up with the share (phase 0).
-POLICY_FILES="outflow.jsonl outflow.created approvals"
-# Never set by this script, refused if found: a mainnet custodian with no policy.
-POLICY_FORBIDDEN=ZYN_CUSTODY_UNSAFE_BLIND_MAINNET
+POLICY_FILES="outflow.jsonl outflow.created approvals fence treasury.jsonl treasury.created treasury.registered"
+# Never set by this script, refused wherever found (env-stage refuses them too):
+POLICY_FORBIDDEN="ZYN_CUSTODY_UNSAFE_BLIND_MAINNET ZYN_CUSTODY_UNSAFE_BLIND_TREASURY_MAINNET ZYN_CUSTODY_UNSAFE_BLIND_SOL_BTC_MAINNET"
 # Log lines (custodian) that stop phase 2e: observe mode found something it would refuse.
-POLICY_WOULD_REFUSE='observe mode .* would refuse'
-POLICY_REFUSED='refused a .* spend'
-# Round 2 of the spend policy (branch infra-spend-policy, not merged when this
-# was written) adds: the exit-matching source, the treasury policy and lapse.
-# Add their env lines to policy_custodian_env / policy_node_env, and their files
-# to POLICY_FILES, when that branch merges.
+POLICY_WOULD_REFUSE='zyn-custodian: observe mode .* would refuse'
+POLICY_REFUSED='zyn-custodian: refused (an exit spend|an anchor spend|a spend|spend round|a blind request|a treasury|treasury round|:)'
 
-# policy_custodian_env <mode> <share dir> <ledger present: yes|no>: one change per line.
+# policy_custodian_env <mode> <share dir> <init ledger: yes|no> <replica keys> <quorum>
+#   <fence keys> <zebra host:port or -> <own replica's attestation file or -> <treasury: yes|no>
+# One change per line; "-KEY" unsets.
 policy_custodian_env() {
   echo "ZYN_CUSTODY_POLICY=$1"
   echo "ZYN_CUSTODY_VAULT_FVK=$2/$POLICY_FVK_FILE"
   echo "ZYN_CUSTODY_MAX_TX_ZAT=$POLICY_MAX_TX_ZAT"
   echo "ZYN_CUSTODY_MAX_DAY_ZAT=$POLICY_MAX_DAY_ZAT"
   echo "ZYN_CUSTODY_MAX_FEE_DAY_ZAT=$POLICY_MAX_FEE_DAY_ZAT"
+  echo "ZYN_CUSTODY_REPLICA_KEYS=$4"
+  echo "ZYN_CUSTODY_REPLICA_QUORUM=$5"
+  [ -z "$POLICY_ATTEST_MAX_AGE_SECS" ] || echo "ZYN_CUSTODY_ATTEST_MAX_AGE_SECS=$POLICY_ATTEST_MAX_AGE_SECS"
+  echo "ZYN_FENCE_KEYS=$6"
+  if [ "$7" != - ]; then echo "ZYN_CUSTODY_ZEBRA=$7"; fi
+  if [ "$8" != - ]; then echo "ZYN_CUSTODY_ATTESTATIONS=$8"; fi
+  if [ "$9" = yes ]; then
+    echo "ZYN_TREASURY_POLICY=$1"
+    [ -z "$POLICY_TREASURY_COLLECTIONS" ] || echo "ZYN_TREASURY_COLLECTIONS=$POLICY_TREASURY_COLLECTIONS"
+    if [ "$1" = enforce ]; then echo "-ZYN_TREASURY_BLIND"; fi
+  fi
   if [ "$1" = enforce ]; then echo "-ZYN_CUSTODY_BLIND"; fi   # blind ops: refused by default under enforce
-  if [ "$3" = no ]; then echo "ZYN_CUSTODY_LEDGER_INIT=yes"; else echo "-ZYN_CUSTODY_LEDGER_INIT"; fi
+  if [ "$3" = yes ]; then echo "ZYN_CUSTODY_LEDGER_INIT=yes"; else echo "-ZYN_CUSTODY_LEDGER_INIT"; fi
 }
-# policy_node_env: the coordinator's side.
+# policy_node_env <replica keys> <quorum>: the coordinator's side.
 policy_node_env() {
   echo "ZYN_CUSTODY_SPEND_OPS=$NODE_SPEND_OPS"
   echo "ZYN_CUSTODY_MAX_TX_ZAT=$POLICY_MAX_TX_ZAT"
+  echo "ZYN_CUSTODY_REPLICA_KEYS=$1"
+  echo "ZYN_CUSTODY_REPLICA_QUORUM=$2"
+  [ -z "$POLICY_ATTEST_MAX_AGE_SECS" ] || echo "ZYN_CUSTODY_ATTEST_MAX_AGE_SECS=$POLICY_ATTEST_MAX_AGE_SECS"
 }
+# The replica's side: an attest key (made on its host by zyn-standby keygen),
+# where it writes, and where it publishes (ZYN_REPLICA_ATTEST_MIRRORS holds a
+# PUT token: you put it in the replica's env file by hand; phase 1 refuses
+# until it is there).
+REPLICA_ATTEST_KEY_DIR=/etc/zyn
 # ============================================================================
 # END POLICY BLOCK
 # ============================================================================
@@ -332,6 +363,70 @@ fence_keys() { # sets FK; refuses (or, in a dry run, says it would) without a va
 }
 anchored_epoch() { kv anchored_epoch "$(seq_health || true)"; }
 
+# ----------------------------------------------- custodian policy inputs
+REPLICA_KEYS="" REPLICA_QUORUM=""
+replica_trust() { # sets REPLICA_KEYS and REPLICA_QUORUM from phase 1's record on this net
+  local n
+  REPLICA_KEYS=$(state_field "$(state_last "$NET" 1)" replica_keys)
+  if [ -z "$REPLICA_KEYS" ]; then
+    prereq_fail "no replica attest keys recorded by phase 1 on $NET: run phase 1 again"
+    REPLICA_KEYS="<replica-attest-keys>"
+  fi
+  n=$(tr ',' '\n' <<<"$REPLICA_KEYS" | grep -c .)
+  if [ "$POLICY_REPLICA_QUORUM" = all ]; then REPLICA_QUORUM=$n; else REPLICA_QUORUM=$POLICY_REPLICA_QUORUM; fi
+  [[ $REPLICA_QUORUM =~ ^[0-9]+$ ]] && [ "$REPLICA_QUORUM" -ge 1 ] && [ "$REPLICA_QUORUM" -le "$n" ] \
+    || die "POLICY_REPLICA_QUORUM=$POLICY_REPLICA_QUORUM does not fit $n replica key(s)"
+  if [ "$NET" = mainnet ] && [ "$n" -lt 2 ]; then
+    warn "the mainnet custodians trust $n replica ($REPLICAS), beside a share: that host plus Contabo could forge an exit attestation and sign. Add a replica on another share host (topology REPLICAS) for a quorum of 2. Your decision; going on with $n."
+  fi
+}
+zebra_for() { # <host>: ZYN_CUSTODY_ZEBRA for a custodian there, or -
+  local e
+  for e in $CUSTODY_ZEBRA; do [ "${e%%=*}" = "$1" ] && { echo "${e#*=}"; return 0; }; done
+  echo -
+}
+own_attestation() { # <host>: the attestation file of this net's replica on that host, or -
+  local e info dir
+  for e in $REPLICAS; do
+    [ "$(host_of "$e")" = "$1" ] || continue
+    info=$(ro "$1" "$R_PROBE_UNIT" "$(unit_of "$e")" ZYN_REPLICA_DIR) || continue
+    dir=$(kv env.ZYN_REPLICA_DIR "$info")
+    [ -n "$dir" ] && { echo "$dir/chain-$CHAIN.exits.att"; return 0; }
+  done
+  echo -
+}
+# custodian_changes <mode> <host> <probe info> <files facts>: the env one custodian gets.
+custodian_changes() {
+  local mode=$1 host=$2 info=$3 facts=$4 dir init=no treasury=no
+  dir=$(kv env.ZYN_CUSTODY_SHARE "$info")
+  grep -q '^ledger=present' <<<"$facts" || init=yes
+  if [ -n "$(kv env.ZYN_CUSTODY_TREASURY_SHARE "$info")" ]; then
+    treasury=yes
+    [ "$(kv treasury_ledger "$TREASURY_FACTS")" = present ] || init=yes
+  fi
+  echo "ZYN_CUSTODY_COORDINATORS=$COORD_PUB${EXTRA_COORDINATORS:+,$EXTRA_COORDINATORS}"
+  echo "ZYN_CUSTODY_CHAIN=$CHAIN"
+  policy_custodian_env "$mode" "$dir" "$init" "$REPLICA_KEYS" "$REPLICA_QUORUM" "$FK" "$(zebra_for "$host")" "$(own_attestation "$host")" "$treasury"
+}
+CUSTODIAN_VARS="ZYN_CUSTODY_SHARE ZYN_CUSTODY_SOLANA_SHARE ZYN_CUSTODY_BITCOIN_SHARE ZYN_CUSTODY_TREASURY_SHARE ZYN_CUSTODY_COORDINATORS"
+TREASURY_FACTS=""
+# custodian_ready <entry> <info>: refuses a custodian this rollout cannot start
+# safely (the reason in READY_WHY); reads its treasury share's files if it has one.
+READY_WHY=""
+custodian_ready() {
+  local e=$1 info=$2 h
+  h=$(host_of "$e")
+  if [ "$NET" = mainnet ] && { [ -n "$(kv env.ZYN_CUSTODY_SOLANA_SHARE "$info")" ] || [ -n "$(kv env.ZYN_CUSTODY_BITCOIN_SHARE "$info")" ]; }; then
+    READY_WHY="$e also holds a SOL or BTC share: on 26460 the new binary does not start without ZYN_CUSTODY_UNSAFE_BLIND_SOL_BTC_MAINNET, which this rollout never sets. Move that share to its own unit (no mainnet funds are behind it) first"
+    return 1
+  fi
+  TREASURY_FACTS=""
+  if [ -n "$(kv env.ZYN_CUSTODY_TREASURY_SHARE "$info")" ]; then
+    TREASURY_FACTS=$(ro "$h" "$R_CUSTODIAN_FILES" "$(kv env.ZYN_CUSTODY_TREASURY_SHARE "$info")" "$(kv user "$info")") || { READY_WHY="cannot read $e's treasury share"; return 1; }
+  fi
+  return 0
+}
+
 # ================================================================ phase 0
 phase0() {
   need_prior 0
@@ -358,8 +453,10 @@ phase0() {
   say "== replicas"
   local target
   target=$(kv anchored_epoch "$s")
+  [ "$NET" != mainnet ] || [ "$(wc -w <<<"$REPLICAS")" -ge 2 ] || say "  --    the custodians will trust $(wc -w <<<"$REPLICAS" | tr -d ' ') replica ($REPLICAS), beside share 03: a drain path with Contabo. Your decision (POLICY_REPLICA_QUORUM; a second replica in REPLICAS)"
   for e in $REPLICAS; do
-    info=$(ro "$(host_of "$e")" "$R_PROBE_UNIT" "$(unit_of "$e")") || info=""
+    info=$(ro "$(host_of "$e")" "$R_PROBE_UNIT" "$(unit_of "$e")" "?ZYN_REPLICA_ATTEST_MIRRORS") || info=""
+    check "$([ "$(kv set.ZYN_REPLICA_ATTEST_MIRRORS "$info")" = yes ] && echo 0 || echo 1)" "$e: ZYN_REPLICA_ATTEST_MIRRORS (url|PUT token) is in its env file (you add it by hand)"
     check "$([ "$(kv active "$info")" = active ] && echo 0 || echo 1)" "$e is active, runs sha256 $(kv sha "$info" | cut -c1-16)"
     if [[ $target =~ ^[0-9]+$ ]] && [ "$target" -gt 0 ]; then
       ro "$(host_of "$e")" "$R_REPLICA_GATE" "$(unit_of "$e")" "$target" 120 >/dev/null && check 0 "$e verified through the last anchor ($target), no DISAGREES" || check 1 "$e verified through the last anchor ($target)"
@@ -370,9 +467,12 @@ phase0() {
   say "== custodians"
   for e in $CUSTODIANS; do
     h=$(host_of "$e") u=$(unit_of "$e")
-    info=$(ro "$h" "$R_PROBE_UNIT" "$u" ZYN_CUSTODY_SHARE ZYN_CUSTODY_CHAIN ZYN_CUSTODY_POLICY) || info=""
+    # shellcheck disable=SC2086
+    info=$(ro "$h" "$R_PROBE_UNIT" "$u" $CUSTODIAN_VARS ZYN_CUSTODY_CHAIN ZYN_CUSTODY_POLICY) || info=""
     check "$([ "$(kv active "$info")" = active ] && echo 0 || echo 1)" "$e is active, runs sha256 $(kv sha "$info" | cut -c1-16)"
-    check "$([ -z "$(kv unsafe "$info")" ] && echo 0 || echo 1)" "$e: no $POLICY_FORBIDDEN"
+    check "$([ -z "$(kv unsafe "$info")" ] && echo 0 || echo 1)" "$e: no ZYN_CUSTODY_UNSAFE_BLIND_* override"
+    if custodian_ready "$e" "$info"; then check 0 "$e: no SOL or BTC share it could not start with on $NET"; else check 1 "$READY_WHY"; fi
+    [ -z "$(kv env.ZYN_CUSTODY_TREASURY_SHARE "$info")" ] || say "  --    $e also holds a treasury share: phase 2 gives it ZYN_TREASURY_POLICY=$POLICY_MODE_FIRST"
     local dir
     dir=$(kv env.ZYN_CUSTODY_SHARE "$info")
     if [ -z "$dir" ]; then check 1 "$e has no ZYN_CUSTODY_SHARE (not a Zcash custodian?)"; continue; fi
@@ -424,10 +524,17 @@ phase0() {
 # ================================================================ phase 1
 phase1() {
   need_prior 1
-  local e h u target info dir
+  local e h u target info dir key pub keys=""
   fence_keys
   seq_facts
   target=$(anchored_epoch)
+  # Before anything changes: every replica has somewhere to publish attestations.
+  for e in $REPLICAS; do
+    info=$(ro "$(host_of "$e")" "$R_PROBE_UNIT" "$(unit_of "$e")" "?ZYN_REPLICA_ATTEST_MIRRORS") || die "cannot read $e"
+    if [ "$(kv set.ZYN_REPLICA_ATTEST_MIRRORS "$info")" != yes ]; then
+      prereq_fail "$e has no ZYN_REPLICA_ATTEST_MIRRORS in $(kv envfiles "$info"): add ZYN_REPLICA_ATTEST_MIRRORS=<mirror url>|<PUT token> there by hand (the token is a secret this script never handles); without it the node gets no attestation and pays no exit"
+    fi
+  done
   step "1: mirrors, then replicas, on $NET"
   for e in $MIRRORS; do
     h=$(host_of "$e") u=$(unit_of "$e")
@@ -441,21 +548,34 @@ phase1() {
     info=$(ro "$h" "$R_PROBE_UNIT" "$u" ZYN_REPLICA_DIR) || fail_phase "cannot read $e"
     dir=$(kv env.ZYN_REPLICA_DIR "$info")
     [ -n "$dir" ] || dir=/var/lib/zyn/replica-$CHAIN
-    build "$h" zyn-object-replica
+    build "$h" zyn-object-replica zyn-standby
+    upload "$h" "$(bin_path "$h" zyn-standby)" "$STAGE/zyn-standby" || fail_phase "upload to $h"
+    key=$REPLICA_ATTEST_KEY_DIR/replica-attest-$CHAIN-$u.key
+    if [ "$DRY" = 1 ]; then
+      mut "$h" "replica attest key $key (made once, 0600)" "$R_KEYGEN" "$STAGE/zyn-standby" "$key" "$(kv user "$info")"
+      pub="<attest-pubkey-of-$u>"
+    else
+      pub=$(rsh "$h" "$R_KEYGEN" "$STAGE/zyn-standby" "$key" "$(kv user "$info")" | sed -n 's/^PUB //p')
+      grep -qE '^[0-9a-f]{64}$' <<<"$pub" || fail_phase "no attest public key from $h"
+    fi
     mut "$h" "make $dir for $u" "$R_MKDIR_OWNED" "$dir" "$(kv user "$info")" || fail_phase "cannot make $dir on $h"
-    apply_unit "$h" "$u" "$(bin_path "$h" zyn-object-replica)" "following sequencer handoffs" "DISAGREES|no ZYN_FENCE_KEYS" 120 \
-      "ZYN_REPLICA_DIR=$dir" "ZYN_FENCE_KEYS=$FK" || fail_phase "$e did not start as a fenced follower"
+    apply_unit "$h" "$u" "$(bin_path "$h" zyn-object-replica)" "following sequencer handoffs && attesting chain $CHAIN's unpaid exits as replica $pub" \
+      "DISAGREES|no ZYN_FENCE_KEYS|attestation not written|attestation not published" 120 \
+      "ZYN_REPLICA_DIR=$dir" "ZYN_FENCE_KEYS=$FK" "ZYN_REPLICA_ATTEST_KEY=$key" || fail_phase "$e did not start as a fenced, attesting follower"
     if [ "$DRY" = 1 ]; then
       say "  [dry-run] $h: gate: $u verifies through the last anchor (epoch ${target:-?}) within 90 min, never DISAGREES"
+      say "  [dry-run] $(host_of "${MIRRORS%% *}"): gate: the mirror serves chain-$CHAIN/attest/$pub.bin within 30 min"
     elif [[ $target =~ ^[0-9]+$ ]]; then
       ro "$h" "$R_REPLICA_GATE" "$u" "$target" 5400 || fail_phase "$e did not verify through epoch $target"
+      ro "$(host_of "${MIRRORS%% *}")" "$R_MIRROR_FILE" "$MIRROR_PORT" "chain-$CHAIN/attest/$pub.bin" 1800 || fail_phase "$e's attestation did not reach the mirror"
     else
       fail_phase "no anchored epoch on $NET to check $e against"
     fi
+    keys="${keys:+$keys,}$pub"
   done
   rollback_plan
-  state_record "$NET" 1 passed
-  say "== phase 1 done on $NET"
+  state_record "$NET" 1 passed "replica_keys=$keys"
+  say "== phase 1 done on $NET. The custodians and the node will trust replica key(s) $keys"
 }
 rollback_plan() { [ "$DRY" = 1 ] && rollback; return 0; }
 
@@ -464,8 +584,10 @@ COORD_PUB=""
 custodian_gate() { echo "share zcash [0-9a-f]{64} serving on && answering only chain $CHAIN requests signed by coordinator [0-9a-f, ]*$1"; }
 phase2() {
   need_prior 2
-  local sh su st e h u info dir facts ledger changes ids="" ledger_unset="" pinned="" who line addr id c wait
+  local sh su st e h u info dir facts ledger changes ids="" ledger_unset="" pinned="" who line addr id c wait why
   seq_facts
+  fence_keys
+  replica_trust
   sh=$(host_of "$SEQ") su=$(unit_of "$SEQ")
   build "$sh" zyn-custodian zyn-custody-check zyn-object-node
   for e in $CUSTODIANS; do build "$(host_of "$e")" zyn-custodian; done
@@ -484,16 +606,19 @@ phase2() {
   # the old coordinator then has all its shares again.
   for e in $CUSTODIANS; do
     h=$(host_of "$e") u=$(unit_of "$e")
-    info=$(ro "$h" "$R_PROBE_UNIT" "$u" ZYN_CUSTODY_SHARE) || fail_phase "cannot read $e"
+    # shellcheck disable=SC2086
+    info=$(ro "$h" "$R_PROBE_UNIT" "$u" $CUSTODIAN_VARS) || fail_phase "cannot read $e"
     dir=$(kv env.ZYN_CUSTODY_SHARE "$info")
     [ -n "$dir" ] || fail_phase "$e has no ZYN_CUSTODY_SHARE"
+    custodian_ready "$e" "$info" || fail_phase "$READY_WHY"
     facts=$(ro "$h" "$R_CUSTODIAN_FILES" "$dir" "$(kv user "$info")") || fail_phase "cannot read $dir on $h"
     ! grep -q '^FAIL' <<<"$facts" || fail_phase "$e: $(grep '^FAIL' <<<"$facts" | head -1)"
     grep -q '^viewing=present' <<<"$facts" || fail_phase "$e: no $POLICY_FVK_FILE in $dir (the policy cannot start without it)"
-    ledger=no; grep -q '^ledger=present' <<<"$facts" && ledger=yes
     mut "$h" "chmod 600 the share files of $u" "$R_CHMOD_SHARES" "$dir" || fail_phase "chmod on $h"
-    changes=("ZYN_CUSTODY_COORDINATORS=$COORD_PUB${EXTRA_COORDINATORS:+,$EXTRA_COORDINATORS}" "ZYN_CUSTODY_CHAIN=$CHAIN")
-    while IFS= read -r c; do changes+=("$c"); done < <(policy_custodian_env "$POLICY_MODE_FIRST" "$dir" "$ledger")
+    [ -z "$(kv env.ZYN_CUSTODY_TREASURY_SHARE "$info")" ] || mut "$h" "chmod 600 the treasury share files of $u" "$R_CHMOD_SHARES" "$(kv env.ZYN_CUSTODY_TREASURY_SHARE "$info")" || fail_phase "chmod on $h"
+    changes=()
+    while IFS= read -r c; do changes+=("$c"); done < <(custodian_changes "$POLICY_MODE_FIRST" "$h" "$info" "$facts")
+    ledger=yes; printf '%s\n' "${changes[@]}" | grep -qx 'ZYN_CUSTODY_LEDGER_INIT=yes' && ledger=no
     apply_unit "$h" "$u" "$(bin_path "$h" zyn-custodian)" "$(custodian_gate "$COORD_PUB")" "WARNING|refusing|cannot|does not start" 90 "${changes[@]}" \
       || fail_phase "$e did not start under the new binary, CU-2 env and the $POLICY_MODE_FIRST policy"
     id=$(sed -n 's/^GATE share zcash \([0-9a-f]\{64\}\) serving on.*/\1/p' <<<"$GATE_LINES" | head -1)
@@ -531,7 +656,7 @@ phase2() {
   fi
   say "  pinned: ZYN_CUSTODIANS=$pinned"
   changes=("ZYN_CUSTODY_CLIENT_KEY=$KEY_FILE" "ZYN_CUSTODY_CHAIN=$CHAIN" "ZYN_CUSTODIANS=$pinned")
-  while IFS= read -r c; do changes+=("$c"); done < <(policy_node_env)
+  while IFS= read -r c; do changes+=("$c"); done < <(policy_node_env "$REPLICA_KEYS" "$REPLICA_QUORUM")
   apply_unit "$sh" "$su" "$(bin_path "$sh" zyn-object-node)" "sealed epoch && anchors signed by [0-9]+ custodian" "HALT|halted|panicked|unsigned request refused" 300 "${changes[@]}" \
     || fail_phase "the coordinator $SEQ did not come back with the CU-2 env"
   # The no-spend check: round one only, as the coordinator.
@@ -572,7 +697,7 @@ air_steps() {
       (keep the old one as zyn-custodian.bak-$STAMP).
    2. chmod 600 <share dir>/share-*.bin <share dir>/public.bin <share dir>/$POLICY_FVK_FILE
    3. In the custodian's environment (its launchd plist or env file):
-$( (echo "ZYN_CUSTODY_COORDINATORS=$COORD_PUB${EXTRA_COORDINATORS:+,$EXTRA_COORDINATORS}"; echo "ZYN_CUSTODY_CHAIN=$CHAIN"; policy_custodian_env "$POLICY_MODE_FIRST" "<share dir>" no) | grep -v '^-' | sed 's/^/        /')
+$( (echo "ZYN_CUSTODY_COORDINATORS=$COORD_PUB${EXTRA_COORDINATORS:+,$EXTRA_COORDINATORS}"; echo "ZYN_CUSTODY_CHAIN=$CHAIN"; policy_custodian_env "$POLICY_MODE_FIRST" "<share dir>" yes "$REPLICA_KEYS" "$REPLICA_QUORUM" "$FK" - - no) | grep -v '^-' | sed 's/^/        /')
       ZYN_CUSTODY_LEDGER_INIT=yes is for the first start only: remove it once it runs.
       Never set $POLICY_FORBIDDEN.
    4. Restart it: launchctl kickstart -k gui/\$(id -u)/dev.zyn.custodian
@@ -601,8 +726,12 @@ phase2air() {
 # =============================================================== phase 2e
 phase2e() {
   need_prior 2e
-  local e h u info n sh su c changes dir wait
+  local e h u info n sh su c changes dir wait facts
   sh=$(host_of "$SEQ") su=$(unit_of "$SEQ")
+  fence_keys
+  replica_trust
+  COORD_PUB=$(state_field "$(state_last "$NET" 2)" pub)
+  [ -n "$COORD_PUB" ] || prereq_fail "no coordinator key recorded by phase 2 on $NET"
   say "== observe logs of the last $ENFORCE_AFTER_DAYS days"
   for e in $CUSTODIANS; do
     h=$(host_of "$e") u=$(unit_of "$e")
@@ -614,10 +743,13 @@ phase2e() {
   if [ "$NET" = testnet ]; then wait=$ANCHOR_WAIT_TESTNET; else wait=$((ANCHOR_WAIT_MAINNET * 2)); fi
   for e in $CUSTODIANS; do
     h=$(host_of "$e") u=$(unit_of "$e")
-    info=$(ro "$h" "$R_PROBE_UNIT" "$u" ZYN_CUSTODY_SHARE ZYN_CUSTODY_COORDINATORS) || fail_phase "cannot read $e"
+    # shellcheck disable=SC2086
+    info=$(ro "$h" "$R_PROBE_UNIT" "$u" $CUSTODIAN_VARS) || fail_phase "cannot read $e"
+    custodian_ready "$e" "$info" || fail_phase "$READY_WHY"
     dir=$(kv env.ZYN_CUSTODY_SHARE "$info")
+    facts=$(ro "$h" "$R_CUSTODIAN_FILES" "$dir" "$(kv user "$info")") || fail_phase "cannot read $dir on $h"
     changes=()
-    while IFS= read -r c; do changes+=("$c"); done < <(policy_custodian_env enforce "$dir" yes)
+    while IFS= read -r c; do changes+=("$c"); done < <(custodian_changes enforce "$h" "$info" "$facts")
     apply_unit "$h" "$u" - "share zcash [0-9a-f]{64} serving on" "WARNING|refusing|cannot|does not start" 90 "${changes[@]}" \
       || fail_phase "$e did not start under enforce"
     if [ "$DRY" = 1 ]; then

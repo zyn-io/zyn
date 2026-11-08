@@ -64,15 +64,21 @@ topology() {
       # The testnet Zcash vault's custodians, in upgrade order.
       CUSTODIANS="hetzner:zyn-custodian contabo:zyn-custodian-testnet wsl:zyn-custodian"
       AIR_ADDR="" AIR_PIN=""
+      CUSTODY_ZEBRA=""                       # host=host:port for ZYN_CUSTODY_ZEBRA; none known on testnet
       FENCE_LEASE=120 ALERT_HOST=hetzner ;;
     mainnet)
       SEQ=contabo:zyn-object-mainnet SEQ_RPC=8599 ZEBRA_PORT=8232
       SCAN=contabo:zynscan-mainnet
+      # The custodians trust these replicas' exit attestations. One, beside
+      # share 03, is a drain path with Contabo: add a second (another share
+      # host) here, e.g. "wsl:zyn-object-replica-main hetzner:zyn-object-replica-main".
       REPLICAS="wsl:zyn-object-replica-main"
       # Hetzner 01 (8212 on Contabo) and Windows 03 (8211) by script; the Air
       # 02 (8213) by hand, last. Never fewer than two working shares.
       CUSTODIANS="hetzner:zyn-custodian-main wsl:zyn-custodian-main"
       AIR_ADDR=127.0.0.1:8213 AIR_PIN=2
+      # Only WSL has a mainnet Zebra: its custodian checks lapses against it.
+      CUSTODY_ZEBRA="wsl=127.0.0.1:8232"
       # One mirror only: a lease would pause mainnet while it is down. 0 =
       # the fence on sight, no pause (standby report). User decision.
       FENCE_LEASE=0 ALERT_HOST=contabo ;;
@@ -212,7 +218,7 @@ IFS= read -r -d '' R_PROBE_UNIT <<'REMOTE' || true
 # zyn-rollout:probe-unit
 set -u
 unit=$1; shift
-allowed=" ZYN_DATA_DIR ZYN_CHAIN_ID ZYN_EPOCH_SECS ZYN_MAX_IO ZYN_CUSTODY_SHARE ZYN_CUSTODY_LISTEN ZYN_CUSTODY_CHAIN ZYN_CUSTODY_POLICY ZYN_CUSTODY_BLIND ZYN_CUSTODY_VAULT_FVK ZYN_CUSTODY_CLIENT_KEY ZYN_CUSTODIANS ZYN_CUSTODY_THRESHOLD ZYN_VAULT_PUBLIC ZYN_CUSTODY_SPEND_OPS ZYN_CUSTODY_MAX_TX_ZAT ZYN_FENCE_KEYS ZYN_FENCE_LEASE_SECS ZYN_REPLICA_DIR ZYN_SCAN_DATA ZYN_CUSTODY_COORDINATORS ZYN_ZEBRA_HOST ZYN_ZEBRA_PORT ZYN_NETWORK ZYN_LISTEN ZYN_CUSTODY_LEDGER_INIT "
+allowed=" ZYN_DATA_DIR ZYN_CHAIN_ID ZYN_EPOCH_SECS ZYN_MAX_IO ZYN_CUSTODY_SHARE ZYN_CUSTODY_LISTEN ZYN_CUSTODY_CHAIN ZYN_CUSTODY_POLICY ZYN_CUSTODY_BLIND ZYN_CUSTODY_VAULT_FVK ZYN_CUSTODY_CLIENT_KEY ZYN_CUSTODIANS ZYN_CUSTODY_THRESHOLD ZYN_VAULT_PUBLIC ZYN_CUSTODY_SPEND_OPS ZYN_CUSTODY_MAX_TX_ZAT ZYN_FENCE_KEYS ZYN_FENCE_LEASE_SECS ZYN_REPLICA_DIR ZYN_SCAN_DATA ZYN_CUSTODY_COORDINATORS ZYN_ZEBRA_HOST ZYN_ZEBRA_PORT ZYN_NETWORK ZYN_LISTEN ZYN_CUSTODY_LEDGER_INIT ZYN_CUSTODY_SOLANA_SHARE ZYN_CUSTODY_BITCOIN_SHARE ZYN_CUSTODY_TREASURY_SHARE ZYN_CUSTODY_REPLICA_KEYS ZYN_CUSTODY_REPLICA_QUORUM ZYN_REPLICA_ATTEST_KEY ZYN_CUSTODY_ZEBRA ZYN_TREASURY_POLICY "
 frag=$(systemctl show -p FragmentPath --value "$unit" 2>/dev/null)
 [ -n "$frag" ] || { echo "exists=no"; exit 0; }
 echo "exists=yes"
@@ -226,14 +232,22 @@ echo "envfiles=$(echo $ef | tr " " ",")"
 pid=$(systemctl show -p MainPID --value "$unit")
 echo "pid=$pid"
 for v in "$@"; do
+  # ?NAME: only whether the unit's env file sets it (for secrets: never the value).
+  case "$v" in
+    \?*)
+      n=${v#\?} has=no
+      for f in $ef; do grep -q "^$n=" "$f" 2>/dev/null && has=yes; done
+      echo "set.$n=$has"; continue ;;
+  esac
   case "$allowed" in *" $v "*) ;; *) echo "refused-var=$v"; continue ;; esac
   if [ "$pid" != 0 ] && [ -r "/proc/$pid/environ" ]; then
     val=$(tr "\0" "\n" < "/proc/$pid/environ" | sed -n "s/^$v=//p" | head -1)
     echo "env.$v=$val"
   fi
 done
-if [ "$pid" != 0 ] && [ -r "/proc/$pid/environ" ] && tr "\0" "\n" < "/proc/$pid/environ" | grep -q "^ZYN_CUSTODY_UNSAFE_BLIND_MAINNET="; then echo "unsafe=running"; fi
-for f in $ef; do grep -q "^ZYN_CUSTODY_UNSAFE_BLIND_MAINNET=" "$f" 2>/dev/null && echo "unsafe=$f"; done
+unsafe_re="^ZYN_CUSTODY_UNSAFE_BLIND_(MAINNET|TREASURY_MAINNET|SOL_BTC_MAINNET)="
+if [ "$pid" != 0 ] && [ -r "/proc/$pid/environ" ] && tr "\0" "\n" < "/proc/$pid/environ" | grep -qE "$unsafe_re"; then echo "unsafe=running"; fi
+for f in $ef; do grep -qE "$unsafe_re" "$f" 2>/dev/null && echo "unsafe=$f"; done
 true
 REMOTE
 
@@ -358,6 +372,7 @@ else
   echo "viewing=missing"
 fi
 [ -f "$dir/outflow.created" ] && echo "ledger=present" || echo "ledger=none"
+[ -f "$dir/treasury.created" ] && echo "treasury_ledger=present" || echo "treasury_ledger=none"
 true
 REMOTE
 
@@ -398,8 +413,8 @@ IFS= read -r -d '' R_ENV_STAGE <<'REMOTE' || true
 set -eu
 f=$1 stamp=$2; shift 2
 [ -f "$f" ] || { echo "FAIL no env file $f"; exit 1; }
-if grep -q "^ZYN_CUSTODY_UNSAFE_BLIND_MAINNET=" "$f"; then
-  echo "FAIL $f sets ZYN_CUSTODY_UNSAFE_BLIND_MAINNET; this rollout never runs a mainnet custodian blind. Remove it by hand."; exit 1
+if grep -qE "^ZYN_CUSTODY_UNSAFE_BLIND_(MAINNET|TREASURY_MAINNET|SOL_BTC_MAINNET)=" "$f"; then
+  echo "FAIL $f sets $(grep -oE "^ZYN_CUSTODY_UNSAFE_BLIND_[A-Z_]+" "$f" | head -1); this rollout never runs a mainnet share blind. Remove it by hand."; exit 1
 fi
 new=$f.new-$stamp
 cp -p "$f" "$new"
@@ -412,7 +427,7 @@ for c in "$@"; do
     *) echo "FAIL bad change $c"; rm -f "$new"; exit 1 ;;
   esac
   printf "%s" "$k" | grep -qE "^ZYN_[A-Z0-9_]+$" || { echo "FAIL bad key $k"; rm -f "$new"; exit 1; }
-  [ "$k" != ZYN_CUSTODY_UNSAFE_BLIND_MAINNET ] || { echo "FAIL refusing to set $k"; rm -f "$new"; exit 1; }
+  case "$k" in ZYN_CUSTODY_UNSAFE_BLIND_*) echo "FAIL refusing to set $k"; rm -f "$new"; exit 1 ;; esac
   [ -z "$v" ] || printf "%s\n" "$v" | grep -qE "^[A-Za-z0-9:,.@/_=+-]*$" || { echo "FAIL bad value for $k"; rm -f "$new"; exit 1; }
   cur=$(sed -n "s/^$k=//p" "$new" | tail -1)
   has=$(grep -c "^$k=" "$new" || true)
@@ -574,16 +589,19 @@ for c in "$@"; do
 done
 REMOTE
 
-# keygen <custodian bin> <key file>: a coordinator key, made once (0600).
+# keygen <bin> <key file> [owner]: a key made once on this host (0600), by
+# zyn-custodian (coordinator key) or zyn-standby (replica attest key); both
+# have `keygen <file>` and `pubkey <file>`. Only the public half is printed.
 IFS= read -r -d '' R_KEYGEN <<'REMOTE' || true
 # zyn-rollout:keygen
 set -eu
-bin=$1 key=$2
-if [ -f "$key" ]; then
-  [ "$(stat -c %a "$key")" = 600 ] || chmod 600 "$key"
-else
+bin=$1 key=$2 owner=${3:-root}
+[ -n "$owner" ] || owner=root
+if [ ! -f "$key" ]; then
   "$bin" keygen "$key" >/dev/null
 fi
+chown "$owner" "$key"
+chmod 600 "$key"
 echo "PUB $("$bin" pubkey "$key")"
 REMOTE
 
@@ -676,4 +694,17 @@ REMOTE
 IFS= read -r -d '' R_CLEAN_STAGE <<'REMOTE' || true
 # zyn-rollout:clean-stage
 rm -rf "$1"
+REMOTE
+
+# mirror-file <port> <path> <secs>: the mirror serves a file (an attestation) within secs.
+IFS= read -r -d '' R_MIRROR_FILE <<'REMOTE' || true
+# zyn-rollout:mirror-file
+set -u
+port=$1 path=$2 secs=$3
+end=$((SECONDS + secs))
+while [ $SECONDS -lt $end ]; do
+  [ "$(curl -s -m 10 -o /dev/null -w "%{http_code}" "127.0.0.1:$port/$path")" = 200 ] && { echo "OK the mirror serves $path"; exit 0; }
+  sleep 20
+done
+echo "FAIL the mirror does not serve $path after $secs s"; exit 1
 REMOTE
