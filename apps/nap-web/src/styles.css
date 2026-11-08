@@ -256,3 +256,15 @@ dialog a { color: #e8a916; }
 .ext-fine a { color: #a56b00; }
 .setting-ext { display: block !important; border-bottom: 0 !important; }
 .setting-ext .ext-get { margin-top: 6px; max-width: none; }
+/* Offline payments: the card shown before anything is signed. */
+.off-card { grid-template-columns: 1fr; }
+.off-card .rows { display: grid; grid-template-columns: max-content 1fr; gap: 8px 16px; margin: 10px 0; padding: 12px 0; border-top: 1px solid #ffffff25; border-bottom: 1px solid #ffffff25; font-size: 13px; }
+.off-card .rows dt { color: #ffffff8c; }
+.off-card .rows dd { margin: 0; overflow-wrap: anywhere; }
+.off-card .cn-id { font-size: 11px; word-break: break-all; }
+.off-card .cn-badge { display: inline-block; padding: 0 6px; border-radius: 4px; background: #2f7d4f; color: #fff; font-size: 11px; font-weight: 600; }
+.off-card .cn-name { color: #ffffffb3; }
+.off-card .notice.bad { color: #f8f2e4; }
+.off-card > div:last-child { display: flex; gap: 16px; align-items: center; flex-wrap: wrap; }
+.off-card > div:last-child .primary { width: auto; margin-top: 0; }
+@media (max-width: 800px) { .off-card .rows { grid-template-columns: 1fr; gap: 2px; } .off-card .rows dd { margin-bottom: 8px; } }

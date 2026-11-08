@@ -569,6 +569,11 @@ function wallet(message = '') {
     copy: copyText,
     status: async () => ({ epoch: clockedEpoch(await rpc(config.rpcUrl, 'zyn_status'), config.chain, config.epochCheckpoint ? { checkpoint: config.epochCheckpoint } : {}) }),
     submitIntent: (bytes) => submitIntent(config, identity, bytes),
+    // An exact note for Lock: that much ZEC to this wallet itself, as one note.
+    split: async (amount) => {
+      await payOnZyn(config, identity, await freshHeld(), config.zecAsset, amount, identity.accountHex);
+      pocketStale = true;
+    },
   });
   root.querySelector('#claim')?.addEventListener('click', claimGift);
   root.querySelector('#attend')?.addEventListener('click', collectCertificate);

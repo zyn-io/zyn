@@ -401,3 +401,15 @@ test('WAL-5: Nap counts at the seal floor the node holds (zynzapd::epoch_floor)'
   for (const chain of ['7', '212', '26460']) assert.equal(MIN_EPOCH_MS, v.min_epoch_ms[chain], chain);
   assert.equal(MAX_ROOTS_AGE_MS, Number(MARGIN) * MIN_EPOCH_MS);
 });
+
+test('the queue says what each state means, and the view asks for https witnesses', async () => {
+  const { offlineSection, queueStateText } = await import('../src/offline-view.js');
+  assert.match(queueStateText({ state: 'queued', expires: '10000' }), /sync before epoch 10000/);
+  assert.equal(queueStateText({ state: 'synced' }), 'Synced');
+  assert.match(queueStateText({ state: 'unconfirmed' }), /^Unconfirmed: .*cannot read whether it applied/);
+  assert.equal(queueStateText({ state: 'refused', why: 'refused: BadSignature' }), 'Refused: refused: BadSignature');
+  const html = offlineSection();
+  assert.ok(html.includes('(https://…)') && !html.includes('(http://…)'));
+  assert.match(html, /must use https:\/\//);
+  assert.ok(html.includes('id="off-unlock"') && html.includes('id="off-card"'));
+});
