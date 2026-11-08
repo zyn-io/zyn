@@ -2641,7 +2641,7 @@ Contabo means a chain that is stopped.
 | mirrors | Hetzner mirror | upgraded first: an old `zyn-mirror` refuses `sequencer.bin` and `terms/term-<n>.bin` as unsealed files |
 | backups | off Contabo | `ops/backup-offbox.sh` (§5h-ter): the register, reveals, attributions, vault note trees and the rest, encrypted to an offline key |
 | mirror tokens | your password manager | every mirror's current `ZYN_MIRROR_TOKEN`: promotion proves each mirror now refuses the old box's one (`ZYN_DA_MIRRORS_RETIRED`) |
-| standby tunnels | the standby + each custodian | §5h-quater: installed, keys pinned, **stopped** |
+| standby tunnels | the standby + each custodian | §5h-quater: installed, keys pinned, idle (`--check-idle`) |
 
 Roll out in the usual order: mirrors, replicas and signers first, then the sequencer
 (§59.5). A node with `ZYN_FENCE_KEYS` and no `ZYN_DA_MIRRORS` refuses to start; one
@@ -2831,6 +2831,72 @@ are what the promotion's Zcash scan exists to catch.
 
 Rehearsed by `cargo test -p zynzapd --test backup_restore` (the real scripts and
 `zyn-seal`).
+
+## 5h-quater. The standby's own custody tunnels (8 Nov 2026)
+
+Built on `infra-operators`, **not deployed**. Every custody tunnel ends on Contabo
+(§5h): the Air and the Windows box dial in with reverse tunnels, and Contabo dials out
+to Hetzner's share 01. A promoted standby without tunnels of its own can neither anchor
+nor pay. So the standby keeps its own set, **idle until promotion**, so that two
+coordinators never reach the custodians at once.
+
+| share | today (to Contabo) | the standby's own | idle means |
+|---|---|---|---|
+| 01 Hetzner | Contabo `-L 8212:127.0.0.1:8210` | `zyn-standby-forward-1.service` on the standby, its own key, Hetzner's host key pinned | the unit is installed and **stopped** |
+| 02 Air | reverse into Contabo :8213 | the Air's `zyn-custody-tunnel@standby`, a second key, the standby's host key pinned | its key is in the standby's `authorized_keys` with `permitlisten="127.0.0.1:9"`: it logs in and forwards nothing. The Air's unit is stopped too |
+| 03 Windows | reverse into Contabo :8211 | the same, on the Windows box (WSL `zyn`) | the same |
+
+Every key is forward-only (`restrict,port-forwarding,command="/bin/false"`), one port,
+nothing else (`ops/custodian/tunnel-key-line.sh` writes the line). Every client pins
+the far host key (`StrictHostKeyChecking=yes` against a file of one key).
+
+### Set it up, before it is needed
+
+1. On the standby: an account `zyn-tunnel` with no shell, and
+   `/etc/zyn/standby-tunnels-26460.env` (mode 600):
+   ```
+   ZYN_STANDBY_REVERSE="2:8213:/etc/zyn/standby-tunnels/air-02.pub:air-custody-standby 3:8211:/etc/zyn/standby-tunnels/win-03.pub:win-custody-standby"
+   ZYN_STANDBY_FORWARD="1:8212:root@168.119.53.39:8210:/etc/zyn/standby-tunnels/hetzner-01.key:/etc/zyn/standby-tunnels/hetzner.known_hosts"
+   ZYN_STANDBY_TUNNEL_USER=zyn-tunnel
+   ```
+   The ports are the ones Contabo uses, so the standby's node takes Contabo's
+   `ZYN_CUSTODIANS` unchanged.
+2. On the Air and the Windows box: a second tunnel key (`ops/custodian/install.sh
+   --tunnel standby`, or `ssh-keygen` by hand), its `.pub` copied to the standby, and the
+   standby's host key pinned. The unit is `zyn-custody-tunnel@standby`, **disabled**.
+3. On Hetzner: authorize the standby's forward key with `permitopen="127.0.0.1:8210"`
+   (the line `--install` prints).
+4. `ops/standby-tunnels.sh --env /etc/zyn/standby-tunnels-26460.env --install` writes the
+   idle lines and the stopped unit. `--check-idle` confirms that nothing reaches a
+   custodian from this box. Run `--status` any time.
+
+### At promotion
+
+Set `ZYN_STANDBY_TUNNELS_ENV` in the promotion's env file. `ops/standby-promote.sh`
+then checks `--check-idle` in its preflight and refuses `--execute` on 26460 without
+it. After the handoff is published it runs `--up`: the reverse lines get their real
+ports and the forward to Hetzner starts. It waits up to `ZYN_STANDBY_WAIT` (120 s) and
+says how many shares it can reach.
+
+The reverse shares need their own operators, in this order on each box:
+1. check the handoff (`zyn-standby terms` shows the new term);
+2. set `ZYN_CUSTODY_COORDINATORS` to the standby's coordinator key only, and restart the
+   custodian (the money fence, §5h-bis);
+3. `systemctl disable --now zyn-custody-tunnel@primary` (or the box's old unit) and
+   `systemctl enable --now zyn-custody-tunnel@standby`.
+
+Two of three reachable is enough to anchor and pay. Until then the new node waits.
+
+### Failing back
+
+`ops/standby-tunnels.sh --env … --down` stops the forward, pins the reverse lines back
+to port 9 and ends the sshd sessions holding the custodians' ports. The promotion back
+to the other box (§5h-bis, "Failing back") then uses that box's tunnels.
+
+Rehearsed by `cargo test -p zynzapd --test standby_tunnels` (a real sshd on 127.0.0.1:
+an idle key forwards nothing, a live key opens its one port and no other, `--down` ends
+the session) and `--test standby_promote_script` (the promotion script with rotated
+mirror tokens, the idle check and `--up`).
 
 ## 5f. The mainnet vault, generated distributed (10 Sep 2026)
 

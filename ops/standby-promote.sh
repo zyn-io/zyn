@@ -31,6 +31,9 @@
 #                         restored from the backup (ops/backup-restore.sh): required
 #                         with the Zcash check, so an exact no-change spend is seen
 #   ZYN_FENCE_TERM        optional: the pin followers hold now, if any (<term>:<id>)
+#   ZYN_STANDBY_TUNNELS_ENV  the standby's own custody tunnels (ops/standby-tunnels.sh,
+#                         RUNBOOK §5h-quater): checked idle before, brought up after.
+#                         Required on 26460 with --execute
 #   ZYN_EXTRA_JOURNAL     optional: the old box's journal/chain-<id> directory,
 #                         if its disk was recovered
 #   ZYN_OLD_RPC           optional: the old sequencer's JSON-RPC, to see if it answers
@@ -123,6 +126,19 @@ else
   echo "      rotate ZYN_MIRROR_TOKEN on that mirror and restart it, put the new token in ZYN_DA_MIRRORS"
 fi
 
+echo "== the standby's custody tunnels"
+tunnels="$(cd "$(dirname "$0")" && pwd)/standby-tunnels.sh"
+if [ -n "${ZYN_STANDBY_TUNNELS_ENV:-}" ]; then
+  # Idle until now: this box must not already reach the custodians, or two
+  # coordinators could talk to them at once.
+  "$tunnels" --env "$ZYN_STANDBY_TUNNELS_ENV" --check-idle || fail "the standby's custody tunnels are not idle (above)"
+else
+  if [ "$execute" = 1 ] && [ "$ZYN_CHAIN_ID" = 26460 ]; then
+    fail "ZYN_STANDBY_TUNNELS_ENV is not set: the custody tunnels end on the old box, so the new node could neither anchor nor pay (RUNBOOK §5h-quater)"
+  fi
+  echo "  !!  ZYN_STANDBY_TUNNELS_ENV is not set: the custody tunnels end on the old box"
+fi
+
 if [ -n "${ZYN_OLD_RPC:-}" ]; then
   if st=$(curl -fsS -m 10 -H 'content-type: application/json' -d '{"jsonrpc":"2.0","id":1,"method":"zyn_status"}' "$ZYN_OLD_RPC" 2>/dev/null); then
     echo "  !!  the old sequencer still answers: $(printf '%s' "$st" | tr ',' '\n' | grep -E '"(epoch|fence|term)"' | tr '\n' ' ')"
@@ -145,8 +161,9 @@ cat <<EOF
   both reach the threshold. Rotate every other coordinator key that lived on the
   old box too (bridges, zyn-claim, zyn-team-vote).
   Print the standby's coordinator public key with: zyn-custodian pubkey <its key file>
-  The custody tunnels end on the old box. Bring up this box's own (idle until now):
-    ops/standby-tunnels.sh --env <tunnels env> --up       (RUNBOOK §5h-quater)
+  The custody tunnels end on the old box. This box's own are idle until --execute
+  brings them up (ZYN_STANDBY_TUNNELS_ENV, RUNBOOK §5h-quater). On each custodian,
+  after the coordinator key: stop its tunnel to the old box, start its standby tunnel.
   Mirror tokens: every ZYN_DA_MIRRORS token must be new (checked above).
 EOF
 
@@ -161,6 +178,21 @@ fi
 
 echo "== promote"
 "$standby" promote
+
+if [ -n "${ZYN_STANDBY_TUNNELS_ENV:-}" ]; then
+  echo "== the standby's custody tunnels go live"
+  set +e
+  "$tunnels" --env "$ZYN_STANDBY_TUNNELS_ENV" --up
+  rc=$?
+  set -e
+  case $rc in
+    0) ;;
+    3) echo "  The handoff is published and the node waits out the lease anyway. Ask each custodian's operator" \
+            "to check the handoff (zyn-standby terms), switch ZYN_CUSTODY_COORDINATORS and start its standby tunnel;" \
+            "then: $tunnels --env $ZYN_STANDBY_TUNNELS_ENV --status" ;;
+    *) echo "  !!  standby-tunnels.sh --up failed ($rc): run it again by hand before the node anchors or pays" ;;
+  esac
+fi
 
 cat <<EOF
 

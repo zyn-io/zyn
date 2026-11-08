@@ -144,6 +144,29 @@ the last anchor's root.
 - Devnet anchors (`ZYN_DEVNET_ANCHOR_EVERY`): refused with Zcash anchoring and on mainnet.
 - Nothing here changes how the VM applies intents. No activation constant is needed.
 
+## Added on `infra-operators` (8 Nov)
+
+- **Mirror tokens rotate before a promotion.** The old box holds a PUT token for every
+  mirror. `zyn-standby promote` (and `check-mirrors`) needs `ZYN_DA_MIRRORS_RETIRED`
+  and proves each mirror now refuses the old token and takes the new one.
+- **Handoffs are written once.** `zyn-mirror` keeps `chain-<id>/terms/` append-only:
+  the same bytes again are a retry; anything else is HTTP 409. No token can replace or
+  blank a handoff.
+- **Only a 404 is clear.** In the fence judge, a 200 that does not decode and verify as
+  the next term's handoff is `Unknown`, so it never renews the lease.
+- **The latest term, out of band.** `ZYN_FENCE_TERM=<term>:<handoff id>` in a replica,
+  node or `zyn-standby`: a follower holds that handoff, with that id, or follows nothing;
+  a node below it refuses to start. A mirror that loses a handoff cannot roll anyone
+  back to term 0.
+- **Vault spends by nullifier, failing closed.** The promotion's Zcash scan matches every
+  revealed nullifier against the vault's note trees (`ZYN_VAULT_NOTES`) and the notes
+  paid during the scan, so an exact spend with no change is found. A transaction in range
+  that does not parse, or a block that cannot be read, stops the promotion.
+- **The standby's own custody tunnels**, idle until promotion: `ops/standby-tunnels.sh`,
+  RUNBOOK §5h-quater.
+- **Backups of what the DA does not carry**, and the note trees restored and checked
+  against Zcash instead of rebuilt: RUNBOOK §5h-ter.
+
 ## Limits
 
 - The old sequencer's unanchored epochs are lost unless its disk is recovered (`ZYN_EXTRA_JOURNAL`).
@@ -152,9 +175,8 @@ the last anchor's root.
 - Files the DA does not carry: the deposit-address register (`chain-<id>.issued`), attributions,
   exit reveals (`ZYN_EXIT_REVEALS`), watched deposit codes and the vault note trees. The trees
   rebuild from vault birth, which can take hours; the rest are copied from a backup. See the runbook.
-- The vault-send scan sees transactions with an output back to the vault (change or anchor). A
-  payment that spends a vault note exactly, with no change, needs a nullifier check that this does
-  not do yet.
+- The vault-send scan is only as complete as the note trees it is given: a note the trees
+  never held (trees older than the scan start are refused) cannot be recognised when spent.
 - Mirrors allow overwrites. Followers that keep a copy are safe. A follower without one must use
   `ZYN_REPLICA_DIR`.
 - Custodians do not check terms yet (merge-time, above).
