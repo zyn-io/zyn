@@ -122,24 +122,29 @@ export async function open({ config, identity, approve, progress = () => {} }) {
   if (r?.registered === false && identity.viewing) {
     await submitIntent(config, identity, registerIntent(identity.account, x25519.getPublicKey(identity.viewing)));
   }
+  // One request at a time, as Nap Connect and the native browser do (WAL-9):
+  // one approval card per request, and a second site call waits its turn.
+  let turn = Promise.resolve();
+  const serial = (job) => { const run = turn.then(job); turn = run.catch(() => {}); return run; };
   const provider = {
-    async request({ method, params = {} }) {
-      if (method === 'nap_connect' || method === 'nap_session') return session(ctx);
-      const m = METHODS[method];
-      if (!m) throw new ProviderError(ERR.UNSUPPORTED, `This account does not do ${method}`);
-      if (m.kind === 'public' || m.kind === 'read' || m.kind === 'auto') return m.run(ctx, params);
-      const plan = await m.prepare(ctx, params);
-      if (!(await approve(plan))) throw new ProviderError(ERR.REJECTED, 'You declined');
-      // Each intent's own fields before it is signed (S13): `approve` gets a
-      // plan whose `rows` are text (id and badge first, a cleaned name last)
-      // and whose `parts` are the structured rows, for a screen that draws
-      // the official badge as its own element.
-      const review = await signReviewer(ctx, (card) => approve({ title: card.title, rows: card.text, parts: card.rows, note: card.note, danger: card.danger, signs: true }));
-      return withReviewer(review, () => plan.run((s) => {
-        if (s?.proving) progress('Proving the transaction — about half a minute…');
-        else if (s?.to) progress(`Syncing ${Number(s.at).toLocaleString('en-US')} of ${Number(s.to).toLocaleString('en-US')}…`);
-      }));
-    },
+    request(args) { return serial(() => answer(args)); },
+  };
+  const answer = async ({ method, params = {} } = {}) => {
+    if (method === 'nap_connect' || method === 'nap_session') return session(ctx);
+    const m = METHODS[method];
+    if (!m) throw new ProviderError(ERR.UNSUPPORTED, `This account does not do ${method}`);
+    if (m.kind === 'public' || m.kind === 'read' || m.kind === 'auto') return m.run(ctx, params);
+    const plan = await m.prepare(ctx, params);
+    if (!(await approve(plan))) throw new ProviderError(ERR.REJECTED, 'You declined');
+    // Each intent's own fields before it is signed (S13): `approve` gets a
+    // plan whose `rows` are text (id and badge first, a cleaned name last)
+    // and whose `parts` are the structured rows, for a screen that draws
+    // the official badge as its own element.
+    const review = await signReviewer(ctx, (card) => approve({ title: card.title, rows: card.text, parts: card.rows, note: card.note, danger: card.danger, signs: true }));
+    return withReviewer(review, () => plan.run((s) => {
+      if (s?.proving) progress('Proving the transaction — about half a minute…');
+      else if (s?.to) progress(`Syncing ${Number(s.at).toLocaleString('en-US')} of ${Number(s.to).toLocaleString('en-US')}…`);
+    }));
   };
   return {
     provider,
@@ -149,25 +154,26 @@ export async function open({ config, identity, approve, progress = () => {} }) {
     pocket: () => loadPocket(config, identity),
     /// Pay `amount` (WAD) of `asset` to another Zyn account (64 hex), after
     /// the site's approval shows the exact amount and the recipient.
-    async send(asset, amount, to) {
-      const raw = BigInt(amount);
-      if (raw <= 0n) throw new Error('Amount must be greater than zero');
-      const { to: account } = await resolveRecipient(config, identity, to, { isZec: false, isItem: false });
-      const pocket = await loadPocket(config, identity);
-      const name = pocket.nameOf ? pocket.nameOf(asset) : `${asset.slice(0, 8)}…`;
-      const have = pocket.held.filter((h) => h.asset === asset).reduce((a, h) => a + BigInt(h.amount), 0n);
-      if (have < raw) throw new Error(`This account holds ${wadText(have)} ${name}`);
-      const ok = await approve({
-        title: `Send ${name}`,
-        danger: false,
-        rows: [['You send', `${wadText(raw)} ${name}`], ['To Zyn account', account]],
-        note: 'It arrives at the next seal. A payment on Zyn cannot be taken back.',
-      });
-      if (!ok) throw new ProviderError(ERR.REJECTED, 'You declined');
-      const review = await signReviewer(ctx, (card) => approve({ title: card.title, rows: card.text, parts: card.rows, note: card.note, danger: card.danger, signs: true }));
-      return withReviewer(review, () => payOnZyn(config, identity, pocket.held, asset, raw, account));
-    },
+    send(asset, amount, to) { return serial(() => send(asset, amount, to)); },
   };
+  async function send(asset, amount, to) {
+    const raw = BigInt(amount);
+    if (raw <= 0n) throw new Error('Amount must be greater than zero');
+    const { to: account } = await resolveRecipient(config, identity, to, { isZec: false, isItem: false });
+    const pocket = await loadPocket(config, identity);
+    const name = pocket.nameOf ? pocket.nameOf(asset) : `${asset.slice(0, 8)}…`;
+    const have = pocket.held.filter((h) => h.asset === asset).reduce((a, h) => a + BigInt(h.amount), 0n);
+    if (have < raw) throw new Error(`This account holds ${wadText(have)} ${name}`);
+    const ok = await approve({
+      title: `Send ${name}`,
+      danger: false,
+      rows: [['You send', `${wadText(raw)} ${name}`], ['To Zyn account', account]],
+      note: 'It arrives at the next seal. A payment on Zyn cannot be taken back.',
+    });
+    if (!ok) throw new ProviderError(ERR.REJECTED, 'You declined');
+    const review = await signReviewer(ctx, (card) => approve({ title: card.title, rows: card.text, parts: card.rows, note: card.note, danger: card.danger, signs: true }));
+    return withReviewer(review, () => payOnZyn(config, identity, pocket.held, asset, raw, account));
+  }
 }
 
 /// What `identity` holds, read without opening (or registering) it:

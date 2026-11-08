@@ -543,12 +543,21 @@ export async function submitFresh(config, identity, build, tries = 64) {
 /// every field of the exact bytes, and nothing is signed until they approve.
 let reviewer = null;
 
+/// Requests under a reviewer run one at a time (WAL-9): a second request's
+/// reviewer never replaces the first's while it is still signing, and the
+/// first's `finally` never leaves the second signing with none.
+let reviewed = Promise.resolve();
+
 /// Run `fn` with `review(intentBytes, validUntilEpoch)` asked before every
-/// intent signed inside it. `review` throws to stop the signature.
-export async function withReviewer(review, fn) {
-  const before = reviewer;
-  reviewer = review;
-  try { return await fn(); } finally { reviewer = before; }
+/// intent signed inside it. `review` throws to stop the signature. Waits for
+/// any other request under a reviewer to finish first.
+export function withReviewer(review, fn) {
+  const run = reviewed.then(async () => {
+    reviewer = review;
+    try { return await fn(); } finally { reviewer = null; }
+  });
+  reviewed = run.catch(() => {});
+  return run;
 }
 
 /// What the chain refused, if it did: `receipts_json` (version 1) when the
