@@ -180,3 +180,38 @@ the last anchor's root.
 - Mirrors allow overwrites. Followers that keep a copy are safe. A follower without one must use
   `ZYN_REPLICA_DIR`.
 - Custodians do not check terms yet (merge-time, above).
+
+## Added on `infra-fix-engine` (8 Nov, pre-rollout review S-1 to S-8)
+
+- **A promotion follows payments it did not make (S-1).** A vault send is
+  explained only by what its own transaction says: an anchor memo this history
+  holds, or a `ZYX` memo naming the exits it pays (spend-policy addendum). A
+  payment out of the vault with no `ZYX` memo stops the promotion, even riding a
+  held anchor. Exits the rebuilt state still owes that a scanned payment names
+  go into the new directory's `exits-inflight` with the raw transaction, so the
+  new node settles them (or releases them once expired unseen) instead of paying
+  again. The scan starts no later than the anchor before the oldest owed exit.
+- **Heights from the standby's own Zebra (S-2).** Each in-range anchor's txid is
+  looked up, must be the vault's and carry that anchor's memo; the index's txid
+  and height explain nothing. Replicas remember each anchor's txid and height
+  (`chain-<id>.seen`, five fields) and a change is a second history.
+- **The rotation, waited out (S-5).** `ZYN_STANDBY_ROTATED_AT` (required to
+  promote on 26460): the scan runs only once Zcash is past it by the expiry delta
+  and the confirmation depth, and refuses while the mempool holds a vault spend.
+- **Never shorter (S-6).** A replica's kept index is everything it verified; it
+  never attests below that; `plan` refuses a kept index that ends before `Seen`.
+- **A lease that sleeps does not hold (S-7).** The lease counts the longest of
+  `Instant`, the clock that runs through suspend (CLOCK_BOOTTIME on Linux,
+  CLOCK_MONOTONIC on macOS) and the wall clock.
+- **The cap, not the setting (S-8).** No node may run a lease above
+  `MAX_LEASE_SECS` (600 on 26460, fixed; `ZYN_FENCE_MAX_LEASE_SECS` elsewhere),
+  fence checks run at least every 20 s, and a promotion waits the larger of the
+  two plus its margin.
+- **Mirrors (S-4).** A handoff is written only if it is that chain's and term's,
+  signed by a fence key the mirror holds (`ZYN_FENCE_KEYS` on the mirror; none: no
+  handoffs). Replicas publish attestations with `ZYN_MIRROR_ATTEST_TOKEN`, which
+  writes nothing else.
+- **Backups (S-3).** Signed by the box that made them (`ZYN_BACKUP_SIGN_KEY`),
+  verified against a pinned signer before anything opens; `zyn-restore into`
+  never moves the bridge cursor past the promotion's own (written from the base
+  anchor's height).
