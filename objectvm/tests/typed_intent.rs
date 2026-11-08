@@ -379,13 +379,18 @@ fn the_signing_account_and_program_come_first() {
 }
 
 /// 26460 and 212 keep checking EVM signatures against the opaque default
-/// until activation, so no signature in their journals stops verifying;
-/// other chains use the typed rendering from genesis.
+/// until activation, so no signature in their journals stops verifying. So
+/// does every other chain id but the opted-in devnet (C-8): a staging chain,
+/// the retired chain 11, a partner's deployment. Only chain 7, the devnet the
+/// suites run on, uses the typed rendering from genesis. The epoch-less API
+/// (`eip712_digest`, `typed_data`, `signer_of`) is the rendering at epoch 0,
+/// so on the live chains it is still what their wallets sign.
 #[test]
 fn evm_signatures_on_the_live_chains_keep_the_opaque_rendering_until_activation() {
+    assert_eq!(objectvm::NEW_RULES_FROM_GENESIS, &[7]);
     for name in COVERED {
         let op = sample(name);
-        for chain in [26460u32, 212] {
+        for chain in [26460u32, 212, 11, 99, 0] {
             assert_eq!(typed::typed_from(chain), u64::MAX);
             for epoch in [0, 34_000, u64::MAX - 1] {
                 let r = ObjectVm::signed_typed_intent(chain, epoch, &op);
@@ -399,8 +404,10 @@ fn evm_signatures_on_the_live_chains_keep_the_opaque_rendering_until_activation(
                 assert_eq!(r.struct_hash(), want.struct_hash());
             }
             let auth = Authorization { chain_id: chain, vm_id: zyn_vm::zvm::vm_id::<ObjectVm>(), valid_until_epoch: 99 };
-            assert_ne!(eip712_digest_at::<ObjectVm>(&auth, 10, &op), eip712_digest::<ObjectVm>(&auth, &op), "{name}");
+            assert_eq!(eip712_digest_at::<ObjectVm>(&auth, 10, &op), eip712_digest::<ObjectVm>(&auth, &op), "{name}");
+            assert_ne!(eip712_digest_at::<ObjectVm>(&auth, u64::MAX, &op), eip712_digest::<ObjectVm>(&auth, &op), "{name}");
         }
+        assert_eq!(typed::typed_from(7), 0);
         assert_eq!(ObjectVm::signed_typed_intent(7, 0, &op), typed_intent(&op));
     }
 }
@@ -428,10 +435,11 @@ fn an_evm_signature_is_checked_against_the_rendering_in_force() {
         Credential::Evm { signature }
     };
     let op = Op::Spend { spender: account, program: program::private_transfer(), inputs: ins(2), outputs: vec![out(10)] };
-    for (chain, typed_ok) in [(212u32, false), (26460, false), (7, true)] {
+    for (chain, typed_ok) in [(212u32, false), (26460, false), (99, false), (7, true)] {
         let vm = ObjectVm::genesis(chain, Limits { max_io: 16 });
         let auth = Authorization::for_vm::<ObjectVm>(chain, vm.epoch, 10);
-        let typed_sig = sign(eip712_digest::<ObjectVm>(&auth, &op));
+        // The typed rendering's digest: in force at u64::MAX on every chain.
+        let typed_sig = sign(eip712_digest_at::<ObjectVm>(&auth, u64::MAX, &op));
         let opaque_sig = sign({
             let (domain, _) = zyn_vm::auth::typed_data::<ObjectVm>(&auth, &op);
             let msg = TypedData::new("ZynIntent")
@@ -461,4 +469,34 @@ fn a_rendering_has_one_type_string_per_op() {
     same(sample("WitnessedSpend"), Op::WitnessedSpend { program: p(), body: witness::Body { spender: h(1), witness: h(2), inputs: vec![], outputs: vec![] }, cert: vec![] });
     let Op::ClaimItems { buyer, program, collection, nonce, k, .. } = sample("ClaimItems") else { panic!() };
     same(sample("ClaimItems"), Op::ClaimItems { buyer, program, collection, nonce, k, serials: vec![], proof: vec![], items: vec![], inputs: vec![], change: vec![] });
+}
+
+/// C-9: what an EVM prompt cannot show is named op by op, and an app may hand
+/// the frame to an EVM wallet only once it vouches for each: a destination
+/// it computed itself, and every output to the signer built and opened.
+#[test]
+fn an_evm_prompt_names_what_it_cannot_show_and_needs_it_vouched_for() {
+    let w = sample("Withdraw");
+    let Op::Withdraw { holder, destination, outputs, .. } = &w else { panic!() };
+    // `out(10)` belongs to someone else: only the destination is unshown.
+    assert_eq!(typed::evm_unshown(&w, holder), vec![typed::Unshown::ExitDestination(*destination)]);
+    assert_eq!(typed::evm_prompt_vouched(&w, holder, &[], &[]), Err(typed::Unshown::ExitDestination(*destination)));
+    assert_eq!(typed::evm_prompt_vouched(&w, holder, &[*destination], &[]), Ok(()));
+    // Change back to the holder: its delivery data must be the holder's own.
+    let mut mine = outputs[0].clone();
+    mine.note.owner = *holder;
+    let c = zyn_vm::object::commitment(&mine.note).unwrap();
+    let w2 = Op::Withdraw { holder: *holder, program: p(), inputs: ins(2), asset: h(6), amount: f(3), destination: *destination, outputs: vec![mine] };
+    assert_eq!(typed::evm_unshown(&w2, holder), vec![typed::Unshown::ExitDestination(*destination), typed::Unshown::OwnOutput(c)]);
+    assert_eq!(typed::evm_prompt_vouched(&w2, holder, &[*destination], &[]), Err(typed::Unshown::OwnOutput(c)));
+    assert_eq!(typed::evm_prompt_vouched(&w2, holder, &[*destination], &[c]), Ok(()));
+    // Every op: each output to the signer is listed, and nothing else is.
+    for name in COVERED {
+        let op = sample(name);
+        for signer in [h(1), h(3), h(9)] {
+            let own = op.created().iter().filter(|o| o.note.owner == signer).count();
+            let dest = usize::from(matches!(op, Op::Withdraw { .. }));
+            assert_eq!(typed::evm_unshown(&op, &signer).len(), own + dest, "{name}");
+        }
+    }
 }

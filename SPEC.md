@@ -258,6 +258,20 @@ to notice.
 Field names travel into signatures already given. Renaming one is a version
 bump, not a cosmetic change.
 
+*Limits for EVM wallets.* Two things stay outside what an EVM wallet's prompt
+can check, next to the delivery-data exemption below:
+- a withdrawal's `destination` is a commitment to the address and a salt, so the
+  prompt shows the commitment and never the address;
+- the delivery data (nonce, sealed copy) of a note created for the signer, such
+  as their change: sealed to a key they do not hold, it is still their note, but
+  their wallet never finds it.
+
+An app MUST NOT hand an EVM frame to a wallet unless it computed every
+destination itself from an address the holder gave, and built every output
+addressed to the signer and opened its sealed copy with the signer's viewing
+key (`objectvm::typed::evm_unshown`, `evm_prompt_vouched`). Ed25519 frames are
+built and checked by Nap itself.
+
 *Checked:* `objectvm/tests/typed_intent.rs` flips every byte of one intent
 of every op and requires what a wallet is shown to change, unless the byte is
 a created note's nonce or sealed copy (bound by `intentHash`, never deciding
