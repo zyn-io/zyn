@@ -1,8 +1,10 @@
 # Custodian spend policy — design (CU-1)
 
-Status: design only, not built. Audit finding CU-1 (31 Oct 2026); CU-2 (signed requests, now
-bound to a chain and a vault, over hello-proven connections) is built and is a prerequisite.
-Revised 31 Oct after the red team's review (section "Red-team review" at the end).
+Status: **built 8 Nov 2026** on branch `infra-spend-policy` (tasks 1–9 and 11; not deployed).
+Task 10 (treasury) is not built. Where the build differs from this text, see "As built" at the
+end. Audit finding CU-1 (31 Oct 2026); CU-2 (signed requests, now bound to a chain and a vault,
+over hello-proven connections) is built and is a prerequisite. Revised 31 Oct after the red
+team's review (section "Red-team review").
 
 ## The problem
 
@@ -311,3 +313,45 @@ now handled:
 | Recording at round one: unsigned round ones fill the cap; crash-after-record makes ledgers drift | Record at round two, before release; dedup by approval digest and nullifier; optional `lapsed` reconciliation on hosts with Zebra |
 | OVK trial decryption would depend on the builder | Kept the FVK + PCZT approach (no change) |
 
+## As built (8 Nov 2026)
+
+Code: `zyn-custody/src/spend_request.rs` (wire, shared sighash), `spend_policy.rs` (checks,
+digest, approvals, caps, settings), `outflow.rs` (ledger), `custodian.rs` / `custody_net.rs`
+(ops 9/10), `payout.rs` (`sign_spend_with`), `zynzapd/src/bin/zyn-custodian.rs`, and the node in
+`anchor.rs` / `object_exit.rs`. Where it differs from the text above:
+
+- **Ledger grouping is a clique cover, not "sharing any nullifier".** Transitive grouping
+  undercounts: `{N1}`, `{N1,N2}`, `{N2,N3}` form one group counted once, yet the first and the
+  last can both confirm, and a chain of such requests hides any amount. Each line now counts in
+  the group of the smallest nullifier it spends; every line in a group spends that note, so at
+  most one lands, and a retry (same notes) still counts once.
+- **Approved lines do not count against the caps**, and a request whose digest matches an
+  approved line in the window is that spend again (a crash retry after the approval file was
+  consumed). A different spend of the same notes still counts.
+- **The digest and the ledger name only spends and outputs with value.** Zero-value padding
+  (and, in the restricted Orchard pool, the zero-value change-paired spends) carries random
+  nullifiers and addresses per build; leaving it out keeps the digest stable across retries.
+- **Shape depends on the pool.** With cross-address transfers disabled (Orchard under NU6.3)
+  the builder puts every spend and every output in its own action, so the rule is
+  `actions == max(2, spends + outputs)`; with them enabled (Ironwood) `max(2, spends, outputs)`.
+- **Padding spends are opened with their own key.** With no `fvk` on the wire,
+  `verify_nullifier(None)` cannot run; a dummy is checked with the viewing key derived from its
+  own `dummy_sk`, and must have value 0.
+- **Also refused:** an expiry height of 0 (never expires), a transparent script other than
+  P2PKH/P2SH (byte for byte what the library writes), a value balance that is not the notes'
+  sum, a request for the other Zcash network, a viewing key file that is not this share's vault.
+- **The wire omits** the witness, `ock`, `user_address` and ZIP-32 paths (no check needs them);
+  `enc_ciphertext`/`out_ciphertext` are fixed-size.
+- **`ZYN_CUSTODY_BLIND` defaults to refuse under enforce** (allow under observe or off).
+- **A mainnet custodian (chain 26460) with no policy does not start** unless
+  `ZYN_CUSTODY_UNSAFE_BLIND_MAINNET=yes-sign-anything-the-coordinator-sends`.
+- **`outflow.created`** beside the ledger: once a ledger was created, a missing one is refused
+  even with `ZYN_CUSTODY_LEDGER_INIT=yes`.
+- **A clock that is not set, or behind the ledger's newest line, refuses every spend.**
+- **Caps have low defaults** (1 ZEC per transaction, 2 ZEC a day, 0.01 ZEC fees a day) rather
+  than being required; the values are the owner's.
+- **The node** sends spend requests only with `ZYN_CUSTODY_SPEND_OPS=on`, and keeps each exit
+  batch's gross amount within its own `ZYN_CUSTODY_MAX_TX_ZAT`.
+- **Not built:** the treasury policy (task 10) and SOL/BTC policies; the `lapsed`
+  reconciliation exists (`Ledger::lapse`) but no custodian is wired to a Zcash view yet, so
+  every line counts its full 24 hours.
