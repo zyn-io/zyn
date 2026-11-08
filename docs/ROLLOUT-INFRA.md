@@ -21,8 +21,13 @@ changes. The script then asks before each step, unless you pass `--yes`.
   and 5c too: mainnet's 5 and 5c need testnet's 5c of the same commit, so one
   activation commit carries both nets' constants (see phase 5). Results go in
   `~/.zyn-rollout/state.log`, one line per result.
-- **The Air before anything relies on the vault again.** On mainnet, 2e and every
-  phase from 3 on need `2air` passed after the last phase 2, for the coordinator
+- **Alerts before custody on mainnet.** Mainnet phase 2 runs the custodians with
+  `ZYN_CUSTODY_UNSAFE_BLIND_MAINNET` for the observe week, so it is refused until
+  phase 4 has passed on mainnet (Contabo's relay) and on testnet (Hetzner's relay,
+  which carries the Hetzner custodian's alerts), and each test alert's code has been
+  confirmed from your phone. Phase 4 now needs only phase 1.
+- **The Air before anything relies on the vault again.** On mainnet, 2e, 3, 3b,
+  5 and 5c need `2air` passed after the last phase 2, for the coordinator
   key that phase 2 made. Until then the vault has two working shares and no margin.
 - **Each phase needs the one before it**, plus a phase 0 of this commit from the
   last 12 hours.
@@ -133,23 +138,31 @@ block if you decide otherwise.
 | `2e` enforce | At least 7 days after phase 2, on each custodian's own journal back to its observe start: no would-refuse line, no refusal, no blind signing outside this rollout's own checks, and anchors signed since phase 2. Then one custodian at a time: only while the threshold of the others answers, and each proven to sign a real anchor under enforce before the next. Each custodian must already have an outflow ledger; this phase never creates one. | each custodian restarts in a few seconds | `co-signed anchor … under enforce` (or, for the share the coordinator never picks for round two, two anchors whose spend round one it answered) |
 | `3` sequencer | The new ZynScan replays on a spare port and must agree first. Then fencing on the node (term 0; `ZYN_FENCE_TERM` stays unset at term 0), then ZynScan. | node about 1 min; ZynScan page shows stale data while it replays | `fencing ON — term 0`, `zyn_status` term 0 with the fence held, ZynScan `agrees` |
 | `3b` backup | `zyn-backup` plus its hourly timer on the sequencer host; its env needs `ZYN_BACKUP_SIGN_KEY`. One backup is taken, then opened here with the offline key, only if the host's signing key signed it (`--backup-signer`). | none | `zyn-backup: … sealed, sent to …`, the round trip |
-| `4` alerts | `ops/alerts-setup.sh` for the net's host: `install`, `start`, `test`, `verify`. | none; the drop-ins take effect when you restart the units | a test message arrives |
+| `4` alerts | `ops/alerts-setup.sh` for the net's host: `install`, `start`, `test`, `verify`. The test alert carries a code, which only the alert shows; run the phase again with `--alert-code <code>` once it reaches your phone. After phase 1; on mainnet before phase 2. | none; the drop-ins take effect when you restart the units | a test message arrives |
 | `5` activate | The consensus build: every replica first, then ZynScan (replayed first), then the sequencer. | node about 1 min | build constants match the proposal; replicas and ZynScan agree |
 | `5c` confirm | Once the activation epoch has passed and an anchor exists past it: ZynScan and every replica still agree. | none | `agrees`, `verified through` past the epoch |
 
-Mainnet is done after testnet has passed each phase. The usual sequence:
+Mainnet is done after testnet has passed each phase. The order, on each net:
+
+**0 → 1 → 4 → 2 → 2air → 2e → 3 → 3b → 5 → 5c**
+
+(2air is mainnet only. On testnet, 4 may also come later; mainnet's 2 needs both nets'
+4 confirmed. 2e comes a week after that net's 2.)
 
 ```
-ops/infra-rollout.sh 0 testnet --execute
-ops/infra-rollout.sh 1 testnet --execute
-… 2, 3, 3b, 4 on testnet …
+ops/infra-rollout.sh 0 testnet --execute ; ops/infra-rollout.sh 1 testnet --execute
+ops/infra-rollout.sh 4 testnet --execute
+ops/infra-rollout.sh 4 testnet --execute --alert-code <the code in the test alert>
+ops/infra-rollout.sh 2 testnet --execute
 ops/infra-rollout.sh 0 mainnet --execute ; ops/infra-rollout.sh 1 mainnet --execute
-ops/infra-rollout.sh 2 mainnet --execute
+ops/infra-rollout.sh 4 mainnet --execute
+ops/infra-rollout.sh 4 mainnet --execute --alert-code <the code in the test alert>
+ops/infra-rollout.sh 2 mainnet --execute --single-replica-mainnet   # until a second replica exists
 # the Air by hand (phase 2 prints the steps), then:
 ops/infra-rollout.sh 2air mainnet --execute
-… 3, 3b, 4 on mainnet …
-# a week after each net's phase 2
-ops/infra-rollout.sh 2e testnet --execute ; ops/infra-rollout.sh 2e mainnet --execute
+# a week after each net's phase 2:
+ops/infra-rollout.sh 2e testnet --execute ; ops/infra-rollout.sh 2e mainnet --execute --single-replica-mainnet
+… then 3, 3b, 5, 5c on testnet, and the same on mainnet …
 ```
 
 ### Phase 2 and the vault
@@ -176,7 +189,7 @@ The vault never runs on fewer than two working shares.
   records `anchor=pending`, and `2air` waits for the real anchor.
 - **The Air (mainnet share 02)** has no ssh from here. Phase 2 prints its steps: the
   build, the chmod, the env lines and the restart. Until you do them, the vault runs
-  on Hetzner and WSL, and the script refuses 2e and every phase from 3 on. Then run
+  on Hetzner and WSL, and the script refuses 2e, 3, 3b, 5 and 5c. Then run
   `2air`: round one from all three, then a real anchor in which none fails a round.
   If the chain has nothing to anchor, `2air` stops and changes nothing; make a small
   deposit or wait, and run it again.
@@ -201,8 +214,10 @@ On 26460 a custodian starts under observe only with
 `ZYN_CUSTODY_UNSAFE_BLIND_MAINNET=yes-sign-anything-the-coordinator-sends`. Observe
 signs what it would refuse, which is no weaker than the blind signing it replaces, so
 phase 2 sets it on the two mainnet custodians, and nowhere else. While it is set:
-- an hourly timer on each host (`zyn-blind-watch@<unit>.timer`) logs an ALERT line,
-  and sends it through `zyn-alertctl` once phase 4 has installed the alerts;
+- an hourly timer on each host (`zyn-blind-watch@<unit>.timer`) logs an ALERT line
+  and sends it through `zyn-alertctl` (alerts are in by then: mainnet phase 2 needs
+  phase 4 confirmed on both nets). The Windows box has no relay of its own, so share
+  03's alert stays a journal line there: read it, or watch it from Hetzner;
 - phase 0 reports it as expected, and says so; any other unsafe override still fails.
 
 Phase 2e takes it out with the switch to enforce, then proves it is gone from the env

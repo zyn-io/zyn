@@ -37,6 +37,16 @@ st=""; while [ $# -gt 0 ]; do [ "$1" = --stage ] && st=$2; shift; done
 [ -n "${RESTORE_FAILS:-}" ] && exit 1
 mkdir -p "$st/data" && : > "$st/data/notes-212-orchard.tree"
 EOF
+# alerts-setup.sh is tested by the alerts stream; here a stand-in that records
+# its calls and puts the test alert's code where "the phone" can read it.
+cat > "$sb/ops/alerts-setup.sh" <<'EOF'
+#!/usr/bin/env bash
+printf 'alerts-setup\t%s\n' "$*" >> "$FAKE_DIR/alerts.log"
+case $1 in
+  test) [ -n "${ALERTS_LOST:-}" ] || printf '%s\n' "${3:-}" > "$FAKE_DIR/phone" ;;
+esac
+exit 0
+EOF
 ( cd "$sb" && git init -q && git -c user.email=t@t -c user.name=t add -A && git -c user.email=t@t -c user.name=t commit -qm sandbox )
 commit=$(cd "$sb" && git rev-parse --short=12 HEAD)
 cp "$here/fake-ssh" "$work/bin/ssh"
@@ -341,6 +351,12 @@ run 3b testnet --execute --yes --backup-from scp:me@nas:/b --backup-identity "$w
 expect "phase 3b (engine): a backup signer other than the host's is refused, nothing fetched" "[ \"\$(rc)\" != 0 ] && grep -q 'not the --backup-signer you gave' \"\$FAKE_DIR/out\" && ! grep -q 'scp:me@nas:/b/zyn-backup-212-20261108T120000Z.zsl.*ee' \"\$FAKE_DIR/restore.log\""
 run 3b testnet --execute --yes --backup-from scp:me@nas:/b --backup-identity "$work/offline.key" --backup-signer "$P"
 expect "phase 3b: the backup the host sent opens here with the offline key" "[ \"\$(rc)\" = 0 ] && grep -q -- \"--from scp:me@nas:/b/zyn-backup-212-20261108T120000Z.zsl --signer $P --identity\" \"\$FAKE_DIR/restore.log\" && grep -q 'testnet 3b passed' \"\$ZYN_ROLLOUT_STATE/state.log\"" "$(out | tail -5)"
+run 4 testnet --execute --yes
+expect "alerts: phase 4 sends a test alert with a code, kept only as its sha256, and waits for it" "[ \"\$(rc)\" = 0 ] && grep -q 'testnet 4 passed .*delivered=pending code_sha=' \"\$ZYN_ROLLOUT_STATE/state.log\" && [ -s \"\$FAKE_DIR/phone\" ] && ! grep -qF \"\$(cat \"\$FAKE_DIR/phone\")\" \"\$ZYN_ROLLOUT_STATE/state.log\" \"\$FAKE_DIR/out\"" "$(out | tail -5)"
+run 4 testnet --execute --yes --alert-code 0000000000
+expect "alerts: a code other than the one sent is refused" "[ \"\$(rc)\" != 0 ] && grep -q 'not the code the test alert' \"\$FAKE_DIR/out\" && ! grep -q 'testnet 4 passed .*delivered=yes' \"\$ZYN_ROLLOUT_STATE/state.log\""
+run 4 testnet --execute --yes --alert-code "$(cat "$FAKE_DIR/phone")"
+expect "alerts: the code read on the phone confirms delivery" "[ \"\$(rc)\" = 0 ] && grep -q 'testnet 4 passed .*delivered=yes' \"\$ZYN_ROLLOUT_STATE/state.log\""
 save_as tn3
 
 section "the spend policy to enforce (2e), testnet"
@@ -452,6 +468,17 @@ expect "R-9 a testnet custodian with a Solana share too passes phase 2 and is pi
 section "mainnet phase 2 after testnet: the Air by hand, two shares by script"
 fresh mn tn3; fence mainnet
 sed 's/ testnet / mainnet /' "$work/state-tn3/state.log" | grep ' mainnet [01] ' >> "$ZYN_ROLLOUT_STATE/state.log"
+run 2 mainnet --execute --yes --single-replica-mainnet
+expect "alerts first: mainnet phase 2 is refused until mainnet's alerts are in and their test alert confirmed" "[ \"\$(rc)\" != 0 ] && grep -q 'alerts first on mainnet' \"\$FAKE_DIR/out\" && ! tags | grep -qE 'apply-start|env-stage'" "$(out | tail -4)"
+rm -f "$FAKE_DIR/phone"
+ALERTS_LOST=1 run 4 mainnet --execute --yes
+expect "alerts first: mainnet phase 4 runs after phase 1, before custody (no 2air needed)" "[ \"\$(rc)\" = 0 ] && grep -q 'mainnet 4 passed .*delivered=pending' \"\$ZYN_ROLLOUT_STATE/state.log\"" "$(out | tail -4)"
+run 2 mainnet --execute --yes --single-replica-mainnet
+expect "alerts first: a test alert that never arrived (no code to confirm) still refuses mainnet phase 2" "[ \"\$(rc)\" != 0 ] && grep -q 'alerts first on mainnet' \"\$FAKE_DIR/out\" && [ ! -e \"\$FAKE_DIR/phone\" ]"
+run 4 mainnet --execute --yes
+run 4 mainnet --execute --yes --alert-code "$(cat "$FAKE_DIR/phone")"
+expect "alerts first: mainnet phase 4 runs after phase 1 (before custody), and its code is confirmed" "[ \"\$(rc)\" = 0 ] && grep -q 'mainnet 4 passed .*delivered=yes' \"\$ZYN_ROLLOUT_STATE/state.log\" && grep -q 'test contabo [0-9a-f]\\{10\\}' \"\$FAKE_DIR/alerts.log\""
+: > "$FAKE_DIR/log"
 run 2 mainnet --execute --yes
 expect "engine: mainnet phase 2 with one replica and no --single-replica-mainnet: refused before anything changes" "[ \"\$(rc)\" != 0 ] && grep -q 'need two replica keys at quorum two' \"\$FAKE_DIR/out\" && ! tags | grep -qE 'apply-start|env-stage'" "$(out | tail -4)"
 : > "$FAKE_DIR/log"

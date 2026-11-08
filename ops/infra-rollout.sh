@@ -28,7 +28,8 @@
 #   3b backup      zyn-backup on the sequencer host (hourly, sealed to an offline
 #                  key, off the box); passes once one backup opens here and
 #                  matches its manifest (--backup-from, --backup-identity)
-#   4  alerts      ops/alerts-setup.sh for this net's host
+#   4  alerts      ops/alerts-setup.sh for this net's host, and a test alert with a
+#                  code you confirm (--alert-code). After phase 1; on mainnet before 2
 #   5  activate    the consensus build (constants from the activation scan's
 #                  proposal): every follower first, the sequencer last
 #   5c confirm     after the activation epoch: ZynScan and the replicas still agree
@@ -37,8 +38,8 @@
 # A gate on a log reads only lines written after the step it gates.
 # Testnet first, always: a mainnet phase needs the same phase passed on testnet
 # with the same commit (phase 5 and 5c too: one activation commit carries both
-# nets' constants), recorded in $STATE_DIR/state.log. On mainnet, 2e and every
-# phase from 3 on also need 2air: the vault does not go on with two shares.
+# nets' constants), recorded in $STATE_DIR/state.log. On mainnet, 2e, 3, 3b, 5
+# and 5c also need 2air: the vault does not go on with two shares.
 #
 # Options:
 #   --execute              make the changes (asks before each step unless --yes)
@@ -50,6 +51,9 @@
 #   --backup-identity <f>  phase 3b: the offline key file (zyn-seal keygen) that opens them
 #   --backup-signer <hex>  phase 3b: the sequencer host's backup signing key (zyn-seal
 #                          signer-pubkey there); a backup opens only if that key signed it
+#   --alert-code <code>    phase 4: the code the test alert carried, as you read it on
+#                          your phone; it confirms the alerts reach you (mainnet phase 2
+#                          needs that on both nets)
 #   --single-replica-mainnet  phases 2 and 2e on mainnet with ONE trusted replica: sets
 #                          ZYN_CUSTODY_UNSAFE_SINGLE_REPLICA on the custodians (that
 #                          replica's host and the coordinator together can invent exits
@@ -194,7 +198,7 @@ ANCHOR_WAIT_TESTNET=1800 ANCHOR_WAIT_MAINNET=3600
 phase=${1:-}
 case $phase in status) ;; *) net=${2:-} ;; esac
 shift $(( $# < 2 ? $# : 2 ))
-DRY=1 YES=${YES:-0} PROPOSAL="" REVIEWED=0 BACKUP_FROM="" BACKUP_IDENTITY="" BACKUP_SIGNER="" SINGLE_REPLICA_OK=0
+DRY=1 YES=${YES:-0} PROPOSAL="" REVIEWED=0 BACKUP_FROM="" BACKUP_IDENTITY="" BACKUP_SIGNER="" SINGLE_REPLICA_OK=0 ALERT_CODE=""
 while [ $# -gt 0 ]; do
   case $1 in
     --execute) DRY=0 ;;
@@ -205,6 +209,7 @@ while [ $# -gt 0 ]; do
     --backup-identity) BACKUP_IDENTITY=${2:?}; shift ;;
     --backup-signer) BACKUP_SIGNER=${2:?}; shift ;;
     --single-replica-mainnet) SINGLE_REPLICA_OK=1 ;;
+    --alert-code) ALERT_CODE=${2:?}; shift ;;
     *) die "unknown option $1" ;;
   esac
   shift
@@ -276,9 +281,17 @@ need_prior() { # need_prior <phase>
   # vault has two working shares and no margin.
   if [ "$NET" = mainnet ] && [ -n "$AIR_ADDR" ]; then
     case $p in
-      2e|3|3b|4|5|5c)
+      2e|3|3b|5|5c)
         if ! air_done; then prereq_fail "the Air is not done on mainnet: do its steps (phase 2 printed them), then ops/infra-rollout.sh 2air mainnet --execute"; fi ;;
     esac
+  fi
+  # Mainnet custody (phase 2 runs the custodians blind-capable for the observe
+  # week) only once alerts reach you: phase 4 passed on both relays' nets
+  # (Hetzner's relay is testnet's phase 4, Contabo's mainnet's), each with a
+  # test alert whose code you confirmed from your phone.
+  if [ "$NET" = mainnet ] && [ "$p" = 2 ]; then
+    alerts_delivered mainnet || prereq_fail "alerts first on mainnet: run phase 4 on mainnet, then confirm the code its test alert carried (ops/infra-rollout.sh 4 mainnet --execute --alert-code <code>)"
+    alerts_delivered testnet || prereq_fail "alerts first on mainnet: Hetzner's relay (testnet phase 4) must be in and confirmed too (ops/infra-rollout.sh 4 testnet --execute --alert-code <code>); it carries the Hetzner custodian's alerts"
   fi
   # Testnet first, for every phase, with this very commit. Phase 5's build
   # carries both nets' constants (one activation commit), so mainnet's 5 and 5c
@@ -289,7 +302,7 @@ need_prior() { # need_prior <phase>
       *) state_passed testnet "$p" "$commit" || prereq_fail "testnet has not passed phase $p with commit $commit: testnet first, with this build" ;;
     esac
   fi
-  case $p in 1) prev=0 ;; 2) prev=1 ;; 2air|2e) prev=2 ;; 3) prev=2 ;; 3b) prev=3 ;; 4) prev=3 ;; 5) prev=3 ;; 5c) prev=5 ;; *) prev="" ;; esac
+  case $p in 1) prev=0 ;; 2) prev=1 ;; 2air|2e) prev=2 ;; 3) prev=2 ;; 3b) prev=3 ;; 4) prev=1 ;; 5) prev=3 ;; 5c) prev=5 ;; *) prev="" ;; esac
   if [ -n "$prev" ]; then
     if [ "$prev" = 5 ]; then
       l=$(state_last "$NET" 5)
@@ -307,6 +320,9 @@ need_prior() { # need_prior <phase>
     fi
   fi
 }
+# alerts_delivered <net>: phase 4 passed there and its test alert's code was
+# confirmed as received.
+alerts_delivered() { state_passed "$1" 4 && [ "$(state_field "$(state_last "$1" 4)" delivered)" = yes ]; }
 # air_done: 2air passed after the last phase 2 that passed on this net, with
 # the coordinator key that phase 2 made.
 air_done() {
@@ -1428,17 +1444,28 @@ echo "alerts off; the units' alert drop-ins are removed (they never took effect 
 REMOTE
 phase4() {
   need_prior 4
-  local h=$ALERT_HOST triple bindir
+  local h=$ALERT_HOST triple bindir l code
   triple=$(host_triple "$h")
   bindir=target/$triple/release
+  # The confirmation: the code from the last test alert, as read on the phone.
+  # Only its sha256 is kept here; the code itself went out only in the alert.
+  if [ -n "$ALERT_CODE" ]; then
+    l=$(state_last "$NET" 4)
+    [ "$(awk '{print $4}' <<<"$l")" = passed ] && [ -n "$(state_field "$l" code_sha)" ] || die "no test alert is waiting for its code on $NET: run phase 4 first"
+    [ "$(printf '%s' "$ALERT_CODE" | shasum -a 256 | cut -c1-16)" = "$(state_field "$l" code_sha)" ] || die "that is not the code the test alert from $h carried"
+    state_record "$NET" 4 passed "host=$h" delivered=yes
+    say "== alerts on $NET reach you (the test alert's code came back)"
+    return 0
+  fi
   bash ops/alerts-setup.sh selftest || die "ops/alerts-setup.sh selftest failed"
   build "$h" zyn-alertd zyn-watchdog zyn-alertctl
   step "4: alerts on $h (ops/alerts-setup.sh)"
   if [ "$DRY" = 1 ]; then
     say "  [dry-run] local: ops/alerts-setup.sh install $h $bindir"
     say "  [dry-run] local: ops/alerts-setup.sh start $h   (refuses while a <PUT ... HERE> placeholder is left on $h)"
-    say "  [dry-run] local: ops/alerts-setup.sh test $h; ops/alerts-setup.sh verify $h"
+    say "  [dry-run] local: ops/alerts-setup.sh test $h <code>; ops/alerts-setup.sh verify $h"
     say "  [dry-run] if verify fails: $h: alerts-off (stop the relay and watchers, remove the alert drop-ins)"
+    say "  [dry-run] then you confirm the code the test alert carried: ops/infra-rollout.sh 4 $NET --execute --alert-code <code>"
     return 0
   fi
   bash ops/alerts-setup.sh install "$h" "$bindir" || die "alerts-setup install failed on $h (it changes nothing before its checks pass)"
@@ -1446,13 +1473,17 @@ phase4() {
     state_record "$NET" 4 waiting "why=placeholders_or_tunnel_key"
     die "alerts are installed on $h but not started: fill the <PUT ... HERE> placeholders and the tunnel key there (RUNBOOK: Alerts), then run phase 4 again"
   fi
-  if ! bash ops/alerts-setup.sh test "$h" || ! bash ops/alerts-setup.sh verify "$h"; then
+  code=$(od -An -N5 -tx1 /dev/urandom | tr -d ' \n')
+  [[ $code =~ ^[0-9a-f]{10}$ ]] || die "cannot make a test code"
+  if ! bash ops/alerts-setup.sh test "$h" "$code" >/dev/null || ! bash ops/alerts-setup.sh verify "$h"; then
     mut "$h" "alerts off" "$R_ALERTS_OFF"
     state_record "$NET" 4 restored
     die "the alerts on $h did not verify; they were switched off again"
   fi
-  state_record "$NET" 4 passed "host=$h"
-  say "== phase 4 done: restart the zyn-* units on $h at a time of your choosing so their alert drop-ins apply"
+  state_record "$NET" 4 passed "host=$h" delivered=pending "code_sha=$(printf '%s' "$code" | shasum -a 256 | cut -c1-16)"
+  say "== phase 4 done: a test alert carrying a code went out from $h. When it reaches your phone:"
+  say "   ops/infra-rollout.sh 4 $NET --execute --alert-code <the code in the alert>"
+  say "   (mainnet phase 2 needs that confirmed on both nets.) Restart the zyn-* units on $h at a time of your choosing so their alert drop-ins apply"
 }
 
 # ================================================================ phase 5

@@ -4,7 +4,9 @@
 #
 #   ops/alerts-setup.sh install <hetzner|contabo> <bin-dir>   # copy, write env files, install units (starts nothing yet)
 #   ops/alerts-setup.sh start   <hetzner|contabo>             # after the bot token and chat id are in place
-#   ops/alerts-setup.sh test    <hetzner|contabo>             # sends one test alert through the local relay
+#   ops/alerts-setup.sh test    <hetzner|contabo> [code]      # sends one test alert through the local relay
+#                                                             # (with a code: the alert carries it, so whoever
+#                                                             # reads it on the phone can prove it arrived)
 #   ops/alerts-setup.sh status  <hetzner|contabo>
 #
 # <bin-dir> holds release builds of zyn-alertd, zyn-watchdog and zyn-alertctl
@@ -101,7 +103,9 @@ case $host in
 esac
 
 host_table "$peer"
-P_NODE_PORT=$NODE_PORT; P_SCAN_PORT=$SCAN_PORT; P_DOORS=$DOORS; P_NODE_UNIT=$NODE_UNIT
+P_NODE_PORT=$NODE_PORT; P_SCAN_PORT=$SCAN_PORT; P_DOORS=$DOORS
+# shellcheck disable=SC2034  # kept with the peer table it belongs to
+P_NODE_UNIT=$NODE_UNIT
 host_table "$host"
 MY_DOORS=$DOORS
 MY_PORTS_TO_CHECK="$RELAY_PORT:zyn-alertd $WATCH_PORT:zyn-watchdog"
@@ -363,9 +367,11 @@ REMOTE
   ;;
 
 test)
-  ssh_to 'bash -s' <<'REMOTE'
+  code=${3:-}
+  [[ $code =~ ^[a-z0-9]{0,32}$ ]] || { echo "the code is a-z 0-9, at most 32" >&2; exit 2; }
+  ssh_to "bash -s -- $code" <<'REMOTE'
 set -a; . /etc/zyn/alerts.env; set +a
-/usr/local/bin/zyn-alertctl send alert-test TEST "this is a test from $(hostname); if you can read it, the relay and Telegram work"
+/usr/local/bin/zyn-alertctl send alert-test TEST "this is a test from $(hostname); if you can read it, the relay and Telegram work${1:+. Code: $1}"
 curl -s -m 5 http://127.0.0.1:8590/health; echo
 REMOTE
   ;;
