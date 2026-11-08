@@ -79,6 +79,12 @@ POLICY_ATTEST_MAX_AGE_SECS=        # empty = the binary's default (3600)
 # only WSL has a mainnet Zebra. Set from the topology block (CUSTODY_ZEBRA).
 # The treasury share (ZYN_CUSTODY_TREASURY_SHARE, if a custodian holds one):
 POLICY_TREASURY_COLLECTIONS=       # hex[,hex]; empty = no item claims allowed. User decision
+# Left at the binary's defaults (set them here, in the env functions below, to change):
+#   ZYN_CUSTODY_ATTEST_REQUIRE_ZCASH (yes on mainnet), ZYN_CUSTODY_TERMS_DIR (unset),
+#   ZYN_CUSTODY_ZEBRA_USER/_PASSWORD (unset), ZYN_TREASURY_MAX_ITEMS_DAY (50),
+#   ZYN_TREASURY_MAX_SERIAL (10000), ZYN_TREASURY_MAX_VALID_EPOCHS (10000),
+#   ZYN_ZEC_ASSET on replicas (XZEC). The node's ZYN_DA_MIRRORS stays as it is:
+#   attestations are read from it, and phase 0 checks it is set.
 # Files the policy keeps beside the share. Backed up with the share (phase 0).
 POLICY_FILES="outflow.jsonl outflow.created approvals fence treasury.jsonl treasury.created treasury.registered"
 # Never set by this script, refused wherever found (env-stage refuses them too):
@@ -355,7 +361,7 @@ fail_phase() { # fail_phase <why>: restore, record, stop
 
 seq_health() { ro "$(host_of "$SEQ")" "$R_SEQ_HEALTH" "$(unit_of "$SEQ")" "$SEQ_RPC" "$SEQ_DATA" "$CHAIN"; }
 seq_facts() { # sets SEQ_INFO, SEQ_DATA
-  SEQ_INFO=$(ro "$(host_of "$SEQ")" "$R_PROBE_UNIT" "$(unit_of "$SEQ")" ZYN_DATA_DIR ZYN_EPOCH_SECS ZYN_MAX_IO ZYN_CUSTODIANS ZYN_CUSTODY_THRESHOLD ZYN_VAULT_PUBLIC ZYN_CUSTODY_CLIENT_KEY ZYN_CUSTODY_CHAIN ZYN_FENCE_KEYS ZYN_CUSTODY_SPEND_OPS ZYN_FENCE_TERM ZYN_EXIT_REVEALS ZYN_ZEBRA_REVEALS) || die "cannot read $SEQ"
+  SEQ_INFO=$(ro "$(host_of "$SEQ")" "$R_PROBE_UNIT" "$(unit_of "$SEQ")" ZYN_DATA_DIR ZYN_EPOCH_SECS ZYN_MAX_IO ZYN_CUSTODIANS ZYN_CUSTODY_THRESHOLD ZYN_VAULT_PUBLIC ZYN_CUSTODY_CLIENT_KEY ZYN_CUSTODY_CHAIN ZYN_FENCE_KEYS ZYN_CUSTODY_SPEND_OPS ZYN_FENCE_TERM ZYN_EXIT_REVEALS ZYN_ZEBRA_REVEALS "?ZYN_DA_MIRRORS") || die "cannot read $SEQ"
   SEQ_DATA=$(kv env.ZYN_DATA_DIR "$SEQ_INFO")
   ispath "$SEQ_DATA" || SEQ_DATA=""
 }
@@ -466,6 +472,7 @@ phase0() {
   check "$([ "$(kv active "$SEQ_INFO")" = active ] && echo 0 || echo 1)" "$SEQ is active, runs $(kv bin "$SEQ_INFO") sha256 $(kv sha "$SEQ_INFO" | cut -c1-16)"
   check "$(ispath "$SEQ_DATA" && echo 0 || echo 1)" "its data directory is ${SEQ_DATA:-not a plain absolute path}"
   check "$([ -z "$(kv unsafe "$SEQ_INFO")" ] && echo 0 || echo 1)" "no ZYN_CUSTODY_UNSAFE_BLIND_* override"
+  check "$([ "$(kv set.ZYN_DA_MIRRORS "$SEQ_INFO")" = yes ] && echo 0 || echo 1)" "ZYN_DA_MIRRORS is set (fencing and exit attestations read it)"
   check "$([ -z "$(kv env.ZYN_FENCE_TERM "$SEQ_INFO")" ] && echo 0 || echo 1)" "no ZYN_FENCE_TERM pin (the rollout is at term 0, where it stays unset)"
   s=$(seq_health) && check 0 "sealing, books reconciled, not halted or fenced (epoch $(kv epoch "$s"), anchored $(kv anchored_epoch "$s"))" \
     || { printf '%s\n' "$s" | grep FAIL | sed 's/^/        /'; check 1 "the sequencer is healthy"; }
