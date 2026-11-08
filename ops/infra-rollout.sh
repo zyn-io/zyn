@@ -106,6 +106,7 @@ POLICY_TREASURY_COLLECTIONS=       # hex[,hex]; empty = no item claims allowed. 
 #   ZYN_ZEC_ASSET on replicas (XZEC). The node's ZYN_DA_MIRRORS stays as it is:
 #   attestations are read from it, and phase 0 checks it is set.
 # Files the policy keeps beside the share. Backed up with the share (phase 0).
+# shellcheck disable=SC2034  # documentation: what the backups keep
 POLICY_FILES="outflow.jsonl outflow.created approvals fence treasury.jsonl treasury.created treasury.registered"
 # Never set by this script, refused wherever found (env-stage refuses them too):
 POLICY_FORBIDDEN="ZYN_CUSTODY_UNSAFE_BLIND_TREASURY_MAINNET ZYN_CUSTODY_UNSAFE_BLIND_SOL_BTC_MAINNET"
@@ -270,23 +271,6 @@ need_prior() { # need_prior <phase>
       prereq_fail "phase 0 on $NET is older than $((PREFLIGHT_MAX_AGE / 3600)) h: run it again"
     fi
   fi
-  case $p in 1) prev=0 ;; 2) prev=1 ;; 2air|2e) prev=2 ;; 3) prev=2 ;; 3b) prev=3 ;; 4) prev=3 ;; 5) prev=3 ;; 5c) prev=5 ;; *) prev="" ;; esac
-  if [ -n "$prev" ]; then
-    if [ "$prev" = 5 ]; then
-      l=$(state_last "$NET" 5)
-      [ "$(awk '{print $4}' <<<"$l")" = installed ] || prereq_fail "phase 5 is not installed on $NET"
-      grep -q " commit=$commit " <<<"$l " || prereq_fail "phase 5 on $NET was installed from another commit: confirm it with that commit"
-    elif ! state_passed "$NET" "$prev"; then
-      prereq_fail "phase $prev has not passed on $NET"
-    fi
-  fi
-  if [ "$p" = 5 ] && ! state_passed "$NET" 4; then warn "phase 4 (alerts) has not passed on $NET: nothing will page you if phase 5 goes wrong later"; fi
-  if [ "$p" = 2e ]; then
-    l=$(state_last "$NET" 2)
-    if [ -n "$l" ] && [ "$(state_age_secs "$l")" -lt $((ENFORCE_AFTER_DAYS * 86400)) ]; then
-      prereq_fail "phase 2 on $NET passed less than $ENFORCE_AFTER_DAYS days ago: watch the observe logs first"
-    fi
-  fi
   # Mainnet: the Air is done before anything relies on the vault again. Until
   # 2air passes (after the last phase 2, for the same coordinator key), the
   # vault has two working shares and no margin.
@@ -304,6 +288,23 @@ need_prior() { # need_prior <phase>
       5|5c) state_passed testnet 5c "$commit" || prereq_fail "testnet has not passed phase 5c with commit $commit: activate and confirm testnet with this build first" ;;
       *) state_passed testnet "$p" "$commit" || prereq_fail "testnet has not passed phase $p with commit $commit: testnet first, with this build" ;;
     esac
+  fi
+  case $p in 1) prev=0 ;; 2) prev=1 ;; 2air|2e) prev=2 ;; 3) prev=2 ;; 3b) prev=3 ;; 4) prev=3 ;; 5) prev=3 ;; 5c) prev=5 ;; *) prev="" ;; esac
+  if [ -n "$prev" ]; then
+    if [ "$prev" = 5 ]; then
+      l=$(state_last "$NET" 5)
+      [ "$(awk '{print $4}' <<<"$l")" = installed ] || prereq_fail "phase 5 is not installed on $NET"
+      grep -q " commit=$commit " <<<"$l " || prereq_fail "phase 5 on $NET was installed from another commit: confirm it with that commit"
+    elif ! state_passed "$NET" "$prev"; then
+      prereq_fail "phase $prev has not passed on $NET"
+    fi
+  fi
+  if [ "$p" = 5 ] && ! state_passed "$NET" 4; then warn "phase 4 (alerts) has not passed on $NET: nothing will page you if phase 5 goes wrong later"; fi
+  if [ "$p" = 2e ]; then
+    l=$(state_last "$NET" 2)
+    if [ -n "$l" ] && [ "$(state_age_secs "$l")" -lt $((ENFORCE_AFTER_DAYS * 86400)) ]; then
+      prereq_fail "phase 2 on $NET passed less than $ENFORCE_AFTER_DAYS days ago: watch the observe logs first"
+    fi
   fi
 }
 # air_done: 2air passed after the last phase 2 that passed on this net, with
@@ -467,7 +468,7 @@ round1_bad() {
   local a re="" x
   for a in "$@"; do
     x=$(ere "$a")
-    re="${re:+$re|}round (one|two): $x[: ]|$x answered"
+    re="${re:+$re|}round (one|two): ${x}[: ]|$x answered"
   done
   echo "${re:--}"
 }
@@ -475,6 +476,7 @@ round1_bad() {
 # rollback: undo this run's applies, last first.
 rollback() {
   local i e host unit st mode bin envfile
+  [ -z "$APPLY_UNKNOWN" ] || say "  !! $APPLY_UNKNOWN is left to its host (its apply never reported): not restored from here"
   [ ${#APPLIED[@]} -gt 0 ] || { say "  nothing to restore"; return 0; }
   if [ "$DRY" = 1 ]; then
     say "  [dry-run] if a gate fails from here on, this phase restores, in this order:"
@@ -488,10 +490,34 @@ rollback() {
   done
 }
 PHASE_CLEANUP=""  # host|file this phase put and a restore takes out (phase 5's activation hold)
+# unapply <host> <unit>: this run's change to it stays, whatever fails later.
+unapply() {
+  local i keep=()
+  for i in "${APPLIED[@]+"${APPLIED[@]}"}"; do
+    case $i in "$1|$2|"*) ;; *) keep+=("$i") ;; esac
+  done
+  APPLIED=("${keep[@]+"${keep[@]}"}")
+}
+# rearm_blind_watch: after a 2e restore on 26460, every custodian whose env file
+# sets ZYN_CUSTODY_UNSAFE_BLIND_MAINNET again (back on observe) gets its hourly
+# alert back, and it must run.
+rearm_blind_watch() {
+  local e h u info ok=0
+  [ "$phase" = 2e ] && [ "$CHAIN" = 26460 ] || return 0
+  for e in $CUSTODIANS; do
+    h=$(host_of "$e") u=$(unit_of "$e")
+    info=$(ro "$h" "$R_PROBE_UNIT" "$u") || { say "  !! cannot read $e: check by hand that it does not sign blind without its alert"; ok=1; continue; }
+    grep -q '^unsafe.ZYN_CUSTODY_UNSAFE_BLIND_MAINNET=/' <<<"$info" || continue
+    mut "$h" "the observe-week alert for $u again (it is back on observe)" "$R_BLIND_WATCH_ON" "$u" \
+      || { say "  !! the observe-week alert for $u on $h did not start: start zyn-blind-watch@$u.timer by hand"; ok=1; }
+  done
+  return $ok
+}
 fail_phase() { # fail_phase <why>: restore, record, stop
   say "  FAIL  $*"
   if [ "$DRY" = 1 ]; then return 0; fi
   rollback
+  rearm_blind_watch || true
   if [ -n "$PHASE_CLEANUP" ]; then
     mut "${PHASE_CLEANUP%%|*}" "take ${PHASE_CLEANUP#*|} out again" "$R_RM_FILE" "${PHASE_CLEANUP#*|}" || say "  !! remove ${PHASE_CLEANUP#*|} on ${PHASE_CLEANUP%%|*} by hand, or the old sequencer stops at the activation epoch"
   fi
@@ -501,7 +527,7 @@ fail_phase() { # fail_phase <why>: restore, record, stop
 
 seq_health() { ro "$(host_of "$SEQ")" "$R_SEQ_HEALTH" "$(unit_of "$SEQ")" "$SEQ_RPC" "$SEQ_DATA" "$CHAIN" "${1:--}"; }  # [since]
 seq_facts() { # sets SEQ_INFO, SEQ_DATA
-  SEQ_INFO=$(ro "$(host_of "$SEQ")" "$R_PROBE_UNIT" "$(unit_of "$SEQ")" ZYN_DATA_DIR ZYN_EPOCH_SECS ZYN_MAX_IO ZYN_CUSTODIANS ZYN_CUSTODY_THRESHOLD ZYN_VAULT_PUBLIC ZYN_CUSTODY_CLIENT_KEY ZYN_CUSTODY_CHAIN ZYN_FENCE_KEYS ZYN_CUSTODY_SPEND_OPS ZYN_FENCE_TERM ZYN_EXIT_REVEALS ZYN_ZEBRA_REVEALS "?ZYN_DA_MIRRORS") || die "cannot read $SEQ"
+  SEQ_INFO=$(ro "$(host_of "$SEQ")" "$R_PROBE_UNIT" "$(unit_of "$SEQ")" ZYN_DATA_DIR ZYN_EPOCH_SECS ZYN_MAX_IO ZYN_CUSTODIANS ZYN_CUSTODY_THRESHOLD ZYN_VAULT_PUBLIC ZYN_CUSTODY_CLIENT_KEY ZYN_CUSTODY_CHAIN ZYN_FENCE_KEYS ZYN_CUSTODY_SPEND_OPS ZYN_CUSTODY_EXIT_SIGNERS ZYN_FENCE_TERM ZYN_EXIT_REVEALS ZYN_ZEBRA_REVEALS "?ZYN_DA_MIRRORS") || die "cannot read $SEQ"
   SEQ_DATA=$(kv env.ZYN_DATA_DIR "$SEQ_INFO")
   ispath "$SEQ_DATA" || SEQ_DATA=""
   SEQ_USER=$(kv user "$SEQ_INFO")
@@ -1165,7 +1191,7 @@ phase2e() {
     why=$(observe_verdict "$out")
     check "$([ -z "$why" ] && echo 0 || echo 1)" "$e: ${why:-observe since $(( ($(numor "$(kv now "$out")" 0) - $(numor "$(kv oldest_start "$out")" 0)) / 86400 )) day(s), $(kv signed "$out") co-signed spend(s), no would-refuse, refusal or blind signing}"
   done
-  out=$(ro "$sh" "$R_ANCHOR_WAIT" "$su" "$bs" 0 0 -) && rc=0 || rc=$?
+  out=$(ro "$sh" "$R_ANCHOR_WAIT" "$su" "$bs" 0 0 - unit) && rc=0 || rc=$?
   check "$([ $rc = 0 ] && echo 0 || echo 1)" "$SEQ: $( [ $rc = 0 ] && echo "anchors signed since phase 2 (first: epoch $(sed -n 's/^OK epoch=\([0-9]*\).*/\1/p' <<<"$out"))" || echo "unknown: no anchor signed since phase 2, so nothing was observed")"
   [ -z "$AIR_ADDR" ] || say "  --    the Air is not read from here: check its log by hand for would-refuse, refusal and blind-signing lines first"
   if [ $fails -gt 0 ]; then
@@ -1238,6 +1264,9 @@ phase2e() {
       fi
     fi
     proven="$proven $entry" proven_addrs="$proven_addrs ${entry%%@*}"
+    # Proven under enforce: a later failure in this run leaves it there. Putting
+    # it back would return it to observe (on 26460, to the blind override).
+    [ "$DRY" = 1 ] || unapply "$h" "$u"
   done
   rollback_plan
   state_record "$NET" 2e passed
@@ -1260,8 +1289,10 @@ phase3() {
   mut "$(host_of "$SCAN")" "the new ZynScan replays the journal on 127.0.0.1:18093 and must agree first" "$R_SCAN_PREFLIGHT" "$STAGE/zynscan-preflight" "$(unit_of "$SCAN")" \
     || die "the new ZynScan does not agree with the node; nothing was changed"
   t=$(host_now "$sh") || fail_phase "cannot read the clock of $sh"
+  APPLY_NOOP=0
   apply_unit "$sh" "$su" "$(bin_path "$sh" zyn-object-node)" "sealed epoch && fencing ON — term 0" "fencing OFF|HALT|halted|panicked" 300 \
     "ZYN_FENCE_KEYS=$FK" "ZYN_FENCE_LEASE_SECS=$FENCE_LEASE" || fail_phase "$SEQ did not come back fenced"
+  [ "$APPLY_NOOP" = 0 ] || t=-   # nothing restarted: any sealing in the last 15 min
   if [ "$DRY" = 0 ]; then
     s=$(seq_health "$t") || fail_phase "$SEQ unhealthy after fencing: $(grep FAIL <<<"$s" | head -1)"
     fence=$(kv fence "$s")
@@ -1374,7 +1405,7 @@ phase3b() {
   "$ZYN_CARGO" build --release -p zynzapd --bin zyn-seal || die "the local build of zyn-seal failed"
   tmp=$(mktemp -d)
   if ZYN_SEAL=$PWD/target/release/zyn-seal bash ops/backup/zyn-restore stage --from "$BACKUP_FROM/$name" --signer "$BACKUP_SIGNER" --identity "$BACKUP_IDENTITY" --stage "$tmp/stage"; then
-    ls "$tmp/stage/data/"notes-"$CHAIN"-*.tree >/dev/null 2>&1 || warn "the backup holds no vault note trees: a standby would rebuild them for days"
+    ls "$tmp/stage/data/notes-$CHAIN-"*.tree >/dev/null 2>&1 || warn "the backup holds no vault note trees: a standby would rebuild them for days"
     rm -rf "$tmp"
     state_record "$NET" 3b passed "backup=$name"
     say "== phase 3b done on $NET: $name opens with the offline key and matches its manifest"
@@ -1589,7 +1620,9 @@ phase5() {
     case $why in "OK "*) say "  ok    still above the live ${why#OK }" ;; *) fail_phase "just before the sequencer: $why" ;; esac
   fi
   t=$(host_now "$sh") || fail_phase "cannot read the clock of $sh"
+  APPLY_NOOP=0
   apply_unit "$sh" "$su" "$(bin_path "$sh" zyn-object-node)" "sealed epoch" "HALT|halted|panicked" 300 || fail_phase "$SEQ did not come back"
+  [ "$APPLY_NOOP" = 0 ] || t=-   # nothing restarted: any sealing in the last 15 min
   [ "$DRY" = 1 ] || seq_health "$t" >/dev/null || fail_phase "$SEQ unhealthy on the activation build"
   mut "$sh" "take the activation hold out (the new sequencer is up)" "$R_RM_FILE" "$hold" || warn "the activation hold $hold is still on $sh: the new build ignores it, but remove it by hand"
   PHASE_CLEANUP=""

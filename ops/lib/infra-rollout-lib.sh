@@ -1,4 +1,5 @@
 # shellcheck shell=bash
+# shellcheck disable=SC2034  # sourced: the topology and the remote scripts are used by the scripts that source it
 # Shared by ops/infra-rollout.sh and ops/infra-activation-scan.sh. Sourced, never run.
 #
 # Conventions kept from object-*-rollout.sh and harden-hosts.sh:
@@ -773,20 +774,24 @@ done
 echo "FAIL no [$re] from $unit in $secs s"; exit 1
 REMOTE
 
-# anchor-wait <unit> <since> <after epoch> <secs> <bad regex|->: the first
+# anchor-wait <unit> <since> <after epoch> <secs> <bad regex|-> [unit]: the first
 # anchor for an epoch past <after> that the coordinator's running invocation
-# broadcast after <since> (a host-now time). A bad line in the same lines
+# (with "unit": any of its invocations) broadcast after <since> (a host-now time). A bad line in the same lines
 # fails at once. Exit 0 "OK epoch=<n> <line>", 1 "FAIL ...", 3 "NONE ..."
 # (no anchor in time).
 IFS= read -r -d '' R_ANCHOR_WAIT <<'REMOTE' || true
 # zyn-rollout:anchor-wait
 set -u
-unit=$1 since=$2 after=$3 secs=$4 bad=$5
+unit=$1 since=$2 after=$3 secs=$4 bad=$5 scope=${6:-inv}
 end=$(( $(date +%s) + secs ))
 while :; do
-  id=$(systemctl show -p InvocationID --value "$unit")
-  [ -n "$id" ] || { echo "FAIL $unit is not running"; exit 1; }
-  log=$(journalctl "_SYSTEMD_INVOCATION_ID=$id" --since "@$since" --no-pager -o cat 2>/dev/null) || { echo "FAIL cannot read the journal of $unit"; exit 1; }
+  if [ "$scope" = unit ]; then
+    log=$(journalctl -u "$unit" --since "@$since" --no-pager -o cat 2>/dev/null) || { echo "FAIL cannot read the journal of $unit"; exit 1; }
+  else
+    id=$(systemctl show -p InvocationID --value "$unit")
+    [ -n "$id" ] || { echo "FAIL $unit is not running"; exit 1; }
+    log=$(journalctl "_SYSTEMD_INVOCATION_ID=$id" --since "@$since" --no-pager -o cat 2>/dev/null) || { echo "FAIL cannot read the journal of $unit"; exit 1; }
+  fi
   if [ "$bad" != - ] && grep -qE "$bad" <<<"$log"; then echo "FAIL $(grep -E "$bad" <<<"$log" | head -1)"; exit 1; fi
   e=$(sed -n 's/.*anchor for epoch \([0-9][0-9]*\) (root [0-9a-f]*) broadcast as .*/\1/p' <<<"$log" | awk -v a="$after" '$1 + 0 > a + 0 && (m == "" || $1 + 0 < m + 0) { m = $1 } END { if (m != "") print m }')
   if [ -n "$e" ]; then echo "OK epoch=$e $(grep -E "anchor for epoch $e \(root" <<<"$log" | head -1)"; exit 0; fi
