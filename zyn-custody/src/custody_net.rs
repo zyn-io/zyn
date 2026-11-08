@@ -2038,6 +2038,143 @@ mod tests {
         assert!(handle(&mut d, &[], 0).is_err());
         assert!(handle(&mut d, &[OP_ROUND1], 0).is_err());
         assert!(handle(&mut d, &[99], 0).is_err());
+        assert!(handle(&mut d, &[OP_SPEND_ROUND1], 0).is_err());
+        assert!(handle(&mut d, &[OP_SPEND_ROUND2, 0, 0], 0).is_err());
+    }
+
+    // ---- CU-1: spend requests over the wire ----
+
+    use crate::spend_policy::fixtures::{self as fx, Vault};
+    use crate::spend_policy::{Blind, Caps, Mode};
+
+    /// Three custodians of one vault, each with its own policy and ledger.
+    fn policed(v: &Vault, blind: Blind, caps: Caps) -> Vec<Participant> {
+        v.keys
+            .iter()
+            .map(|(_, k)| {
+                let (p, _, _) = fx::policy(v, Mode::Enforce, caps);
+                Participant::with_policy(k.clone(), Some(p), blind)
+            })
+            .collect()
+    }
+
+    fn first_package(r1: &[u8], sighash: [u8; 32], others: &[(Identifier, Vec<Commitments>)]) -> Vec<Package> {
+        let (id, c) = decode_commitments(r1).unwrap();
+        let mut packages = Vec::new();
+        for i in 0..c.len() {
+            let mut m: BTreeMap<_, _> = others.iter().map(|(oid, oc)| (*oid, oc[i])).collect();
+            m.insert(id, c[i]);
+            packages.push(Package::new(m, &sighash));
+        }
+        packages
+    }
+
+    /// The existing distributed round trip, through the spend ops: the
+    /// custodians compute the sighash themselves and every vault action
+    /// signs; the coordinator's signatures apply.
+    #[test]
+    fn spend_requests_round_trip_a_payout_in_process() {
+        let v = Vault::new();
+        let mut q = crate::signing::LocalQuorum::of(policed(&v, Blind::Refuse, Caps::default()));
+        let (mut p, req) = fx::orchard_exit(&v, 400_000);
+        let sighash = p.sighash(&fx::env()).unwrap();
+        let public = v.keys[0].1.public_package.clone();
+        let n = crate::payout::sign_spend_with(&mut p, &req, sighash, &mut q, 2, &v.group(), &public, fx::NOW).unwrap();
+        assert_eq!(n, 2, "the real spend and the change action's spend");
+        let recorded: usize = q.participants().iter().map(|p| p.policy().unwrap().ledger().entries().len()).sum();
+        assert_eq!(recorded, 2, "the two that released shares each recorded it");
+    }
+
+    #[test]
+    fn spend_requests_round_trip_a_payout_over_loopback() {
+        let v = Vault::new();
+        let mut entries = Vec::new();
+        for part in policed(&v, Blind::Refuse, Caps::default()) {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap().to_string();
+            entries.push(format!("{}@{}", addr, hex(&audience_of(&part.id()))));
+            let c = Arc::new(std::sync::Mutex::new(Custodian { zcash: Some(part), ..Default::default() }));
+            std::thread::spawn(move || serve_with(c, test_gate(), listener, unix_now, ServeLimits::default()));
+        }
+        let public = v.keys[0].1.public_package.clone();
+        let mut q = RemoteQuorum::with_auth(entries, Ok(Some((test_key(), bound(&public)))));
+        let (mut p, req) = fx::ironwood_exit(&v, 300_000);
+        let sighash = p.sighash(&fx::env()).unwrap();
+        let n = crate::payout::sign_spend_with(&mut p, &req, sighash, &mut q, 2, &v.group(), &public, fx::NOW).unwrap();
+        assert!(n >= 1);
+        // The blind ops are refused by these custodians, with the reason.
+        let mut blind = RemoteQuorum::with_auth(q.custodians.clone(), Ok(Some((test_key(), bound(&public)))));
+        let alphas: Vec<_> = p.needs_signatures(&v.group()).iter().map(|n| n.alpha).collect();
+        assert!(crate::signing::Quorum::round1(&mut blind, 1, sighash, &alphas, fx::NOW).is_empty());
+    }
+
+    #[test]
+    fn a_spend_round_two_with_a_different_message_is_refused() {
+        let v = Vault::new();
+        let mut parts = policed(&v, Blind::Refuse, Caps::default());
+        let (p, req) = fx::orchard_exit(&v, 400_000);
+        let sighash = p.sighash(&fx::env()).unwrap();
+        let r1b = handle(&mut parts[1], &encode_spend_round1(5, &req), fx::NOW).unwrap();
+        let other = decode_commitments(&r1b).unwrap();
+        let r1 = handle(&mut parts[0], &encode_spend_round1(5, &req), fx::NOW).unwrap();
+        // The coordinator swaps the message: a sighash of its choosing.
+        let packages = first_package(&r1, [0x66; 32], &[other.clone()]);
+        let e = handle(&mut parts[0], &encode_spend_round2(5, &packages).unwrap(), fx::NOW).unwrap_err();
+        assert!(e.contains("WrongMessage"), "{}", e);
+        assert!(parts[0].policy().unwrap().ledger().entries().is_empty(), "nothing recorded, nothing released");
+        // The right message signs.
+        let r1 = handle(&mut parts[0], &encode_spend_round1(6, &req), fx::NOW).unwrap();
+        let r1b = handle(&mut parts[1], &encode_spend_round1(6, &req), fx::NOW).unwrap();
+        let packages = first_package(&r1, sighash, &[decode_commitments(&r1b).unwrap()]);
+        assert!(handle(&mut parts[0], &encode_spend_round2(6, &packages).unwrap(), fx::NOW).is_ok());
+    }
+
+    #[test]
+    fn a_spend_round_one_cannot_be_finished_by_a_blind_round_two() {
+        let v = Vault::new();
+        let mut parts = policed(&v, Blind::Allow, Caps::default());
+        let (p, req) = fx::orchard_exit(&v, 400_000);
+        let sighash = p.sighash(&fx::env()).unwrap();
+        let r1 = handle(&mut parts[0], &encode_spend_round1(7, &req), fx::NOW).unwrap();
+        let r1b = handle(&mut parts[1], &encode_spend_round1(7, &req), fx::NOW).unwrap();
+        let packages = first_package(&r1, sighash, &[decode_commitments(&r1b).unwrap()]);
+        // The blind round two would skip the record and the caps.
+        let e = handle(&mut parts[0], &encode_round2(7, &packages).unwrap(), fx::NOW).unwrap_err();
+        assert!(e.contains("other kind of round one"), "{}", e);
+        // Nor does a spend round two finish a blind round one.
+        let alphas: Vec<_> = p.needs_signatures(&v.group()).iter().map(|n| n.alpha).collect();
+        let r1 = handle(&mut parts[0], &encode_round1(8, sighash, &alphas), fx::NOW).unwrap();
+        let r1b = handle(&mut parts[1], &encode_round1(8, sighash, &alphas), fx::NOW).unwrap();
+        let packages = first_package(&r1, sighash, &[decode_commitments(&r1b).unwrap()]);
+        let e = handle(&mut parts[0], &encode_spend_round2(8, &packages).unwrap(), fx::NOW).unwrap_err();
+        assert!(e.contains("other kind of round one"), "{}", e);
+    }
+
+    #[test]
+    fn blind_ops_are_refused_once_switched_off() {
+        let v = Vault::new();
+        let mut parts = policed(&v, Blind::Refuse, Caps::default());
+        let e = handle(&mut parts[0], &encode_round1(1, [1u8; 32], &[alpha(1)]), fx::NOW).unwrap_err();
+        assert_eq!(e, crate::spend_policy::BLIND_REFUSED);
+    }
+
+    #[test]
+    fn a_custodian_without_a_policy_refuses_spend_requests() {
+        let v = Vault::new();
+        let mut d = Participant::new(v.keys[0].1.clone());
+        let (_, req) = fx::orchard_exit(&v, 400_000);
+        let e = handle(&mut d, &encode_spend_round1(1, &req), fx::NOW).unwrap_err();
+        assert!(e.contains("no spend policy"), "{}", e);
+    }
+
+    #[test]
+    fn a_refused_spend_request_says_why_over_the_wire() {
+        let v = Vault::new();
+        let mut parts = policed(&v, Blind::Refuse, Caps { max_tx_zat: 1_000, max_day_zat: 1_000, max_fee_day_zat: 1_000 });
+        let (_, req) = fx::orchard_exit(&v, 400_000);
+        let e = handle(&mut parts[0], &encode_spend_round1(1, &req), fx::NOW).unwrap_err();
+        assert!(e.contains("per-transaction cap") && e.contains("zyn-custodian approve"), "{}", e);
+        assert_eq!(parts[0].open_requests(), 0, "a refusal opens nothing");
     }
 }
 
