@@ -50,3 +50,4 @@ pub mod tickets;
 pub mod settle;
 pub mod treasury;
 pub mod wallet;
+pub mod witness;

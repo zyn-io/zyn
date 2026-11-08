@@ -243,7 +243,14 @@ fn relay_key() -> Option<&'static str> {
 /// the VM applies, or applied before `hardening_from`, that no honest wallet
 /// sends and that costs the node or the chain for good.
 fn door_refusal(vm: &ObjectVm, op: &Op, expiry: u64) -> Option<&'static str> {
-    if expiry > vm.epoch.saturating_add(MAX_FRAME_WINDOW) {
+    // A witnessed spend is signed offline and queued until someone syncs, so
+    // its frame runs to its lock's expiry. It cannot apply twice: its notes
+    // are gone once it has, so the longer replay entry costs nothing.
+    if matches!(op, Op::WitnessedSpend { .. }) {
+        if expiry > vm.epoch.saturating_add(objectvm::witness::MAX_LOCK_EPOCHS) {
+            return Some("a witnessed spend's frame may be valid for at most a lock's 241,920 epochs");
+        }
+    } else if expiry > vm.epoch.saturating_add(MAX_FRAME_WINDOW) {
         return Some("a frame may be valid for at most 1,440 epochs; sign it again with a nearer expiry");
     }
     // RPC-2: a note's ciphertext is a sealed note, and the published log
@@ -1346,6 +1353,9 @@ fn issues_on_its_word(op: &Op) -> bool {
         | Op::LendPrices { .. } | Op::LendSupply { .. } | Op::LendWithdraw { .. } | Op::LendOpen { .. } | Op::LendRepay { .. }
         | Op::LendAddCollateral { .. } | Op::LendRemoveCollateral { .. } | Op::LendLimits { .. } | Op::LendRules { .. }
         | Op::LendTime { .. } | Op::LendInsure { .. } | Op::LendBid { .. } | Op::Seal => false,
+        // Witnessed notes move what exists, under a holder's signature.
+        Op::WitnessBond { .. } | Op::ReleaseBond { .. } | Op::Lock { .. } | Op::Unlock { .. }
+        | Op::WitnessedSpend { .. } | Op::ClaimEquivocation { .. } => false,
     }
 }
 
@@ -1595,6 +1605,41 @@ fn handle(
         // Where to pay an account: its registered viewing key. Public by
         // design — it is in the state root already, and a payer who cannot
         // read it cannot address a note to anyone.
+        // Offline payments: a locked note's proof against the latest
+        // snapshot root. Asked with the note's opening, which only its
+        // holder and its sender know, so a stranger holding a published
+        // commitment cannot learn whose it is.
+        "zyn_witnessProof" => {
+            let get = |k: &str| field(body, k).and_then(|h| unhex(&h)).and_then(|b| <[u8; 32]>::try_from(b).ok());
+            let (Some(asset), Some(owner), Some(nonce)) = (get("asset"), get("owner"), get("nonce")) else {
+                return err("asset, owner and nonce are 32 hex bytes each");
+            };
+            let Some(amount) = field(body, "amount").and_then(|a| a.parse::<i128>().ok()) else {
+                return err("amount is a decimal string of base units");
+            };
+            let note = zyn_vm::object::Note { asset, amount: zyn_vm::Fixed(amount), owner, nonce };
+            let Ok(c) = zyn_vm::object::commitment(&note) else {
+                return err("that is not a note");
+            };
+            let n = node.lock().unwrap();
+            match objectvm::witness::prove_lock(n.state(), &c) {
+                Some(p) => format!("{{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}}", zynzapd::witness::lock_proof_json(&p)),
+                None => err("that note was not locked at the latest snapshot; snapshots are every 360 epochs"),
+            }
+        }
+        // The recent snapshot roots, oldest first: what a recipient holds to
+        // check a lock proof offline.
+        "zyn_witnessRoots" => {
+            let n = node.lock().unwrap();
+            let vm = n.state();
+            let rows: Vec<String> = vm.witness.roots.iter().map(|(e, r)| format!("{{\"epoch\":{e},\"root\":\"{}\"}}", hex(r))).collect();
+            format!(
+                "{{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{{\"epoch\":{},\"active\":{},\"roots\":[{}]}}}}",
+                vm.epoch,
+                vm.witness_active(),
+                rows.join(",")
+            )
+        }
         "zyn_viewingKey" => {
             let Some(account) = field(body, "account")
                 .and_then(|h| unhex(&h))
@@ -5672,5 +5717,100 @@ mod market_door {
         });
         assert!(v["error"]["message"].as_str().unwrap_or_default().contains("at most 144 bytes"), "{v}");
         assert_eq!(r.live(&b, ZEC).len(), 1, "nothing was applied");
+    }
+}
+
+/// Offline payments at the node: the door's frame window for a witnessed
+/// spend, and the two reads a wallet needs to pay and be paid offline.
+#[cfg(test)]
+mod witness_door {
+    use super::*;
+    use ed25519_dalek::{Signer, SigningKey};
+    use objectvm::witness;
+    use zyn_vm::auth::{signing_payload, Authorization};
+    use zyn_vm::note_enc::{seal, viewing_public, StaticSecret};
+    use zyn_vm::object::{commitment, nullifier, Note};
+    use zyn_vm::verify::{authorize_intent, Credential};
+    use zyn_vm::Fixed;
+
+    const CHAIN: u32 = 7;
+    const ZEC: [u8; 32] = [0x0e; 32];
+
+    fn account(key: &SigningKey) -> [u8; 32] {
+        zyn_vm::auth::account_of(zyn_vm::auth::Scheme::Ed25519, key.verifying_key().as_bytes())
+    }
+
+    fn signed(node: &mut Node<ObjectVm>, key: &SigningKey, intent: Op) {
+        let auth = Authorization { chain_id: CHAIN, vm_id: zyn_vm::zvm::vm_id::<ObjectVm>(), valid_until_epoch: 1_000 };
+        let cred = Credential::Ed25519 { key: key.verifying_key().to_bytes(), signature: key.sign(&signing_payload::<ObjectVm>(&auth, &intent)).to_bytes() };
+        let a = authorize_intent::<ObjectVm>(&[cred], &auth, intent, node.state()).expect("authorizes");
+        let step = node.submit(a, 0);
+        assert!(!step.receipts.iter().any(ObjectVm::rejected), "{:?}", step.receipts);
+    }
+
+    #[test]
+    fn a_witnessed_spend_frame_may_run_to_a_lock_and_no_other_frame_may() {
+        let vm = ObjectVm::genesis(CHAIN, Limits { max_io: 8 });
+        let body = witness::Body { spender: [1; 32], witness: [2; 32], inputs: vec![], outputs: vec![] };
+        let spend = Op::WitnessedSpend { program: witness::spend_program(), body, cert: vec![] };
+        assert_eq!(door_refusal(&vm, &spend, 100_000), None);
+        assert!(door_refusal(&vm, &spend, witness::MAX_LOCK_EPOCHS + 1).is_some());
+        let unlock = Op::Unlock { owner: [1; 32], program: witness::lock_program(), notes: vec![] };
+        assert!(door_refusal(&vm, &unlock, 100_000).is_some(), "every other frame keeps the 1,440-epoch window");
+        assert!(!issues_on_its_word(&spend));
+    }
+
+    #[test]
+    fn a_lock_proof_is_served_only_to_whoever_can_open_the_note() {
+        let dir = std::env::temp_dir().join(format!("zyn-witness-rpc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let policy = EpochPolicy { intents_per_epoch: 1_000, epochs_per_anchor: u64::MAX, max_seconds_per_epoch: 3600, max_seconds_per_anchor: u64::MAX };
+        let mut node = Node::new(CHAIN, Limits { max_io: 8 }, policy, Economics::flat(1));
+        let (operator, alice) = (SigningKey::from_bytes(&[0x0F; 32]), SigningKey::from_bytes(&[0xA1; 32]));
+        let mut wkeys: Vec<[u8; 32]> = [0x71u8, 0x72, 0x73].iter().map(|t| SigningKey::from_bytes(&[*t; 32]).verifying_key().to_bytes()).collect();
+        wkeys.sort();
+        let w = witness::set_id(&wkeys, 2);
+        let mut notes = Vec::new();
+        for (key, whole, t) in [(&operator, 20, 1u8), (&alice, 10, 3)] {
+            let who = account(key);
+            signed(&mut node, key, Op::Register { account: who, program: zyn_vm::program::register_viewing_key(), viewing: viewing_public(&StaticSecret::from([t; 32])) });
+            let op = objectvm::ingress::credit(node.state(), ZEC, Fixed::whole(whole), who, [t; 32], [t + 1; 32], StaticSecret::from([0x33; 32])).unwrap();
+            node.submit_operator(op, 0);
+            let note = Note { asset: ZEC, amount: Fixed::whole(whole), owner: who, nonce: [t + 1; 32] };
+            notes.push((commitment(&note).unwrap(), note));
+        }
+        let (bc, _) = notes[0];
+        signed(&mut node, &operator, Op::WitnessBond {
+            operator: account(&operator), program: witness::bond_program(), keys: wkeys, threshold: 2, asset: ZEC,
+            amount: Fixed::whole(20), until_epoch: 20_000, inputs: vec![(bc, nullifier(&[9; 32], &bc))], change: vec![],
+        });
+        let (ac, note) = notes[1];
+        signed(&mut node, &alice, Op::Lock { owner: account(&alice), program: witness::lock_program(), witness: w, expires_at_epoch: 1_000, notes: vec![(ac, nullifier(&[8; 32], &ac))] });
+        let _ = seal;
+        let node = Arc::new(Mutex::new(node));
+        let journal = Arc::new(Mutex::new(Journal::open(&dir, CHAIN).unwrap()));
+        let pub_log = Arc::new(Mutex::new(Published::default()));
+        let sync = Arc::new(Mutex::new(SyncProgress::default()));
+        let call = |body: String| -> serde_json::Value {
+            serde_json::from_str(&handle(&body, &node, &journal, false, &pub_log, &dir.to_string_lossy(), CHAIN, None, &sync, None, "ip:127.0.0.1")).unwrap()
+        };
+        let ask = |nonce: [u8; 32]| call(format!(
+            "{{\"method\":\"zyn_witnessProof\",\"asset\":\"{}\",\"amount\":\"{}\",\"owner\":\"{}\",\"nonce\":\"{}\"}}",
+            hex(&note.asset), note.amount.0, hex(&note.owner), hex(&nonce)
+        ));
+        // Before the first snapshot seal there is no proof to give.
+        assert!(ask(note.nonce).get("error").is_some());
+        node.lock().unwrap().seal_now(0).expect("sealed");
+        let roots = call("{\"method\":\"zyn_witnessRoots\"}".into());
+        let root = roots["result"]["roots"][0]["root"].as_str().unwrap().to_string();
+        assert_eq!(roots["result"]["active"], true);
+        let proof = ask(note.nonce);
+        assert_eq!(proof["result"]["root"].as_str(), Some(root.as_str()), "{proof}");
+        assert_eq!(proof["result"]["lock"]["witness"].as_str(), Some(hex(&w).as_str()));
+        // A stranger with the commitment but not the opening learns nothing.
+        assert!(ask([0x77; 32]).get("error").is_some());
+        let p = objectvm::witness::prove_lock(node.lock().unwrap().state(), &ac).unwrap();
+        assert_eq!(p.verify(), Ok(()));
     }
 }
