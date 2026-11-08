@@ -212,11 +212,19 @@ export async function waitSpent(config, identity, commitments, timeoutMs = 90_00
 // commitment to this account and one of its nonces — never the account — and
 // waits on the ledger until this wallet claims it.
 
-/// The assets bridged here beside ZEC, as the chain describes them.
+/// The assets bridged here beside ZEC, as the chain describes them. A row
+/// whose address is not `bridged_address(network, origin)` is dropped: a
+/// node cannot name its own token after another chain's coin (WAL-6). Even
+/// a row that holds is never "official": that set ships with Nap
+/// (official.js).
 export async function loadBridged(config) {
   const rows = await call(config, 'zyn_bridged').catch(() => []);
-  return (Array.isArray(rows) ? rows : []).filter((r) => isHex(r.asset) && typeof r.network === 'string' && isSmall(r.decimals));
+  return (Array.isArray(rows) ? rows : []).filter((r) => isHex(r.asset) && typeof r.network === 'string' && isSmall(r.decimals)
+    && typeof (r.origin ?? '') === 'string' && /^([0-9a-f]{2}){0,32}$/.test(r.origin ?? '') && derivesTo(r));
 }
+const derivesTo = (r) => {
+  try { return hex(mk.bridgedAsset(r.network, unhex(r.origin || ''))) === r.asset; } catch { return false; }
+};
 
 /// A bridged asset's name from its origin (§146): the network's own coin is
 /// SOL.zy, ETH.zy, BTC.zy or mzBTC.zy; a token bridged from it takes the symbol the deployment

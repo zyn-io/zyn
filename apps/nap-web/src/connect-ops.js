@@ -23,6 +23,7 @@ import { keccak_256 } from '@noble/hashes/sha3.js';
 import { sha256 } from '@noble/hashes/sha2.js';
 import { parsePaymentRequest, zatoshiOf } from './zip321.js';
 import { CAVE_Z, itemName } from './items.js';
+import { officialSet } from './official.js';
 
 export { itemName };
 
@@ -208,8 +209,10 @@ async function namer(ctx, market) {
   // Lending receipts, named from the asset they are a share of.
   const receipts = new Map([[ctx.config.zecAsset, 'ZEC.zy'], ...bridged.map((x) => [x.asset, ledger.bridgedName(ctx.config, x)])]
     .map(([u, n]) => [hex(mk.lendAsset(unhex(u))), `l${n}`]));
+  const official = officialSet(ctx.config.chain);
   return (a) => {
     if (a === ctx.config.zecAsset) return 'ZEC.zy';
+    if (official.has(a)) return official.get(a);
     const b = bridged.find((x) => x.asset === a);
     if (b) return ledger.bridgedName(ctx.config, b);
     if (receipts.has(a)) return receipts.get(a);
@@ -338,14 +341,16 @@ export function siteNotes(notes) {
 // ---------------------------------------------------------------------------
 
 /// Labels for ids, and the official set. Official is by exact address only
-/// (DECISIONS §66.16): ZEC.zy, the assets the operator registered as bridged,
+/// (DECISIONS §66.16): the set shipped in official.js and the config's ZEC,
 /// and the lending receipts of those. A coin's name from its launch is a
 /// label anyone can pick: shown (cleaned) beside the address, never badged.
 async function signLabels(ctx) {
   const market = await ledger.call(ctx.config, 'zyn_market').catch(() => ({}));
-  const bridged = await ledger.loadBridged(ctx.config).catch(() => []);
-  const official = new Map([[ctx.config.zecAsset, 'ZEC.zy'], ...bridged.map((b) => [b.asset, ledger.bridgedName(ctx.config, b)])]);
-  for (const [a, n] of [...official]) official.set(hex(mk.lendAsset(unhex(a))), `l${n}`);
+  // The set Nap ships, and the ZEC of its own config: never the node's
+  // list (WAL-6).
+  const official = officialSet(ctx.config.chain);
+  official.set(ctx.config.zecAsset, 'ZEC.zy');
+  official.set(hex(mk.lendAsset(unhex(ctx.config.zecAsset))), 'lZEC.zy');
   const coin = (a) => {
     const c = (market?.curves || []).find((x) => x.token === a);
     const meta = c && isHex(c.meta) ? mk.decodeMeta(c.meta) : null;
