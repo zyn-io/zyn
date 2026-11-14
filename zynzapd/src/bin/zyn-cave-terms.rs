@@ -9,8 +9,9 @@
 //! It prints. It does not broadcast, sign, or write to the chain: publishing is
 //! a deliberate act and this is the thing you read before taking it.
 //!
-//!   zyn-cave-terms                 print the policy and terms (v5), with digests
-//!   zyn-cave-terms bytes           v5's canonical bytes, as hex
+//!   zyn-cave-terms                 print the policy and terms (v6), with digests
+//!   zyn-cave-terms bytes           v6's canonical bytes, as hex
+//!   zyn-cave-terms bytes-v5        v5's (superseded, §196: NU7's blocks)
 //!   zyn-cave-terms bytes-v4        v4's (superseded, §187.10)
 //!   zyn-cave-terms bytes-v3        v3's (superseded, §187)
 //!   zyn-cave-terms bytes-v2        v2's (superseded, §182)
@@ -19,7 +20,7 @@
 
 
 use cave_randomness::CloseAnnouncement;
-use zynzapd::cave_z::{policy, terms, terms_v2, terms_v3, terms_v4, terms_v5};
+use zynzapd::cave_z::{policy, policy_v6, terms, terms_v2, terms_v3, terms_v4, terms_v5, terms_v6};
 
 fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{:02x}", x)).collect()
@@ -36,6 +37,13 @@ fn main() {
         eprintln!("zyn-cave-terms: the terms do not agree with the policy: {e}");
         std::process::exit(1);
     }
+    // v6's policy (§196): the close counted in NU7's 25 s blocks.
+    let p6 = policy_v6();
+    if let Err(e) = p6.validate() {
+        eprintln!("zyn-cave-terms: the v6 policy does not validate: {e}");
+        std::process::exit(1);
+    }
+    let rule6 = p6.randomness.announced_close.expect("the published policy announces its close");
 
     let mut args = std::env::args().skip(1);
     if args.next().as_deref() == Some("announce") {
@@ -50,7 +58,7 @@ fn main() {
         // what creates one. `resolve_unproven` is the honest call here and is
         // named so that using it anywhere else is visible (§101.4).
         let a = CloseAnnouncement {
-            policy_digest: t.policy_digest,
+            policy_digest: p6.digest().expect("validated"),
             // Filled in by whoever broadcasts: the tip and round at that moment.
             announced_at_zcash_height: 0,
             announced_at_drand_round: 0,
@@ -60,8 +68,8 @@ fn main() {
         println!("  policy digest   {}", hex(&a.policy_digest));
         println!("  fill in announced_at_zcash_height and announced_at_drand_round");
         println!("  at broadcast, then publish digest(announcement) in a ZYP memo");
-        println!("  reveal will be   close + {} blocks", 100);
-        println!("  drand round      announced_round + {}", 2_400);
+        println!("  reveal will be   close + {} blocks", rule6.reveal_offset_blocks);
+        println!("  drand round      announced_round + {}", rule6.reveal_offset_rounds);
         return;
     }
 
@@ -72,8 +80,10 @@ fn main() {
     let v3 = terms_v3(&p);
     let v4 = terms_v4(&p);
     let v5 = terms_v5(&p);
+    let v6 = terms_v6(&p6);
     match std::env::args().nth(1).as_deref() {
-        Some("bytes") => return println!("{}", hex(&v5.canonical_bytes())),
+        Some("bytes") => return println!("{}", hex(&v6.canonical_bytes())),
+        Some("bytes-v5") => return println!("{}", hex(&v5.canonical_bytes())),
         Some("bytes-v4") => return println!("{}", hex(&v4.canonical_bytes())),
         Some("bytes-v3") => return println!("{}", hex(&v3.canonical_bytes())),
         Some("bytes-v2") => return println!("{}", hex(&v2.canonical_bytes())),
@@ -88,7 +98,10 @@ fn main() {
     println!("manifest root         {}", hex(&p.manifest_root));
     println!("sale                  open mint only: no tickets, no draw (v4)");
     println!("order                 the policy's concealed shuffle over no tickets, under the announced close's reveal");
-    println!("close                 announced, >= 1152 blocks' notice; reveal at close + 100 blocks, announced round + 2400");
+    println!(
+        "close                 announced, >= {} blocks' notice; reveal at close + {} blocks, announced round + {} (NU7's 25 s blocks)",
+        rule6.min_notice_blocks, rule6.reveal_offset_blocks, rule6.reveal_offset_rounds
+    );
     println!("treasury              10% to the collection's DAO treasury (no key spends it)");
     println!(
         "prices (zatoshi)      open mint {}  whitelist applicants {}",
@@ -100,7 +113,7 @@ fn main() {
     println!("split of one mint     {} to the pool, {} to the DAO treasury", pool, treasury);
     println!(
         "DAO                   {} backers, {}-block windows, {} bps quorum",
-        v2.dao_backers, v2.dao_window_blocks, v2.dao_quorum_bps
+        v2.dao_backers, v6.v4.v3.v2.dao_window_blocks, v2.dao_quorum_bps
     );
     println!(
         "sale credit           burns of {} valued in USD, lower median of {} s (>= {} readings); pays the open mint; nothing behind it (the team funds none), so a mint it pays adds no ZEC to the floor",
@@ -109,9 +122,9 @@ fn main() {
         v3.credit_min_readings
     );
     println!();
-    println!("POLICY DIGEST  {}", hex(&t.policy_digest));
-    println!("TERMS DIGEST   {}  (cave-sale-terms/v5)", hex(&v5.digest()));
-    println!("SUPERSEDES     {}  (v4)", hex(&v5.supersedes));
+    println!("POLICY DIGEST  {}", hex(&v6.v4.v3.v2.v1.policy_digest));
+    println!("TERMS DIGEST   {}  (cave-sale-terms/v6)", hex(&v6.digest()));
+    println!("SUPERSEDES     {}  (v5)", hex(&v6.supersedes));
 }
 
 #[cfg(test)]
@@ -155,6 +168,11 @@ mod tests {
         let rule = p.randomness.announced_close.expect("announced");
         assert_eq!(rule.reveal_offset_blocks, 100);
         assert_eq!(rule.min_notice_blocks, 1_152);
+        // v6's (§196): the same day and two hours in NU7's 25 s blocks.
+        let p6 = policy_v6();
+        assert_eq!((p6.deposit_close_zcash_height, p6.randomness.reveal_zcash_height, p6.randomness.reveal_drand_round), (0, None, None));
+        let rule = p6.randomness.announced_close.expect("announced");
+        assert_eq!((rule.reveal_offset_blocks, rule.min_notice_blocks, rule.reveal_offset_rounds), (300, 3_456, 2_400));
     }
 
     /// Both digests are deterministic, or publishing one means nothing.

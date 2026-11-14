@@ -74,10 +74,32 @@ pub const MAX_VOTING_EPOCHS: u64 = 172_800;
 pub const MAINNET: u32 = 26_460;
 pub const MIN_BACKERS: u32 = 3;
 pub const MIN_QUORUM_BPS: u32 = 500;
-/// Two days.
+/// Two days, in 75 s blocks; see [`window_limits`] for NU7's.
 pub const MIN_WINDOW_BLOCKS: u64 = 2_304;
-/// Thirty days.
+/// Thirty days, in 75 s blocks; see [`window_limits`] for NU7's.
 pub const MAX_WINDOW_BLOCKS: u64 = 34_560;
+
+/// Where Zcash's NU7 activates (ZIP 259; zcash_protocol 0.11.0, Zebra 7.0.0).
+/// From it on, blocks come every 25 s instead of 75 s (DECISIONS §193.5).
+pub const NU7_MAINNET_HEIGHT: u64 = 3_543_405;
+pub const NU7_TESTNET_HEIGHT: u64 = 4_465_026;
+
+/// How many blocks now make the time one block made before NU7, at the
+/// Zcash clock's `height` on `chain_id`: 1, or 3 from NU7 on. Mainnet's clock
+/// reads Zcash mainnet; every other chain's reads testnet.
+pub fn blocks_per_old_block(chain_id: u32, height: u64) -> u64 {
+    let nu7 = if chain_id == MAINNET { NU7_MAINNET_HEIGHT } else { NU7_TESTNET_HEIGHT };
+    if height >= nu7 { 3 } else { 1 }
+}
+
+/// The window limits at the clock's `height` (§196): two days and thirty
+/// days, in whatever blocks Zcash makes then. Read from the clock itself, so
+/// a replay judges every op by the clock it had. Mainnet's two DAO-terms ops
+/// came before NU7 (clock 3,509,841), so its history replays unchanged.
+pub fn window_limits(chain_id: u32, height: u64) -> (u64, u64) {
+    let k = blocks_per_old_block(chain_id, height);
+    (MIN_WINDOW_BLOCKS * k, MAX_WINDOW_BLOCKS * k)
+}
 /// Open proposals a DAO may have at once, under strict rules.
 pub const MAX_OPEN: usize = 16;
 /// Closed proposals a strict DAO keeps; older ones are pruned.
@@ -492,17 +514,26 @@ impl ObjectVm {
     /// windows in Zcash blocks, fixed once the DAO has a proposal, and on
     /// mainnet never below the minimums.
     pub(crate) fn apply_set_dao_terms(&mut self, collection: &Address, backers: u32, window: u64, quorum_bps: u32) -> Result<Receipt, &'static str> {
-        if self.market.dao_clock.is_none() {
+        let Some((height, _)) = self.market.dao_clock else {
             return Err("start the Zcash clock first");
-        }
+        };
         if !self.market.collections.contains_key(collection) {
             return Err("that is not a registered collection");
         }
-        if backers == 0 || window == 0 || window > MAX_WINDOW_BLOCKS || quorum_bps > 10_000 {
-            return Err("backers and window must be positive, the window at most 34,560 blocks, quorum at most 100%");
+        let (min_window, max_window) = window_limits(self.chain_id, height as u64);
+        if backers == 0 || window == 0 || window > max_window || quorum_bps > 10_000 {
+            return Err(if max_window == MAX_WINDOW_BLOCKS {
+                "backers and window must be positive, the window at most 34,560 blocks, quorum at most 100%"
+            } else {
+                "backers and window must be positive, the window at most 103,680 blocks (30 days since NU7), quorum at most 100%"
+            });
         }
-        if self.chain_id == MAINNET && (backers < MIN_BACKERS || quorum_bps < MIN_QUORUM_BPS || window < MIN_WINDOW_BLOCKS) {
-            return Err("on mainnet a DAO needs at least 3 backers, a 5% quorum and a two-day window");
+        if self.chain_id == MAINNET && (backers < MIN_BACKERS || quorum_bps < MIN_QUORUM_BPS || window < min_window) {
+            return Err(if min_window == MIN_WINDOW_BLOCKS {
+                "on mainnet a DAO needs at least 3 backers, a 5% quorum and a two-day window"
+            } else {
+                "on mainnet a DAO needs at least 3 backers, a 5% quorum and a two-day window (6,912 blocks since NU7)"
+            });
         }
         let d = self.market.daos.entry(*collection).or_default();
         match d.strict {
