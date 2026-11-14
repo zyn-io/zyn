@@ -1018,12 +1018,19 @@ async function daoPage() {
     const m = Math.max(0, Math.floor(secs / 60));
     return m >= 2880 ? `${Math.floor(m / 1440)} days` : m >= 120 ? `${Math.floor(m / 60)} hours` : `${m} min`;
   };
+  // Seconds per Zcash block at the DAO clock: 25 from NU7 on (mainnet 3,543,405,
+  // testnet 4,465,026; §196), 75 before. A node that predates NU7 says 75.
+  const blockSeconds = () => {
+    const h = dao?.clock?.height;
+    const nu7 = NETWORK === 'testnet' ? 4_465_026 : 3_543_405;
+    return whole(h) && h >= nu7 ? 25 : (dao?.block_seconds || 75);
+  };
   // Strict proposals end at a Zcash height (§173); first-rules ones at an epoch.
   const left = (x) => {
     if (x.strict) {
       const h = dao?.clock?.height;
       if (!whole(h)) return 'time left unknown';
-      return `about ${span((x.until - h) * (dao.block_seconds || 75))} left`;
+      return `about ${span((x.until - h) * blockSeconds())} left`;
     }
     return `about ${span((x.until - (dao?.epoch ?? 0)) * (dao?.epoch_seconds || 15))} left`;
   };
@@ -1155,7 +1162,7 @@ async function daoPage() {
     if (!b || daoState !== 'set') return;
     const q = `${dao.quorum_bps / 100}%`;
     b.dataset.tip = dao.strict
-      ? `${dao.backers} item${dao.backers === 1 ? '' : 's'} must back a proposal within ${span(dao.voting_epochs * (dao.block_seconds || 75))}; its vote then runs ${span(dao.voting_epochs * (dao.block_seconds || 75))}, counted in Zcash blocks. It passes with more yes than no and at least ${q} of the items outstanding when its vote opens taking part. A proposal keeps the rules it opened under.`
+      ? `${dao.backers} item${dao.backers === 1 ? '' : 's'} must back a proposal within ${span(dao.voting_epochs * blockSeconds())}; its vote then runs ${span(dao.voting_epochs * blockSeconds())}, counted in Zcash blocks. It passes with more yes than no and at least ${q} of the items outstanding when its vote opens taking part. A proposal keeps the rules it opened under.`
       : `${dao.backers} item${dao.backers === 1 ? '' : 's'} must back a proposal within ${span(dao.voting_epochs * (dao.epoch_seconds || 15))}; its vote then runs as long. It passes with more yes than no and at least ${q} of the items outstanding taking part.`;
   };
 
