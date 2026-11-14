@@ -2107,7 +2107,9 @@ fn handle(
             let v = serde_json::json!({
                 "set": true, "epoch": st.epoch, "epoch_seconds": n.policy().max_seconds_per_epoch,
                 "strict": d.strict.is_some(), "frozen": d.strict.is_some_and(|x| x.frozen),
-                "clock": st.market.dao_clock.map(|(h, x)| serde_json::json!({ "height": h, "hash": hex(&x) })), "block_seconds": 75,
+                "clock": st.market.dao_clock.map(|(h, x)| serde_json::json!({ "height": h, "hash": hex(&x) })),
+                // 75 s a block before NU7, 25 s from it on (§196), at the clock's height.
+                "block_seconds": 75 / st.market.dao_clock.map_or(1, |(h, _)| objectvm::dao::blocks_per_old_block(st.chain_id(), h as u64)),
                 "backers": d.backers, "voting_epochs": d.voting_epochs, "quorum_bps": d.quorum_bps,
                 "outstanding": st.market.collections.get(&collection).map(|t| t.outstanding),
                 "treasury": d.treasury.iter().map(|(a, v)| serde_json::json!({ "asset": hex(a), "amount": v.0.to_string() })).collect::<Vec<_>>(),

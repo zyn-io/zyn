@@ -511,6 +511,84 @@ pub fn terms_v5(p: &AllocationPolicy) -> TermsV5 {
     TermsV5 { v4: terms_v4(p), supersedes: unhex32(SUPERSEDES_V4), credit_backing: CREDIT_BACKING_NONE }
 }
 
+/// NU7 (Zcash, mainnet block 3,543,405, 5 Nov 2026) made blocks 25 s instead
+/// of 75 s, so a count of Zcash blocks lasts a third of the time it did
+/// (DECISIONS §193.5, §196). The user, 14 Nov 2026: "Adjust them". Every
+/// count the terms keep is three times as many blocks, the same time.
+pub const NU7_BLOCKS_PER_OLD_BLOCK: u32 = 3;
+
+/// The policy that v6 commits to: v1–v5's (odds, shuffle, manifest, prices),
+/// with the announced close counted in post-NU7 blocks: at least 3,456
+/// blocks' notice (a day) and the reveal 300 blocks (two hours) past the
+/// close. The drand half is in rounds, which NU7 did not touch. A new
+/// digest; the old policy stays as it was published.
+pub fn policy_v6() -> AllocationPolicy {
+    let mut p = policy();
+    p.randomness.announced_close = Some(AnnouncedClose {
+        reveal_offset_blocks: 100 * NU7_BLOCKS_PER_OLD_BLOCK, // ~2 h past the close
+        reveal_offset_rounds: 2_400,                          // ~2 h of 3 s drand rounds
+        min_notice_blocks: 1_152 * NU7_BLOCKS_PER_OLD_BLOCK,  // ~1 day of notice
+    });
+    p
+}
+
+/// The DAO's windows in v6: 7 days of 25 s blocks.
+pub const DAO_WINDOW_BLOCKS_V6: u32 = DAO_WINDOW_BLOCKS * NU7_BLOCKS_PER_OLD_BLOCK;
+
+/// Collection Z's terms, v6 (DECISIONS §196): v5's, counted in NU7's blocks —
+/// the policy is [`policy_v6`] (a day's notice, a two-hour reveal) and DAO
+/// windows are 24,192 blocks (7 days). Prices, cap, list, order, split,
+/// credit and its backing are v5's. v6's bytes are v4's layout over these
+/// values, whole, then the backing rule, as v5's are.
+pub const TERMS_V6_VERSION: &str = "cave-sale-terms/v6";
+const TERMS_V6_DOMAIN: &[u8] = b"cave.sale.terms.v6";
+
+/// v5's published terms digest (§187.10), which v6 replaces before any sale.
+const SUPERSEDES_V5: &str = "25163fef565e4c47cce207bd3b8b0e854acb4df24dab07caa0c142aa38d0dd27";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TermsV6 {
+    /// The values, in v4's layout (its own `supersedes` is v3's, as in v5).
+    pub v4: TermsV4,
+    pub supersedes: [u8; 32],
+    pub credit_backing: u8,
+}
+
+impl TermsV6 {
+    /// The version, what it replaces, the v4-layout bytes whole
+    /// (length-prefixed), then the backing rule.
+    pub fn canonical_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&(TERMS_V6_VERSION.len() as u32).to_be_bytes());
+        out.extend_from_slice(TERMS_V6_VERSION.as_bytes());
+        out.extend_from_slice(&self.supersedes);
+        let v4 = self.v4.canonical_bytes();
+        out.extend_from_slice(&(v4.len() as u32).to_be_bytes());
+        out.extend_from_slice(&v4);
+        out.push(self.credit_backing);
+        out
+    }
+
+    /// SHA-256 over the length-prefixed domain and payload, as before.
+    pub fn digest(&self) -> [u8; 32] {
+        use sha2::{Digest, Sha256};
+        let payload = self.canonical_bytes();
+        let mut h = Sha256::new();
+        h.update((TERMS_V6_DOMAIN.len() as u32).to_be_bytes());
+        h.update(TERMS_V6_DOMAIN);
+        h.update((payload.len() as u32).to_be_bytes());
+        h.update(&payload);
+        h.finalize().into()
+    }
+}
+
+/// v6 over `p`, which for the published terms is [`policy_v6`].
+pub fn terms_v6(p: &AllocationPolicy) -> TermsV6 {
+    let mut v4 = terms_v4(p);
+    v4.v3.v2.dao_window_blocks = DAO_WINDOW_BLOCKS_V6;
+    TermsV6 { v4, supersedes: unhex32(SUPERSEDES_V5), credit_backing: CREDIT_BACKING_NONE }
+}
+
 /// The manifest as the allocator needs it, from the builder's `content.json`.
 ///
 /// The item id is derived here rather than read, because it is a function of
@@ -572,6 +650,38 @@ mod tests {
         assert_eq!(hex(&v5.supersedes), hex(&v4.digest()), "v5 names the v4 it replaces");
         assert_eq!(v5.credit_backing, 0, "the team funds no credit (§187.10)");
         assert_eq!(hex(&v5.digest()), "25163fef565e4c47cce207bd3b8b0e854acb4df24dab07caa0c142aa38d0dd27", "no team-funded credit (§187.10)");
+    }
+
+    /// v6 (§196): v5 in NU7's blocks, the same time. Everything else is v5's.
+    #[test]
+    fn v6_is_v5_counted_in_nu7_blocks() {
+        let old = policy();
+        let p = policy_v6();
+        p.validate().expect("valid");
+        let close = p.randomness.announced_close.unwrap();
+        assert_eq!((close.min_notice_blocks, close.reveal_offset_blocks, close.reveal_offset_rounds), (3_456, 300, 2_400));
+        // Only the announced close moved.
+        let mut back = p.clone();
+        back.randomness.announced_close = old.randomness.announced_close;
+        assert_eq!(back, old);
+        assert_ne!(p.digest().unwrap(), old.digest().unwrap());
+
+        let v5 = terms_v5(&old);
+        let v6 = terms_v6(&p);
+        assert_eq!(hex(&v6.supersedes), hex(&v5.digest()), "v6 names the v5 it replaces");
+        assert_eq!(v6.v4.v3.v2.dao_window_blocks, 24_192, "7 days of 25 s blocks");
+        assert_eq!(v6.v4.v3.v2.v1.policy_digest, p.digest().unwrap());
+        assert_eq!(v6.credit_backing, v5.credit_backing);
+        assert_eq!(hex(&p.digest().unwrap()), "c68f80d4527ffa75a8b1b18af8ecffa89cc14d272ce6a967f7ccd4c60d8eb6dd", "the v6 policy (§196)");
+        assert_eq!(hex(&v6.digest()), "685b5971258fb3ee704dad6286aa05bbcbadb7286945c71f44d87e284e12b842", "the terms in NU7's blocks (§196)");
+        // The rest of v5, unchanged: v5's policy and window put back give
+        // v5's own v4-layout bytes.
+        let mut same = terms_v6(&old);
+        same.v4.v3.v2.dao_window_blocks = DAO_WINDOW_BLOCKS;
+        assert_eq!(same.v4.canonical_bytes(), v5.v4.canonical_bytes());
+        // v6's frame is v5's but for its version and what it replaces.
+        let (b5, b6) = (v5.canonical_bytes(), same.canonical_bytes());
+        assert_eq!(b5[4 + TERMS_V5_VERSION.len() + 32..], b6[4 + TERMS_V6_VERSION.len() + 32..]);
     }
 
     /// §168.2's prices, from the terms rather than from the ledger's code.

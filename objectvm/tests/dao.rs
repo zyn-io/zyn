@@ -357,6 +357,42 @@ fn mainnet_terms_have_floors() {
     assert!(matches!(c.terms(10, 8_064, 1_000), Receipt::DaoSet { .. }));
 }
 
+/// §196: from NU7's block on, Zcash makes three blocks where it made one, so
+/// the floors and the ceiling are three times as many blocks — the same two
+/// and thirty days — read from the clock, so ops before it replay as they ran.
+#[test]
+fn window_limits_follow_the_zcash_clock_through_nu7() {
+    use objectvm::dao::{window_limits, MAINNET, NU7_MAINNET_HEIGHT, NU7_TESTNET_HEIGHT};
+    assert_eq!(window_limits(MAINNET, NU7_MAINNET_HEIGHT - 1), (2_304, 34_560));
+    assert_eq!(window_limits(MAINNET, NU7_MAINNET_HEIGHT), (6_912, 103_680));
+    assert_eq!(window_limits(212, NU7_TESTNET_HEIGHT - 1), (2_304, 34_560));
+    assert_eq!(window_limits(212, NU7_TESTNET_HEIGHT), (6_912, 103_680));
+    // Mainnet's clock is read against mainnet's height, not testnet's.
+    assert_eq!(window_limits(MAINNET, NU7_TESTNET_HEIGHT - 1), (6_912, 103_680));
+
+    // Before NU7: the old limits, exactly.
+    let mut c = Chain::on(MAINNET);
+    c.clock(3_509_841);
+    assert!(matches!(c.terms(10, 8_064, 1_000), Receipt::DaoSet { .. }), "mainnet's own op of 7 Oct");
+    assert!(matches!(c.terms(10, 2_304, 1_000), Receipt::DaoSet { .. }));
+    assert!(matches!(c.terms(10, 34_561, 1_000), Receipt::Refused(_)));
+
+    // From NU7 on: a two-day window is 6,912 blocks, thirty days 103,680.
+    c.clock(NU7_MAINNET_HEIGHT as u32);
+    assert!(matches!(c.terms(10, 6_911, 1_000), Receipt::Refused(_)));
+    assert!(matches!(c.terms(10, 8_064, 1_000), Receipt::DaoSet { .. }), "still above two days");
+    assert!(matches!(c.terms(10, 24_192, 1_000), Receipt::DaoSet { .. }), "v6's seven days (§196)");
+    assert!(matches!(c.terms(10, 103_680, 1_000), Receipt::DaoSet { .. }));
+    assert!(matches!(c.terms(10, 103_681, 1_000), Receipt::Refused(_)));
+
+    // Testnet keeps no floor, only the ceiling.
+    let mut t = Chain::on(212);
+    t.clock(NU7_TESTNET_HEIGHT as u32);
+    assert!(matches!(t.terms(1, 8, 500), Receipt::DaoSet { .. }));
+    assert!(matches!(t.terms(1, 103_680, 500), Receipt::DaoSet { .. }));
+    assert!(matches!(t.terms(1, 103_681, 500), Receipt::Refused(_)));
+}
+
 #[test]
 fn a_strict_proposal_keeps_its_terms_and_its_quorum_base() {
     let mut c = Chain::new();

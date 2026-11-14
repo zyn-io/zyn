@@ -94,7 +94,9 @@ struct Ctx {
 fn ctx() -> Result<Ctx, String> {
     let rehearsal = env("ZYN_SALE_POLICY", "published") == "rehearsal";
     let policy = match env("ZYN_SALE_POLICY", "published").as_str() {
-        "published" => zynzapd::cave_z::policy(),
+        // Terms v6 (§196): the published policy counts its notice and reveal
+        // in NU7's 25 s blocks. v1–v5's policy is never sold under.
+        "published" => zynzapd::cave_z::policy_v6(),
         "rehearsal" => zynzapd::cave_z::rehearsal_policy(),
         other => return Err(format!("ZYN_SALE_POLICY is published or rehearsal, not {other}")),
     };
