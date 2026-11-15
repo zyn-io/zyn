@@ -572,7 +572,7 @@ Result: `{ destination }`.
 
 ### zyn_program
 
-A program's public record: its code, the `program` a call into it names, admin, storage bought and used, balances and the assets it issues. An account that deployed it is not named.
+A program's public record: its code, the `program` a call into it names, whether its code can change, storage bought and used, balances and the assets it issues. No account is named.
 
 Door: public.
 
@@ -580,7 +580,7 @@ Door: public.
 |---|---|
 | `program` | The program's address, 32-byte hex. |
 
-Result: `{ program, code, call_program, admin, created_by_program, allowance, used, entries, balances: [{ asset, amount }], issued: [{ asset, tag, supply }] }`, or null.
+Result: `{ program, code, call_program, upgradable, created_by_program, allowance, used, entries, balances: [{ asset, amount }], issued: [{ asset, tag, supply }] }`, or null. The admin is an account and is not named; `upgradable` says whether one exists.
 
 ### zyn_code
 
@@ -606,7 +606,7 @@ Result: `{ fee_asset, byte_price, max_cycles, program_overhead, entry_overhead, 
 
 ### zyn_view
 
-Run a program read-only: nothing it does is kept, and writes, payments and events refuse.
+Run a program read-only: nothing it does is kept, and writes, payments and events refuse. Nobody signed it, so the program's caller and origin are the zero account.
 
 Door: public.
 
@@ -614,7 +614,6 @@ Door: public.
 |---|---|
 | `program` | The program's address, 32-byte hex. |
 | `input` | Input bytes, hex (default empty). |
-| `caller` | The account the program sees as its caller and origin, 32-byte hex (default zero). |
 | `max_cycles` | Cycle budget, decimal (default and most 10,000,000). |
 
 Result: `{ output, cycles }` (output hex), or `{ failed: { program, code, message } }`.

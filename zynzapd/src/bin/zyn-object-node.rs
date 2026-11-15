@@ -1778,9 +1778,9 @@ fn handle(
             program_reply(Ok(zynzapd::program_rpc::terms(n.state())))
         }
         "zyn_view" => {
-            let (program, input, caller, max_cycles) = (field(body, "program"), field(body, "input"), field(body, "caller"), field(body, "max_cycles"));
+            let (program, input, max_cycles) = (field(body, "program"), field(body, "input"), field(body, "max_cycles"));
             let n = node.lock().unwrap();
-            program_reply(zynzapd::program_rpc::rpc_view(n.state(), program.as_deref(), input.as_deref(), caller.as_deref(), max_cycles.as_deref()))
+            program_reply(zynzapd::program_rpc::rpc_view(n.state(), program.as_deref(), input.as_deref(), max_cycles.as_deref()))
         }
         "zyn_programEvents" => {
             let (program, after_seq, topic, limit) = (field(body, "program"), field(body, "after_seq"), field(body, "topic"), field(body, "limit"));

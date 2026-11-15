@@ -247,7 +247,7 @@ fn a_counter_counts_and_a_view_reads_without_writing() {
         assert!(matches!(&r[1], Receipt::ProgramEvent { program, data, .. } if *program == p && u64_of(data) == n));
     }
     let before = c.vm.clone();
-    let (out, cycles) = c.vm.view(&p, &[], None, 1_000_000).unwrap();
+    let (out, cycles) = c.vm.view(&p, &[], 1_000_000).unwrap();
     assert_eq!(u64_of(&out), 3);
     assert!(cycles > 0);
     assert_eq!(c.vm, before, "a view changes nothing");
@@ -398,11 +398,13 @@ fn the_context_is_who_and_where() {
     assert_eq!(&out[64..96], &BOB);
     assert_eq!(&out[140..], &[1, 0, 0, 0, 1, abi::ENTRY_CALL as u8]);
 
-    let (out, _) = c.vm.view(&kit, &[7], Some(CAROL), 1_000_000).unwrap();
-    assert_eq!(&out[64..96], &CAROL);
+    // A view has no signer: caller and origin are the zero account, whoever asks.
+    let (out, _) = c.vm.view(&kit, &[7], 1_000_000).unwrap();
+    assert_eq!(&out[32..64], &[0u8; 32]);
+    assert_eq!(&out[64..96], &[0u8; 32]);
     assert_eq!(*out.last().unwrap(), abi::ENTRY_VIEW as u8);
     // A view cannot write.
-    let err = c.vm.view(&kit, &[5], None, 1_000_000).unwrap_err();
+    let err = c.vm.view(&kit, &[5], 1_000_000).unwrap_err();
     assert_eq!(err.message, b"a view cannot write");
 }
 
@@ -423,7 +425,7 @@ fn hashes_and_signatures_match_their_references() {
         i.extend_from_slice(&(msg.len() as u32).to_le_bytes());
         i.extend_from_slice(msg);
         i.extend_from_slice(&sig);
-        c.vm.view(&kit, &i, None, 1_000_000).unwrap().0
+        c.vm.view(&kit, &i, 1_000_000).unwrap().0
     };
     let out = run(&mut c, b"abc", sig);
     assert_eq!(&out[..32], Sha256::digest(b"abc").as_slice());
@@ -462,7 +464,7 @@ fn a_vault_wraps_and_unwraps_and_every_share_is_backed() {
     c.redeem(CAROL, &claims);
     assert_eq!(c.balance(CAROL, ZEC), 110 * WAD);
     assert_eq!(c.vm.issued[&share], Fixed(20 * WAD), "burned on the way out");
-    let (v, _) = c.vm.view(&vault, &[vec![2], ZEC.to_vec()].concat(), None, 1_000_000).unwrap();
+    let (v, _) = c.vm.view(&vault, &[vec![2], ZEC.to_vec()].concat(), 1_000_000).unwrap();
     assert_eq!(i128::from_le_bytes(v[..16].try_into().unwrap()), 20 * WAD, "held");
     assert_eq!(i128::from_le_bytes(v[16..].try_into().unwrap()), 20 * WAD, "issued");
 
@@ -682,9 +684,9 @@ fn a_program_pays_an_account_it_names() {
 fn a_program_can_use_the_heap() {
     let mut c = Chain::open();
     let kit = c.deploy(ALICE, "testkit", Vec::new());
-    let (out, _) = c.vm.view(&kit, &[vec![10], 64u32.to_le_bytes().to_vec()].concat(), None, 5_000_000).unwrap();
+    let (out, _) = c.vm.view(&kit, &[vec![10], 64u32.to_le_bytes().to_vec()].concat(), 5_000_000).unwrap();
     assert_eq!(u32::from_le_bytes(out.try_into().unwrap()), 64 * 1024);
     // More than the heap holds: the allocator fails and the program aborts.
-    let err = c.vm.view(&kit, &[vec![10], 1024u32.to_le_bytes().to_vec()].concat(), None, 5_000_000).unwrap_err();
+    let err = c.vm.view(&kit, &[vec![10], 1024u32.to_le_bytes().to_vec()].concat(), 5_000_000).unwrap_err();
     assert_eq!(err.message, b"panicked");
 }

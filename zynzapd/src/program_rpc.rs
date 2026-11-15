@@ -136,6 +136,9 @@ impl Events {
 /// `zyn_program`: one program's public record.
 pub fn program(vm: &ObjectVm, addr: &[u8; 32]) -> Value {
     let Some(p) = vm.programs.programs.get(addr) else { return Value::Null };
+    // The admin and an account that deployed it are accounts: not named,
+    // like every account here. Whether the code can change is what a user
+    // needs, and it is served.
     let created_by_program = vm.programs.programs.contains_key(&p.creator).then(|| hex(&p.creator));
     let balances: Vec<Value> = p.balances.iter().map(|(a, v)| json!({ "asset": hex(a), "amount": v.0.to_string() })).collect();
     let issued: Vec<Value> = vm
@@ -149,7 +152,7 @@ pub fn program(vm: &ObjectVm, addr: &[u8; 32]) -> Value {
         "program": hex(addr),
         "code": hex(&p.code),
         "call_program": hex(&programs::call_program(&p.code).0),
-        "admin": p.admin.map(|a| hex(&a)),
+        "upgradable": p.admin.is_some(),
         "created_by_program": created_by_program,
         "allowance": p.allowance,
         "used": p.used,
@@ -190,7 +193,7 @@ pub fn terms(vm: &ObjectVm) -> Value {
 }
 
 /// `zyn_view`: run a program read-only.
-pub fn view(vm: &ObjectVm, addr: &[u8; 32], input: &[u8], caller: Option<[u8; 32]>, max_cycles: Option<u64>) -> Result<Value, String> {
+pub fn view(vm: &ObjectVm, addr: &[u8; 32], input: &[u8], max_cycles: Option<u64>) -> Result<Value, String> {
     if !vm.programs_active() {
         return Err("programs are not active on this chain".into());
     }
@@ -199,7 +202,7 @@ pub fn view(vm: &ObjectVm, addr: &[u8; 32], input: &[u8], caller: Option<[u8; 32
     }
     // A view holds the node while it runs: its budget is a read's, not a call's.
     let cycles = max_cycles.unwrap_or(VIEW_CYCLES).clamp(1, VIEW_CYCLES.min(MAX_CYCLES));
-    match vm.view(addr, input, caller, cycles) {
+    match vm.view(addr, input, cycles) {
         Ok((out, used)) => Ok(json!({ "output": hex(&out), "cycles": used })),
         Err(f) => Ok(json!({
             "failed": { "program": hex(&f.program), "code": f.code, "message": String::from_utf8_lossy(&f.message) }
@@ -225,8 +228,9 @@ pub fn rpc_code(vm: &ObjectVm, code_hex: Option<&str>) -> Result<Value, String> 
     Ok(code(vm, &need32(code_hex, "code")?))
 }
 
-/// `zyn_view { program, input?, caller?, max_cycles? }`.
-pub fn rpc_view(vm: &ObjectVm, program_hex: Option<&str>, input: Option<&str>, caller: Option<&str>, max_cycles: Option<&str>) -> Result<Value, String> {
+/// `zyn_view { program, input?, max_cycles? }`. A view has no caller: none
+/// is taken, so nobody can make a program believe a view comes from them.
+pub fn rpc_view(vm: &ObjectVm, program_hex: Option<&str>, input: Option<&str>, max_cycles: Option<&str>) -> Result<Value, String> {
     let a = need32(program_hex, "program")?;
     let input = match input {
         None => Vec::new(),
@@ -236,7 +240,7 @@ pub fn rpc_view(vm: &ObjectVm, program_hex: Option<&str>, input: Option<&str>, c
         None => None,
         Some(s) => Some(s.parse::<u64>().map_err(|_| "max_cycles is not a number")?),
     };
-    view(vm, &a, &input, opt32(caller, "caller")?, cycles)
+    view(vm, &a, &input, cycles)
 }
 
 /// `zyn_programEvents { program, after_seq?, topic?, limit? }`.

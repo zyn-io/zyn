@@ -1579,11 +1579,15 @@ impl ObjectVm {
 
     /// Run `target` read-only: what a front end asks a program without an
     /// intent. Nothing it does is kept; writes, payments and events refuse.
-    pub fn view(&self, target: &Address, input: &[u8], caller: Option<AccountId>, max_cycles: u64) -> Result<(Vec<u8>, u64), Failure> {
+    ///
+    /// Nobody signed a view, so it has no caller: `caller` and `origin` are
+    /// the zero account, never one the asker names. A program that answers
+    /// about an account takes it as input, and treats the answer as public.
+    pub fn view(&self, target: &Address, input: &[u8], max_cycles: u64) -> Result<(Vec<u8>, u64), Failure> {
         let budget = max_cycles.min(MAX_CYCLES);
-        let origin = caller.unwrap_or([0u8; 32]);
-        let mut s = Session::new(self, origin, None, budget, false);
-        let out = s.run(target, Caller::Account(origin), input, Vec::new(), abi::ENTRY_VIEW)?;
+        let nobody = [0u8; 32];
+        let mut s = Session::new(self, nobody, None, budget, false);
+        let out = s.run(target, Caller::Account(nobody), input, Vec::new(), abi::ENTRY_VIEW)?;
         Ok((out, s.cycles()))
     }
 }

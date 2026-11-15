@@ -98,6 +98,8 @@ export interface DeployArgs {
   salt: Bytes32Like;
   nonce: Bytes32Like;
   /// Who may change the code; `null` makes it immutable from the start.
+  /// Defaults to the deployer. It is an account in the program's record:
+  /// the node does not serve it, but the operator and replicas read it.
   admin?: Bytes32Like | null;
   /// Storage bytes to buy (paid at the chain's byte price).
   allowance?: number;
@@ -165,7 +167,8 @@ export interface ProgramRecord {
   program: string;
   code: string;
   callProgram: string;
-  admin: string | null;
+  /// Whether an admin can replace the code. The admin is not named.
+  upgradable: boolean;
   createdByProgram: string | null;
   allowance: number;
   used: number;
@@ -240,7 +243,7 @@ export class Programs {
       program: str(r.program, 'program'),
       code: str(r.code, 'code'),
       callProgram: str(r.call_program, 'call_program'),
-      admin: r.admin === null ? null : str(r.admin, 'admin'),
+      upgradable: (() => { if (typeof r.upgradable !== 'boolean') throw new ZynProtocolError('upgradable: not a flag'); return r.upgradable; })(),
       createdByProgram: r.created_by_program === null ? null : str(r.created_by_program, 'created_by_program'),
       allowance: num(r.allowance, 'allowance'),
       used: num(r.used, 'used'),
@@ -280,9 +283,9 @@ export class Programs {
   }
 
   /// Run a program read-only. Throws `ProgramFailed` if it fails.
-  async view(address: Bytes32Like, input: Uint8Array = new Uint8Array(), opts: { caller?: Bytes32Like; maxCycles?: number } = {}): Promise<ViewResult> {
+  /// A view has no caller: the program sees the zero account.
+  async view(address: Bytes32Like, input: Uint8Array = new Uint8Array(), opts: { maxCycles?: number } = {}): Promise<ViewResult> {
     const fields: Record<string, string> = { program: hex(B(address, 'program')), input: hex(input) };
-    if (opts.caller) fields.caller = hex(B(opts.caller, 'caller'));
     if (opts.maxCycles) fields.max_cycles = String(opts.maxCycles);
     const r = await this.client.call<unknown>('zyn_view', fields);
     if (!isObj(r)) throw new ZynProtocolError('zyn_view: not an object');

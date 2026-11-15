@@ -266,7 +266,8 @@ pub mod context {
         Call,
         /// Its deploy (or creation by another program).
         Init,
-        /// A read-only view: writes, payments and events abort.
+        /// A read-only view: writes, payments and events abort. Nobody
+        /// signed it: `caller()` and `origin()` are the zero account.
         View,
     }
 
