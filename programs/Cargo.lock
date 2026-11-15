@@ -3,6 +3,20 @@
 version = 4
 
 [[package]]
+name = "amm"
+version = "0.1.0"
+dependencies = [
+ "zyn-program",
+]
+
+[[package]]
+name = "auction"
+version = "0.1.0"
+dependencies = [
+ "zyn-program",
+]
+
+[[package]]
 name = "counter"
 version = "0.1.0"
 dependencies = [

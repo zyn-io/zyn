@@ -690,3 +690,81 @@ fn a_program_can_use_the_heap() {
     let err = c.vm.view(&kit, &[vec![10], 1024u32.to_le_bytes().to_vec()].concat(), 5_000_000).unwrap_err();
     assert_eq!(err.message, b"panicked");
 }
+
+#[test]
+fn an_amm_program_pools_swaps_and_returns_liquidity() {
+    const TOK: [u8; 32] = [0x70; 32];
+    let mut c = Chain::open();
+    c.mint(ALICE, TOK, 1000);
+    c.mint(BOB, TOK, 10);
+    let init = [ZEC.to_vec(), TOK.to_vec(), 30u32.to_le_bytes().to_vec()].concat();
+    let amm = c.deploy(ALICE, "amm", init);
+    let lp = program_asset(&amm, b"lp\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0");
+
+    let (_, claims, _) = c.call(ALICE, amm, vec![0], vec![(ZEC, 50 * WAD), (TOK, 100 * WAD)]);
+    c.redeem(ALICE, &claims);
+    let minted = c.balance(ALICE, lp);
+    // sqrt(50e18 × 100e18) less the locked minimum.
+    assert_eq!(minted, 70_710_678_118_654_752_440 - 1000);
+
+    // Bob sells 1 ZEC: out = 0.997 × 100 / (50 + 0.997).
+    let swap = |floor: i128| [vec![2], floor.to_le_bytes().to_vec()].concat();
+    let (op, _) = c.call_op(BOB, amm, swap(2 * WAD), vec![(ZEC, WAD)]);
+    assert_eq!(c.failed(op).1, "less out than the floor");
+    let (out, claims, _) = c.call(BOB, amm, swap(WAD), vec![(ZEC, WAD)]);
+    let got = i128::from_le_bytes(out.try_into().unwrap());
+    let expect = (WAD * 9970 / 10_000) * (100 * WAD) / (50 * WAD + WAD * 9970 / 10_000);
+    assert!((got - expect).abs() <= 1, "{got} vs {expect}");
+    c.redeem(BOB, &claims);
+    assert_eq!(c.balance(BOB, TOK), 10 * WAD + got);
+
+    // The product never falls.
+    let (v, _) = c.vm.view(&amm, &[3], 1_000_000).unwrap();
+    let (ra, rb) = (i128::from_le_bytes(v[..16].try_into().unwrap()), i128::from_le_bytes(v[16..32].try_into().unwrap()));
+    assert_eq!((ra, rb), (51 * WAD, 100 * WAD - got));
+    let g = 1_000_000_000i128;
+    assert!((ra / g) * (rb / g) >= (50 * WAD / g) * (100 * WAD / g));
+
+    // Alice takes all her liquidity out; the locked minimum stays.
+    let (_, claims, _) = c.call(ALICE, amm, vec![1], vec![(lp, minted)]);
+    c.redeem(ALICE, &claims);
+    assert!(c.balance(ALICE, ZEC) > 100 * WAD, "she earned the swap and its fee");
+    assert_eq!(c.vm.issued[&lp], Fixed(1000));
+    c.seal();
+}
+
+#[test]
+fn an_auction_refunds_the_outbid_and_settles_after_its_end() {
+    const ITEM: [u8; 32] = [0x17; 32];
+    let mut c = Chain::open();
+    c.mint(ALICE, ITEM, 1);
+    let init = [ZEC.to_vec(), (5 * WAD).to_le_bytes().to_vec(), 2u64.to_le_bytes().to_vec()].concat();
+    let auction = c.deploy(ALICE, "auction", init);
+    let (op, _) = c.call_op(BOB, auction, vec![0], vec![(ZEC, 5 * WAD)]);
+    assert_eq!(c.failed(op).1, "the seller has not sent the item yet");
+    c.call(ALICE, auction, vec![3], vec![(ITEM, WAD)]);
+
+    c.call(BOB, auction, vec![0], vec![(ZEC, 5 * WAD)]);
+    let (op, _) = c.call_op(CAROL, auction, vec![0], vec![(ZEC, 5 * WAD + WAD / 10)]);
+    assert_eq!(c.failed(op).1, "a bid must beat the last by 5%");
+    let (_, claims, _) = c.call(CAROL, auction, vec![0], vec![(ZEC, 6 * WAD)]);
+    use sha2::{Digest, Sha256};
+    let r = |s: &[u8]| -> [u8; 32] { Sha256::digest(s).into() };
+    assert_eq!(claims, vec![pay_id(&auction, &BOB, &r(b"auction.refund"))]);
+    c.redeem(BOB, &claims);
+    assert_eq!(c.balance(BOB, ZEC), 100 * WAD, "Bob is whole again");
+
+    let (op, _) = c.call_op(BOB, auction, vec![1], vec![]);
+    assert_eq!(c.failed(op).1, "not over yet, or settled");
+    for _ in 0..3 {
+        c.seal();
+    }
+    let (op, _) = c.call_op(BOB, auction, vec![0], vec![(ZEC, 7 * WAD)]);
+    assert_eq!(c.failed(op).1, "the auction is over");
+    let (_, claims, _) = c.call(BOB, auction, vec![1], vec![]);
+    assert_eq!(claims, vec![pay_id(&auction, &CAROL, &r(b"auction.item")), pay_id(&auction, &ALICE, &r(b"auction.price"))]);
+    c.redeem(CAROL, &claims[..1]);
+    c.redeem(ALICE, &claims[1..]);
+    assert_eq!(c.balance(CAROL, ITEM), WAD);
+    assert_eq!(c.balance(ALICE, ZEC), 106 * WAD);
+}

@@ -89,7 +89,7 @@ Amounts are 18-decimal fixed point (`WAD`), as everywhere on the ledger.
   balance to a calling program. At most 32 such claims an intent.
 - **Out, to anyone else:** `pay_account(asset, amount, account, reference)` makes a claim under
   `payId(program, account, reference)`. Tell the recipient the reference. Two payments under one reference to the same
-  account and asset add up. Anyone who knows the reference and the account can look the claim up, so use a reference
+  account and asset add up; a reference names one asset, so pay different assets under different references. Anyone who knows the reference and the account can look the claim up, so use a reference
   only the recipient knows when the amount is private.
 - **Between programs:** `pay_program`.
 - **Its own assets:** `mint(tag, amount)` issues `programAsset(this, tag)` to the program; only it may `burn` them. They

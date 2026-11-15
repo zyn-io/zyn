@@ -46,6 +46,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 pub mod codec;
+pub mod math;
 mod rt;
 
 pub use rt::{heap_used, sys};
@@ -524,6 +525,7 @@ pub mod oracle {
 
 pub mod prelude {
     pub use crate::codec::{Reader, Writer};
+    pub use crate::math;
     pub use crate::context::{self, Entry};
     pub use crate::{abort, abort_with, crypto, emit, entry, input, oracle, programs, require, ret, storage, topic, value, Address, Asset, Hash, WAD};
     pub use alloc::vec;
