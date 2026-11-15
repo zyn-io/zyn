@@ -10,7 +10,10 @@ members = [
     "zynzapd",
     "objectvm",
     "zyn-pool",
+    "zyn-rv",
 ]
+# Zyn programs are built for riscv32im, not for the host: their own workspace.
+exclude = ["programs"]
 resolver = "2"
 
 # Three layers, bottom up:

@@ -272,6 +272,11 @@ fn cert(cs: &[witness::Cosig]) -> Value {
     })
 }
 
+/// An optional account as `bytes32[]` of none or one.
+fn opt(a: &Option<[u8; 32]>) -> Value {
+    hashes(&a.iter().copied().collect::<Vec<_>>())
+}
+
 fn serials(s: &[u32]) -> Value {
     Value::uints(s.iter().map(|v| *v as u64))
 }
@@ -747,6 +752,55 @@ pub fn readable(op: &Op) -> TypedData {
             .field("witness", b32(witness))
             .field("payout", note(payout)),
         Op::CloseBond { closer, program, witness } => t("CloseBond").field("closer", b32(closer)).field("program", p(program)).field("witness", b32(witness)),
+        Op::SetProgramTerms { program, fee_asset, byte_price, max_cycles } => t("SetProgramTerms")
+            .field("program", p(program))
+            .field("bytePrice", amount(fee_asset, *byte_price))
+            .field("maxCycles", uint(*max_cycles)),
+        Op::Deploy { deployer, program, code_hash, code, salt, admin, allowance, init, nonce, max_cycles, inputs: i, change } => t("Deploy")
+            .field("deployer", b32(deployer))
+            .field("program", p(program))
+            .field("codeHash", b32(code_hash))
+            .field("code", Value::Bytes(code.clone()))
+            .field("salt", b32(salt))
+            .field("admin", opt(admin))
+            .field("allowance", uint(*allowance))
+            .field("init", Value::Bytes(init.clone()))
+            .field("nonce", b32(nonce))
+            .field("maxCycles", uint(*max_cycles))
+            .field("inputs", inputs(i))
+            .field("change", notes(change)),
+        Op::Call { caller, program, target, input, attach, nonce, max_cycles, inputs: i, change } => t("Call")
+            .field("caller", b32(caller))
+            .field("program", p(program))
+            .field("target", b32(target))
+            .field("input", Value::Bytes(input.clone()))
+            .field("attach", list(attach, (Z, Fixed::ZERO), |(a, v)| amount_struct(a, *v)))
+            .field("nonce", b32(nonce))
+            .field("maxCycles", uint(*max_cycles))
+            .field("inputs", inputs(i))
+            .field("change", notes(change)),
+        Op::FundProgram { funder, program, target, bytes, inputs: i, change } => t("FundProgram")
+            .field("funder", b32(funder))
+            .field("program", p(program))
+            .field("target", b32(target))
+            .field("bytes", uint(*bytes))
+            .field("inputs", inputs(i))
+            .field("change", notes(change)),
+        Op::Upgrade { admin, program, target, code_hash, code, new_admin, inputs: i, change } => t("Upgrade")
+            .field("admin", b32(admin))
+            .field("program", p(program))
+            .field("target", b32(target))
+            .field("codeHash", b32(code_hash))
+            .field("code", Value::Bytes(code.clone()))
+            .field("newAdmin", opt(new_admin))
+            .field("inputs", inputs(i))
+            .field("change", notes(change)),
+        Op::UploadCode { uploader, program, code, inputs: i, change } => t("UploadCode")
+            .field("uploader", b32(uploader))
+            .field("program", p(program))
+            .field("code", Value::Bytes(code.clone()))
+            .field("inputs", inputs(i))
+            .field("change", notes(change)),
         Op::Lock { owner, program, witness, expires_at_epoch, notes: n } => t("Lock")
             .field("owner", b32(owner))
             .field("program", p(program))

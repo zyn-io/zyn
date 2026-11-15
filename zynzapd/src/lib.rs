@@ -48,6 +48,7 @@ pub mod receipt;
 pub mod reveal;
 mod restore;
 pub mod rpc;
+pub mod program_rpc;
 pub mod sale;
 pub mod tap;
 pub mod burn_credit;

@@ -84,6 +84,11 @@ function render(kind: string, v: unknown, asset: Bytes32Like | undefined): Typed
       const p = v as { asset: Bytes32Like; amount: bigint; to: Bytes32Like } | null;
       return list('Payment', p ? [struct('Payment', [field('to', b32(p.to)), field('value', amount(p.asset, p.amount))])] : []);
     }
+    // Programs: code and inputs as bytes, an optional admin as none or one
+    // id, what a call attaches as amounts.
+    case 'code': case 'data': return { type: 'bytes', value: hex(v as Uint8Array) };
+    case 'optAcct': return list('bytes32', v === null ? [] : [b32(v as Bytes32Like)]);
+    case 'attach': return list('Amount', (v as { asset: Bytes32Like; amount: bigint }[]).map((a) => amount(a.asset, a.amount)));
     default: throw new Error(`no rendering for ${kind}`);
   }
 }

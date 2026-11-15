@@ -11,3 +11,4 @@ export { ZynClient, type ClientOptions, type Status, type SubmitResult, type Fet
 export * from './nap.ts';
 export * from './rpc-methods.ts';
 export * from './quote.ts';
+export * from './programs.ts';

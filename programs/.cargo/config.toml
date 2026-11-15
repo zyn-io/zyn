@@ -1,0 +1,7 @@
+[build]
+target = "riscv32im-unknown-none-elf"
+
+[target.riscv32im-unknown-none-elf]
+# zyn.ld comes from zyn-program's build script (its OUT_DIR is on the link
+# search path), so every program links to the same memory layout.
+rustflags = ["-C", "link-arg=-Tzyn.ld", "-C", "relocation-model=static"]

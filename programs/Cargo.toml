@@ -1,0 +1,16 @@
+# Zyn programs: built for riscv32im-unknown-none-elf, never for the host.
+# The SDK every program depends on, and the examples the VM's tests run.
+[workspace]
+members = ["zyn-program", "examples/*"]
+resolver = "2"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+overflow-checks = true
+
+[profile.dev]
+panic = "abort"

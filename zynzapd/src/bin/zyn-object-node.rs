@@ -1187,6 +1187,14 @@ fn record(pub_log: &mut Published, op: &Op) {
 /// the envelope check would refuse the frame anyway.
 static REPLAY: std::sync::OnceLock<Mutex<zyn::replay::ReplayIndex>> = std::sync::OnceLock::new();
 
+/// Programs' events (`zynzapd::program_rpc`): derived from receipts, kept in
+/// `chain-<id>.events`. Opened at start; empty in tests that never open it.
+static PROGRAM_EVENTS: std::sync::OnceLock<Mutex<zynzapd::program_rpc::Events>> = std::sync::OnceLock::new();
+
+fn program_events() -> std::sync::MutexGuard<'static, zynzapd::program_rpc::Events> {
+    PROGRAM_EVENTS.get_or_init(|| Mutex::new(zynzapd::program_rpc::Events::default())).lock().unwrap_or_else(|p| p.into_inner())
+}
+
 type AddressRegister = std::sync::Arc<Mutex<std::collections::BTreeMap<[u8; 11], zyn_vm::spec::AccountId>>>;
 
 /// Every deposit address this node has handed out, and where the list lives.
@@ -1718,6 +1726,10 @@ fn issues_on_its_word(op: &Op) -> bool {
         // Witnessed notes move what exists, under a holder's signature.
         Op::WitnessBond { .. } | Op::ReleaseBond { .. } | Op::Lock { .. } | Op::Unlock { .. }
         | Op::WitnessedSpend { .. } | Op::ClaimEquivocation { .. } | Op::CloseBond { .. } => false,
+        // Programs issue only their own assets, from value already on the
+        // ledger or by their own rules, never on the submitter's word.
+        Op::SetProgramTerms { .. } | Op::Deploy { .. } | Op::Call { .. } | Op::FundProgram { .. } | Op::Upgrade { .. }
+        | Op::UploadCode { .. } => false,
     }
 }
 
@@ -1749,6 +1761,31 @@ fn handle(
 ) -> String {
     let method = field(body, "method").unwrap_or_default();
     match method.as_str() {
+        // Programs (`zynzapd::program_rpc`): records, code, terms, read-only
+        // views and events. Public reads, like the market's.
+        "zyn_program" => {
+            let program = field(body, "program");
+            let n = node.lock().unwrap();
+            program_reply(zynzapd::program_rpc::rpc_program(n.state(), program.as_deref()))
+        }
+        "zyn_code" => {
+            let code = field(body, "code");
+            let n = node.lock().unwrap();
+            program_reply(zynzapd::program_rpc::rpc_code(n.state(), code.as_deref()))
+        }
+        "zyn_programTerms" => {
+            let n = node.lock().unwrap();
+            program_reply(Ok(zynzapd::program_rpc::terms(n.state())))
+        }
+        "zyn_view" => {
+            let (program, input, caller, max_cycles) = (field(body, "program"), field(body, "input"), field(body, "caller"), field(body, "max_cycles"));
+            let n = node.lock().unwrap();
+            program_reply(zynzapd::program_rpc::rpc_view(n.state(), program.as_deref(), input.as_deref(), caller.as_deref(), max_cycles.as_deref()))
+        }
+        "zyn_programEvents" => {
+            let (program, after_seq, topic, limit) = (field(body, "program"), field(body, "after_seq"), field(body, "topic"), field(body, "limit"));
+            program_reply(zynzapd::program_rpc::rpc_events(&program_events(), program.as_deref(), after_seq.as_deref(), topic.as_deref(), limit.as_deref()))
+        }
         "zyn_status" => {
             let n = node.lock().unwrap();
             let anchors = recent_anchors(da_dir, chain, 1);
@@ -2802,13 +2839,20 @@ fn unknown_method(method: &str) -> String {
     };
     format!(
         "this chain is an object ledger and does not serve {named}. It serves \
-         zyn_status, zyn_published, zyn_submitSigned, zyn_anchors, zyn_offers, zyn_market, zyn_tickets, zyn_saleDraw, zyn_bridged, zyn_waiting, zyn_bridgeReveal, zyn_lendMarkets, zyn_lendPositions, zyn_claims, zyn_depositAddress, zyn_resolveAddress, zyn_viewingKey, zyn_items, zyn_dao, zyn_memberPass, zyn_exitCommitment and zyn_exitReveal"
+         zyn_status, zyn_published, zyn_submitSigned, zyn_anchors, zyn_offers, zyn_market, zyn_tickets, zyn_saleDraw, zyn_bridged, zyn_waiting, zyn_bridgeReveal, zyn_lendMarkets, zyn_lendPositions, zyn_claims, zyn_depositAddress, zyn_resolveAddress, zyn_viewingKey, zyn_items, zyn_dao, zyn_memberPass, zyn_exitCommitment, zyn_exitReveal, zyn_program, zyn_code, zyn_programTerms, zyn_view and zyn_programEvents"
     )
 }
 
 
 
 
+
+fn program_reply(r: Result<serde_json::Value, String>) -> String {
+    match r {
+        Ok(v) => format!("{{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{v}}}"),
+        Err(why) => err(&why),
+    }
+}
 
 fn err(why: &str) -> String {
     format!(
@@ -3485,6 +3529,9 @@ fn apply_authorized(
             record(&mut p, &op);
             save_published(dir, chain, &p);
         }
+        // An intent that sealed applied in the epoch before the seal.
+        let applied_in = if step.sealed.is_some() { n.state().epoch.saturating_sub(1) } else { n.state().epoch };
+        program_events().record(step.seq, applied_in, &step.receipts);
         save(dir, chain, n.state());
     step.receipts
 }
@@ -3817,6 +3864,7 @@ fn build_anchoring(chain: u32, dir: &str) -> Option<Anchoring> {
     let given = load_issued(&addresses, &issued_path(dir, chain));
     eprintln!("zyn-object-node: {given} deposit address(es) handed out before, recognised whether or not their account has registered");
     let _ = ISSUED.set((addresses.clone(), issued_path(dir, chain)));
+    let _ = PROGRAM_EVENTS.set(Mutex::new(zynzapd::program_rpc::Events::open(std::path::Path::new(dir), chain)));
     // How many blocks one scan step covers before the trees are written down.
     //
     // Smaller is not slower: the work per block is the same, and the batch

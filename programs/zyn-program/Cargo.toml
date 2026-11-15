@@ -1,0 +1,8 @@
+[package]
+name = "zyn-program"
+version = "0.1.0"
+edition = "2021"
+description = "Write Zyn programs: the host interface, a heap and a codec for rv32im"
+license = "MIT OR Apache-2.0"
+
+[dependencies]

@@ -113,7 +113,7 @@ test('the fixture covers every user-facing op the SDK builds, except those Rust 
   const { OP_NAMES } = await import('../src/index.ts');
   const covered = new Set(cases.map((c) => c[1]).concat(['Spend', 'Register']));
   const missing = OP_NAMES.filter((n) => !covered.has(n));
-  assert.deepEqual(missing.sort(), ['LendInsure', 'PlaceOffer', 'TeamVote']);
+  assert.deepEqual(missing.sort(), ['Call', 'Deploy', 'FundProgram', 'LendInsure', 'PlaceOffer', 'TeamVote', 'Upgrade', 'UploadCode']);
 });
 
 test('Register and Spend equal the fixture', () => {

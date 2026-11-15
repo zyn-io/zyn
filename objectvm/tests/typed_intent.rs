@@ -167,6 +167,12 @@ fn sample(name: &str) -> Op {
         "WitnessedSpend" => Op::WitnessedSpend { program: p, body: body(), cert: cert() },
         "CloseBond" => Op::CloseBond { closer: h(1), program: p, witness: h(2) },
         "ClaimEquivocation" => Op::ClaimEquivocation { claimant: h(1), program: p, body: body(), cert: cert(), payout: out(10), deposit_inputs: ins(20), deposit_change: vec![out(30)] },
+        "SetProgramTerms" => Op::SetProgramTerms { program: p, fee_asset: h(1), byte_price: f(2), max_cycles: 9_000_000 },
+        "Deploy" => Op::Deploy { deployer: h(1), program: p, code_hash: h(2), code: vec![1, 2, 3], salt: h(3), admin: Some(h(4)), allowance: 4096, init: vec![5, 6], nonce: h(5), max_cycles: 1_000_000, inputs: ins(6), change: vec![out(10)] },
+        "Call" => Op::Call { caller: h(1), program: p, target: h(2), input: vec![7, 8, 9], attach: vec![(h(3), f(4)), (h(5), f(6))], nonce: h(7), max_cycles: 2_000_000, inputs: ins(8), change: vec![out(20)] },
+        "FundProgram" => Op::FundProgram { funder: h(1), program: p, target: h(2), bytes: 8192, inputs: ins(3), change: vec![out(10)] },
+        "Upgrade" => Op::Upgrade { admin: h(1), program: p, target: h(2), code_hash: h(3), code: vec![4, 5], new_admin: Some(h(6)), inputs: ins(7), change: vec![out(10)] },
+        "UploadCode" => Op::UploadCode { uploader: h(1), program: p, code: vec![1, 2, 3, 4], inputs: ins(5), change: vec![out(10)] },
         "Seal" => Op::Seal,
         other => panic!("no sample for {other}: add one"),
     }
@@ -200,6 +206,11 @@ fn without_delivery(op: &Op) -> Op {
         | Op::LendInsure { change, .. }
         | Op::LendBid { change, .. }
         | Op::WitnessBond { change, .. }
+        | Op::Deploy { change, .. }
+        | Op::Call { change, .. }
+        | Op::FundProgram { change, .. }
+        | Op::Upgrade { change, .. }
+        | Op::UploadCode { change, .. }
         | Op::Commit { change, .. } => change.iter_mut().for_each(blank),
         Op::ClaimItems { change, items, .. } | Op::ClaimVoucherItems { change, items, .. } => change.iter_mut().chain(items.iter_mut()).for_each(blank),
         Op::MintOpen { change, item, .. } => {
@@ -297,7 +308,9 @@ per_op! {
     lend_remove_collateral => "LendRemoveCollateral", lend_limits => "LendLimits", lend_bid => "LendBid",
     lend_rules => "LendRules", lend_time => "LendTime", lend_insure => "LendInsure",
     witness_bond => "WitnessBond", release_bond => "ReleaseBond", lock => "Lock", unlock => "Unlock",
-    witnessed_spend => "WitnessedSpend", claim_equivocation => "ClaimEquivocation", close_bond => "CloseBond", seal => "Seal",
+    witnessed_spend => "WitnessedSpend", claim_equivocation => "ClaimEquivocation", close_bond => "CloseBond",
+    set_program_terms => "SetProgramTerms", deploy => "Deploy", call => "Call", fund_program => "FundProgram",
+    upgrade => "Upgrade", upload_code => "UploadCode", seal => "Seal",
 }
 
 /// The variants of `enum Op`, read from the source, so a new op without a

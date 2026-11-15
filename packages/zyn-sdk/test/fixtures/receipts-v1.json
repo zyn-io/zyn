@@ -477,6 +477,85 @@
       "type": "BondBurned"
     },
     {
+      "debug": "[ProgramTermsSet { fee_asset: [28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 252], byte_price: 12.25, max_cycles: 20000000 }]",
+      "json": {
+        "byte_price": "12250000000000000000",
+        "fee_asset": "1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1cfc",
+        "max_cycles": 20000000,
+        "type": "ProgramTermsSet"
+      },
+      "type": "ProgramTermsSet"
+    },
+    {
+      "debug": "[Deployed { program: [29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 253], code: [30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 254] }]",
+      "json": {
+        "code": "1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1efe",
+        "program": "1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1dfd",
+        "type": "Deployed"
+      },
+      "type": "Deployed"
+    },
+    {
+      "debug": "[Called { program: [29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 253], cycles: 4321, output: [1, 2, 3], claims: [[31, 31, 31, 31, 31, 31, 31, 31, 31, 31, 31, 31, 31, 31, 31, 31, 31, 31, 31, 31, 31, 31, 31, 31, 31, 31, 31, 31, 31, 31, 31, 255]] }]",
+      "json": {
+        "claims": [
+          "1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1fff"
+        ],
+        "cycles": 4321,
+        "output": "010203",
+        "program": "1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1dfd",
+        "type": "Called"
+      },
+      "type": "Called"
+    },
+    {
+      "debug": "[ProgramEvent { program: [29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 253], topic: [32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 240], data: [9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9] }]",
+      "json": {
+        "data": "09090909090909090909090909090909090909090909090909090909090909090909090909090909",
+        "program": "1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1dfd",
+        "topic": "20202020202020202020202020202020202020202020202020202020202020f0",
+        "type": "ProgramEvent"
+      },
+      "type": "ProgramEvent"
+    },
+    {
+      "debug": "[ProgramFailed { program: [29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 253], code: 7, message: [110, 111] }]",
+      "json": {
+        "code": 7,
+        "message": "6e6f",
+        "program": "1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1dfd",
+        "type": "ProgramFailed"
+      },
+      "type": "ProgramFailed"
+    },
+    {
+      "debug": "[ProgramFunded { program: [29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 253], allowance: 65536 }]",
+      "json": {
+        "allowance": 65536,
+        "program": "1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1dfd",
+        "type": "ProgramFunded"
+      },
+      "type": "ProgramFunded"
+    },
+    {
+      "debug": "[ProgramUpgraded { program: [29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 253], code: [33, 33, 33, 33, 33, 33, 33, 33, 33, 33, 33, 33, 33, 33, 33, 33, 33, 33, 33, 33, 33, 33, 33, 33, 33, 33, 33, 33, 33, 33, 33, 241], admin: Some([34, 34, 34, 34, 34, 34, 34, 34, 34, 34, 34, 34, 34, 34, 34, 34, 34, 34, 34, 34, 34, 34, 34, 34, 34, 34, 34, 34, 34, 34, 34, 242]) }]",
+      "json": {
+        "admin": "22222222222222222222222222222222222222222222222222222222222222f2",
+        "code": "21212121212121212121212121212121212121212121212121212121212121f1",
+        "program": "1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1dfd",
+        "type": "ProgramUpgraded"
+      },
+      "type": "ProgramUpgraded"
+    },
+    {
+      "debug": "[CodeUploaded { code: [30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 254] }]",
+      "json": {
+        "code": "1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1efe",
+        "type": "CodeUploaded"
+      },
+      "type": "CodeUploaded"
+    },
+    {
       "debug": "[Refused(\"a note may be spent once, and \\\"this\\\" one was\")]",
       "json": {
         "reason": "a note may be spent once, and \"this\" one was",

@@ -324,6 +324,17 @@ fn describe(op: &Op, receipts: &[Receipt]) -> (&'static str, bool, Value) {
         Op::WitnessedSpend { body, .. } => ("Offline payment", false, json!({ "witness": hex(&body.witness) })),
         Op::ClaimEquivocation { body, .. } => ("Witness bond claim", false, json!({ "witness": hex(&body.witness) })),
         Op::CloseBond { witness, .. } => ("Witness bond burned", false, json!({ "witness": hex(witness) })),
+        // A program is public like a pool: its address and code, never who
+        // deployed or called it, or what they attached.
+        Op::SetProgramTerms { byte_price, max_cycles, .. } => ("Program terms set", true, json!({ "byte_price": byte_price.0.to_string(), "max_cycles": max_cycles })),
+        Op::Deploy { code_hash, .. } => ("Program deployed", false, from_receipt(&|r| match r {
+            Receipt::Deployed { program, .. } => Some(json!({ "program": hex(program), "code": hex(code_hash) })),
+            _ => None,
+        })),
+        Op::Call { target, .. } => ("Program call", false, json!({ "program": hex(target) })),
+        Op::FundProgram { target, bytes, .. } => ("Program funded", false, json!({ "program": hex(target), "bytes": bytes })),
+        Op::Upgrade { target, code_hash, new_admin, .. } => ("Program changed", false, json!({ "program": hex(target), "code": hex(code_hash), "immutable": new_admin.is_none() })),
+        Op::UploadCode { code, .. } => ("Code uploaded", false, json!({ "code": hex(&objectvm::programs::code_hash(code)) })),
         Op::Seal => ("Seal", true, Value::Null),
     }
 }

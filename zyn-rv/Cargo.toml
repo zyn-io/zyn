@@ -1,0 +1,16 @@
+[package]
+name = "zyn-rv"
+version = "0.1.0"
+edition = "2021"
+
+# The rv32im interpreter Zyn programs run on (DECISIONS §2.5 stage 1, §197).
+#
+# Depends on nothing. It is consensus code: every replica runs every program
+# through it and must reach the same registers, memory and cycle count, so it
+# is small enough to read in one sitting and has no feature that changes what
+# an instruction does.
+[features]
+default = ["std"]
+std = []
+
+[dependencies]

@@ -26,6 +26,29 @@ test('the three ops object-vectors.json does not carry equal Rust\'s bytes', () 
   assert.equal(hex(encodeOp(build.LendInsure({ donor: fill(0xa1), asset: fill(0x0e), amount: 3n * W, inputs: [{ commitment: fill(0xc1), nullifier: fill(0xd1) }, { commitment: fill(0xc2), nullifier: fill(0xd2) }], change: [change] }))), R.lend_insure);
 });
 
+test('program ops and ids equal Rust\'s', async () => {
+  const { PROGRAM_RULES, codeHash, callProgram, programAddress, programAsset, callSource, payId, deployOp, callOp } = await import('../src/index.ts');
+  const P = R.program_ops;
+  const OWNER = fill(0xa1), ZEC = fill(0x0e), N = fill(0x6e);
+  const code = unhex(P.code);
+  assert.equal(hex(codeHash(code)), P.code_hash);
+  assert.equal(hex(callProgram(codeHash(code))), P.call_program);
+  const target = programAddress(OWNER, fill(0x5a));
+  assert.equal(hex(target), P.program_address);
+  assert.equal(hex(programAsset(target, ZEC)), P.program_asset);
+  assert.equal(hex(callSource(OWNER, N)), P.call_source);
+  assert.equal(hex(payId(target, OWNER, fill(0x77))), P.pay_id);
+  assert.deepEqual({ ...PROGRAM_RULES }, P.rules);
+  const ins = [{ commitment: fill(0xc1), nullifier: fill(0xd1) }];
+  assert.equal(hex(encodeOp(deployOp({ deployer: OWNER, code, salt: fill(0x5a), nonce: N, allowance: 4096, init: Uint8Array.of(1, 2), inputs: ins, change: [change] }))), P.deploy);
+  assert.equal(hex(encodeOp(callOp({ caller: OWNER, target, code: codeHash(code), input: Uint8Array.of(0, 9, 9), attach: [{ asset: ZEC, amount: 2n * W }], nonce: N, maxCycles: 1_000_000, inputs: ins, change: [change] }))), P.call);
+  assert.equal(hex(encodeOp(build.FundProgram({ funder: OWNER, target, bytes: 8192n, inputs: [], change: [] }))), P.fund);
+  assert.equal(hex(encodeOp(build.Upgrade({ admin: OWNER, target, codeHash: codeHash(code), code: new Uint8Array(), newAdmin: null, inputs: [], change: [] }))), P.upgrade);
+  assert.equal(hex(encodeOp(build.UploadCode({ uploader: OWNER, code, inputs: [], change: [] }))), P.upload);
+  assert.throws(() => build.Call({ caller: OWNER, target, input: new Uint8Array(), attach: [], nonce: N, maxCycles: 1n, inputs: [], change: [] } as never), /names its program/);
+  assert.throws(() => callOp({ caller: OWNER, target, code: codeHash(code), nonce: N, attach: [{ asset: ZEC, amount: 0n }] }), /above nothing/);
+});
+
 test('a signed swap: payload, frame, typed rendering and opaque digest equal Rust bit for bit', async () => {
   const S = R.swap_signed;
   const signer = new RawKeySigner(unhex(S.seed));

@@ -175,7 +175,7 @@ export function parseReceipts(text: unknown): Receipt[] {
       throw new ZynProtocolError('a receipt is not a named value');
     }
   }
-  return v as Receipt[];
+  return (v as Receipt[]).map(normalizeBytes);
 }
 
 /// The VM's refusals among these receipts.
@@ -200,12 +200,14 @@ export const RECEIPT_VARIANTS = [
   'SaleClosed', 'DrawPosted', 'ItemsClaimed', 'OpenMintPosted', 'OpenTermsSet', 'VoucherCapSet',
   'VoucherPosted', 'SaleCreditFunded', 'CreditPosted', 'CreditRedeemed', 'BridgedRegistered',
   'DepositWaiting', 'Lent', 'WitnessBonded', 'BondReleased', 'Locked', 'Unlocked', 'WitnessSpent',
-  'EquivocationClaimed', 'EquivocationPaid', 'BondBurned', 'Refused', 'Sealed',
+  'EquivocationClaimed', 'EquivocationPaid', 'BondBurned',
+  'ProgramTermsSet', 'Deployed', 'Called', 'ProgramEvent', 'ProgramFailed', 'ProgramFunded', 'ProgramUpgraded', 'CodeUploaded',
+  'Refused', 'Sealed',
 ] as const;
 
 // ---- receipts_json, version 1 ----------------------------------------------
 
-type Kind1 = 'hash' | 'hashes' | 'amount' | 'int' | 'number' | 'bool' | 'string' | 'checkpoint';
+type Kind1 = 'hash' | 'hashes' | 'amount' | 'int' | 'number' | 'bool' | 'string' | 'checkpoint' | 'bytes' | 'optHash';
 const H = 'hash', HS = 'hashes', A = 'amount', N = 'number';
 
 /// Every version-1 receipt's keys and what each holds. A test checks it
@@ -231,6 +233,10 @@ export const RECEIPT_V1: Readonly<Record<(typeof RECEIPT_VARIANTS)[number], Reco
   Unlocked: { notes: N }, WitnessSpent: { spent: HS, created: HS },
   EquivocationClaimed: { witness: H, claimed: A }, EquivocationPaid: { witness: H, paid: A },
   BondBurned: { witness: H, burned: A },
+  ProgramTermsSet: { fee_asset: H, byte_price: A, max_cycles: N }, Deployed: { program: H, code: H },
+  Called: { program: H, cycles: N, output: 'bytes', claims: HS }, ProgramEvent: { program: H, topic: H, data: 'bytes' },
+  ProgramFailed: { program: H, code: N, message: 'bytes' }, ProgramFunded: { program: H, allowance: N },
+  ProgramUpgraded: { program: H, code: H, admin: 'optHash' }, CodeUploaded: { code: H },
   Refused: { reason: 'string' }, Sealed: { checkpoint: 'checkpoint' },
 };
 
@@ -260,7 +266,24 @@ function read1(kind: Kind1, v: unknown, where: string): ReceiptValue {
     case 'bool': return typeof v === 'boolean' ? v : bad(`${where} is not true or false`);
     case 'string': return typeof v === 'string' && v.length <= 4096 ? v : bad(`${where} is not a string`);
     case 'checkpoint': return { variant: 'Checkpoint', fields: fields1(CHECKPOINT, v, where) };
+    // Bytes of any length as hex, and an optional id: the shapes a program's
+    // receipts add. `parseReceipts` reads the Debug text into the same.
+    case 'bytes': return typeof v === 'string' && v.length % 2 === 0 && v.length <= 2 * 64 * 1024 && /^[0-9a-f]*$/.test(v) ? v : bad(`${where} is not hex bytes`);
+    case 'optHash': return v === null ? null : isHex32(v) ? v : bad(`${where} is not an id or null`);
   }
+}
+
+/// The Debug text prints bytes as a list of numbers (a 32-long one reads as
+/// an id): give the `bytes` fields of the schema the JSON form's hex.
+function normalizeBytes(r: Receipt): Receipt {
+  const schema = (RECEIPT_V1 as Record<string, Record<string, Kind1>>)[r.variant];
+  if (!schema || !Object.hasOwn(RECEIPT_V1, r.variant)) return r;
+  for (const [k, kind] of Object.entries(schema)) {
+    if (kind !== 'bytes') continue;
+    const v = r.fields[k];
+    if (Array.isArray(v) && v.every((x) => typeof x === 'number' && x >= 0 && x <= 255)) r.fields[k] = hex(Uint8Array.from(v as number[]));
+  }
+  return r;
 }
 
 function fields1(schema: Record<string, Kind1>, v: unknown, where: string): Record<string, ReceiptValue> {

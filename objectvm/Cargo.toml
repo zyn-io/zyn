@@ -15,7 +15,8 @@ zyn = { path = "../zyn" }
 ed25519-dalek = { version = "2", default-features = false, features = ["alloc"] }
 # S13: `intentHash` and the opaque rendering EVM signatures keep before activation (`typed`).
 sha2 = { version = "0.10", default-features = false }
-
-[dev-dependencies]
-# Signs an Ethereum-style credential in the replay-key test.
+# Programs (`programs`): the machine they run on, and the hashes and
+# signature checks their syscalls offer (the versions zyn-vm already uses).
+zyn-rv = { path = "../zyn-rv" }
+sha3 = { version = "0.10", default-features = false }
 k256 = { version = "0.13", default-features = false, features = ["ecdsa", "alloc"] }

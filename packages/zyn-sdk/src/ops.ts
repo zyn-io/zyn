@@ -14,7 +14,7 @@
 import {
   concat, h32, i128be, readI128, u32be, u64be, u8, ZynInputError, type Bytes32Like,
 } from './bytes.ts';
-import { PROGRAM, type ProgramName } from './ids.ts';
+import { RULE, type ProgramName, type ProgramRuleName } from './ids.ts';
 
 // ---- value shapes -----------------------------------------------------------
 
@@ -28,17 +28,27 @@ export type Hop =
   | { kind: 'curveSell'; token: Bytes32Like }
   | { kind: 'curveBuy'; token: Bytes32Like };
 export interface Payment { asset: Bytes32Like; amount: bigint; to: Bytes32Like }
+/// Value a `Call` brings to a program: one asset, once, above nothing.
+export interface Attachment { asset: Bytes32Like; amount: bigint }
+
+/// The most code one intent carries, and the most input one call takes
+/// (`objectvm::programs::MAX_CODE`, `MAX_INPUT`).
+export const MAX_CODE = 96 * 1024;
+export const MAX_INPUT = 16 * 1024;
+export const MAX_ATTACH = 8;
 
 interface KindTypes {
   acct: Bytes32Like; hash: Bytes32Like; fixed: bigint; u8: number; u32: number;
   u64: bigint | number; bool: boolean; inputs: Input[]; outputs: Output[]; output: Output;
   hashes: Bytes32Like[]; serials: number[]; proof: ProofStep[]; hops: Hop[]; pay: Payment | null;
+  code: Uint8Array; data: Uint8Array; optAcct: Bytes32Like | null; attach: Attachment[];
 }
 type Kind = keyof KindTypes;
 
 interface OpDef {
   tag: number;
-  program: ProgramName;
+  /// The rule it names by default; `call` has none (`callProgram(code)`).
+  program: ProgramName | ProgramRuleName | 'call';
   /// The first field: the account whose signature `intent_authorities` demands.
   actor: string;
   /// After `tag, actor, program`, in wire order.
@@ -88,6 +98,12 @@ export const OP_DEFS = {
   LendRemoveCollateral: { tag: 46, program: 'lend-collateral', actor: 'borrower', fields: { position: H, amount: F, nonce: H } },
   LendBid: { tag: 47, program: 'lend-bid', actor: 'bidder', fields: { lot: H, pay: F, nonce: H, inputs: IN, change: OUT } },
   LendInsure: { tag: 51, program: 'lend-insure', actor: 'donor', fields: { asset: H, amount: F, inputs: IN, change: OUT } },
+  // Programs (`objectvm::programs`, `src/programs.ts`).
+  Deploy: { tag: 91, program: 'program-deploy', actor: 'deployer', fields: { codeHash: H, code: 'code', salt: H, admin: 'optAcct', allowance: 'u64', init: 'data', nonce: H, maxCycles: 'u64', inputs: IN, change: OUT } },
+  Call: { tag: 92, program: 'call', actor: 'caller', fields: { target: H, input: 'data', attach: 'attach', nonce: H, maxCycles: 'u64', inputs: IN, change: OUT } },
+  FundProgram: { tag: 93, program: 'program-fund', actor: 'funder', fields: { target: H, bytes: 'u64', inputs: IN, change: OUT } },
+  Upgrade: { tag: 94, program: 'program-admin', actor: 'admin', fields: { target: H, codeHash: H, code: 'code', newAdmin: 'optAcct', inputs: IN, change: OUT } },
+  UploadCode: { tag: 95, program: 'program-deploy', actor: 'uploader', fields: { code: 'code', inputs: IN, change: OUT } },
 } as const satisfies Record<string, OpDef>;
 
 export type OpName = keyof typeof OP_DEFS;
@@ -178,14 +194,35 @@ const encoders: { [K in Kind]: (v: KindTypes[K], name: string) => Uint8Array } =
   pay: (v) => (v === null || v === undefined
     ? u8(0)
     : concat(u8(1), h32(v.asset, 'payment asset'), i128be(v.amount), h32(v.to, 'payment recipient'))),
+  code: (v, n) => blob(v, n, MAX_CODE),
+  data: (v, n) => blob(v, n, MAX_INPUT),
+  optAcct: (v, n) => (v === null || v === undefined ? concat(u8(0), new Uint8Array(32)) : concat(u8(1), h32(v, n))),
+  attach: (v, n) => {
+    const l = list<Attachment>(v, n);
+    if (l.length > MAX_ATTACH) throw new ZynInputError(`at most ${MAX_ATTACH} attachments`);
+    const seen = new Set<string>();
+    for (const a of l) {
+      const k = Array.from(h32(a.asset, 'attached asset')).join(',');
+      if (typeof a.amount !== 'bigint' || a.amount <= 0n || seen.has(k)) throw new ZynInputError('an attachment is one asset, once, above nothing');
+      seen.add(k);
+    }
+    return concat(count(l.length, n), ...l.map((a) => concat(h32(a.asset, 'attached asset'), i128be(a.amount))));
+  },
 };
+
+function blob(v: Uint8Array, name: string, max: number): Uint8Array {
+  if (!(v instanceof Uint8Array)) throw new ZynInputError(`${name} must be bytes`);
+  if (v.length > max) throw new ZynInputError(`${name} is at most ${max} bytes`);
+  return concat(u32be(v.length), v);
+}
 
 /// The canonical encoding the VM reads: `ObjectVm::encode_intent`.
 export function encodeOp(op: Op): Uint8Array {
   const def = (OP_DEFS as Record<string, OpDef>)[(op as { op: string })?.op];
   if (!def) throw new ZynInputError(`not a user-facing op: ${String((op as { op?: unknown })?.op)}`);
   const o = op as unknown as Record<string, unknown>;
-  const program = o.program === undefined ? PROGRAM[def.program] : o.program;
+  if (o.program === undefined && def.program === 'call') throw new ZynInputError('a Call names its program: callProgram(the code the target runs)');
+  const program = o.program === undefined ? RULE[def.program as Exclude<OpDef['program'], 'call'>] : o.program;
   const parts: Uint8Array[] = [u8(def.tag), h32(o[def.actor] as Bytes32Like, def.actor), h32(program as Bytes32Like, 'program')];
   const names = Object.keys(def.fields);
   const known = new Set<string>(['op', 'program', def.actor, ...names]);
@@ -299,6 +336,10 @@ export function decodeOp(bytes: Uint8Array): Op {
       });
     },
     pay: () => { const t = u8n(); if (t === 0) return null; if (t !== 1) throw new ZynInputError('bad payment tag'); return { asset: h(), amount: fixed(), to: h() }; },
+    code: () => { const c = n('code', 1); if (c > MAX_CODE) throw new ZynInputError('code too long'); return Uint8Array.from(take(c)); },
+    data: () => { const c = n('data', 1); if (c > MAX_INPUT) throw new ZynInputError('input too long'); return Uint8Array.from(take(c)); },
+    optAcct: () => { const t = u8n(); const v = h(); if (t > 1) throw new ZynInputError('a presence byte is 0 or 1'); return t === 1 ? v : null; },
+    attach: () => { const c = n('attach', 48); if (c > MAX_ATTACH) throw new ZynInputError('too many attachments'); return times(c, () => ({ asset: h(), amount: fixed() })); },
   };
   const tag = u8n();
   const entry = Object.entries(OP_DEFS as Record<string, OpDef>).find(([, d]) => d.tag === tag);

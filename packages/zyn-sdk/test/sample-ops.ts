@@ -2,7 +2,7 @@
 // every field, so a transposed field changes the bytes and the checks Rust
 // makes on `test/fixtures/ts-ops.json`.
 
-import { OP_DEFS, OP_NAMES, encodeOp, hex, formatAmount, rustName, PROGRAM, type Op, type OpName, type Output } from '../src/index.ts';
+import { OP_DEFS, OP_NAMES, encodeOp, hex, formatAmount, rustName, PROGRAM, RULE, callProgram, type Op, type OpName, type Output } from '../src/index.ts';
 
 const fill = (b: number) => new Uint8Array(32).fill(b);
 const W = 10n ** 18n;
@@ -53,17 +53,22 @@ export function samples(): Sample[] {
         case 'proof': o[field] = [{ sibling: fill(k), nodeIsRight: true }, { sibling: fill(k + 1), nodeIsRight: false }]; n += 2; break;
         case 'hops': o[field] = [{ kind: 'curveSell', token: fill(k) }, { kind: 'pool', pool: fill(k + 1), sellA: true }, { kind: 'curveBuy', token: fill(k + 2) }]; n += 3; break;
         case 'pay': o[field] = { asset: fill(k), amount: W, to: fill(k + 1) }; n += 2; break;
+        case 'code': case 'data': o[field] = Uint8Array.of(k, k + 1); scalars[rustName(field)] = `[${k}, ${k + 1}]`; break;
+        case 'optAcct': o[field] = fill(k); break;
+        case 'attach': o[field] = [{ asset: fill(k), amount: W }, { asset: fill(k + 1), amount: 2n * W }]; n += 1; break;
         default: throw new Error(`no sample for ${kind}`);
       }
     };
     put(def.actor, 'acct');
+    // A call names the code its target runs; any code will do for a sample.
+    if (def.program === 'call') o.program = callProgram(fill(0x99));
     for (const [field, kind] of Object.entries(def.fields)) put(field, kind);
     const value = o as unknown as Op;
     const wrong = def.program === 'dao' ? 'claim' : 'dao';
     return {
       op: name, value, hex: hex(encodeOp(value)),
       wrongProgramHex: hex(encodeOp({ ...o, program: PROGRAM[wrong as keyof typeof PROGRAM] } as unknown as Op)),
-      program: PROGRAM[def.program as keyof typeof PROGRAM], hashes, scalars, actor: rustName(def.actor),
+      program: def.program === 'call' ? hex(o.program as Uint8Array) : RULE[def.program as keyof typeof RULE], hashes, scalars, actor: rustName(def.actor),
     };
   });
 }

@@ -39,6 +39,18 @@ export const PROGRAM: Readonly<Record<ProgramName, string>> = Object.freeze(
   Object.fromEntries(PROGRAM_NAMES.map((n) => [n, hex(namedProgram(n))])) as Record<ProgramName, string>,
 );
 
+/// The rules for programs (`objectvm::programs`), named in objectvm rather
+/// than in `zyn-vm/src/program.rs`. A call's rule is not here: it is
+/// `callProgram(code)`, the code the target runs.
+export const PROGRAM_RULE_NAMES = ['program-deploy', 'program-fund', 'program-admin'] as const;
+export type ProgramRuleName = (typeof PROGRAM_RULE_NAMES)[number];
+export const PROGRAM_RULES: Readonly<Record<ProgramRuleName, string>> = Object.freeze(
+  Object.fromEntries(PROGRAM_RULE_NAMES.map((n) => [n, hex(namedProgram(n))])) as Record<ProgramRuleName, string>,
+);
+
+/// Every rule an op names by default: the VM's and the programs'.
+export const RULE: Readonly<Record<ProgramName | ProgramRuleName, string>> = Object.freeze({ ...PROGRAM, ...PROGRAM_RULES });
+
 const ACCOUNT_DOMAIN = utf8('zyn.account.v1');
 
 /// The account an Ed25519 key controls: `sha256("zyn.account.v1" || scheme || len || key)`.

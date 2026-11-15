@@ -103,7 +103,10 @@ fn every_intent_the_sdk_builds_decodes_reencodes_and_is_run_by_the_program_it_na
         // The program: right one is never refused as wrong, wrong one is refused as such.
         let program_hex = c["program"].as_str().unwrap();
         assert!(dbg.contains(&format!("ProgramId({:?})", unhex(program_hex))), "{name}: program field");
-        let mut vm = ObjectVm::genesis(212, Limits { max_io: 8 });
+        // Programs are not on 212: their ops are checked on the devnet chain
+        // that has them from genesis.
+        let chain = if matches!(op, Op::Deploy { .. } | Op::Call { .. } | Op::FundProgram { .. } | Op::Upgrade { .. } | Op::UploadCode { .. }) { 7 } else { 212 };
+        let mut vm = ObjectVm::genesis(chain, Limits { max_io: 8 });
         let refusal = |vm: &mut ObjectVm, op: &Op| format!("{:?}", vm.apply(1, op));
         let right = refusal(&mut vm, &op);
         for marker in ["wrong program", "unknown program", "implements only"] {
@@ -111,7 +114,7 @@ fn every_intent_the_sdk_builds_decodes_reencodes_and_is_run_by_the_program_it_na
         }
         let wrong_bytes = unhex(c["wrongProgramHex"].as_str().unwrap());
         let wrong = ObjectVm::decode_intent(&mut Decoder::new(&wrong_bytes)).unwrap();
-        let mut vm2 = ObjectVm::genesis(212, Limits { max_io: 8 });
+        let mut vm2 = ObjectVm::genesis(chain, Limits { max_io: 8 });
         let w = refusal(&mut vm2, &wrong);
         if ["wrong program", "unknown program", "implements only"].iter().any(|m| w.contains(m)) {
             wrong_program_refused += 1;
@@ -145,6 +148,35 @@ fn extra() -> Value {
         inputs: vec![([0xC1; 32], [0xD1; 32]), ([0xC2; 32], [0xD2; 32])],
         change: vec![zynzapd::market_vectors::change()],
     };
+
+    // Programs: one of each op, and every id the SDK derives.
+    use objectvm::programs as pr;
+    let code = vec![0x7f, b'E', b'L', b'F', 1, 2, 3];
+    let ch = pr::code_hash(&code);
+    let deploy = Op::Deploy {
+        deployer: OWNER, program: pr::deploy_program(), code_hash: ch, code: code.clone(), salt: [0x5a; 32], admin: Some(OWNER),
+        allowance: 4096, init: vec![1, 2], nonce: [0x6e; 32], max_cycles: 5_000_000, inputs: vec![([0xC1; 32], [0xD1; 32])],
+        change: vec![zynzapd::market_vectors::change()],
+    };
+    let target = pr::program_address(&OWNER, &[0x5a; 32]);
+    let call = Op::Call {
+        caller: OWNER, program: pr::call_program(&ch), target, input: vec![0, 9, 9], attach: vec![(ZEC, Fixed::whole(2))],
+        nonce: [0x6e; 32], max_cycles: 1_000_000, inputs: vec![([0xC1; 32], [0xD1; 32])], change: vec![zynzapd::market_vectors::change()],
+    };
+    let fund = Op::FundProgram { funder: OWNER, program: pr::fund_program(), target, bytes: 8192, inputs: vec![], change: vec![] };
+    let upgrade = Op::Upgrade { admin: OWNER, program: pr::admin_program(), target, code_hash: ch, code: vec![], new_admin: None, inputs: vec![], change: vec![] };
+    let upload = Op::UploadCode { uploader: OWNER, program: pr::deploy_program(), code: code.clone(), inputs: vec![], change: vec![] };
+    let program_ops = json!({
+        "code": hex(&code),
+        "code_hash": hex(&ch),
+        "call_program": hex(&pr::call_program(&ch).0),
+        "program_address": hex(&target),
+        "program_asset": hex(&pr::program_asset(&target, &ZEC)),
+        "call_source": hex(&pr::call_source(&OWNER, &[0x6e; 32])),
+        "pay_id": hex(&pr::pay_id(&target, &OWNER, &[0x77; 32])),
+        "rules": { "program-deploy": hex(&pr::deploy_program().0), "program-fund": hex(&pr::fund_program().0), "program-admin": hex(&pr::admin_program().0) },
+        "deploy": enc(&deploy), "call": enc(&call), "fund": enc(&fund), "upgrade": enc(&upgrade), "upload": enc(&upload),
+    });
 
     // A signed swap, exactly as `zyn_submitSigned` takes it.
     let key = SigningKey::from_bytes(&[9u8; 32]);
@@ -207,6 +239,7 @@ fn extra() -> Value {
         "place_offer": enc(&place_offer),
         "team_vote": enc(&team_vote),
         "lend_insure": enc(&lend_insure),
+        "program_ops": program_ops,
         "programs": programs,
         "swap_signed": {
             "seed": hex(&[9u8; 32]),

@@ -410,6 +410,7 @@ impl ObjectVm {
             offers: BTreeMap::new(),
             market: self.market.clone(),
             witness: crate::witness::Witnessed::default(),
+            programs: crate::programs::Programs::default(),
         }
     }
 

@@ -3610,8 +3610,10 @@ dependencies = [
  "ed25519-dalek",
  "k256",
  "sha2 0.10.9",
+ "sha3",
  "zyn",
  "zyn-lend",
+ "zyn-rv",
  "zyn-vm",
 ]
 
@@ -6917,6 +6919,10 @@ dependencies = [
  "serde_json",
  "sha3",
 ]
+
+[[package]]
+name = "zyn-rv"
+version = "0.1.0"
 
 [[package]]
 name = "zyn-vm"

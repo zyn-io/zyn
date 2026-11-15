@@ -56,6 +56,7 @@ pub mod sale;
 pub mod dao;
 pub mod market;
 pub mod witness;
+pub mod programs;
 pub mod probe;
 pub mod typed;
 
@@ -820,6 +821,76 @@ pub enum Op {
         program: ProgramId,
         witness: Hash,
     },
+    /// What deploying costs and how long a call may run (`programs`).
+    /// Operator only; programs are closed on a chain until it is set.
+    SetProgramTerms {
+        program: ProgramId,
+        fee_asset: Address,
+        byte_price: Fixed,
+        max_cycles: u64,
+    },
+    /// Deploy a program at `programs::program_address(deployer, salt)` and
+    /// run its init with `init` as input. `code` is the ELF, or empty when
+    /// `code_hash` names code already uploaded. Pays code bytes (if new),
+    /// `allowance` and the record at the terms' byte price.
+    Deploy {
+        deployer: AccountId,
+        program: ProgramId,
+        code_hash: Hash,
+        code: Vec<u8>,
+        salt: Hash,
+        admin: Option<AccountId>,
+        allowance: u64,
+        init: Vec<u8>,
+        nonce: Hash,
+        max_cycles: u64,
+        inputs: Vec<(Hash, Hash)>,
+        change: Vec<Output>,
+    },
+    /// Call a program. `program` is `programs::call_program` of the code it
+    /// runs; the notes spent, less `change`, are exactly `attach`. Payments
+    /// to the caller are claimable from `nonce`.
+    Call {
+        caller: AccountId,
+        program: ProgramId,
+        target: Address,
+        input: Vec<u8>,
+        attach: Vec<(Address, Fixed)>,
+        nonce: Hash,
+        max_cycles: u64,
+        inputs: Vec<(Hash, Hash)>,
+        change: Vec<Output>,
+    },
+    /// Buy a program `bytes` more storage. Anyone may.
+    FundProgram {
+        funder: AccountId,
+        program: ProgramId,
+        target: Address,
+        bytes: u64,
+        inputs: Vec<(Hash, Hash)>,
+        change: Vec<Output>,
+    },
+    /// The admin changes a program's code (`code` inline or empty for an
+    /// uploaded `code_hash`; the same hash keeps it) and its admin (`None`
+    /// makes it immutable for good).
+    Upgrade {
+        admin: AccountId,
+        program: ProgramId,
+        target: Address,
+        code_hash: Hash,
+        code: Vec<u8>,
+        new_admin: Option<AccountId>,
+        inputs: Vec<(Hash, Hash)>,
+        change: Vec<Output>,
+    },
+    /// Upload code without deploying it, for programs that create programs.
+    UploadCode {
+        uploader: AccountId,
+        program: ProgramId,
+        code: Vec<u8>,
+        inputs: Vec<(Hash, Hash)>,
+        change: Vec<Output>,
+    },
     Seal,
 }
 
@@ -886,6 +957,19 @@ pub enum Receipt {
     /// A forfeit bond closed after its collection window: `burned` left the
     /// supply.
     BondBurned { witness: Hash, burned: Fixed },
+    /// Programs (`programs`).
+    ProgramTermsSet { fee_asset: Address, byte_price: Fixed, max_cycles: u64 },
+    Deployed { program: Address, code: Hash },
+    /// A program completed: its output, the cycles the intent spent, and the
+    /// claims its payments to accounts made.
+    Called { program: Address, cycles: u64, output: Vec<u8>, claims: Vec<Hash> },
+    ProgramEvent { program: Address, topic: Hash, data: Vec<u8> },
+    /// Beside `Refused("the program failed")`: which program, its status and
+    /// what it said. Nothing the intent's programs did was kept.
+    ProgramFailed { program: Address, code: u32, message: Vec<u8> },
+    ProgramFunded { program: Address, allowance: u64 },
+    ProgramUpgraded { program: Address, code: Hash, admin: Option<AccountId> },
+    CodeUploaded { code: Hash },
     Refused(&'static str),
     Sealed(Checkpoint),
 }
@@ -924,6 +1008,11 @@ impl Op {
             | Op::LendBid { inputs, .. }
             | Op::WitnessBond { inputs, .. }
             | Op::ClaimEquivocation { deposit_inputs: inputs, .. }
+            | Op::Deploy { inputs, .. }
+            | Op::Call { inputs, .. }
+            | Op::FundProgram { inputs, .. }
+            | Op::Upgrade { inputs, .. }
+            | Op::UploadCode { inputs, .. }
             | Op::Redeem { inputs, .. } => inputs,
             Op::WitnessedSpend { body, .. } => &body.inputs,
             Op::TakeOffer {
@@ -970,7 +1059,12 @@ impl Op {
             Op::ClaimItems { change, items, .. } | Op::ClaimVoucherItems { change, items, .. } => change.iter().chain(items.iter()).collect(),
             Op::MintOpen { change, item, .. } => change.iter().chain(std::iter::once(item)).collect(),
             Op::ClaimDeposit { output, .. } => vec![output],
-            Op::WitnessBond { change, .. } => change.iter().collect(),
+            Op::WitnessBond { change, .. }
+            | Op::Deploy { change, .. }
+            | Op::Call { change, .. }
+            | Op::FundProgram { change, .. }
+            | Op::Upgrade { change, .. }
+            | Op::UploadCode { change, .. } => change.iter().collect(),
             Op::WitnessedSpend { body, .. } => body.outputs.iter().map(|o| &o.output).collect(),
             Op::ReleaseBond { payout, .. } => vec![payout],
             Op::ClaimEquivocation { payout, deposit_change, .. } => std::iter::once(payout).chain(deposit_change.iter()).collect(),
@@ -1022,6 +1116,19 @@ pub(crate) mod wire {
         let len = d.u32().ok()? as usize;
         let ciphertext = d.take_bytes(len).ok()?.to_vec();
         Some(Output { note, enc: EncryptedNote { epk, ciphertext } })
+    }
+
+    /// Bytes of one length-prefixed field.
+    pub fn blob(e: &mut Encoder, b: &[u8]) {
+        e.u32(b.len() as u32).bytes(b);
+    }
+
+    pub fn read_blob(d: &mut Decoder, max: usize) -> Option<Vec<u8>> {
+        let n = d.u32().ok()? as usize;
+        if n > max {
+            return None;
+        }
+        Some(d.take_bytes(n).ok()?.to_vec())
     }
 
     pub fn read_inputs(d: &mut Decoder) -> Option<Vec<(Hash, Hash)>> {
@@ -1172,6 +1279,8 @@ pub struct ObjectVm {
     pub market: market::Market,
     /// Witness bonds and locks (`witness`): offline payments.
     pub witness: witness::Witnessed,
+    /// Deployed programs, their code, storage and balances (`programs`).
+    pub programs: programs::Programs,
 }
 
 /// The epoch from which a chain's batches admit orders one at a time (most
@@ -1312,6 +1421,16 @@ impl ObjectVm {
                 if !self.witness_active() =>
             {
                 Some("witnessed notes are not active on this chain")
+            }
+            Op::SetProgramTerms { .. }
+            | Op::Deploy { .. }
+            | Op::Call { .. }
+            | Op::FundProgram { .. }
+            | Op::Upgrade { .. }
+            | Op::UploadCode { .. }
+                if !self.programs_active() =>
+            {
+                Some("programs are not active on this chain")
             }
             _ => None,
         }
@@ -2222,6 +2341,7 @@ impl MicrochainVm for ObjectVm {
             viewing: BTreeMap::new(),
             market: market::Market::default(),
             witness: witness::Witnessed::default(),
+            programs: programs::Programs::default(),
         }
     }
 
@@ -2991,6 +3111,42 @@ impl MicrochainVm for ObjectVm {
             } else {
                 self.apply_lend_insure(donor, asset, *amount, inputs, change)
             }),
+            Op::SetProgramTerms { program, fee_asset, byte_price, max_cycles } => one(if *program != programs::terms_program() {
+                Err("wrong program for program terms")
+            } else {
+                self.apply_set_program_terms(fee_asset, *byte_price, *max_cycles)
+            }),
+            Op::Deploy { deployer, program, code_hash, code, salt, admin, allowance, init, nonce, max_cycles, inputs, change } => {
+                if *program != programs::deploy_program() {
+                    vec![Receipt::Refused("wrong program for a deploy")]
+                } else {
+                    self.apply_deploy(deployer, code_hash, code, salt, *admin, *allowance, init, nonce, *max_cycles, inputs, change)
+                }
+            }
+            Op::Call { caller, program, target, input, attach, nonce, max_cycles, inputs, change } => {
+                self.apply_call(caller, program, target, input, attach, nonce, *max_cycles, inputs, change)
+            }
+            Op::FundProgram { funder, program, target, bytes, inputs, change } => {
+                if *program != programs::fund_program() {
+                    vec![Receipt::Refused("wrong program for funding a program")]
+                } else {
+                    self.apply_fund_program(funder, target, *bytes, inputs, change)
+                }
+            }
+            Op::Upgrade { admin, program, target, code_hash, code, new_admin, inputs, change } => {
+                if *program != programs::admin_program() {
+                    vec![Receipt::Refused("wrong program for a program's admin")]
+                } else {
+                    self.apply_upgrade(admin, target, code_hash, code, *new_admin, inputs, change)
+                }
+            }
+            Op::UploadCode { uploader, program, code, inputs, change } => {
+                if *program != programs::deploy_program() {
+                    vec![Receipt::Refused("wrong program for uploading code")]
+                } else {
+                    self.apply_upload_code(uploader, code, inputs, change)
+                }
+            }
             Op::Seal => {
                 // A cancelled listing's record lasts while its item does
                 // (VM-3); once the item has moved, its nullifier names nothing.
@@ -3045,11 +3201,17 @@ impl MicrochainVm for ObjectVm {
         // Only once there is a market: a chain that never used one keeps the
         // roots it already anchored. With witness state the market leaf is
         // always there, so the witness section's index is fixed.
-        if !self.market.is_empty() || self.witness.has_state() {
+        // Programs come after both, so their index is fixed too: a chain
+        // with programs always carries the market and witness leaves.
+        let programs = !self.programs.is_empty();
+        if !self.market.is_empty() || self.witness.has_state() || programs {
             s.push(self.market.leaf());
         }
-        if self.witness.has_state() {
+        if self.witness.has_state() || programs {
             s.push(self.witness.leaf());
+        }
+        if programs {
+            s.push(self.programs.leaf());
         }
         s
     }
@@ -3083,7 +3245,7 @@ impl MicrochainVm for ObjectVm {
     }
 
     fn rejected(r: &Receipt) -> bool {
-        matches!(r, Receipt::Refused(_))
+        matches!(r, Receipt::Refused(_) | Receipt::ProgramFailed { .. })
     }
 
     fn unprovable(_: &Receipt) -> bool {
@@ -3145,6 +3307,12 @@ impl MicrochainVm for ObjectVm {
             Op::WitnessedSpend { body, .. } => vec![body.spender],
             Op::ClaimEquivocation { claimant, .. } => vec![*claimant],
             Op::CloseBond { closer, .. } => vec![*closer],
+            Op::Deploy { deployer, .. } => vec![*deployer],
+            Op::Call { caller, .. } => vec![*caller],
+            Op::FundProgram { funder, .. } => vec![*funder],
+            Op::Upgrade { admin, .. } => vec![*admin],
+            Op::UploadCode { uploader, .. } => vec![*uploader],
+            // SetProgramTerms is operator-only.
             // LendList, LendPrices, LendLimits, LendRules and LendTime stay
             // operator-only: no user signs them.
             _ => Vec::new(),
@@ -3756,6 +3924,47 @@ impl MicrochainVm for ObjectVm {
                 wire::output(&mut e, payout);
                 wire::inputs(&mut e, deposit_inputs);
                 wire::outputs(&mut e, deposit_change);
+            }
+            Op::SetProgramTerms { program, fee_asset, byte_price, max_cycles } => {
+                e.u8(90).bytes(&program.0).bytes(fee_asset).fixed(*byte_price).u64(*max_cycles);
+            }
+            Op::Deploy { deployer, program, code_hash, code, salt, admin, allowance, init, nonce, max_cycles, inputs, change } => {
+                e.u8(91).bytes(deployer).bytes(&program.0).bytes(code_hash);
+                wire::blob(&mut e, code);
+                e.bytes(salt).opt_hash(*admin).u64(*allowance);
+                wire::blob(&mut e, init);
+                e.bytes(nonce).u64(*max_cycles);
+                wire::inputs(&mut e, inputs);
+                wire::outputs(&mut e, change);
+            }
+            Op::Call { caller, program, target, input, attach, nonce, max_cycles, inputs, change } => {
+                e.u8(92).bytes(caller).bytes(&program.0).bytes(target);
+                wire::blob(&mut e, input);
+                e.u32(attach.len() as u32);
+                for (a, v) in attach {
+                    e.bytes(a).fixed(*v);
+                }
+                e.bytes(nonce).u64(*max_cycles);
+                wire::inputs(&mut e, inputs);
+                wire::outputs(&mut e, change);
+            }
+            Op::FundProgram { funder, program, target, bytes, inputs, change } => {
+                e.u8(93).bytes(funder).bytes(&program.0).bytes(target).u64(*bytes);
+                wire::inputs(&mut e, inputs);
+                wire::outputs(&mut e, change);
+            }
+            Op::Upgrade { admin, program, target, code_hash, code, new_admin, inputs, change } => {
+                e.u8(94).bytes(admin).bytes(&program.0).bytes(target).bytes(code_hash);
+                wire::blob(&mut e, code);
+                e.opt_hash(*new_admin);
+                wire::inputs(&mut e, inputs);
+                wire::outputs(&mut e, change);
+            }
+            Op::UploadCode { uploader, program, code, inputs, change } => {
+                e.u8(95).bytes(uploader).bytes(&program.0);
+                wire::blob(&mut e, code);
+                wire::inputs(&mut e, inputs);
+                wire::outputs(&mut e, change);
             }
             Op::Seal => {
                 e.u8(0);
@@ -4483,6 +4692,76 @@ impl MicrochainVm for ObjectVm {
                 deposit_inputs: wire::read_inputs(d)?,
                 deposit_change: wire::read_outputs(d)?,
             }),
+            90 => Some(Op::SetProgramTerms {
+                program: ProgramId(d.hash().ok()?),
+                fee_asset: d.hash().ok()?,
+                byte_price: d.fixed().ok()?,
+                max_cycles: d.u64().ok()?,
+            }),
+            91 => Some(Op::Deploy {
+                deployer: d.account().ok()?,
+                program: ProgramId(d.hash().ok()?),
+                code_hash: d.hash().ok()?,
+                code: wire::read_blob(d, programs::MAX_CODE)?,
+                salt: d.hash().ok()?,
+                admin: d.opt_hash().ok()?,
+                allowance: d.u64().ok()?,
+                init: wire::read_blob(d, programs::MAX_INPUT)?,
+                nonce: d.hash().ok()?,
+                max_cycles: d.u64().ok()?,
+                inputs: wire::read_inputs(d)?,
+                change: wire::read_outputs(d)?,
+            }),
+            92 => {
+                let caller = d.account().ok()?;
+                let program = ProgramId(d.hash().ok()?);
+                let target = d.hash().ok()?;
+                let input = wire::read_blob(d, programs::MAX_INPUT)?;
+                let n = d.u32().ok()? as usize;
+                if n > programs::MAX_ATTACH {
+                    return None;
+                }
+                let mut attach = Vec::with_capacity(n);
+                for _ in 0..n {
+                    attach.push((d.hash().ok()?, d.fixed().ok()?));
+                }
+                Some(Op::Call {
+                    caller,
+                    program,
+                    target,
+                    input,
+                    attach,
+                    nonce: d.hash().ok()?,
+                    max_cycles: d.u64().ok()?,
+                    inputs: wire::read_inputs(d)?,
+                    change: wire::read_outputs(d)?,
+                })
+            }
+            93 => Some(Op::FundProgram {
+                funder: d.account().ok()?,
+                program: ProgramId(d.hash().ok()?),
+                target: d.hash().ok()?,
+                bytes: d.u64().ok()?,
+                inputs: wire::read_inputs(d)?,
+                change: wire::read_outputs(d)?,
+            }),
+            94 => Some(Op::Upgrade {
+                admin: d.account().ok()?,
+                program: ProgramId(d.hash().ok()?),
+                target: d.hash().ok()?,
+                code_hash: d.hash().ok()?,
+                code: wire::read_blob(d, programs::MAX_CODE)?,
+                new_admin: d.opt_hash().ok()?,
+                inputs: wire::read_inputs(d)?,
+                change: wire::read_outputs(d)?,
+            }),
+            95 => Some(Op::UploadCode {
+                uploader: d.account().ok()?,
+                program: ProgramId(d.hash().ok()?),
+                code: wire::read_blob(d, programs::MAX_CODE)?,
+                inputs: wire::read_inputs(d)?,
+                change: wire::read_outputs(d)?,
+            }),
             _ => None,
         }
     }
@@ -4547,11 +4826,15 @@ impl MicrochainVm for ObjectVm {
         }
         // Appended only when there is one, so a state saved before the market
         // existed and one that never used it encode identically.
-        if !self.market.is_empty() || !self.witness.is_empty() {
+        let programs = !self.programs.is_empty();
+        if !self.market.is_empty() || !self.witness.is_empty() || programs {
             self.market.encode(&mut e);
         }
-        if !self.witness.is_empty() {
+        if !self.witness.is_empty() || programs {
             self.witness.encode(&mut e);
+        }
+        if programs {
+            self.programs.encode(&mut e);
         }
         e.finish().to_vec()
     }
@@ -4643,12 +4926,18 @@ impl MicrochainVm for ObjectVm {
         } else {
             witness::Witnessed::default()
         };
+        let programs = if d.remaining() > 0 {
+            programs::Programs::decode(&mut d)?
+        } else {
+            programs::Programs::default()
+        };
         if d.remaining() > 0 {
             return None;
         }
         Some(ObjectVm {
             market,
             witness,
+            programs,
             chain_id,
             epoch,
             seq,
@@ -4713,6 +5002,10 @@ impl MicrochainVm for ObjectVm {
             for (asset, v) in self.witness.held() {
                 market::add(&mut m, &asset, v);
             }
+            // And what programs hold.
+            for (asset, v) in self.programs.held() {
+                market::add_sum(&mut m, &asset, v);
+            }
             m
         });
         for (asset, issued) in &self.issued {
@@ -4727,7 +5020,7 @@ impl MicrochainVm for ObjectVm {
             debug_assert_eq!(
                 held,
                 self.held(asset)
-                    .and_then(|h| h.0.checked_add(self.market.holdings(asset)?)?.checked_add(self.witness.bonded(asset)?))
+                    .and_then(|h| h.0.checked_add(self.market.holdings(asset)?)?.checked_add(self.witness.bonded(asset)?)?.checked_add(self.programs.held_of(asset)?))
                     .map(Fixed),
                 "one pass and the per-asset sums disagree"
             );

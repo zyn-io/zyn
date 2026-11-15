@@ -90,6 +90,11 @@ These are inclusion rules, not consensus. `doorProblem` and the client check the
 | [`zyn_resolveAddress`](#zyn_resolveaddress) | public |  |
 | [`zyn_exitCommitment`](#zyn_exitcommitment) | public |  |
 | [`zyn_exitReveal`](#zyn_exitreveal) | public |  |
+| [`zyn_program`](#zyn_program) | public | `new Programs(client).get(address)` |
+| [`zyn_code`](#zyn_code) | public | `new Programs(client).code(hash)` |
+| [`zyn_programTerms`](#zyn_programterms) | public | `new Programs(client).terms()` |
+| [`zyn_view`](#zyn_view) | public | `new Programs(client).view(address, input)` |
+| [`zyn_programEvents`](#zyn_programevents) | public | `new Programs(client).events(address)` |
 | [`zyn_submitSigned`](#zyn_submitsigned) | holder (signed frame) | `client.submit(signer, op)` |
 
 ### zyn_status
@@ -564,6 +569,70 @@ Door: public.
 | `salt` | Salt, hex. |
 
 Result: `{ destination }`.
+
+### zyn_program
+
+A program's public record: its code, the `program` a call into it names, admin, storage bought and used, balances and the assets it issues. An account that deployed it is not named.
+
+Door: public.
+
+| Field | Meaning |
+|---|---|
+| `program` | The program's address, 32-byte hex. |
+
+Result: `{ program, code, call_program, admin, created_by_program, allowance, used, entries, balances: [{ asset, amount }], issued: [{ asset, tag, supply }] }`, or null.
+
+### zyn_code
+
+Uploaded code by its id, so anyone can check what a program runs.
+
+Door: public.
+
+| Field | Meaning |
+|---|---|
+| `code` | The code id (`codeHash`), 32-byte hex. |
+
+Result: `{ code, size, bytes }` (bytes hex), or null.
+
+### zyn_programTerms
+
+What deploying costs on this chain, and the limits. Null where programs are closed.
+
+Door: public.
+
+No request fields.
+
+Result: `{ fee_asset, byte_price, max_cycles, program_overhead, entry_overhead, max_code, max_input, deploy_program, fund_program, admin_program }`, or null.
+
+### zyn_view
+
+Run a program read-only: nothing it does is kept, and writes, payments and events refuse.
+
+Door: public.
+
+| Field | Meaning |
+|---|---|
+| `program` | The program's address, 32-byte hex. |
+| `input` | Input bytes, hex (default empty). |
+| `caller` | The account the program sees as its caller and origin, 32-byte hex (default zero). |
+| `max_cycles` | Cycle budget, decimal (default and most 10,000,000). |
+
+Result: `{ output, cycles }` (output hex), or `{ failed: { program, code, message } }`.
+
+### zyn_programEvents
+
+Events a program emitted, oldest first, from the node's index (derived from receipts; the journal holds the whole history).
+
+Door: public.
+
+| Field | Meaning |
+|---|---|
+| `program` | The program's address, 32-byte hex. |
+| `after_seq` | Only events of intents after this sequence number (default 0). |
+| `topic` | Only this topic, 32-byte hex. |
+| `limit` | At most this many (default 100, most 500). |
+
+Result: `{ events: [{ seq, epoch, program, topic, data }] }` (hex).
 
 ### zyn_submitSigned
 

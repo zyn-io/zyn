@@ -1,0 +1,248 @@
+//! What the node answers about programs (`objectvm::programs`): their
+//! records, their code, read-only views, the chain's terms, and the events
+//! they emitted.
+//!
+//! Everything here is public on purpose, like a pool's reserves: a program
+//! is a public object. What is **not** served is who deployed or called one:
+//! an account that created a program is not named (a program that created
+//! one is), and events carry only what a program chose to emit.
+//!
+//! The event index is derived, not consensus: rebuilt from receipts as the
+//! node applies intents, appended to `chain-<id>.events` so it survives a
+//! restart, and bounded per program in memory ([`MAX_PER_PROGRAM`]). A
+//! verifier that wants the whole history replays the journal.
+
+use std::collections::{BTreeMap, VecDeque};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+use objectvm::programs::{self, MAX_CYCLES};
+use objectvm::{ObjectVm, Receipt};
+use zyn_vm::spec::MicrochainVm;
+use serde_json::{json, Value};
+
+/// Events kept in memory per program; older ones stay in the file.
+pub const MAX_PER_PROGRAM: usize = 10_000;
+/// The most events one request returns.
+pub const MAX_PAGE: usize = 500;
+/// Cycles a view may use when the request names none.
+pub const VIEW_CYCLES: u64 = 10_000_000;
+
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+fn unhex(s: &str) -> Option<Vec<u8>> {
+    if s.len() % 2 != 0 {
+        return None;
+    }
+    (0..s.len()).step_by(2).map(|i| u8::from_str_radix(s.get(i..i + 2)?, 16).ok()).collect()
+}
+
+pub fn hash32(s: &str) -> Option<[u8; 32]> {
+    unhex(s.strip_prefix("0x").unwrap_or(s))?.try_into().ok()
+}
+
+/// One event as served.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Row {
+    pub seq: u64,
+    pub epoch: u64,
+    pub topic: [u8; 32],
+    pub data: Vec<u8>,
+}
+
+impl Row {
+    fn json(&self, program: &[u8; 32]) -> Value {
+        json!({ "seq": self.seq, "epoch": self.epoch, "program": hex(program), "topic": hex(&self.topic), "data": hex(&self.data) })
+    }
+}
+
+/// Recent events by program, and the file that keeps all of them.
+#[derive(Default)]
+pub struct Events {
+    by_program: BTreeMap<[u8; 32], VecDeque<Row>>,
+    file: Option<PathBuf>,
+}
+
+impl Events {
+    /// Load `dir/chain-<chain>.events`, keeping the last
+    /// [`MAX_PER_PROGRAM`] of each program.
+    pub fn open(dir: &Path, chain: u32) -> Events {
+        let file = dir.join(format!("chain-{chain}.events"));
+        let mut e = Events { by_program: BTreeMap::new(), file: Some(file.clone()) };
+        if let Ok(text) = std::fs::read_to_string(&file) {
+            for line in text.lines() {
+                let Ok(v) = serde_json::from_str::<Value>(line) else { continue };
+                let (Some(p), Some(t), Some(d)) = (
+                    v["program"].as_str().and_then(hash32),
+                    v["topic"].as_str().and_then(hash32),
+                    v["data"].as_str().and_then(unhex),
+                ) else {
+                    continue;
+                };
+                e.push(p, Row { seq: v["seq"].as_u64().unwrap_or(0), epoch: v["epoch"].as_u64().unwrap_or(0), topic: t, data: d });
+            }
+        }
+        e
+    }
+
+    fn push(&mut self, program: [u8; 32], row: Row) {
+        let q = self.by_program.entry(program).or_default();
+        q.push_back(row);
+        while q.len() > MAX_PER_PROGRAM {
+            q.pop_front();
+        }
+    }
+
+    /// Record what an applied intent emitted. A refused intent emitted
+    /// nothing, whatever its receipts say.
+    pub fn record(&mut self, seq: u64, epoch: u64, receipts: &[Receipt]) {
+        if receipts.iter().any(ObjectVm::rejected) {
+            return;
+        }
+        let mut lines = String::new();
+        for r in receipts {
+            if let Receipt::ProgramEvent { program, topic, data } = r {
+                let row = Row { seq, epoch, topic: *topic, data: data.clone() };
+                lines.push_str(&row.json(program).to_string());
+                lines.push('\n');
+                self.push(*program, row);
+            }
+        }
+        if let (false, Some(f)) = (lines.is_empty(), &self.file) {
+            if let Ok(mut out) = std::fs::OpenOptions::new().create(true).append(true).open(f) {
+                let _ = out.write_all(lines.as_bytes());
+            }
+        }
+    }
+
+    /// Events of `program` after `after_seq`, oldest first, at most `limit`;
+    /// `topic` filters.
+    pub fn page(&self, program: &[u8; 32], after_seq: u64, topic: Option<[u8; 32]>, limit: usize) -> Value {
+        let rows: Vec<Value> = self
+            .by_program
+            .get(program)
+            .into_iter()
+            .flatten()
+            .filter(|r| r.seq > after_seq && topic.is_none_or(|t| t == r.topic))
+            .take(limit.clamp(1, MAX_PAGE))
+            .map(|r| r.json(program))
+            .collect();
+        json!({ "events": rows })
+    }
+}
+
+/// `zyn_program`: one program's public record.
+pub fn program(vm: &ObjectVm, addr: &[u8; 32]) -> Value {
+    let Some(p) = vm.programs.programs.get(addr) else { return Value::Null };
+    let created_by_program = vm.programs.programs.contains_key(&p.creator).then(|| hex(&p.creator));
+    let balances: Vec<Value> = p.balances.iter().map(|(a, v)| json!({ "asset": hex(a), "amount": v.0.to_string() })).collect();
+    let issued: Vec<Value> = vm
+        .programs
+        .assets
+        .iter()
+        .filter(|(_, (issuer, _))| issuer == addr)
+        .map(|(a, (_, tag))| json!({ "asset": hex(a), "tag": hex(tag), "supply": vm.issued.get(a).map_or(0, |s| s.0).to_string() }))
+        .collect();
+    json!({
+        "program": hex(addr),
+        "code": hex(&p.code),
+        "call_program": hex(&programs::call_program(&p.code).0),
+        "admin": p.admin.map(|a| hex(&a)),
+        "created_by_program": created_by_program,
+        "allowance": p.allowance,
+        "used": p.used,
+        "entries": p.storage.len(),
+        "balances": balances,
+        "issued": issued,
+    })
+}
+
+/// `zyn_code`: the bytes of uploaded code, so anyone can check what a
+/// program runs (rebuild it and compare, or disassemble it).
+pub fn code(vm: &ObjectVm, h: &[u8; 32]) -> Value {
+    match vm.programs.codes.get(h) {
+        None => Value::Null,
+        Some(c) => json!({ "code": hex(h), "size": c.bytes.len(), "bytes": hex(&c.bytes) }),
+    }
+}
+
+/// `zyn_programTerms`: what deploying costs here, or null when programs are
+/// closed.
+pub fn terms(vm: &ObjectVm) -> Value {
+    let active = vm.programs_active();
+    match vm.programs.terms {
+        Some(t) if active => json!({
+            "fee_asset": hex(&t.fee_asset),
+            "byte_price": t.byte_price.0.to_string(),
+            "max_cycles": t.max_cycles,
+            "program_overhead": programs::PROGRAM_OVERHEAD,
+            "entry_overhead": programs::ENTRY_OVERHEAD,
+            "max_code": programs::MAX_CODE,
+            "max_input": programs::MAX_INPUT,
+            "deploy_program": hex(&programs::deploy_program().0),
+            "fund_program": hex(&programs::fund_program().0),
+            "admin_program": hex(&programs::admin_program().0),
+        }),
+        _ => Value::Null,
+    }
+}
+
+/// `zyn_view`: run a program read-only.
+pub fn view(vm: &ObjectVm, addr: &[u8; 32], input: &[u8], caller: Option<[u8; 32]>, max_cycles: Option<u64>) -> Result<Value, String> {
+    if !vm.programs_active() {
+        return Err("programs are not active on this chain".into());
+    }
+    if input.len() > programs::MAX_INPUT {
+        return Err("the input is too long".into());
+    }
+    // A view holds the node while it runs: its budget is a read's, not a call's.
+    let cycles = max_cycles.unwrap_or(VIEW_CYCLES).clamp(1, VIEW_CYCLES.min(MAX_CYCLES));
+    match vm.view(addr, input, caller, cycles) {
+        Ok((out, used)) => Ok(json!({ "output": hex(&out), "cycles": used })),
+        Err(f) => Ok(json!({
+            "failed": { "program": hex(&f.program), "code": f.code, "message": String::from_utf8_lossy(&f.message) }
+        })),
+    }
+}
+
+fn need32(v: Option<&str>, name: &str) -> Result<[u8; 32], String> {
+    v.and_then(hash32).ok_or_else(|| format!("{name} is not 32 hex bytes"))
+}
+
+fn opt32(v: Option<&str>, name: &str) -> Result<Option<[u8; 32]>, String> {
+    v.map(|s| hash32(s).ok_or_else(|| format!("{name} is not 32 hex bytes"))).transpose()
+}
+
+/// `zyn_program { program }`.
+pub fn rpc_program(vm: &ObjectVm, program_hex: Option<&str>) -> Result<Value, String> {
+    Ok(program(vm, &need32(program_hex, "program")?))
+}
+
+/// `zyn_code { code }`.
+pub fn rpc_code(vm: &ObjectVm, code_hex: Option<&str>) -> Result<Value, String> {
+    Ok(code(vm, &need32(code_hex, "code")?))
+}
+
+/// `zyn_view { program, input?, caller?, max_cycles? }`.
+pub fn rpc_view(vm: &ObjectVm, program_hex: Option<&str>, input: Option<&str>, caller: Option<&str>, max_cycles: Option<&str>) -> Result<Value, String> {
+    let a = need32(program_hex, "program")?;
+    let input = match input {
+        None => Vec::new(),
+        Some(s) => unhex(s.strip_prefix("0x").unwrap_or(s)).ok_or("input is not hex")?,
+    };
+    let cycles = match max_cycles {
+        None => None,
+        Some(s) => Some(s.parse::<u64>().map_err(|_| "max_cycles is not a number")?),
+    };
+    view(vm, &a, &input, opt32(caller, "caller")?, cycles)
+}
+
+/// `zyn_programEvents { program, after_seq?, topic?, limit? }`.
+pub fn rpc_events(events: &Events, program_hex: Option<&str>, after_seq: Option<&str>, topic: Option<&str>, limit: Option<&str>) -> Result<Value, String> {
+    let a = need32(program_hex, "program")?;
+    let after = after_seq.map(|s| s.parse::<u64>().map_err(|_| "after_seq is not a number")).transpose()?.unwrap_or(0);
+    let limit = limit.map(|s| s.parse::<usize>().map_err(|_| "limit is not a number")).transpose()?.unwrap_or(100);
+    Ok(events.page(&a, after, opt32(topic, "topic")?, limit))
+}
