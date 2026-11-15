@@ -57,6 +57,8 @@ pub mod dao;
 pub mod market;
 pub mod witness;
 pub mod programs;
+/// Test programs in-process (`DevChain`): for program authors, not nodes.
+pub mod devkit;
 pub mod probe;
 pub mod typed;
 

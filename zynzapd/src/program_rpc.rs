@@ -29,9 +29,12 @@ pub const MAX_PAGE: usize = 500;
 pub const VIEW_CYCLES: u64 = 10_000_000;
 /// Views hold the node while they run, so their cycles are budgeted: per
 /// client (the relay's `$zyn_client`, else the peer) and in all, per second.
-/// About a fifth and a whole second of one core at ~200M cycles a second.
-pub const VIEW_CYCLES_PER_CLIENT_SECOND: u64 = 40_000_000;
-pub const VIEW_CYCLES_PER_SECOND: u64 = 200_000_000;
+/// In all, half a second of the node's time a second at ~200M cycles a
+/// second, so intents always get the other half; a client, a twentieth. When
+/// many clients ask at once the views run short and say so ("try again"):
+/// views are best effort, intents are not.
+pub const VIEW_CYCLES_PER_CLIENT_SECOND: u64 = 10_000_000;
+pub const VIEW_CYCLES_PER_SECOND: u64 = 100_000_000;
 
 /// The view budget: cycles spent this second, per client and in all.
 #[derive(Default)]
@@ -46,29 +49,42 @@ impl ViewBudget {
         ViewBudget { second: 0, total: 0, by_client: BTreeMap::new() }
     }
 
+    /// Only forward: a clock read before a wait never resets a newer second.
     fn roll(&mut self, now: u64) {
-        if now != self.second {
+        if now > self.second {
             self.second = now;
             self.total = 0;
             self.by_client.clear();
         }
     }
 
-    /// The cycles `client` may still spend this second, or `None` when it or
-    /// everyone has spent theirs.
-    pub fn allowance(&mut self, client: &str, now: u64) -> Option<u64> {
+    /// Reserve what `client` may still spend this second, charged now, so
+    /// two views waiting on the node at once cannot both spend one budget.
+    /// `None` when it or everyone has spent theirs. Hand what was not used
+    /// back with [`ViewBudget::refund`], with the second this returned.
+    pub fn take(&mut self, client: &str, now: u64) -> Option<(u64, u64)> {
         self.roll(now);
         let mine = VIEW_CYCLES_PER_CLIENT_SECOND.saturating_sub(self.by_client.get(client).copied().unwrap_or(0));
         let all = VIEW_CYCLES_PER_SECOND.saturating_sub(self.total);
         let left = mine.min(all);
-        (left > 0).then_some(left)
+        if left == 0 {
+            return None;
+        }
+        self.total += left;
+        *self.by_client.entry(client.to_string()).or_insert(0) += left;
+        Some((left, self.second))
     }
 
-    pub fn spend(&mut self, client: &str, now: u64, cycles: u64) {
-        self.roll(now);
-        self.total = self.total.saturating_add(cycles);
-        let e = self.by_client.entry(client.to_string()).or_insert(0);
-        *e = e.saturating_add(cycles);
+    /// Give back the unused part of a reservation made in `second`. A
+    /// second already rolled past has nothing to give back to.
+    pub fn refund(&mut self, client: &str, second: u64, unused: u64) {
+        if second != self.second {
+            return;
+        }
+        self.total = self.total.saturating_sub(unused);
+        if let Some(e) = self.by_client.get_mut(client) {
+            *e = e.saturating_sub(unused);
+        }
     }
 }
 
@@ -303,14 +319,20 @@ mod tests {
     #[test]
     fn views_are_budgeted_per_client_and_in_all() {
         let mut b = ViewBudget::new();
-        assert_eq!(b.allowance("a", 1), Some(VIEW_CYCLES_PER_CLIENT_SECOND));
-        b.spend("a", 1, VIEW_CYCLES_PER_CLIENT_SECOND);
-        assert_eq!(b.allowance("a", 1), None, "a has spent its second");
-        assert!(b.allowance("b", 1).is_some(), "b has not");
-        for i in 0..5 {
-            b.spend(&format!("c{i}"), 1, VIEW_CYCLES_PER_CLIENT_SECOND);
+        let (got, s) = b.take("a", 1).unwrap();
+        assert_eq!(got, VIEW_CYCLES_PER_CLIENT_SECOND);
+        assert_eq!(b.take("a", 1), None, "reserved at admission: a second view waiting on the node gets nothing");
+        b.refund("a", s, got - 1_000);
+        assert_eq!(b.take("a", 1).map(|x| x.0), Some(got - 1_000), "what was not used comes back");
+        assert!(b.take("b", 1).is_some(), "b has its own");
+        for i in 0..10 {
+            let _ = b.take(&format!("c{i}"), 1);
         }
-        assert_eq!(b.allowance("d", 1), None, "nobody, once the second's total is spent");
-        assert_eq!(b.allowance("a", 2), Some(VIEW_CYCLES_PER_CLIENT_SECOND), "a new second");
+        assert_eq!(b.take("d", 1), None, "nobody, once the second's total is reserved");
+        // A clock read before a wait does not reset a newer second.
+        assert!(b.take("e", 3).is_some());
+        assert_eq!(b.take("a", 2).map(|x| x.1), Some(3), "an older reading counts in the newer second");
+        b.refund("e", 1, 5);
+        assert!(b.take("a", 4).is_some(), "a new second");
     }
 }

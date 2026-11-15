@@ -179,7 +179,8 @@ From a site, through Nap (`apps/nap-web/src/connect-ops.js`):
 The node's methods: `zyn_program`, `zyn_code`, `zyn_programTerms`, `zyn_view`, `zyn_programEvents` (`docs/RPC.md`).
 
 A view has no signer: the program sees the zero account as caller and origin. A program that answers about an account
-takes it as input, and its answer is public.
+takes it as input, and its answer is public. Views hold the node while they run, so the node budgets their cycles: 10M
+a second per client and 100M a second in all; past that it answers "too many views this second".
 
 ## Upgrades
 
@@ -189,9 +190,20 @@ does not name the admin, because it is an account.
 
 ## Testing
 
-`objectvm/tests/programs.rs` drives the compiled examples through `apply` with conservation, the state's round trip and
-the intent's round trip checked after every step. Do the same for your program: build it, put the ELF beside your test,
-deploy it to an `ObjectVm::genesis(7, ...)` with `Op::SetProgramTerms` first, and call it. `bash programs/build.sh
+`objectvm::devkit::DevChain` runs your program against the real ledger in a `#[test]`, through `apply` exactly as a
+node does, checking conservation and the state's round trip after every step (`objectvm/tests/devkit.rs`):
+
+```rust
+let mut c = DevChain::new();                 // chain 7, programs open
+let alice = c.account(1);
+c.mint(alice, DevChain::ZEC, 10);
+let p = c.deploy(alice, &std::fs::read("my.elf")?, &[])?;
+let out = c.call(alice, p, &[0], &[(DevChain::ZEC, 4 * DevChain::WAD)])?;   // Err(DevError::Failed { message, .. }) if it fails
+c.redeem(alice, &out.claims);
+let answer = c.view(p, &[2])?;
+```
+
+`objectvm/tests/programs.rs` does the same for every example. `bash programs/build.sh
 --check` fails if a committed example ELF no longer matches its source.
 
 ## Privacy

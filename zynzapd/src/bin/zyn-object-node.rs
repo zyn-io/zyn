@@ -1784,19 +1784,21 @@ fn handle(
             let (program, input, max_cycles) = (field(body, "program"), field(body, "input"), field(body, "max_cycles"));
             // Views hold the node while they run: their cycles are budgeted
             // per client and in all, per second.
-            let now = now_secs();
-            let Some(budget) = VIEW_BUDGET.lock().unwrap_or_else(|p| p.into_inner()).allowance(client, now) else {
+            // Reserved before waiting on the node, so views waiting together
+            // cannot overspend; what a view did not use is handed back.
+            let Some((budget, second)) = VIEW_BUDGET.lock().unwrap_or_else(|p| p.into_inner()).take(client, now_secs()) else {
                 return err("too many views this second; try again shortly");
             };
             let n = node.lock().unwrap();
             let r = zynzapd::program_rpc::rpc_view(n.state(), program.as_deref(), input.as_deref(), max_cycles.as_deref(), budget);
-            // A view that failed in the program is charged its whole budget;
-            // a request refused before running is charged nothing.
-            let spent = match &r {
+            drop(n);
+            // A view that failed in its program keeps its whole budget spent;
+            // one refused before running spent nothing.
+            let used = match &r {
                 Ok(v) => v["cycles"].as_u64().unwrap_or(budget),
                 Err(_) => 0,
             };
-            VIEW_BUDGET.lock().unwrap_or_else(|p| p.into_inner()).spend(client, now, spent);
+            VIEW_BUDGET.lock().unwrap_or_else(|p| p.into_inner()).refund(client, second, budget.saturating_sub(used));
             program_reply(r)
         }
         "zyn_programEvents" => {
