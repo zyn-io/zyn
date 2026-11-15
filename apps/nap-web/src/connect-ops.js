@@ -1097,11 +1097,19 @@ export const METHODS = {
       if (!Number.isSafeInteger(maxCycles) || maxCycles < 1 || maxCycles > 50_000_000) throw bad('maxCycles must be a whole number from 1 to 50,000,000');
       const rec = await ledger.call(ctx.config, 'zyn_program', { program: p.program });
       if (!rec || !isHex(rec.code)) throw bad('There is no program at that address on this chain');
+      const terms = await ledger.call(ctx.config, 'zyn_programTerms');
+      if (!terms || !isHex(terms.fee_asset) || !isInt(terms.cycle_price)) throw bad('Programs are not open on this chain');
+      if (maxCycles > terms.max_cycles) throw bad(`maxCycles is above this chain's limit of ${terms.max_cycles}`);
+      // The cycle budget is paid up front; what it does not use comes back.
+      const budgetFee = BigInt(maxCycles) * BigInt(terms.cycle_price);
       // A site that names the code it expects is refused if the program's
       // admin changed it since: the holder approves the code they were shown.
       if (p.code !== undefined && p.code !== rec.code) throw bad('That program\'s code is not the code the site expected. Nothing was signed.');
       const name = await namer(ctx, await ledger.call(ctx.config, 'zyn_market').catch(() => ({})));
-      for (const a of attach) await mustHold(ctx, a.asset, a.amount, name(a.asset));
+      // Everything the notes pay, per asset: the attachments and the budget.
+      const owed = new Map(attach.map((a) => [a.asset, a.amount]));
+      if (budgetFee > 0n) owed.set(terms.fee_asset, (owed.get(terms.fee_asset) ?? 0n) + budgetFee);
+      for (const [asset, amount] of owed) await mustHold(ctx, asset, amount, name(asset));
       const short = (h) => `${h.slice(0, 8)}…${h.slice(-4)}`;
       const site = typeof p.title === 'string' && p.title.trim() ? safeLabel(p.title) : null;
       return {
@@ -1115,15 +1123,16 @@ export const METHODS = {
           ['Code can change', rec.upgradable === false ? 'no: it is fixed' : 'yes: its admin can replace it'],
           ['You attach', attach.length ? attach.map((a) => `${wadText(a.amount)} ${name(a.asset)} · ${short(a.asset)}`).join('; ') : 'nothing'],
           ['Most this can take', attach.length ? 'what you attach, and nothing else' : 'nothing'],
+          ['Cycles', budgetFee > 0n ? `up to ${maxCycles.toLocaleString('en-US')}, at most ${wadText(budgetFee)} ${name(terms.fee_asset)}; what it does not use comes back` : `up to ${maxCycles.toLocaleString('en-US')}, free on this chain`],
           ['Input', input.length ? `${input.length} bytes` : 'none'],
         ],
-        note: 'Nap cannot read what a program does. It can keep what you attach, never more. Anything it pays you back arrives as claims that Nap collects.',
+        note: 'Nap cannot read what a program does. It can keep what you attach, never more. If it fails you pay only for the cycles it used and everything else comes back. Anything it pays you arrives as claims that Nap collects.',
         run: async () => {
           const h = await holdings(ctx);
           const taken = new Set();
           const inputs = [], change = [];
-          for (const a of attach) {
-            const f = mk.fund(ctx.identity, h.held, unhex(a.asset), a.amount, taken);
+          for (const [asset, amount] of owed) {
+            const f = mk.fund(ctx.identity, h.held, unhex(asset), amount, taken);
             inputs.push(...f.inputs);
             change.push(...f.change);
           }
@@ -1131,14 +1140,25 @@ export const METHODS = {
             caller: ctx.identity.account, codeHash: unhex(rec.code), target: unhex(p.program), input,
             attach: attach.map((a) => ({ asset: unhex(a.asset), amount: a.amount })), nonce: n, maxCycles: BigInt(maxCycles), inputs, change,
           }));
-          const called = (result?.receipts_json?.items || []).find((r) => r.type === 'Called');
-          const events = (result?.receipts_json?.items || []).filter((r) => r.type === 'ProgramEvent').map((e) => ({ program: e.program, topic: e.topic, data: e.data }));
-          // Collect what it paid back now, if anything: the claims are this
-          // call's (its nonce only this wallet holds).
-          const source = mk.callSource(ctx.identity.account, nonce);
-          const owed = await ledger.call(ctx.config, 'zyn_claims', { ids: mk.claimIds(source).map(hex).join(',') }).catch(() => []);
-          if (Array.isArray(owed) && owed.length) await ledger.submitIntent(ctx.config, ctx.identity, mk.claimIntent(mk.redeem(ctx.identity, owed)));
-          return { output: called?.output ?? '', cycles: called?.cycles ?? 0, events, collected: Array.isArray(owed) ? owed.length : 0 };
+          const items = result?.receipts_json?.items || [];
+          const called = items.find((r) => r.type === 'Called');
+          const failed = items.find((r) => r.type === 'CallFailed');
+          const charged = items.find((r) => r.type === 'ProgramCharged');
+          const events = items.filter((r) => r.type === 'ProgramEvent').map((e) => ({ program: e.program, topic: e.topic, data: e.data }));
+          // Collect what came back now: what the program paid, and the unused
+          // budget (or, if it failed, all but the cycles it burned). The ids
+          // derive from this call's nonce, which only this wallet holds.
+          const ids = [...mk.claimIds(mk.callSource(ctx.identity.account, nonce)), ...mk.refundIds(ctx.identity.account, nonce)].map(hex);
+          const back = await ledger.call(ctx.config, 'zyn_claims', { ids: ids.join(',') }).catch(() => []);
+          const mine = Array.isArray(back) ? back.filter((c) => ids.includes(c.id)) : [];
+          for (let i = 0; i < mine.length; i += ledger.PER_CLAIM) {
+            await ledger.submitIntent(ctx.config, ctx.identity, mk.claimIntent(mk.redeem(ctx.identity, mine.slice(i, i + ledger.PER_CLAIM))));
+          }
+          if (failed) {
+            const paid = charged ? `${wadText(BigInt(charged.fee))} ${name(terms.fee_asset)} for its cycles` : 'nothing';
+            throw new ProviderError(ERR.REJECTED, `The program refused: ${programMessage(failed.message)}. You paid ${paid}; the rest came back.`);
+          }
+          return { output: called?.output ?? '', cycles: called?.cycles ?? 0, fee: charged?.fee ?? '0', events, collected: mine.length };
         },
       };
     },

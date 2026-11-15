@@ -129,6 +129,11 @@ export const callProgram = (codeHash) => leaf(te.encode('zyn.program.code.v1'), 
 export const programAddress = (creator, salt) => id('objectvm.program.v1', creator, salt);
 export const programAsset = (program, tag) => id('objectvm.program.asset.v1', program, tag);
 export const callSource = (caller, nonce) => id('objectvm.program.call.v1', caller, nonce);
+/// Where a call's unused cycle budget comes back (and, if it failed, all
+/// but the cycles it burned): claims k = 0.. per asset in byte order.
+export const refundSource = (caller, nonce) => id('objectvm.program.refund.v1', caller, nonce);
+export const MAX_REFUNDS = 9;
+export const refundIds = (caller, nonce) => Array.from({ length: MAX_REFUNDS }, (_, k) => claimId(refundSource(caller, nonce), k));
 export const payId = (program, account, reference) => id('objectvm.program.pay.v1', program, account, reference);
 /// The most input one call takes, and attachments.
 export const MAX_CALL_INPUT = 16 * 1024;

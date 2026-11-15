@@ -53,6 +53,7 @@ export function claimSources(identity, limit, from = 0) {
     for (const source of [mk.orderId(me, nonce), mk.liquidityId(me, nonce), mk.commitId(me, nonce), mk.launchSource(me, nonce), mk.listingSource(me, nonce), mk.curveOrderId(me, nonce), mk.curveSource(me, nonce), lend, mk.leftoverSource(lend), mk.routeId(me, nonce), mk.callSource(me, nonce)]) {
       out.push(...mk.claimIds(source).map(hex));
     }
+    out.push(...mk.refundIds(me, nonce).map(hex));
   }
   return out;
 }
@@ -166,6 +167,8 @@ function claimKinds(identity, limit, from = 0) {
     const lend = mk.lendSource(me, nonce);
     const sources = [mk.orderId(me, nonce), mk.liquidityId(me, nonce), mk.commitId(me, nonce), mk.launchSource(me, nonce), mk.listingSource(me, nonce), mk.curveOrderId(me, nonce), mk.curveSource(me, nonce), lend, mk.leftoverSource(lend), mk.routeId(me, nonce), mk.callSource(me, nonce)];
     sources.forEach((source, i) => mk.claimIds(source).forEach((id, k) => kinds.set(hex(id), CLAIM_KINDS[i][1][k])));
+    // What a program call paid and did not use comes back here.
+    mk.refundIds(me, nonce).forEach((id) => kinds.set(hex(id), 'Unused from a program call'));
   }
   return kinds;
 }

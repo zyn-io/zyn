@@ -31,6 +31,7 @@ test('a call Nap builds is the call Rust encodes, and its ids are Rust\'s', () =
   assert.equal(hex(target), R.program_address);
   assert.equal(hex(mk.programAsset(target, ZEC)), R.program_asset);
   assert.equal(hex(mk.callSource(OWNER, N)), R.call_source);
+  assert.equal(hex(mk.refundSource(OWNER, N)), R.refund_source);
   assert.equal(hex(mk.payId(target, OWNER, fill(0x77))), R.pay_id);
   // Rust's change note: the market vectors' fixed one.
   const V = JSON.parse(readFileSync(new URL('./object-vectors.json', import.meta.url), 'utf8')).market;
@@ -59,6 +60,7 @@ const identity = deriveIdentity('abandon abandon abandon abandon abandon abandon
 const ctx = { config, identity };
 let record;
 let viewAnswer;
+let terms = { fee_asset: ZEC, byte_price: '0', cycle_price: '0', max_cycles: 20000000 };
 const asked = [];
 
 globalThis.fetch = async (url, init) => {
@@ -68,13 +70,17 @@ globalThis.fetch = async (url, init) => {
   switch (body.method) {
     case 'zyn_program': return answer(body.program === PROGRAM ? record : null);
     case 'zyn_view': return answer(viewAnswer);
+    case 'zyn_programTerms': return answer(terms);
     case 'zyn_market': return answer({ epoch: 5, pools: [], curves: [] });
     case 'zyn_bridged': return answer([]);
     default: return answer([]);
   }
 };
 
-const reset = () => { record = { program: PROGRAM, code: CODE, upgradable: false, balances: [], issued: [] }; };
+const reset = () => {
+  record = { program: PROGRAM, code: CODE, upgradable: false, balances: [], issued: [] };
+  terms = { fee_asset: ZEC, byte_price: '0', cycle_price: '0', max_cycles: 20000000 };
+};
 
 test('a call with nothing attached can take nothing, and says so', async () => {
   reset();
@@ -85,6 +91,7 @@ test('a call with nothing attached can take nothing, and says so', async () => {
   assert.equal(rows['Most this can take'], 'nothing');
   assert.equal(rows['Code can change'], 'no: it is fixed');
   assert.equal(rows.Input, '2 bytes');
+  assert.equal(rows.Cycles, 'up to 5,000,000, free on this chain');
   assert.equal(rows.Code, CODE);
   assert.equal(plan.danger, false);
   // Nap read the record from the chain, by the address the site named.
@@ -96,6 +103,16 @@ test('a program whose admin can change its code says so', async () => {
   record.upgradable = true;
   const rows = Object.fromEntries((await METHODS.zyn_programCall.prepare(ctx, { program: PROGRAM })).rows);
   assert.equal(rows['Code can change'], 'yes: its admin can replace it');
+});
+
+test('where cycles cost something, the budget is shown, and paying it is checked before asking', async () => {
+  reset();
+  terms.cycle_price = '1000000000'; // 1e-9 ZEC.zy a cycle
+  // This wallet holds nothing: even a call that attaches nothing must pay its budget.
+  await assert.rejects(METHODS.zyn_programCall.prepare(ctx, { program: PROGRAM, maxCycles: 2_000_000 }), /does not hold enough ZEC\.zy \(that needs 0\.002\)/);
+  await assert.rejects(METHODS.zyn_programCall.prepare(ctx, { program: PROGRAM, maxCycles: 30_000_000 }), /above this chain's limit/);
+  terms = null;
+  await assert.rejects(METHODS.zyn_programCall.prepare(ctx, { program: PROGRAM }), /not open on this chain/);
 });
 
 test('what Nap refuses before asking', async () => {
@@ -133,4 +150,5 @@ test('payments a program makes to this wallet are found from its nonces, like an
   const ids = claimSources(identity, 1);
   const source = mk.callSource(identity.account, mk.marketNonce(identity.secretKey, 0));
   for (const id of mk.claimIds(source)) assert.ok(ids.includes(hex(id)), 'a call\'s claims are among the ones a restore looks for');
+  for (const id of mk.refundIds(identity.account, mk.marketNonce(identity.secretKey, 0))) assert.ok(ids.includes(hex(id)), 'and its refunds');
 });
