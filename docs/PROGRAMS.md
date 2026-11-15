@@ -157,6 +157,17 @@ const events = await programs.events(address, { afterSeq: 0 });
 programs, a vault is deployed and paid for, ZEC.zy is wrapped and unwrapped through it, its view and events are read,
 and a counter counts.
 
+From a terminal, `packages/zyn-sdk/scripts/program.ts` (`ZYN_NODE`, `ZYN_CHAIN`, and `ZYN_KEY` for what it signs):
+
+```
+node packages/zyn-sdk/scripts/program.ts register
+node packages/zyn-sdk/scripts/program.ts deploy target/riscv32im-unknown-none-elf/release/amm --init <hex> --immutable
+node packages/zyn-sdk/scripts/program.ts call <program> --input 00 --attach <asset>:10 --attach <asset>:40
+node packages/zyn-sdk/scripts/program.ts claim <nonce printed by call>
+node packages/zyn-sdk/scripts/program.ts view <program> --input 03
+node packages/zyn-sdk/scripts/program.ts events <program>
+```
+
 From a site, through Nap (`apps/nap-web/src/connect-ops.js`):
 
 | Method | |
