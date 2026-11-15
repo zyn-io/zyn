@@ -1331,6 +1331,9 @@ struct Bill {
     /// The cycle budget at the cycle price, paid up front.
     budget_fee: i128,
     cycle_price: i128,
+    /// Kept even when the run fails: the new code the intent carried, at the
+    /// byte price. The journal keeps those bytes whatever the run does.
+    kept_on_failure: i128,
 }
 
 impl Bill {
@@ -1346,7 +1349,7 @@ impl Bill {
             let e = owed.entry(t.fee_asset).or_insert(0);
             *e = e.checked_add(fees).ok_or("overflow")?;
         }
-        Ok(Bill { owed, fee_asset: t.fee_asset, byte_fee, budget_fee, cycle_price: t.cycle_price.0 })
+        Ok(Bill { owed, fee_asset: t.fee_asset, byte_fee, budget_fee, cycle_price: t.cycle_price.0, kept_on_failure: 0 })
     }
 
     fn list(&self) -> Vec<(Address, Fixed)> {
@@ -1458,19 +1461,21 @@ impl ObjectVm {
         ran: Result<(Vec<Receipt>, Changes), Failure>,
     ) -> Vec<Receipt> {
         let cycle_fee = bill.cycle_fee(used);
+        // A failure keeps the cycles it burned and the code bytes it carried.
+        let kept_on_failure = cycle_fee + bill.kept_on_failure;
         match ran {
-            Err(f) if cycle_fee == 0 => failed(f),
+            Err(f) if kept_on_failure == 0 => failed(f),
             Err(f) => {
                 let mut back = bill.owed.clone();
-                *back.entry(bill.fee_asset).or_insert(0) -= cycle_fee;
+                *back.entry(bill.fee_asset).or_insert(0) -= kept_on_failure;
                 if let Some(p) = plan {
                     self.apply_funding(who, inputs, p);
                 }
-                self.keep(&bill.fee_asset, cycle_fee);
+                self.keep(&bill.fee_asset, kept_on_failure);
                 let refunds = self.refund(who, src, &back);
                 vec![
                     Receipt::CallFailed { program: f.program, code: f.code, message: f.message },
-                    Receipt::ProgramCharged { cycles: used, fee: Fixed(cycle_fee), refunds },
+                    Receipt::ProgramCharged { cycles: used, fee: Fixed(kept_on_failure), refunds },
                 ]
             }
             Ok((mut receipts, changes)) => {
@@ -1528,6 +1533,11 @@ impl ObjectVm {
         if max_cycles == 0 || max_cycles > MAX_CYCLES {
             return Err("the cycle limit is outside what the VM allows");
         }
+        // Free compute and storage are for devnets: anywhere else a failing
+        // run or a write must cost its sender something.
+        if !crate::new_rules_from_genesis(self.chain_id) && (byte_price.0 == 0 || cycle_price.0 == 0) {
+            return Err("this chain must price both storage and cycles");
+        }
         // Every fee a bill can add up must fit: the most code and storage at
         // the byte price, the most cycles at the cycle price.
         let most_bytes = (MAX_CODE as i128 + MAX_ALLOWANCE as i128 + PROGRAM_OVERHEAD as i128).checked_mul(byte_price.0);
@@ -1550,11 +1560,163 @@ impl ObjectVm {
         if &code_hash_of(code) != code_hash {
             return Err("the code does not hash to its id");
         }
-        zyn_rv::elf::parse(code, MEM_SIZE).map_err(|_| "the code is not an rv32im program this VM loads")?;
+        // Bytes already uploaded are named by their id alone: carrying them
+        // again would put them in the journal again for nothing.
         if self.programs.codes.contains_key(code_hash) {
-            return Ok(None);
+            return Err("that code is already uploaded");
         }
+        zyn_rv::elf::parse(code, MEM_SIZE).map_err(|_| "the code is not an rv32im program this VM loads")?;
         Ok(Some(Code { bytes: code.to_vec(), uploader: [0u8; 32] }))
+    }
+
+    /// A deploy's checks and what it owes, before anything runs: the VM's
+    /// test, and the node door's (`program_refusal`).
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn plan_deploy(
+        &self,
+        deployer: &AccountId,
+        code_hash: &Hash,
+        code: &[u8],
+        salt: &Hash,
+        allowance: u64,
+        init: &[u8],
+        nonce: &Hash,
+        max_cycles: u64,
+        inputs: &[(Hash, Hash)],
+        change: &[Output],
+    ) -> Result<(u64, Address, Option<Code>, Bill, Hash, Option<crate::market::Funding>), &'static str> {
+        let budget = self.cycles_for(max_cycles)?;
+        if allowance > MAX_ALLOWANCE {
+            return Err("more storage than one program may hold");
+        }
+        if init.len() > MAX_INPUT {
+            return Err("the input is too long");
+        }
+        let addr = program_address(deployer, salt);
+        if self.programs.programs.contains_key(&addr) {
+            return Err("that program exists");
+        }
+        let new_code = self.resolve_code(code_hash, code)?;
+        let code_bytes = new_code.as_ref().map_or(0, |c| c.bytes.len() as u64);
+        let byte_fee = self.fee_for(code_bytes + allowance + PROGRAM_OVERHEAD)?.map_or(0, |(_, f)| f.0);
+        let mut bill = Bill::new(&self.terms()?, budget, byte_fee, &[])?;
+        bill.kept_on_failure = self.fee_for(code_bytes)?.map_or(0, |(_, f)| f.0);
+        let src = refund_source(deployer, nonce);
+        self.refunds_free(&bill, &src)?;
+        let plan = self.plan_paying(deployer, inputs, change, &bill.list())?;
+        Ok((budget, addr, new_code, bill, src, plan))
+    }
+
+    /// A call's checks and what it owes, before anything runs.
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn plan_call(
+        &self,
+        caller: &AccountId,
+        program: &ProgramId,
+        target: &Address,
+        input: &[u8],
+        attach: &[(Address, Fixed)],
+        nonce: &Hash,
+        max_cycles: u64,
+        inputs: &[(Hash, Hash)],
+        change: &[Output],
+    ) -> Result<(u64, Bill, Hash, Option<crate::market::Funding>), &'static str> {
+        let budget = self.cycles_for(max_cycles)?;
+        let p = self.programs.programs.get(target).ok_or("no such program")?;
+        if *program != call_program(&p.code) {
+            return Err("the program's code is not the code this call was signed for");
+        }
+        if input.len() > MAX_INPUT {
+            return Err("the input is too long");
+        }
+        check_attach(attach)?;
+        let bill = Bill::new(&self.terms()?, budget, 0, attach)?;
+        let src = refund_source(caller, nonce);
+        self.refunds_free(&bill, &src)?;
+        let plan = self.plan_paying(caller, inputs, change, &bill.list())?;
+        Ok((budget, bill, src, plan))
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn plan_fund(&self, funder: &AccountId, target: &Address, bytes: u64, inputs: &[(Hash, Hash)], change: &[Output]) -> Result<(u64, Option<(Address, Fixed)>, Option<crate::market::Funding>), &'static str> {
+        let p = self.programs.programs.get(target).ok_or("no such program")?;
+        let allowance = p.allowance.checked_add(bytes).filter(|a| *a <= MAX_ALLOWANCE).ok_or("more storage than one program may hold")?;
+        if bytes == 0 {
+            return Err("fund at least one byte");
+        }
+        let fee = self.fee_for(bytes)?;
+        let plan = self.plan_paying(funder, inputs, change, fee.as_slice())?;
+        Ok((allowance, fee, plan))
+    }
+
+    #[allow(clippy::type_complexity, clippy::too_many_arguments)]
+    fn plan_upgrade(&self, admin: &AccountId, target: &Address, code_hash: &Hash, code: &[u8], inputs: &[(Hash, Hash)], change: &[Output]) -> Result<(Option<Code>, Option<(Address, Fixed)>, Option<crate::market::Funding>), &'static str> {
+        self.terms()?;
+        let p = self.programs.programs.get(target).ok_or("no such program")?;
+        if p.admin != Some(*admin) {
+            return Err("only the program's admin may change it");
+        }
+        let new_code = self.resolve_code(code_hash, code)?;
+        let fee = self.fee_for(new_code.as_ref().map_or(0, |c| c.bytes.len() as u64))?;
+        let plan = self.plan_paying(admin, inputs, change, fee.as_slice())?;
+        Ok((new_code, fee, plan))
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn plan_upload(&self, uploader: &AccountId, code: &[u8], inputs: &[(Hash, Hash)], change: &[Output]) -> Result<(Code, Option<(Address, Fixed)>, Option<crate::market::Funding>), &'static str> {
+        if code.is_empty() {
+            return Err("no code to upload");
+        }
+        let new_code = self.resolve_code(&code_hash_of(code), code)?.ok_or("that code is already uploaded")?;
+        let fee = self.fee_for(new_code.bytes.len() as u64)?;
+        let plan = self.plan_paying(uploader, inputs, change, fee.as_slice())?;
+        Ok((new_code, fee, plan))
+    }
+
+    /// Why the VM would refuse `op` before any program runs, if it would:
+    /// the same checks the op's apply makes first, with nothing changed.
+    /// The node's door asks this and refuses without journalling, so an op
+    /// that could never apply (code that does not load, notes that do not
+    /// pay, a call the terms do not fund) costs the journal nothing.
+    /// Inclusion, not consensus: `apply` makes the same checks itself.
+    pub fn program_refusal(&self, op: &crate::Op) -> Option<&'static str> {
+        use crate::Op;
+        let r = match op {
+            Op::SetProgramTerms { program, .. } => (*program != terms_program()).then_some("wrong program for program terms").map_or(Ok(()), Err),
+            Op::Deploy { deployer, program, code_hash, code, salt, allowance, init, nonce, max_cycles, inputs, change, .. } => {
+                if *program != deploy_program() {
+                    Err("wrong program for a deploy")
+                } else {
+                    self.plan_deploy(deployer, code_hash, code, salt, *allowance, init, nonce, *max_cycles, inputs, change).map(|_| ())
+                }
+            }
+            Op::Call { caller, program, target, input, attach, nonce, max_cycles, inputs, change } => {
+                self.plan_call(caller, program, target, input, attach, nonce, *max_cycles, inputs, change).map(|_| ())
+            }
+            Op::FundProgram { funder, program, target, bytes, inputs, change } => {
+                if *program != fund_program() {
+                    Err("wrong program for funding a program")
+                } else {
+                    self.plan_fund(funder, target, *bytes, inputs, change).map(|_| ())
+                }
+            }
+            Op::Upgrade { admin, program, target, code_hash, code, inputs, change, .. } => {
+                if *program != admin_program() {
+                    Err("wrong program for a program's admin")
+                } else {
+                    self.plan_upgrade(admin, target, code_hash, code, inputs, change).map(|_| ())
+                }
+            }
+            Op::UploadCode { uploader, program, code, inputs, change } => {
+                if *program != deploy_program() {
+                    Err("wrong program for uploading code")
+                } else {
+                    self.plan_upload(uploader, code, inputs, change).map(|_| ())
+                }
+            }
+            _ => Ok(()),
+        };
+        r.err()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1572,28 +1734,7 @@ impl ObjectVm {
         inputs: &[(Hash, Hash)],
         change: &[Output],
     ) -> Vec<Receipt> {
-        let r = (|| {
-            let budget = self.cycles_for(max_cycles)?;
-            if allowance > MAX_ALLOWANCE {
-                return Err("more storage than one program may hold");
-            }
-            if init.len() > MAX_INPUT {
-                return Err("the input is too long");
-            }
-            let addr = program_address(deployer, salt);
-            if self.programs.programs.contains_key(&addr) {
-                return Err("that program exists");
-            }
-            let new_code = self.resolve_code(code_hash, code)?;
-            let bytes = new_code.as_ref().map_or(0, |c| c.bytes.len() as u64) + allowance + PROGRAM_OVERHEAD;
-            let byte_fee = self.fee_for(bytes)?.map_or(0, |(_, f)| f.0);
-            let bill = Bill::new(&self.terms()?, budget, byte_fee, &[])?;
-            let src = refund_source(deployer, nonce);
-            self.refunds_free(&bill, &src)?;
-            let plan = self.plan_paying(deployer, inputs, change, &bill.list())?;
-            Ok((budget, addr, new_code, bill, src, plan))
-        })();
-        let (budget, addr, new_code, bill, src, plan) = match r {
+        let (budget, addr, new_code, bill, src, plan) = match self.plan_deploy(deployer, code_hash, code, salt, allowance, init, nonce, max_cycles, inputs, change) {
             Ok(x) => x,
             Err(why) => return vec![Receipt::Refused(why)],
         };
@@ -1630,23 +1771,7 @@ impl ObjectVm {
         inputs: &[(Hash, Hash)],
         change: &[Output],
     ) -> Vec<Receipt> {
-        let r = (|| {
-            let budget = self.cycles_for(max_cycles)?;
-            let p = self.programs.programs.get(target).ok_or("no such program")?;
-            if *program != call_program(&p.code) {
-                return Err("the program's code is not the code this call was signed for");
-            }
-            if input.len() > MAX_INPUT {
-                return Err("the input is too long");
-            }
-            check_attach(attach)?;
-            let bill = Bill::new(&self.terms()?, budget, 0, attach)?;
-            let src = refund_source(caller, nonce);
-            self.refunds_free(&bill, &src)?;
-            let plan = self.plan_paying(caller, inputs, change, &bill.list())?;
-            Ok((budget, bill, src, plan))
-        })();
-        let (budget, bill, src, plan) = match r {
+        let (budget, bill, src, plan) = match self.plan_call(caller, program, target, input, attach, nonce, max_cycles, inputs, change) {
             Ok(x) => x,
             Err(why) => return vec![Receipt::Refused(why)],
         };
@@ -1670,17 +1795,7 @@ impl ObjectVm {
     }
 
     pub(crate) fn apply_fund_program(&mut self, funder: &AccountId, target: &Address, bytes: u64, inputs: &[(Hash, Hash)], change: &[Output]) -> Vec<Receipt> {
-        let r = (|| {
-            let p = self.programs.programs.get(target).ok_or("no such program")?;
-            let allowance = p.allowance.checked_add(bytes).filter(|a| *a <= MAX_ALLOWANCE).ok_or("more storage than one program may hold")?;
-            if bytes == 0 {
-                return Err("fund at least one byte");
-            }
-            let fee = self.fee_for(bytes)?;
-            let plan = self.plan_paying(funder, inputs, change, fee.as_slice())?;
-            Ok((allowance, fee, plan))
-        })();
-        let (allowance, fee, plan) = match r {
+        let (allowance, fee, plan) = match self.plan_fund(funder, target, bytes, inputs, change) {
             Ok(x) => x,
             Err(why) => return vec![Receipt::Refused(why)],
         };
@@ -1701,17 +1816,7 @@ impl ObjectVm {
         inputs: &[(Hash, Hash)],
         change: &[Output],
     ) -> Vec<Receipt> {
-        let r = (|| {
-            let p = self.programs.programs.get(target).ok_or("no such program")?;
-            if p.admin != Some(*admin) {
-                return Err("only the program's admin may change it");
-            }
-            let new_code = self.resolve_code(code_hash, code)?;
-            let fee = self.fee_for(new_code.as_ref().map_or(0, |c| c.bytes.len() as u64))?;
-            let plan = self.plan_paying(admin, inputs, change, fee.as_slice())?;
-            Ok((new_code, fee, plan))
-        })();
-        let (new_code, fee, plan) = match r {
+        let (new_code, fee, plan) = match self.plan_upgrade(admin, target, code_hash, code, inputs, change) {
             Ok(x) => x,
             Err(why) => return vec![Receipt::Refused(why)],
         };
@@ -1731,16 +1836,7 @@ impl ObjectVm {
 
     pub(crate) fn apply_upload_code(&mut self, uploader: &AccountId, code: &[u8], inputs: &[(Hash, Hash)], change: &[Output]) -> Vec<Receipt> {
         let h = code_hash_of(code);
-        let r = (|| {
-            if code.is_empty() {
-                return Err("no code to upload");
-            }
-            let new_code = self.resolve_code(&h, code)?.ok_or("that code is already uploaded")?;
-            let fee = self.fee_for(new_code.bytes.len() as u64)?;
-            let plan = self.plan_paying(uploader, inputs, change, fee.as_slice())?;
-            Ok((new_code, fee, plan))
-        })();
-        let (mut new_code, fee, plan) = match r {
+        let (mut new_code, fee, plan) = match self.plan_upload(uploader, code, inputs, change) {
             Ok(x) => x,
             Err(why) => return vec![Receipt::Refused(why)],
         };

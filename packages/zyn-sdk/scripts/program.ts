@@ -85,12 +85,14 @@ switch (cmd) {
     const allowance = Number(flag('allowance') ?? 16_384);
     const cycles = Number(flag('cycles') ?? 5_000_000);
     const terms = (await programs.terms()) ?? die('programs are not open on this chain');
-    const fee = deployFee(terms!.bytePrice, code.length, allowance, terms!.programOverhead) + callFee(terms!.cyclePrice, cycles);
+    // Code already on the chain is named by its id alone, and not paid again.
+    const uploaded = (await programs.code(codeHash(code))) !== null;
+    const fee = deployFee(terms!.bytePrice, uploaded ? 0 : code.length, allowance, terms!.programOverhead) + callFee(terms!.cyclePrice, cycles);
     const { inputs, change } = await pay(who, [[terms!.feeAsset, fee]]);
     const salt = random32();
     const nonce = random32();
     const r = await client.submit(who.signer, deployOp({
-      deployer: who.signer.account, code, salt, nonce, allowance, init: hexArg(flag('init')), maxCycles: cycles,
+      deployer: who.signer.account, code, uploaded, salt, nonce, allowance, init: hexArg(flag('init')), maxCycles: cycles,
       admin: has('immutable') ? null : who.signer.account, inputs, change,
     }));
     console.log(`receipts: ${r.receipts.map((x) => x.variant).join(', ')}`);

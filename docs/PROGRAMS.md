@@ -65,8 +65,12 @@ cannot catch a callee's failure. What the caller pays for it:
 - Where cycles are free (the terms' `cycle_price` is 0), nothing: the intent is refused (`Refused` and
   `ProgramFailed`) and the caller's notes are not spent.
 - Where they are priced, the cycles it burned: the intent applies (`CallFailed` and `ProgramCharged`), the notes are
-  spent, the cycles used are kept, and everything else (the attachments, the unused budget, a deploy's byte fee) comes
-  back as claims under `refundSource(caller, nonce)`.
+  spent, the cycles used are kept (and, for a deploy, the new code it carried: the journal keeps those bytes), and
+  everything else (the attachments, the unused budget, the allowance) comes back as claims under
+  `refundSource(caller, nonce)`.
+
+An op the VM would refuse before running anything (code that does not load, notes that do not pay, a budget over the
+limit) is refused at the node's door and never journalled (`ObjectVm::program_refusal`, the same checks the VM makes).
 
 Release builds keep overflow checks on (`programs/Cargo.toml`): an overflow panics, so it fails the call.
 
@@ -141,6 +145,9 @@ The operator sets `SetProgramTerms { fee_asset, byte_price, cycle_price, max_cyc
 - **Storage is bought**, not rented: deploying pays code bytes (when the code is new), the allowance and 256 bytes of
   record at the byte price, and `FundProgram` buys more (anyone may). A stored entry costs its key, its value and 32
   bytes. A write past the allowance fails the call.
+- **Only a devnet may give these away**: on any other chain the terms must price both storage and cycles.
+- **Code is carried once.** Code already uploaded is named by its id with no bytes (`deployOp({ uploaded: true })`; the
+  CLI checks); carrying it again is refused.
 - **Cycles are paid** at the cycle price. A deploy or call pays for the budget it names up front (`callFee`), keeps
   paying only for what it used, and gets the rest back as a claim under `refundSource(caller, nonce)` (`refundClaims`
   lists the ids; Nap and the CLI collect them). A call that brings no notes where cycles are priced is refused before it

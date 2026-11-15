@@ -187,11 +187,13 @@ impl DevChain {
         let allowance = 64 * 1024;
         let fee = (code.len() as i128 + allowance as i128 + programs::PROGRAM_OVERHEAD as i128) * price + self.budget_fee();
         let (inputs, change) = if fee > 0 { self.fund(deployer, &[(Self::ZEC, fee)]) } else { (Vec::new(), Vec::new()) };
+        let uploaded = self.vm.programs.codes.contains_key(&code_hash(code));
         Self::outcome(self.apply(Op::Deploy {
             deployer,
             program: programs::deploy_program(),
             code_hash: code_hash(code),
-            code: code.to_vec(),
+            // Code already on the chain is named by its id alone.
+            code: if uploaded { Vec::new() } else { code.to_vec() },
             salt,
             admin: Some(deployer),
             allowance,

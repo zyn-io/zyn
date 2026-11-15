@@ -161,12 +161,21 @@ impl Events {
             q.pop_front();
             self.total -= 1;
         }
-        while self.total > MAX_IN_MEMORY {
-            let Some(busiest) = self.by_program.iter().max_by_key(|(_, q)| q.len()).map(|(p, _)| *p) else { break };
-            if let Some(q) = self.by_program.get_mut(&busiest) {
-                q.pop_front();
-                self.total -= 1;
+        // Over the cap, trim a tenth in one pass: every program keeps the
+        // same share of its newest rows, so the cost is one walk of the
+        // programs per many thousand events, not one per event.
+        if self.total > MAX_IN_MEMORY {
+            let keep = MAX_IN_MEMORY - MAX_IN_MEMORY / 10;
+            let total = self.total;
+            self.total = 0;
+            for q in self.by_program.values_mut() {
+                let share = q.len() * keep / total;
+                while q.len() > share {
+                    q.pop_front();
+                }
+                self.total += q.len();
             }
+            self.by_program.retain(|_, q| !q.is_empty());
         }
     }
 

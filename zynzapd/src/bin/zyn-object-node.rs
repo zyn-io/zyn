@@ -2849,7 +2849,10 @@ fn handle(
                 }
             }
             let receipts = apply_authorized(authorized, node, journal, pub_log, dir, chain);
-            if !receipts.is_empty() && receipts.iter().all(ObjectVm::rejected) {
+            // A refusal hands a free intent back, unless a program ran first:
+            // that cost the node its cycles, so the slot stays spent.
+            let ran = receipts.iter().any(|r| matches!(r, objectvm::Receipt::ProgramFailed { .. }));
+            if !receipts.is_empty() && receipts.iter().all(ObjectVm::rejected) && !ran {
                 refund_free(&charge);
             }
             zynzapd::object_receipts::result_body(&receipts)
@@ -3518,6 +3521,13 @@ fn apply_authorized(
         // decode. C-6: nor is anything applied past an activation this build
         // does not carry.
         if let Some(why) = n.state().not_yet_active(&op) {
+            return vec![objectvm::Receipt::Refused(why)];
+        }
+        // A program op the VM would refuse before running anything is not
+        // journalled either: its payload (up to 96 KiB of code) would stay
+        // in the journal for good at nobody's cost. Inclusion, not
+        // consensus: the VM makes the same checks (`program_refusal`).
+        if let Some(why) = n.state().program_refusal(&op) {
             return vec![objectvm::Receipt::Refused(why)];
         }
         if let Some(why) = activation_hold(n.state(), dir, chain) {

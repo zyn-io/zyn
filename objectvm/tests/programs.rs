@@ -137,11 +137,13 @@ impl Chain {
     fn deploy_op(&mut self, who: AccountId, code: &[u8], init: Vec<u8>, allowance: u64) -> (Op, [u8; 32]) {
         let salt = self.fresh();
         let nonce = self.fresh();
+        // Code already on the chain is named by its id alone.
+        let uploaded = self.vm.programs.codes.contains_key(&code_hash(code));
         let op = Op::Deploy {
             deployer: who,
             program: programs::deploy_program(),
             code_hash: code_hash(code),
-            code: code.to_vec(),
+            code: if uploaded { Vec::new() } else { code.to_vec() },
             salt,
             admin: Some(who),
             allowance,
@@ -302,6 +304,13 @@ fn code_that_is_not_a_program_is_refused_at_deploy() {
     c.ok(op.clone());
     assert!(c.vm.programs.programs.contains_key(&addr));
     assert_eq!(c.refused(op).0, "that program exists");
+    // Code already uploaded is named, not carried again.
+    let (mut again, _) = c.deploy_op(BOB, &elf("counter"), Vec::new(), 1024);
+    if let Op::Deploy { code, .. } = &mut again {
+        assert!(code.is_empty(), "the helper names uploaded code by its id");
+        *code = elf("counter");
+    }
+    assert_eq!(c.refused(again).0, "that code is already uploaded");
 }
 
 #[test]
@@ -907,12 +916,53 @@ fn a_paid_deploy_whose_init_fails_keeps_its_cycles_and_returns_its_bytes() {
     let (inputs, change) = c.fund(ALICE, ZEC, bytes * byte + budget as i128 * price);
     let (salt, nonce) = (c.fresh(), c.fresh());
     let r = c.ok(Op::Deploy { deployer: ALICE, program: programs::deploy_program(), code_hash: code_hash(&code), code: code.clone(), salt, admin: None, allowance: 4096, init: vec![], nonce, max_cycles: budget, inputs, change });
-    let (Receipt::CallFailed { .. }, Receipt::ProgramCharged { fee, refunds, .. }) = (&r[0], &r[1]) else { panic!("{r:?}") };
+    let (Receipt::CallFailed { .. }, Receipt::ProgramCharged { cycles, fee, refunds }) = (&r[0], &r[1]) else { panic!("{r:?}") };
     assert!(!c.vm.programs.programs.contains_key(&program_address(&ALICE, &salt)), "no program was made");
     assert!(!c.vm.programs.codes.contains_key(&code_hash(&code)), "nor its code kept");
+    // Kept: the cycles burned, and the code it carried (the journal keeps
+    // those bytes). The allowance and the record came back.
+    assert_eq!(*fee, Fixed(*cycles as i128 * price + code.len() as i128 * byte));
     let (fee, refunds) = (*fee, refunds.clone());
     c.redeem(ALICE, &refunds);
-    assert_eq!(c.balance(ALICE, ZEC), 100 * WAD - fee.0, "alice paid only the cycles; the bytes came back");
+    assert_eq!(c.balance(ALICE, ZEC), 100 * WAD - fee.0);
+}
+
+#[test]
+fn the_door_can_tell_what_the_vm_would_refuse_before_it_runs() {
+    let (mut c, price) = priced();
+    // Code that does not load, carried at no cost: refused before the journal.
+    let junk = vec![0x7f; 90 * 1024];
+    let (inputs, change) = c.fund(ALICE, ZEC, 1_000_000 * price);
+    let (salt, nonce) = (c.fresh(), c.fresh());
+    let deploy = Op::Deploy { deployer: ALICE, program: programs::deploy_program(), code_hash: code_hash(&junk), code: junk, salt, admin: None, allowance: 0, init: vec![], nonce, max_cycles: 1_000_000, inputs, change };
+    assert_eq!(c.vm.program_refusal(&deploy), Some("the code is not an rv32im program this VM loads"));
+    assert_eq!(c.refused(deploy).0, "the code is not an rv32im program this VM loads", "the VM agrees");
+    // A call that brings nothing to pay its cycles.
+    let kit_code = elf("testkit");
+    let (inputs, change) = c.fund(ALICE, ZEC, 1_000_000 * price);
+    let (salt, nonce) = (c.fresh(), c.fresh());
+    let ok = Op::Deploy { deployer: ALICE, program: programs::deploy_program(), code_hash: code_hash(&kit_code), code: kit_code, salt, admin: None, allowance: 0, init: vec![], nonce, max_cycles: 1_000_000, inputs, change };
+    assert_eq!(c.vm.program_refusal(&ok), None, "a deploy that pays and loads is let through");
+    c.ok(ok);
+    let kit = program_address(&ALICE, &salt);
+    let code = c.vm.programs.programs[&kit].code;
+    let nonce = c.fresh();
+    let free = Op::Call { caller: BOB, program: call_program(&code), target: kit, input: vec![0], attach: vec![], nonce, max_cycles: 20_000_000, inputs: vec![], change: vec![] };
+    assert_eq!(c.vm.program_refusal(&free), Some("nothing funds it"));
+    let (paid, _) = paid_call(&mut c, BOB, kit, vec![0], vec![], 1_000_000, price);
+    assert_eq!(c.vm.program_refusal(&paid), None, "a paid call is let through, whatever it then does");
+    // Every other op is the VM's alone to judge.
+    assert_eq!(c.vm.program_refusal(&Op::Seal), None);
+}
+
+#[test]
+fn only_a_devnet_may_give_compute_and_storage_away() {
+    let _on = objectvm::probe::force(&[objectvm::probe::Gate::Programs]);
+    let mut c = Chain::new(212);
+    let terms = |byte: i128, cycle: i128| Op::SetProgramTerms { program: programs::terms_program(), fee_asset: ZEC, byte_price: Fixed(byte), cycle_price: Fixed(cycle), max_cycles: 1_000_000 };
+    assert_eq!(c.refused(terms(0, 1)).0, "this chain must price both storage and cycles");
+    assert_eq!(c.refused(terms(1, 0)).0, "this chain must price both storage and cycles");
+    c.ok(terms(1, 1));
 }
 
 #[test]
