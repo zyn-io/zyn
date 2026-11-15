@@ -27,6 +27,50 @@ pub const MAX_PER_PROGRAM: usize = 10_000;
 pub const MAX_PAGE: usize = 500;
 /// Cycles a view may use when the request names none.
 pub const VIEW_CYCLES: u64 = 10_000_000;
+/// Views hold the node while they run, so their cycles are budgeted: per
+/// client (the relay's `$zyn_client`, else the peer) and in all, per second.
+/// About a fifth and a whole second of one core at ~200M cycles a second.
+pub const VIEW_CYCLES_PER_CLIENT_SECOND: u64 = 40_000_000;
+pub const VIEW_CYCLES_PER_SECOND: u64 = 200_000_000;
+
+/// The view budget: cycles spent this second, per client and in all.
+#[derive(Default)]
+pub struct ViewBudget {
+    second: u64,
+    total: u64,
+    by_client: BTreeMap<String, u64>,
+}
+
+impl ViewBudget {
+    pub const fn new() -> ViewBudget {
+        ViewBudget { second: 0, total: 0, by_client: BTreeMap::new() }
+    }
+
+    fn roll(&mut self, now: u64) {
+        if now != self.second {
+            self.second = now;
+            self.total = 0;
+            self.by_client.clear();
+        }
+    }
+
+    /// The cycles `client` may still spend this second, or `None` when it or
+    /// everyone has spent theirs.
+    pub fn allowance(&mut self, client: &str, now: u64) -> Option<u64> {
+        self.roll(now);
+        let mine = VIEW_CYCLES_PER_CLIENT_SECOND.saturating_sub(self.by_client.get(client).copied().unwrap_or(0));
+        let all = VIEW_CYCLES_PER_SECOND.saturating_sub(self.total);
+        let left = mine.min(all);
+        (left > 0).then_some(left)
+    }
+
+    pub fn spend(&mut self, client: &str, now: u64, cycles: u64) {
+        self.roll(now);
+        self.total = self.total.saturating_add(cycles);
+        let e = self.by_client.entry(client.to_string()).or_insert(0);
+        *e = e.saturating_add(cycles);
+    }
+}
 
 fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
@@ -230,17 +274,18 @@ pub fn rpc_code(vm: &ObjectVm, code_hex: Option<&str>) -> Result<Value, String> 
 
 /// `zyn_view { program, input?, max_cycles? }`. A view has no caller: none
 /// is taken, so nobody can make a program believe a view comes from them.
-pub fn rpc_view(vm: &ObjectVm, program_hex: Option<&str>, input: Option<&str>, max_cycles: Option<&str>) -> Result<Value, String> {
+/// `budget` caps the cycles (the client's share of [`ViewBudget`]).
+pub fn rpc_view(vm: &ObjectVm, program_hex: Option<&str>, input: Option<&str>, max_cycles: Option<&str>, budget: u64) -> Result<Value, String> {
     let a = need32(program_hex, "program")?;
     let input = match input {
         None => Vec::new(),
         Some(s) => unhex(s.strip_prefix("0x").unwrap_or(s)).ok_or("input is not hex")?,
     };
     let cycles = match max_cycles {
-        None => None,
-        Some(s) => Some(s.parse::<u64>().map_err(|_| "max_cycles is not a number")?),
+        None => VIEW_CYCLES,
+        Some(s) => s.parse::<u64>().map_err(|_| "max_cycles is not a number")?,
     };
-    view(vm, &a, &input, cycles)
+    view(vm, &a, &input, Some(cycles.min(budget)))
 }
 
 /// `zyn_programEvents { program, after_seq?, topic?, limit? }`.
@@ -249,4 +294,23 @@ pub fn rpc_events(events: &Events, program_hex: Option<&str>, after_seq: Option<
     let after = after_seq.map(|s| s.parse::<u64>().map_err(|_| "after_seq is not a number")).transpose()?.unwrap_or(0);
     let limit = limit.map(|s| s.parse::<usize>().map_err(|_| "limit is not a number")).transpose()?.unwrap_or(100);
     Ok(events.page(&a, after, opt32(topic, "topic")?, limit))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn views_are_budgeted_per_client_and_in_all() {
+        let mut b = ViewBudget::new();
+        assert_eq!(b.allowance("a", 1), Some(VIEW_CYCLES_PER_CLIENT_SECOND));
+        b.spend("a", 1, VIEW_CYCLES_PER_CLIENT_SECOND);
+        assert_eq!(b.allowance("a", 1), None, "a has spent its second");
+        assert!(b.allowance("b", 1).is_some(), "b has not");
+        for i in 0..5 {
+            b.spend(&format!("c{i}"), 1, VIEW_CYCLES_PER_CLIENT_SECOND);
+        }
+        assert_eq!(b.allowance("d", 1), None, "nobody, once the second's total is spent");
+        assert_eq!(b.allowance("a", 2), Some(VIEW_CYCLES_PER_CLIENT_SECOND), "a new second");
+    }
 }

@@ -1191,6 +1191,9 @@ static REPLAY: std::sync::OnceLock<Mutex<zyn::replay::ReplayIndex>> = std::sync:
 /// `chain-<id>.events`. Opened at start; empty in tests that never open it.
 static PROGRAM_EVENTS: std::sync::OnceLock<Mutex<zynzapd::program_rpc::Events>> = std::sync::OnceLock::new();
 
+/// Cycles views have spent this second (`program_rpc::ViewBudget`).
+static VIEW_BUDGET: Mutex<zynzapd::program_rpc::ViewBudget> = Mutex::new(zynzapd::program_rpc::ViewBudget::new());
+
 fn program_events() -> std::sync::MutexGuard<'static, zynzapd::program_rpc::Events> {
     PROGRAM_EVENTS.get_or_init(|| Mutex::new(zynzapd::program_rpc::Events::default())).lock().unwrap_or_else(|p| p.into_inner())
 }
@@ -1779,8 +1782,22 @@ fn handle(
         }
         "zyn_view" => {
             let (program, input, max_cycles) = (field(body, "program"), field(body, "input"), field(body, "max_cycles"));
+            // Views hold the node while they run: their cycles are budgeted
+            // per client and in all, per second.
+            let now = now_secs();
+            let Some(budget) = VIEW_BUDGET.lock().unwrap_or_else(|p| p.into_inner()).allowance(client, now) else {
+                return err("too many views this second; try again shortly");
+            };
             let n = node.lock().unwrap();
-            program_reply(zynzapd::program_rpc::rpc_view(n.state(), program.as_deref(), input.as_deref(), max_cycles.as_deref()))
+            let r = zynzapd::program_rpc::rpc_view(n.state(), program.as_deref(), input.as_deref(), max_cycles.as_deref(), budget);
+            // A view that failed in the program is charged its whole budget;
+            // a request refused before running is charged nothing.
+            let spent = match &r {
+                Ok(v) => v["cycles"].as_u64().unwrap_or(budget),
+                Err(_) => 0,
+            };
+            VIEW_BUDGET.lock().unwrap_or_else(|p| p.into_inner()).spend(client, now, spent);
+            program_reply(r)
         }
         "zyn_programEvents" => {
             let (program, after_seq, topic, limit) = (field(body, "program"), field(body, "after_seq"), field(body, "topic"), field(body, "limit"));
