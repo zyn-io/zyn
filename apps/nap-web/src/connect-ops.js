@@ -49,6 +49,37 @@ const zecText = (zat) => { const v = BigInt(zat); const f = (v % ZAT).toString()
 const wadText = (raw) => { const v = BigInt(raw); const f = (v % WAD).toString().padStart(18, '0').replace(/0+$/, ''); return `${v / WAD}${f ? `.${f}` : ''}`; };
 /// An amount a site sent, or a parameter error that says which.
 const amountOf = (v, what) => { try { return parseAmount(String(v ?? '')); } catch (e) { throw bad(`${what}: ${e.message}`); } };
+/// A program call's input: hex, at most 16 KiB.
+function programInput(v) {
+  if (v === undefined || v === '') return new Uint8Array();
+  if (typeof v !== 'string' || v.length % 2 !== 0 || !/^[0-9a-f]*$/.test(v)) throw bad('input must be lowercase hex');
+  if (v.length / 2 > mk.MAX_CALL_INPUT) throw bad('input is at most 16 KiB');
+  return unhex(v);
+}
+
+/// What a call attaches: `[{ asset, amount }]`, each asset once, above nothing.
+function programAttach(v) {
+  if (v === undefined) return [];
+  if (!Array.isArray(v) || v.length > mk.MAX_ATTACH) throw bad(`attach is a list of at most ${mk.MAX_ATTACH} { asset, amount }`);
+  const seen = new Set();
+  return v.map((a) => {
+    if (!a || !isHex(a.asset) || seen.has(a.asset)) throw bad('each attachment names a different asset (64 hex characters)');
+    seen.add(a.asset);
+    const amount = amountOf(a.amount, 'attach amount');
+    if (amount <= 0n) throw bad('an attachment must be above nothing');
+    return { asset: a.asset, amount };
+  });
+}
+
+/// A program's own words, shown as text: from hex, printable ASCII only.
+const programMessage = (h) => {
+  const s = typeof h === 'string' && /^[0-9a-f]*$/.test(h) ? String.fromCharCode(...unhex(h)) : '';
+  return s.replace(/[^\x20-\x7e]/g, '?').slice(0, 96) || 'no reason given';
+};
+
+/// A site's label for what it asks: printable ASCII, at most 40 characters.
+const safeLabel = (s) => s.replace(/[^\x20-\x7e]/g, '').trim().slice(0, 40);
+
 const NO_ZEC = 'This wallet has no Zcash keys on this device yet. Open Nap, choose Zcash, add your Zcash wallet, then try again.';
 const isHex = (v) => typeof v === 'string' && /^[0-9a-f]{64}$/.test(v);
 
@@ -1025,6 +1056,89 @@ export const METHODS = {
           const { inputs, change } = mk.fund(ctx.identity, h.held, unhex(pool.asset), amount);
           await ledger.submitIntent(ctx.config, ctx.identity, mk.lendInsureIntent({ donor: ctx.identity.account, asset: unhex(pool.asset), amount, inputs, change }));
           return { asset: pool.asset };
+        },
+      };
+    },
+  },
+
+  // ------------------------------------------------------------- programs
+  // A site asks Nap to call a program (objectvm::programs, DECISIONS §197).
+  // Nap reads the program's record from the chain itself and signs for the
+  // code it runs now. What the call attaches is the most it can take from
+  // this wallet: a program never reaches any other note. What it pays back
+  // waits as claims under the call's nonce, which Nap collects.
+
+  zyn_programInfo: {
+    kind: 'public',
+    run: async (ctx, p) => {
+      if (!isHex(p.program)) throw bad('program must be 64 hex characters');
+      return ledger.call(ctx.config, 'zyn_program', { program: p.program });
+    },
+  },
+
+  zyn_programView: {
+    kind: 'public',
+    run: async (ctx, p) => {
+      if (!isHex(p.program)) throw bad('program must be 64 hex characters');
+      const input = programInput(p.input);
+      const r = await ledger.call(ctx.config, 'zyn_view', { program: p.program, input: hex(input) });
+      if (r?.failed) throw bad(`The program refused: ${programMessage(r.failed.message)}`);
+      return { output: r.output, cycles: r.cycles };
+    },
+  },
+
+  zyn_programCall: {
+    kind: 'write',
+    async prepare(ctx, p) {
+      if (!isHex(p.program)) throw bad('program must be 64 hex characters');
+      const input = programInput(p.input);
+      const attach = programAttach(p.attach);
+      const maxCycles = p.maxCycles === undefined ? 5_000_000 : Number(p.maxCycles);
+      if (!Number.isSafeInteger(maxCycles) || maxCycles < 1 || maxCycles > 50_000_000) throw bad('maxCycles must be a whole number from 1 to 50,000,000');
+      const rec = await ledger.call(ctx.config, 'zyn_program', { program: p.program });
+      if (!rec || !isHex(rec.code)) throw bad('There is no program at that address on this chain');
+      // A site that names the code it expects is refused if the program's
+      // admin changed it since: the holder approves the code they were shown.
+      if (p.code !== undefined && p.code !== rec.code) throw bad('That program\'s code is not the code the site expected. Nothing was signed.');
+      const name = await namer(ctx, await ledger.call(ctx.config, 'zyn_market').catch(() => ({})));
+      for (const a of attach) await mustHold(ctx, a.asset, a.amount, name(a.asset));
+      const short = (h) => `${h.slice(0, 8)}…${h.slice(-4)}`;
+      const site = typeof p.title === 'string' && p.title.trim() ? safeLabel(p.title) : null;
+      return {
+        title: site ? `Run "${site}" on a program` : 'Run a program',
+        // Value leaves this wallet only through what is attached; a program
+        // whose admin can swap its code is worth a second look when it does.
+        danger: attach.length > 0 && rec.upgradable !== false,
+        rows: [
+          ['Program', p.program],
+          ['Code', rec.code],
+          ['Code can change', rec.upgradable === false ? 'no: it is fixed' : 'yes: its admin can replace it'],
+          ['You attach', attach.length ? attach.map((a) => `${wadText(a.amount)} ${name(a.asset)} · ${short(a.asset)}`).join('; ') : 'nothing'],
+          ['Most this can take', attach.length ? 'what you attach, and nothing else' : 'nothing'],
+          ['Input', input.length ? `${input.length} bytes` : 'none'],
+        ],
+        note: 'Nap cannot read what a program does. It can keep what you attach, never more. Anything it pays you back arrives as claims that Nap collects.',
+        run: async () => {
+          const h = await holdings(ctx);
+          const taken = new Set();
+          const inputs = [], change = [];
+          for (const a of attach) {
+            const f = mk.fund(ctx.identity, h.held, unhex(a.asset), a.amount, taken);
+            inputs.push(...f.inputs);
+            change.push(...f.change);
+          }
+          const { nonce, result } = await ledger.submitFreshResult(ctx.config, ctx.identity, (n) => mk.callIntent({
+            caller: ctx.identity.account, codeHash: unhex(rec.code), target: unhex(p.program), input,
+            attach: attach.map((a) => ({ asset: unhex(a.asset), amount: a.amount })), nonce: n, maxCycles: BigInt(maxCycles), inputs, change,
+          }));
+          const called = (result?.receipts_json?.items || []).find((r) => r.type === 'Called');
+          const events = (result?.receipts_json?.items || []).filter((r) => r.type === 'ProgramEvent').map((e) => ({ program: e.program, topic: e.topic, data: e.data }));
+          // Collect what it paid back now, if anything: the claims are this
+          // call's (its nonce only this wallet holds).
+          const source = mk.callSource(ctx.identity.account, nonce);
+          const owed = await ledger.call(ctx.config, 'zyn_claims', { ids: mk.claimIds(source).map(hex).join(',') }).catch(() => []);
+          if (Array.isArray(owed) && owed.length) await ledger.submitIntent(ctx.config, ctx.identity, mk.claimIntent(mk.redeem(ctx.identity, owed)));
+          return { output: called?.output ?? '', cycles: called?.cycles ?? 0, events, collected: Array.isArray(owed) ? owed.length : 0 };
         },
       };
     },

@@ -42,7 +42,7 @@ const PROGRAM_NAMES = [
   'lend-prices', 'lend-supply', 'lend-withdraw', 'lend-open', 'lend-repay', 'lend-collateral',
   'lend-bid', 'lend-insure', 'curve-create', 'curve-trade', 'configure-curves', 'route',
 ];
-const PROGRAM_BY_ID = Object.fromEntries(PROGRAM_NAMES.map((n) => [hex(leaf(te.encode('zyn.program.named.v1'), u32(n.length), te.encode(n))), n]));
+const PROGRAM_BY_ID = Object.fromEntries([...PROGRAM_NAMES, 'program-deploy', 'program-fund', 'program-admin'].map((n) => [hex(leaf(te.encode('zyn.program.named.v1'), u32(n.length), te.encode(n))), n]));
 
 // Every op Nap signs, in wire order after `tag, actor, program` (`split`: the
 // last two lists are written as two counts, then both bodies). Kinds as the
@@ -97,6 +97,13 @@ export const OPS = {
   85: ['ClaimEquivocation', 'claimant', { body: 'body', cert: 'cert', payout: 'bareOutput', depositInputs: IN, depositChange: OUT }],
   // Anyone burns a forfeit bond's remainder after its collection window.
   86: ['CloseBond', 'closer', { witness: H }],
+  // Programs (objectvm::programs). Nap signs calls; it reads the others so
+  // any of them can be shown.
+  91: ['Deploy', 'deployer', { codeHash: H, code: 'code', salt: H, admin: 'optAcct', allowance: 'u64', init: 'data', nonce: H, maxCycles: 'u64', inputs: IN, change: OUT }],
+  92: ['Call', 'caller', { target: H, input: 'data', attach: 'attach', nonce: H, maxCycles: 'u64', inputs: IN, change: OUT }],
+  93: ['FundProgram', 'funder', { target: H, bytes: 'u64', inputs: IN, change: OUT }],
+  94: ['Upgrade', 'admin', { target: H, codeHash: H, code: 'code', newAdmin: 'optAcct', inputs: IN, change: OUT }],
+  95: ['UploadCode', 'uploader', { code: 'code', inputs: IN, change: OUT }],
 };
 
 /// Amount fields and the asset field each is denominated in.
@@ -168,6 +175,10 @@ function read(r, kind) {
       return { spender, witness, inputs, outputs };
     }
     case 'cert': { const c = r.count(65); if (c > 7) r.fail('too many countersignatures'); return r.times(c, () => ({ index: r.u8(), signature: r.bytes(64) })); }
+    case 'code': { const c = r.count(1); if (c > 96 * 1024) r.fail('code too long'); return r.bytes(c); }
+    case 'data': { const c = r.count(1); if (c > 16 * 1024) r.fail('input too long'); return r.bytes(c); }
+    case 'optAcct': { const t = r.u8(); const v = r.h(); if (t > 1 || (t === 0 && v !== '00'.repeat(32))) r.fail('a presence byte is 0 or 1'); return t === 1 ? v : null; }
+    case 'attach': { const c = r.count(48); if (c > 8) r.fail('too many attachments'); return r.times(c, () => ({ asset: r.h(), amount: r.fixed() })); }
     default: return r.fail(`no reader for ${kind}`);
   }
 }
@@ -224,6 +235,9 @@ function render(kind, v, asset) {
     case 'hops': return list('Hop', v.map((h) => struct('Hop', [fld('venue', { type: 'string', value: h.kind }), fld('id', b32(h.id)), fld('sellA', { type: 'bool', value: h.sellA })])));
     case 'pay': return list('Payment', v ? [struct('Payment', [fld('to', b32(v.to)), fld('value', amount(v.asset, v.amount))])] : []);
     case 'cert': return list('Cosig', v.map((c) => struct('Cosig', [fld('index', uint(c.index)), fld('signature', { type: 'bytes', value: hex(c.signature) })])));
+    case 'code': case 'data': return { type: 'bytes', value: hex(v) };
+    case 'optAcct': return list('bytes32', v === null ? [] : [b32(v)]);
+    case 'attach': return list('Amount', v.map((a) => amount(a.asset, a.amount)));
     default: throw new Error(`no rendering for ${kind}`);
   }
 }
@@ -351,7 +365,11 @@ export function describe(rendering, { me = null, name = () => undefined, officia
   const row = (label, p) => rows.push({ label, parts: p.filter((x) => !('text' in x) || x.text !== '') });
   for (const f of rendering.fields) {
     const label = words(f.name);
-    if (f.name === 'program') row('rule', [t(PROGRAM_BY_ID[f.value] ?? `unknown program ${f.value}`)]);
+    // A call names the code its target runs, which Nap read from the chain
+    // and checked (`connect-ops` zyn_programCall): a program, not a rule.
+    if (f.name === 'program' && rendering.type === 'Call') row('rule', [t(`the program's code (call id ${f.value})`)]);
+    else if (f.name === 'program') row('rule', [t(PROGRAM_BY_ID[f.value] ?? `unknown program ${f.value}`)]);
+    else if (f.type === 'bytes') row(label, [t(f.value.length ? `${f.value.length / 2} bytes: ${f.value.length > 128 ? `${f.value.slice(0, 128)}…` : f.value}` : 'none')]);
     else if (f.type.endsWith('[]')) {
       if (!f.value.length) row(label, [t('none')]);
       f.value.forEach((it, i) => row(f.value.length > 1 ? `${label} ${i + 1}` : label, parts(it)));
