@@ -1197,9 +1197,11 @@ static REPLAY: std::sync::OnceLock<Mutex<zyn::replay::ReplayIndex>> = std::sync:
 static PROGRAM_EVENTS: std::sync::OnceLock<Mutex<zynzapd::program_rpc::Events>> = std::sync::OnceLock::new();
 
 /// What views read (`ObjectVm::view_state`), copied after every intent that
-/// changed programs and at every seal: a view runs on this copy and never
-/// holds the node, so views cannot keep intents waiting. Lock order: the
-/// node, then this.
+/// changed programs, posted prices or the Zcash clock, and at every seal: a
+/// view runs on this copy and never holds the node, so views cannot keep
+/// intents waiting. It is only ever written while the node is held (lock
+/// order: the node, then this), so copies land in the order intents apply
+/// and an older one never replaces a newer one.
 static VIEW_STATE: Mutex<Option<Arc<ObjectVm>>> = Mutex::new(None);
 
 fn refresh_views(vm: &ObjectVm) {
@@ -1823,11 +1825,11 @@ fn handle(
             let vm = match snapshot {
                 Some(v) => v,
                 None => {
+                    // The first view before any copy: make it with the node
+                    // held, and keep one another thread made meanwhile.
                     let n = node.lock().unwrap();
-                    let v = Arc::new(n.state().view_state());
-                    drop(n);
-                    *VIEW_STATE.lock().unwrap_or_else(|p| p.into_inner()) = Some(v.clone());
-                    v
+                    let mut g = VIEW_STATE.lock().unwrap_or_else(|p| p.into_inner());
+                    g.get_or_insert_with(|| Arc::new(n.state().view_state())).clone()
                 }
             };
             let r = zynzapd::program_rpc::rpc_view(&vm, program.as_deref(), input.as_deref(), max_cycles.as_deref(), budget);
@@ -3590,7 +3592,8 @@ fn apply_authorized(
         // An intent that sealed applied in the epoch before the seal.
         let applied_in = if step.sealed.is_some() { n.state().epoch.saturating_sub(1) } else { n.state().epoch };
         program_events().record(step.seq, applied_in, &step.receipts);
-        if step.sealed.is_some() || touches_programs(&step.receipts) {
+        // Views also read posted prices and the Zcash clock.
+        if step.sealed.is_some() || touches_programs(&step.receipts) || matches!(op, Op::LendPrices { .. } | Op::DaoClock { .. }) {
             refresh_views(n.state());
         }
         save(dir, chain, n.state());
