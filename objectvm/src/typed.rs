@@ -752,9 +752,10 @@ pub fn readable(op: &Op) -> TypedData {
             .field("witness", b32(witness))
             .field("payout", note(payout)),
         Op::CloseBond { closer, program, witness } => t("CloseBond").field("closer", b32(closer)).field("program", p(program)).field("witness", b32(witness)),
-        Op::SetProgramTerms { program, fee_asset, byte_price, max_cycles } => t("SetProgramTerms")
+        Op::SetProgramTerms { program, fee_asset, byte_price, cycle_price, max_cycles } => t("SetProgramTerms")
             .field("program", p(program))
             .field("bytePrice", amount(fee_asset, *byte_price))
+            .field("cyclePrice", amount(fee_asset, *cycle_price))
             .field("maxCycles", uint(*max_cycles)),
         Op::Deploy { deployer, program, code_hash, code, salt, admin, allowance, init, nonce, max_cycles, inputs: i, change } => t("Deploy")
             .field("deployer", b32(deployer))

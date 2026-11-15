@@ -14,7 +14,7 @@ import { join } from 'node:path';
 import {
   ZynClient, RawKeySigner, Programs, ProgramReader, ProgramWriter, build, hex, h32, unhex, concat, u8, i128be, u64be,
   formatAmount, parseAmount, viewingKey, viewingSecret, nullifierKey, scan, fund, selfNote, deriveNonce, bridgedAsset,
-  namedProgram, codeHash, deployOp, callOp, deployFee, programAddress, programAsset, callClaims, receiptsOf, topicOf,
+  namedProgram, codeHash, deployOp, callOp, deployFee, callFee, programAddress, programAsset, callClaims, refundClaims, receiptsOf, topicOf,
   type Held, type Op,
 } from '../src/index.ts';
 
@@ -61,9 +61,10 @@ async function send(h: Holder, op: Op, label: string) {
   return r;
 }
 
-/// Redeem whatever a call left its caller.
+/// Redeem whatever a call left its caller: what its program paid, and the
+/// unused part of its cycle budget.
 async function redeem(h: Holder, callNonce: Uint8Array, label: string) {
-  const owed = await client.claims(callClaims(h.account, callNonce));
+  const owed = await client.claims([...callClaims(h.account, callNonce), ...refundClaims(h.account, callNonce)]);
   if (!owed.length) throw new Error(`${label}: nothing to claim`);
   await send(h, build.Claim({ owner: h.account, claims: owed.map((c) => c.id), outputs: owed.map((c) => selfNote(h.keys, h32(c.asset), c.amount)) }), label);
   return owed;
@@ -74,10 +75,13 @@ const bob = holder('bob');
 const status = await client.status();
 console.log(`node: chain ${status.chain}, epoch ${status.epoch}`);
 
-// 1. The operator opens programs: storage at 0.000001 ZEC.zy a byte, calls
-//    up to 20M cycles. An operator op, so it goes through zyn_submit.
+// 1. The operator opens programs: storage at 0.000001 ZEC.zy a byte, cycles
+//    at 0.000000001 ZEC.zy each, calls up to 20M cycles. An operator op, so
+//    it goes through zyn_submit.
 const BYTE_PRICE = parseAmount('0.000001');
-const terms = concat(u8(90), namedProgram('program-terms'), h32(ZEC), i128be(BYTE_PRICE), u64be(20_000_000));
+const CYCLE_PRICE = parseAmount('0.000000001');
+const BUDGET = 2_000_000;
+const terms = concat(u8(90), namedProgram('program-terms'), h32(ZEC), i128be(BYTE_PRICE), i128be(CYCLE_PRICE), u64be(20_000_000));
 const opened = receiptsOf(await client.call('zyn_submit', { token: TOKEN, intent: hex(terms) }, { write: true }));
 console.log(`operator opens programs: ${opened.map((r) => r.variant).join(', ')}`);
 console.log('terms:', await programs.terms());
@@ -92,11 +96,13 @@ for (const h of [alice, bob]) {
 // 3. Alice deploys the vault and pays for its code and 16 KiB of storage.
 const vaultCode = readFileSync(join(DIR, 'vault.elf'));
 const allowance = 16 * 1024;
-const fee = deployFee(BYTE_PRICE, vaultCode.length, allowance);
+const fee = deployFee(BYTE_PRICE, vaultCode.length, allowance) + callFee(CYCLE_PRICE, BUDGET);
 const aliceNotes = await held(alice, (n) => balance(n, ZEC) > 0n);
 const paid = fund(alice.keys, aliceNotes, ZEC, fee);
 const salt = globalThis.crypto.getRandomValues(new Uint8Array(32));
-await send(alice, deployOp({ deployer: alice.account, code: new Uint8Array(vaultCode), salt, nonce: nonce(alice), allowance, inputs: paid.inputs, change: paid.change }), `alice deploys the vault (fee ${formatAmount(fee)} ZEC.zy)`);
+const deployNonce = nonce(alice);
+await send(alice, deployOp({ deployer: alice.account, code: new Uint8Array(vaultCode), salt, nonce: deployNonce, allowance, maxCycles: BUDGET, inputs: paid.inputs, change: paid.change }), `alice deploys the vault (pays up to ${formatAmount(fee)} ZEC.zy)`);
+await redeem(alice, deployNonce, 'alice takes back the cycles her deploy did not use');
 const vault = programAddress(alice.account, salt);
 const record = await programs.get(vault);
 if (!record || record.code !== hex(codeHash(vaultCode))) throw new Error('the vault is not at its address');
@@ -107,10 +113,10 @@ console.log(`vault at ${hex(vault).slice(0, 16)}…, code ${record.code.slice(0,
 const share = hex(programAsset(vault, ZEC));
 const bobNotes = await held(bob, (n) => balance(n, ZEC) > 0n);
 const two = parseAmount('2');
-const f = fund(bob.keys, bobNotes, ZEC, two);
+const f = fund(bob.keys, bobNotes, ZEC, two + callFee(CYCLE_PRICE, BUDGET));
 const wrapNonce = nonce(bob);
-await send(bob, callOp({ caller: bob.account, target: vault, code: record.code, input: Uint8Array.of(0), nonce: wrapNonce, attach: [{ asset: ZEC, amount: two }], inputs: f.inputs, change: f.change }), 'bob wraps 2 ZEC.zy');
-await redeem(bob, wrapNonce, 'bob claims his shares');
+await send(bob, callOp({ caller: bob.account, target: vault, code: record.code, input: Uint8Array.of(0), nonce: wrapNonce, maxCycles: BUDGET, attach: [{ asset: ZEC, amount: two }], inputs: f.inputs, change: f.change }), 'bob wraps 2 ZEC.zy');
+await redeem(bob, wrapNonce, 'bob claims his shares and his unused cycles');
 const afterWrap = await held(bob, (n) => balance(n, share) > 0n);
 console.log(`bob holds ${formatAmount(balance(afterWrap, ZEC))} ZEC.zy and ${formatAmount(balance(afterWrap, share))} vault shares`);
 
@@ -121,12 +127,14 @@ console.log(`view (${v.cycles} cycles): the vault holds ${formatAmount(r.i128())
 
 // 6. Bob unwraps one share.
 const one = parseAmount('1');
-const g = fund(bob.keys, afterWrap, share, one);
+const taken = new Set<string>();
+const g = fund(bob.keys, afterWrap, share, one, { taken });
+const gf = fund(bob.keys, afterWrap, ZEC, callFee(CYCLE_PRICE, BUDGET), { taken });
 const unwrapNonce = nonce(bob);
-await send(bob, callOp({ caller: bob.account, target: vault, code: record.code, input: new ProgramWriter().u8(1).hash(ZEC).finish(), nonce: unwrapNonce, attach: [{ asset: share, amount: one }], inputs: g.inputs, change: g.change }), 'bob unwraps 1 share');
-await redeem(bob, unwrapNonce, 'bob claims his ZEC.zy');
-const end = await held(bob, (n) => balance(n, ZEC) === parseAmount('9'));
-console.log(`bob holds ${formatAmount(balance(end, ZEC))} ZEC.zy and ${formatAmount(balance(end, share))} shares`);
+await send(bob, callOp({ caller: bob.account, target: vault, code: record.code, input: new ProgramWriter().u8(1).hash(ZEC).finish(), nonce: unwrapNonce, maxCycles: BUDGET, attach: [{ asset: share, amount: one }], inputs: [...g.inputs, ...gf.inputs], change: [...g.change, ...gf.change] }), 'bob unwraps 1 share');
+await redeem(bob, unwrapNonce, 'bob claims his ZEC.zy and his unused cycles');
+const end = await held(bob, (n) => balance(n, share) === parseAmount('1') && balance(n, ZEC) > parseAmount('8.99'));
+console.log(`bob holds ${formatAmount(balance(end, ZEC))} ZEC.zy (9 less what his cycles cost) and ${formatAmount(balance(end, share))} shares`);
 
 // 7. The vault's events, from the node's index.
 const events = await programs.events(vault);
@@ -135,14 +143,20 @@ console.log(`events: ${events.map((e) => `${names[e.topic] ?? e.topic} at seq ${
 
 // 8. A counter, deployed with no fee paid by hand beyond its own bytes, and called.
 const counterCode = readFileSync(join(DIR, 'counter.elf'));
-const cfee = deployFee(BYTE_PRICE, counterCode.length, 1024);
+const cfee = deployFee(BYTE_PRICE, counterCode.length, 1024) + callFee(CYCLE_PRICE, BUDGET);
 const an = await held(alice, (n) => balance(n, ZEC) >= cfee);
 const cp = fund(alice.keys, an, ZEC, cfee);
 const csalt = globalThis.crypto.getRandomValues(new Uint8Array(32));
-await send(alice, deployOp({ deployer: alice.account, code: new Uint8Array(counterCode), salt: csalt, nonce: nonce(alice), allowance: 1024, inputs: cp.inputs, change: cp.change }), 'alice deploys a counter');
+await send(alice, deployOp({ deployer: alice.account, code: new Uint8Array(counterCode), salt: csalt, nonce: nonce(alice), allowance: 1024, maxCycles: BUDGET, inputs: cp.inputs, change: cp.change }), 'alice deploys a counter');
 const counter = programAddress(alice.account, csalt);
 const counterCodeHash = hex(codeHash(counterCode));
-for (let i = 0; i < 3; i++) await send(bob, callOp({ caller: bob.account, target: counter, code: counterCodeHash, nonce: nonce(bob) }), `bob counts`);
+for (let i = 0; i < 3; i++) {
+  const notes = await held(bob, (n) => balance(n, ZEC) >= callFee(CYCLE_PRICE, BUDGET));
+  const c = fund(bob.keys, notes, ZEC, callFee(CYCLE_PRICE, BUDGET));
+  const n = nonce(bob);
+  await send(bob, callOp({ caller: bob.account, target: counter, code: counterCodeHash, nonce: n, maxCycles: BUDGET, inputs: c.inputs, change: c.change }), `bob counts`);
+  await redeem(bob, n, 'bob takes back his unused cycles');
+}
 const n = new ProgramReader((await programs.view(counter)).output).u64();
 console.log(`the counter reads ${n}`);
 if (n !== 3n) throw new Error('the counter should read 3');

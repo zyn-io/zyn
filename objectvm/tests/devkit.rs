@@ -29,7 +29,7 @@ fn a_program_author_tests_a_vault_in_a_few_lines() {
 
 #[test]
 fn storage_has_a_price_when_the_terms_say_so() {
-    let mut c = DevChain::with_terms(zyn_vm::Fixed(1_000_000_000_000), 20_000_000);
+    let mut c = DevChain::with_terms(zyn_vm::Fixed(1_000_000_000_000), zyn_vm::Fixed::ZERO, 20_000_000);
     let bob = c.account(2);
     c.mint(bob, DevChain::ZEC, 1);
     let before = c.balance(bob, DevChain::ZEC);

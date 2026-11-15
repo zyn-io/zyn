@@ -149,6 +149,11 @@ static PENDING_ACCOUNTS: Mutex<std::collections::BTreeSet<[u8; 32]>> = Mutex::ne
 fn costs_nothing(op: &Op) -> bool {
     matches!(op, Op::Register { .. } | Op::CreateLaunch { .. })
         || matches!(op, Op::CreateCurve { inputs, .. } if inputs.is_empty())
+        // Where the terms price nothing, a program op that spends no note is
+        // free and can still leave state (storage) and burn cycles: it takes
+        // a free intent. Where they price cycles, it is refused before it
+        // runs ("nothing funds it"), and never reaches this budget's count.
+        || matches!(op, Op::Call { inputs, .. } | Op::Deploy { inputs, .. } | Op::FundProgram { inputs, .. } | Op::Upgrade { inputs, .. } | Op::UploadCode { inputs, .. } if inputs.is_empty())
 }
 
 /// What a free intent was charged to, so a later refusal can give it back.
@@ -1191,6 +1196,30 @@ static REPLAY: std::sync::OnceLock<Mutex<zyn::replay::ReplayIndex>> = std::sync:
 /// `chain-<id>.events`. Opened at start; empty in tests that never open it.
 static PROGRAM_EVENTS: std::sync::OnceLock<Mutex<zynzapd::program_rpc::Events>> = std::sync::OnceLock::new();
 
+/// What views read (`ObjectVm::view_state`), copied after every intent that
+/// changed programs and at every seal: a view runs on this copy and never
+/// holds the node, so views cannot keep intents waiting. Lock order: the
+/// node, then this.
+static VIEW_STATE: Mutex<Option<Arc<ObjectVm>>> = Mutex::new(None);
+
+fn refresh_views(vm: &ObjectVm) {
+    if !vm.programs.is_empty() {
+        *VIEW_STATE.lock().unwrap_or_else(|p| p.into_inner()) = Some(Arc::new(vm.view_state()));
+    }
+}
+
+/// Whether these receipts changed what views read.
+fn touches_programs(receipts: &[objectvm::Receipt]) -> bool {
+    use objectvm::Receipt::*;
+    receipts.iter().any(|r| {
+        matches!(
+            r,
+            ProgramTermsSet { .. } | Deployed { .. } | Called { .. } | CallFailed { .. } | ProgramCharged { .. } | ProgramFunded { .. }
+                | ProgramUpgraded { .. } | CodeUploaded { .. } | Sealed(_)
+        )
+    })
+}
+
 /// Cycles views have spent this second (`program_rpc::ViewBudget`).
 static VIEW_BUDGET: Mutex<zynzapd::program_rpc::ViewBudget> = Mutex::new(zynzapd::program_rpc::ViewBudget::new());
 
@@ -1789,9 +1818,19 @@ fn handle(
             let Some((budget, second)) = VIEW_BUDGET.lock().unwrap_or_else(|p| p.into_inner()).take(client, now_secs()) else {
                 return err("too many views this second; try again shortly");
             };
-            let n = node.lock().unwrap();
-            let r = zynzapd::program_rpc::rpc_view(n.state(), program.as_deref(), input.as_deref(), max_cycles.as_deref(), budget);
-            drop(n);
+            // On the copy views read, not the node: a view never holds it.
+            let snapshot = VIEW_STATE.lock().unwrap_or_else(|p| p.into_inner()).clone();
+            let vm = match snapshot {
+                Some(v) => v,
+                None => {
+                    let n = node.lock().unwrap();
+                    let v = Arc::new(n.state().view_state());
+                    drop(n);
+                    *VIEW_STATE.lock().unwrap_or_else(|p| p.into_inner()) = Some(v.clone());
+                    v
+                }
+            };
+            let r = zynzapd::program_rpc::rpc_view(&vm, program.as_deref(), input.as_deref(), max_cycles.as_deref(), budget);
             // A view that failed in its program keeps its whole budget spent;
             // one refused before running spent nothing.
             let used = match &r {
@@ -3551,6 +3590,9 @@ fn apply_authorized(
         // An intent that sealed applied in the epoch before the seal.
         let applied_in = if step.sealed.is_some() { n.state().epoch.saturating_sub(1) } else { n.state().epoch };
         program_events().record(step.seq, applied_in, &step.receipts);
+        if step.sealed.is_some() || touches_programs(&step.receipts) {
+            refresh_views(n.state());
+        }
         save(dir, chain, n.state());
     step.receipts
 }
@@ -4147,6 +4189,7 @@ fn main() {
         } else if let Some(s) = LEND_SNAPSHOT_PATH.get().and_then(|p| load_lend_snapshot(p)).filter(|s| s.0 <= st.epoch) {
             *LEND_SNAPSHOT.lock().unwrap() = Some(s);
         }
+        refresh_views(st);
     }
     // The journal is what makes this chain checkable by anyone else: a root
     // is only meaningful next to the intents that produced it.
@@ -4562,6 +4605,7 @@ fn main() {
                     }
                 }
                 check_books(n.state());
+                refresh_views(n.state());
                 eprintln!(
                     "zyn-object-node: sealed epoch {} on the timer — root {}",
                     n.state().epoch,

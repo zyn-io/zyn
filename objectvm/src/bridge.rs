@@ -152,7 +152,7 @@ impl ObjectVm {
         if self.market.bridged.contains_key(&asset) {
             return Err("that asset is already registered");
         }
-        if self.market.is_derived(&asset) {
+        if self.is_made_here(&asset) {
             return Err("that address is already something else");
         }
         self.market.bridged.insert(asset, Origin { network: network.to_vec(), asset: origin.to_vec(), decimals });

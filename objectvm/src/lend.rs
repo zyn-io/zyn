@@ -824,7 +824,7 @@ impl ObjectVm {
         if self.market.lend.v2() && !risk.is_sound_v2() {
             return Err("under rules v2 a liquidated debt and its penalty must fit under the auction floor");
         }
-        if !self.issued.contains_key(asset) || self.market.is_derived(asset) || self.market.lend.is_receipt(asset) {
+        if !self.issued.contains_key(asset) || self.is_made_here(asset) || self.market.lend.is_receipt(asset) {
             return Err("only an asset that exists and was not made here can be lent");
         }
         // From §179.6: while loans against it are open, its line can only

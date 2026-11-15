@@ -10,7 +10,7 @@
 //   call <program> [--input HEX] [--attach ASSET:AMOUNT]... [--cycles N]
 //   view <program> [--input HEX]
 //   events <program> [--after SEQ]
-//   claim <nonce>                           redeem what a call paid back
+//   claim <nonce>                           redeem what a call paid back, and its unused cycles
 //
 // Environment: ZYN_NODE (default http://127.0.0.1:8399), ZYN_CHAIN (default 7),
 // ZYN_KEY (a 32-byte hex secret: the account that signs; only for deploy,
@@ -22,7 +22,7 @@
 import { readFileSync, writeFileSync } from 'node:fs';
 import {
   ZynClient, RawKeySigner, Programs, build, hex, h32, unhex, formatAmount, parseAmount, viewingKey, viewingSecret,
-  nullifierKey, scan, fund, selfNote, deployOp, callOp, deployFee, programAddress, callClaims, codeHash,
+  nullifierKey, scan, fund, selfNote, deployOp, callOp, deployFee, callFee, programAddress, callClaims, refundClaims, codeHash,
   type Input, type Output,
 } from '../src/index.ts';
 
@@ -83,16 +83,19 @@ switch (cmd) {
     const who = me();
     const code = new Uint8Array(readFileSync(rest[0] ?? die('deploy <elf>')));
     const allowance = Number(flag('allowance') ?? 16_384);
+    const cycles = Number(flag('cycles') ?? 5_000_000);
     const terms = (await programs.terms()) ?? die('programs are not open on this chain');
-    const fee = deployFee(terms!.bytePrice, code.length, allowance, terms!.programOverhead);
+    const fee = deployFee(terms!.bytePrice, code.length, allowance, terms!.programOverhead) + callFee(terms!.cyclePrice, cycles);
     const { inputs, change } = await pay(who, [[terms!.feeAsset, fee]]);
     const salt = random32();
+    const nonce = random32();
     const r = await client.submit(who.signer, deployOp({
-      deployer: who.signer.account, code, salt, nonce: random32(), allowance, init: hexArg(flag('init')),
+      deployer: who.signer.account, code, salt, nonce, allowance, init: hexArg(flag('init')), maxCycles: cycles,
       admin: has('immutable') ? null : who.signer.account, inputs, change,
     }));
     console.log(`receipts: ${r.receipts.map((x) => x.variant).join(', ')}`);
-    console.log(`program ${hex(programAddress(who.signer.account, salt))}, code ${hex(codeHash(code))}, fee ${formatAmount(fee)}`);
+    console.log(`program ${hex(programAddress(who.signer.account, salt))}, code ${hex(codeHash(code))}, paid up to ${formatAmount(fee)}`);
+    if (fee > 0n) console.log(`nonce ${hex(nonce)} (unused cycles back with: claim ${hex(nonce)})`);
     break;
   }
   case 'call': {
@@ -104,11 +107,16 @@ switch (cmd) {
       if (!/^[0-9a-f]{64}$/.test(asset ?? '') || !amount) die(`--attach ASSET:AMOUNT, not ${a}`);
       return { asset, amount: parseAmount(amount) };
     });
-    const { inputs, change } = await pay(who, attach.map((a) => [a.asset, a.amount]));
+    const cycles = Number(flag('cycles') ?? 5_000_000);
+    const terms = (await programs.terms()) ?? die('programs are not open on this chain');
+    const owed = new Map<string, bigint>(attach.map((a) => [a.asset, a.amount]));
+    const budget = callFee(terms!.cyclePrice, cycles);
+    if (budget > 0n) owed.set(terms!.feeAsset, (owed.get(terms!.feeAsset) ?? 0n) + budget);
+    const { inputs, change } = await pay(who, [...owed]);
     const nonce = random32();
     const r = await client.submit(who.signer, callOp({
       caller: who.signer.account, target, code: rec!.code, input: hexArg(flag('input')), nonce, attach,
-      maxCycles: Number(flag('cycles') ?? 5_000_000), inputs, change,
+      maxCycles: cycles, inputs, change,
     }));
     for (const x of r.receipts) show(x);
     console.log(`nonce ${hex(nonce)} (claim it with: claim ${hex(nonce)})`);
@@ -123,7 +131,7 @@ switch (cmd) {
   case 'claim': {
     const who = me();
     const nonce = rest[0] ?? die('claim <nonce>');
-    const owed = await client.claims(callClaims(who.signer.account, nonce, 32));
+    const owed = await client.claims([...callClaims(who.signer.account, nonce, 32), ...refundClaims(who.signer.account, nonce)]);
     if (!owed.length) die('nothing waits under that nonce');
     const r = await client.submit(who.signer, build.Claim({
       owner: who.signer.account, claims: owed.map((c) => c.id), outputs: owed.map((c) => selfNote(who.keys, h32(c.asset), c.amount)),

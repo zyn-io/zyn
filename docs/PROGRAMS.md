@@ -59,8 +59,14 @@ fn main() {
 ```
 
 `main` returning is success. `abort("why")`, `require!(cond, "why")`, a panic, a fault or running out of cycles fails
-the intent, and **everything** every program did in it is dropped: writes, payments, events, programs created. The
-caller's notes are not spent. A program cannot catch a callee's failure.
+the call, and **everything** every program did in it is dropped: writes, payments, events, programs created. A program
+cannot catch a callee's failure. What the caller pays for it:
+
+- Where cycles are free (the terms' `cycle_price` is 0), nothing: the intent is refused (`Refused` and
+  `ProgramFailed`) and the caller's notes are not spent.
+- Where they are priced, the cycles it burned: the intent applies (`CallFailed` and `ProgramCharged`), the notes are
+  spent, the cycles used are kept, and everything else (the attachments, the unused budget, a deploy's byte fee) comes
+  back as claims under `refundSource(caller, nonce)`.
 
 Release builds keep overflow checks on (`programs/Cargo.toml`): an overflow panics, so it fails the call.
 
@@ -93,7 +99,8 @@ Amounts are 18-decimal fixed point (`WAD`), as everywhere on the ledger.
   only the recipient knows when the amount is private.
 - **Between programs:** `pay_program`.
 - **Its own assets:** `mint(tag, amount)` issues `programAsset(this, tag)` to the program; only it may `burn` them. They
-  are ordinary assets everywhere else: notes, pools, listings. One unit of a tag of its own is an NFT.
+  are ordinary assets on the ledger: notes, pools, listings. One unit of a tag of its own is an NFT. Like pool shares and
+  launched tokens they were made here, so none leaves for Zcash, is bridged, or quotes a launch or a curve.
 
 A payment that cannot be made (too little held, a bad recipient) returns an error and moves nothing: the program
 decides whether that fails the call.
@@ -105,6 +112,22 @@ already running in the intent cannot be called again, itself included: there is 
 salt, init, allowance)` makes a program from uploaded code at `programAddress(this, salt)`, with `allowance` bytes of
 this program's storage and no admin, and runs its init (at most 8 an intent).
 
+### Naming nobody
+
+The ledger keeps accounts private: notes are sealed, and the node never serves who called or deployed a program. A
+program's storage, events and views are another matter: they are whatever its code makes them, and the operator, every
+replica and anyone asking a view can read them. So a program that stores the accounts it deals with publishes them.
+
+Store commitments instead, and pay by withdrawal. `programs/examples/escrow` and `auction` do both:
+
+- Keep `sha256(account ‖ id)`, never the account. A party proves who they are by calling: the program recomputes the
+  commitment from `context::caller()`.
+- Let whoever is owed call `withdraw` and pay them with `pay_caller`: the payment is a claim under their own call's
+  nonce, so no account is written down to pay it.
+- A counterparty hands over `sha256(account ‖ id)` from their own wallet, never the account.
+
+Amounts and balances stay visible at this tier, as a pool's reserves are.
+
 ### What a program does not have
 
 No clock but the epoch and the recorded Zcash height, no randomness (use commit and reveal), no network, no floats (the
@@ -113,10 +136,16 @@ directly: they hold their own state.
 
 ## Costs and limits
 
-The operator sets `SetProgramTerms { fee_asset, byte_price, max_cycles }`. Storage is **bought**, not rented: deploying
-pays code bytes (when the code is new), the allowance and 256 bytes of record at the byte price, and `FundProgram`
-buys more (anyone may). A stored entry costs its key, its value and 32 bytes. Fees go to the protocol pot. A write past
-the allowance fails the call.
+The operator sets `SetProgramTerms { fee_asset, byte_price, cycle_price, max_cycles }`. Fees go to the protocol pot.
+
+- **Storage is bought**, not rented: deploying pays code bytes (when the code is new), the allowance and 256 bytes of
+  record at the byte price, and `FundProgram` buys more (anyone may). A stored entry costs its key, its value and 32
+  bytes. A write past the allowance fails the call.
+- **Cycles are paid** at the cycle price. A deploy or call pays for the budget it names up front (`callFee`), keeps
+  paying only for what it used, and gets the rest back as a claim under `refundSource(caller, nonce)` (`refundClaims`
+  lists the ids; Nap and the CLI collect them). A call that brings no notes where cycles are priced is refused before it
+  runs. A chain that prices cycles at 0 gives compute away; the node's door then counts a program op that spends no note
+  as a free intent (a few per client an epoch).
 
 Cycles: one per instruction, plus the host's charge for each syscall (`objectvm::programs::cost`: storage writes 1,500
 plus 2 a byte, an Ed25519 check 40,000, a call 5,000, starting a program 1 per 8 bytes of its code, ...). Every intent
@@ -138,7 +167,7 @@ million instructions a second, so 20 million cycles is about a tenth of a second
 From TypeScript (`packages/zyn-sdk`, `src/programs.ts`):
 
 ```ts
-import { ZynClient, RawKeySigner, Programs, deployOp, callOp, programAddress, codeHash, callClaims, ProgramWriter } from '@zyn/sdk';
+import { ZynClient, RawKeySigner, Programs, deployOp, callOp, callFee, programAddress, codeHash, callClaims, refundClaims, ProgramWriter } from '@zyn/sdk';
 
 const client = new ZynClient({ url, chain: 7, trustFirstEpoch: true });
 const programs = new Programs(client);
@@ -146,16 +175,18 @@ await client.submit(signer, deployOp({ deployer: signer.account, code: elf, salt
 const address = programAddress(signer.account, salt);
 
 const { code } = (await programs.get(address))!;          // sign for the code it runs now
-await client.submit(signer, callOp({ caller: signer.account, target: address, code, input, nonce, attach: [{ asset, amount }], inputs, change }));
-const owed = await client.claims(callClaims(signer.account, nonce));   // what it paid back
+const { cyclePrice } = (await programs.terms())!;
+// inputs pay the attachment and callFee(cyclePrice, maxCycles) in the fee asset
+await client.submit(signer, callOp({ caller: signer.account, target: address, code, input, nonce, maxCycles, attach: [{ asset, amount }], inputs, change }));
+const owed = await client.claims([...callClaims(signer.account, nonce), ...refundClaims(signer.account, nonce)]);   // what it paid back, and unused cycles
 
 const { output } = await programs.view(address, new ProgramWriter().u8(2).finish());
 const events = await programs.events(address, { afterSeq: 0 });
 ```
 
 `bash packages/zyn-sdk/scripts/programs-quickstart.sh` runs all of it against a local devnet node: the operator opens
-programs, a vault is deployed and paid for, ZEC.zy is wrapped and unwrapped through it, its view and events are read,
-and a counter counts.
+programs with storage and cycles priced, a vault is deployed and paid for, ZEC.zy is wrapped and unwrapped through it
+with each call's unused cycles taken back, its view and events are read, and a counter counts.
 
 From a terminal, `packages/zyn-sdk/scripts/program.ts` (`ZYN_NODE`, `ZYN_CHAIN`, and `ZYN_KEY` for what it signs):
 
@@ -179,8 +210,9 @@ From a site, through Nap (`apps/nap-web/src/connect-ops.js`):
 The node's methods: `zyn_program`, `zyn_code`, `zyn_programTerms`, `zyn_view`, `zyn_programEvents` (`docs/RPC.md`).
 
 A view has no signer: the program sees the zero account as caller and origin. A program that answers about an account
-takes it as input, and its answer is public. Views hold the node while they run, so the node budgets their cycles: 10M
-a second per client and 100M a second in all; past that it answers "too many views this second".
+takes it as input, and its answer is public. Views run on a copy of the programs taken after every intent that changed
+them, so they never hold the node; their cycles are budgeted at 10M a second per client and 100M a second in all, past
+which the node answers "too many views this second".
 
 ## Upgrades
 

@@ -119,3 +119,15 @@ fn throughput() {
     assert_eq!(r, Err(Fault::OutOfCycles));
     println!("{} instructions in {:.3} s: {:.0} M instructions/s", cpu.cycles_used, s, cpu.cycles_used as f64 / s / 1e6);
 }
+
+#[test]
+fn offsets_near_the_top_of_the_address_space_are_refused() {
+    let real = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/../objectvm/tests/programs/counter.elf")).unwrap();
+    let mut b = real.clone();
+    b[28..32].copy_from_slice(&0xFFFF_FFFEu32.to_le_bytes()); // e_phoff
+    assert!(elf::parse(&b, 1 << 20).is_err());
+    let mut b = real;
+    b[28..32].copy_from_slice(&0xFFFF_FFF0u32.to_le_bytes());
+    b[42..44].copy_from_slice(&0xFFFFu16.to_le_bytes()); // e_phentsize
+    assert!(elf::parse(&b, 1 << 20).is_err());
+}

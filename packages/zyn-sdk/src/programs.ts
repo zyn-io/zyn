@@ -35,6 +35,20 @@ export const callSource = (caller: Bytes32Like, nonce: Bytes32Like): Uint8Array 
 export const callClaims = (caller: Bytes32Like, nonce: Bytes32Like, n = 4): Uint8Array[] =>
   Array.from({ length: n }, (_, k) => claimId(callSource(caller, nonce), k));
 
+/// Where what a call paid and did not use comes back: the unused cycle
+/// budget, and when it failed everything but the cycles it burned. Claim `k`
+/// is the `k`-th asset in byte order, at most 9.
+export const refundSource = (caller: Bytes32Like, nonce: Bytes32Like): Uint8Array => id('objectvm.program.refund.v1', B(caller), B(nonce));
+
+/// The refund claims a call may have left its signer.
+export const refundClaims = (caller: Bytes32Like, nonce: Bytes32Like, n = 9): Uint8Array[] =>
+  Array.from({ length: n }, (_, k) => claimId(refundSource(caller, nonce), k));
+
+/// What a cycle budget costs up front at the chain's cycle price.
+export function callFee(cyclePrice: bigint, maxCycles: number): bigint {
+  return BigInt(maxCycles) * cyclePrice;
+}
+
 /// Where a program's payment to `account` under `reference` is claimable.
 export const payId = (program: Bytes32Like, account: Bytes32Like, reference: Bytes32Like): Uint8Array =>
   id('objectvm.program.pay.v1', B(program), B(account), B(reference));
@@ -128,8 +142,9 @@ export function deployOp(a: DeployArgs): Op<'Deploy'> {
   });
 }
 
-/// What a deploy costs: code (when new), the allowance and the record, at
-/// the chain's byte price. `byteprice` in WAD of the fee asset.
+/// What a deploy's bytes cost: code (when new), the allowance and the
+/// record, at the chain's byte price, in WAD of the fee asset. Add
+/// `callFee(cyclePrice, maxCycles)` for its init's cycle budget.
 export function deployFee(byteprice: bigint, codeBytes: number, allowance: number, overhead = 256): bigint {
   return BigInt(codeBytes + allowance + overhead) * byteprice;
 }
@@ -180,6 +195,9 @@ export interface ProgramRecord {
 export interface ProgramTerms {
   feeAsset: string;
   bytePrice: bigint;
+  /// What one cycle costs: a call pays `maxCycles × cyclePrice` up front and
+  /// gets the unused part back (`refundClaims`). Zero on a free devnet.
+  cyclePrice: bigint;
   maxCycles: number;
   programOverhead: number;
   entryOverhead: number;
@@ -274,6 +292,7 @@ export class Programs {
     return {
       feeAsset: str(r.fee_asset, 'fee_asset'),
       bytePrice: big(r.byte_price, 'byte_price'),
+      cyclePrice: big(r.cycle_price, 'cycle_price'),
       maxCycles: num(r.max_cycles, 'max_cycles'),
       programOverhead: num(r.program_overhead, 'program_overhead'),
       entryOverhead: num(r.entry_overhead, 'entry_overhead'),

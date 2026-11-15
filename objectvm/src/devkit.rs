@@ -36,6 +36,10 @@ pub struct Called {
     pub cycles: u64,
     /// Claims its payments to accounts made.
     pub claims: Vec<Hash>,
+    /// What the call kept in fees, and the claims returning the rest of its
+    /// cycle budget (empty where cycles are free).
+    pub fee: Fixed,
+    pub refunds: Vec<Hash>,
     /// (program, topic, data) of each event.
     pub events: Vec<([u8; 32], Hash, Vec<u8>)>,
     /// The call's nonce: its payments to the caller derive from it.
@@ -47,14 +51,18 @@ pub struct Called {
 pub enum DevError {
     /// The VM refused the intent before any program ran.
     Refused(&'static str),
-    /// A program failed: its status and message.
-    Failed { program: [u8; 32], code: u32, message: String },
+    /// A program failed: its status and message. Where cycles cost
+    /// something, the intent still applied: `fee` was kept and `refunds`
+    /// return the rest (attachments, the unused budget, a deploy's bytes).
+    Failed { program: [u8; 32], code: u32, message: String, fee: Fixed, refunds: Vec<Hash> },
 }
 
 pub struct DevChain {
     pub vm: ObjectVm,
     seq: u64,
     salt: u64,
+    /// The cycle budget every deploy and call names.
+    pub cycles: u64,
 }
 
 impl Default for DevChain {
@@ -68,15 +76,21 @@ impl DevChain {
     pub const ZEC: [u8; 32] = [0x10; 32];
     pub const WAD: i128 = 1_000_000_000_000_000_000;
 
-    /// Chain 7 with programs open: storage free, 20M cycles a call.
+    /// Chain 7 with programs open: storage and cycles free, 20M a call.
     pub fn new() -> DevChain {
-        DevChain::with_terms(Fixed::ZERO, 20_000_000)
+        DevChain::with_terms(Fixed::ZERO, Fixed::ZERO, 20_000_000)
     }
 
-    pub fn with_terms(byte_price: Fixed, max_cycles: u64) -> DevChain {
-        let mut c = DevChain { vm: ObjectVm::genesis(7, Limits { max_io: 16 }), seq: 0, salt: 0 };
-        c.must(Op::SetProgramTerms { program: programs::terms_program(), fee_asset: Self::ZEC, byte_price, max_cycles });
+    /// Terms of your own, paid in [`DevChain::ZEC`]; calls name `max_cycles`.
+    pub fn with_terms(byte_price: Fixed, cycle_price: Fixed, max_cycles: u64) -> DevChain {
+        let mut c = DevChain { vm: ObjectVm::genesis(7, Limits { max_io: 16 }), seq: 0, salt: 0, cycles: max_cycles };
+        c.must(Op::SetProgramTerms { program: programs::terms_program(), fee_asset: Self::ZEC, byte_price, cycle_price, max_cycles });
         c
+    }
+
+    /// The cycle budget's fee at the terms' price.
+    fn budget_fee(&self) -> i128 {
+        self.vm.programs.terms.map_or(0, |t| t.cycle_price.0 * self.cycles as i128)
     }
 
     /// A test account: `[n; 32]`.
@@ -107,9 +121,13 @@ impl DevChain {
     }
 
     fn outcome(r: Vec<Receipt>) -> Result<Vec<Receipt>, DevError> {
+        let text = |m: &[u8]| String::from_utf8_lossy(m).into_owned();
         match (r.first(), r.get(1)) {
             (Some(Receipt::Refused(_)), Some(Receipt::ProgramFailed { program, code, message })) => {
-                Err(DevError::Failed { program: *program, code: *code, message: String::from_utf8_lossy(message).into_owned() })
+                Err(DevError::Failed { program: *program, code: *code, message: text(message), fee: Fixed::ZERO, refunds: Vec::new() })
+            }
+            (Some(Receipt::CallFailed { program, code, message }), Some(Receipt::ProgramCharged { fee, refunds, .. })) => {
+                Err(DevError::Failed { program: *program, code: *code, message: text(message), fee: *fee, refunds: refunds.clone() })
             }
             (Some(Receipt::Refused(why)), _) => Err(DevError::Refused(why)),
             _ => Ok(r),
@@ -167,7 +185,7 @@ impl DevChain {
         let nonce = self.fresh();
         let price = self.vm.programs.terms.map_or(0, |t| t.byte_price.0);
         let allowance = 64 * 1024;
-        let fee = (code.len() as i128 + allowance as i128 + programs::PROGRAM_OVERHEAD as i128) * price;
+        let fee = (code.len() as i128 + allowance as i128 + programs::PROGRAM_OVERHEAD as i128) * price + self.budget_fee();
         let (inputs, change) = if fee > 0 { self.fund(deployer, &[(Self::ZEC, fee)]) } else { (Vec::new(), Vec::new()) };
         Self::outcome(self.apply(Op::Deploy {
             deployer,
@@ -179,7 +197,7 @@ impl DevChain {
             allowance,
             init: init.to_vec(),
             nonce,
-            max_cycles: 20_000_000,
+            max_cycles: self.cycles,
             inputs,
             change,
         }))?;
@@ -189,7 +207,13 @@ impl DevChain {
     /// Call `target` as `caller`, attaching notes the caller holds.
     pub fn call(&mut self, caller: AccountId, target: [u8; 32], input: &[u8], attach: &[([u8; 32], i128)]) -> Result<Called, DevError> {
         let code = self.vm.programs.programs.get(&target).map(|p| p.code).ok_or(DevError::Refused("no such program"))?;
-        let (inputs, change) = self.fund(caller, attach);
+        let mut owed: BTreeMap<[u8; 32], i128> = attach.iter().copied().collect();
+        let fee = self.budget_fee();
+        if fee > 0 {
+            *owed.entry(Self::ZEC).or_insert(0) += fee;
+        }
+        let owed: Vec<([u8; 32], i128)> = owed.into_iter().collect();
+        let (inputs, change) = self.fund(caller, &owed);
         let nonce = self.fresh();
         let r = Self::outcome(self.apply(Op::Call {
             caller,
@@ -198,11 +222,11 @@ impl DevChain {
             input: input.to_vec(),
             attach: attach.iter().map(|(a, v)| (*a, Fixed(*v))).collect(),
             nonce,
-            max_cycles: 20_000_000,
+            max_cycles: self.cycles,
             inputs,
             change,
         }))?;
-        let mut out = Called { output: Vec::new(), cycles: 0, claims: Vec::new(), events: Vec::new(), nonce };
+        let mut out = Called { output: Vec::new(), cycles: 0, claims: Vec::new(), fee: Fixed::ZERO, refunds: Vec::new(), events: Vec::new(), nonce };
         for x in r {
             match x {
                 Receipt::Called { output, cycles, claims, .. } => {
@@ -211,6 +235,10 @@ impl DevChain {
                     out.claims = claims;
                 }
                 Receipt::ProgramEvent { program, topic, data } => out.events.push((program, topic, data)),
+                Receipt::ProgramCharged { fee, refunds, .. } => {
+                    out.fee = fee;
+                    out.refunds = refunds;
+                }
                 _ => {}
             }
         }
@@ -222,7 +250,7 @@ impl DevChain {
         self.vm
             .view(&target, input, 10_000_000)
             .map(|(o, _)| o)
-            .map_err(|f| DevError::Failed { program: f.program, code: f.code, message: String::from_utf8_lossy(&f.message).into_owned() })
+            .map_err(|f| DevError::Failed { program: f.program, code: f.code, message: String::from_utf8_lossy(&f.message).into_owned(), fee: Fixed::ZERO, refunds: Vec::new() })
     }
 
     /// Redeem claims into notes for `owner`.

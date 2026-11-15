@@ -829,6 +829,7 @@ pub enum Op {
         program: ProgramId,
         fee_asset: Address,
         byte_price: Fixed,
+        cycle_price: Fixed,
         max_cycles: u64,
     },
     /// Deploy a program at `programs::program_address(deployer, salt)` and
@@ -960,15 +961,24 @@ pub enum Receipt {
     /// supply.
     BondBurned { witness: Hash, burned: Fixed },
     /// Programs (`programs`).
-    ProgramTermsSet { fee_asset: Address, byte_price: Fixed, max_cycles: u64 },
+    ProgramTermsSet { fee_asset: Address, byte_price: Fixed, cycle_price: Fixed, max_cycles: u64 },
     Deployed { program: Address, code: Hash },
     /// A program completed: its output, the cycles the intent spent, and the
     /// claims its payments to accounts made.
     Called { program: Address, cycles: u64, output: Vec<u8>, claims: Vec<Hash> },
     ProgramEvent { program: Address, topic: Hash, data: Vec<u8> },
     /// Beside `Refused("the program failed")`: which program, its status and
-    /// what it said. Nothing the intent's programs did was kept.
+    /// what it said. Nothing the intent's programs did was kept, and nothing
+    /// was spent: the failure cost nothing.
     ProgramFailed { program: Address, code: u32, message: Vec<u8> },
+    /// A program failed after burning cycles that cost something: the intent
+    /// applied, nothing its programs did was kept, the cycles were paid
+    /// (`ProgramCharged`) and everything else came back as claims.
+    CallFailed { program: Address, code: u32, message: Vec<u8> },
+    /// What a deploy or call paid: the cycles it used, the fee kept (cycles,
+    /// and on success the bytes it bought), and the claims returning the rest
+    /// (`programs::refund_source`).
+    ProgramCharged { cycles: u64, fee: Fixed, refunds: Vec<Hash> },
     ProgramFunded { program: Address, allowance: u64 },
     ProgramUpgraded { program: Address, code: Hash, admin: Option<AccountId> },
     CodeUploaded { code: Hash },
@@ -2048,7 +2058,7 @@ impl ObjectVm {
         // Pool shares and launched tokens were made here and nothing in the
         // vault backs them. Letting one "leave" would record a debt in an
         // asset the vault does not hold.
-        if self.market.is_derived(asset) {
+        if self.is_made_here(asset) {
             return vec![Receipt::Refused("only deposited assets leave for Zcash")];
         }
         if inputs.is_empty() {
@@ -2935,7 +2945,7 @@ impl MicrochainVm for ObjectVm {
                 if *program != program::configure_curves() {
                     return vec![Receipt::Refused("wrong program for curve terms")];
                 }
-                if self.market.is_derived(quote) {
+                if self.is_made_here(quote) {
                     return vec![Receipt::Refused("coins launch in an asset people deposit, not a share or a coin")];
                 }
                 if graduation_mc.0 == 0 {
@@ -3113,10 +3123,10 @@ impl MicrochainVm for ObjectVm {
             } else {
                 self.apply_lend_insure(donor, asset, *amount, inputs, change)
             }),
-            Op::SetProgramTerms { program, fee_asset, byte_price, max_cycles } => one(if *program != programs::terms_program() {
+            Op::SetProgramTerms { program, fee_asset, byte_price, cycle_price, max_cycles } => one(if *program != programs::terms_program() {
                 Err("wrong program for program terms")
             } else {
-                self.apply_set_program_terms(fee_asset, *byte_price, *max_cycles)
+                self.apply_set_program_terms(fee_asset, *byte_price, *cycle_price, *max_cycles)
             }),
             Op::Deploy { deployer, program, code_hash, code, salt, admin, allowance, init, nonce, max_cycles, inputs, change } => {
                 if *program != programs::deploy_program() {
@@ -3927,8 +3937,8 @@ impl MicrochainVm for ObjectVm {
                 wire::inputs(&mut e, deposit_inputs);
                 wire::outputs(&mut e, deposit_change);
             }
-            Op::SetProgramTerms { program, fee_asset, byte_price, max_cycles } => {
-                e.u8(90).bytes(&program.0).bytes(fee_asset).fixed(*byte_price).u64(*max_cycles);
+            Op::SetProgramTerms { program, fee_asset, byte_price, cycle_price, max_cycles } => {
+                e.u8(90).bytes(&program.0).bytes(fee_asset).fixed(*byte_price).fixed(*cycle_price).u64(*max_cycles);
             }
             Op::Deploy { deployer, program, code_hash, code, salt, admin, allowance, init, nonce, max_cycles, inputs, change } => {
                 e.u8(91).bytes(deployer).bytes(&program.0).bytes(code_hash);
@@ -4698,6 +4708,7 @@ impl MicrochainVm for ObjectVm {
                 program: ProgramId(d.hash().ok()?),
                 fee_asset: d.hash().ok()?,
                 byte_price: d.fixed().ok()?,
+                cycle_price: d.fixed().ok()?,
                 max_cycles: d.u64().ok()?,
             }),
             91 => Some(Op::Deploy {

@@ -27,7 +27,7 @@ test('the three ops object-vectors.json does not carry equal Rust\'s bytes', () 
 });
 
 test('program ops and ids equal Rust\'s', async () => {
-  const { PROGRAM_RULES, codeHash, callProgram, programAddress, programAsset, callSource, payId, deployOp, callOp } = await import('../src/index.ts');
+  const { PROGRAM_RULES, codeHash, callProgram, programAddress, programAsset, callSource, refundSource, payId, deployOp, callOp } = await import('../src/index.ts');
   const P = R.program_ops;
   const OWNER = fill(0xa1), ZEC = fill(0x0e), N = fill(0x6e);
   const code = unhex(P.code);
@@ -37,6 +37,7 @@ test('program ops and ids equal Rust\'s', async () => {
   assert.equal(hex(target), P.program_address);
   assert.equal(hex(programAsset(target, ZEC)), P.program_asset);
   assert.equal(hex(callSource(OWNER, N)), P.call_source);
+  assert.equal(hex(refundSource(OWNER, N)), P.refund_source);
   assert.equal(hex(payId(target, OWNER, fill(0x77))), P.pay_id);
   assert.deepEqual({ ...PROGRAM_RULES }, P.rules);
   const ins = [{ commitment: fill(0xc1), nullifier: fill(0xd1) }];

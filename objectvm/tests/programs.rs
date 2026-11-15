@@ -54,7 +54,7 @@ impl Chain {
     }
 
     fn terms(&mut self, byte_price: i128) {
-        self.ok(Op::SetProgramTerms { program: programs::terms_program(), fee_asset: ZEC, byte_price: Fixed(byte_price), max_cycles: 20_000_000 });
+        self.ok(Op::SetProgramTerms { program: programs::terms_program(), fee_asset: ZEC, byte_price: Fixed(byte_price), cycle_price: Fixed::ZERO, max_cycles: 20_000_000 });
     }
 
     fn apply(&mut self, op: Op) -> Vec<Receipt> {
@@ -219,7 +219,7 @@ fn programs_are_closed_on_mainnet_and_testnet_and_until_terms_are_set() {
     for chain in [26460, 212] {
         let mut c = Chain::new(chain);
         assert_eq!(
-            c.refused(Op::SetProgramTerms { program: programs::terms_program(), fee_asset: ZEC, byte_price: Fixed::ZERO, max_cycles: 1_000_000 }).0,
+            c.refused(Op::SetProgramTerms { program: programs::terms_program(), fee_asset: ZEC, byte_price: Fixed::ZERO, cycle_price: Fixed::ZERO, max_cycles: 1_000_000 }).0,
             "programs are not active on this chain"
         );
         let (op, _) = c.deploy_op(ALICE, &elf("counter"), Vec::new(), 0);
@@ -475,45 +475,50 @@ fn a_vault_wraps_and_unwraps_and_every_share_is_backed() {
 }
 
 #[test]
-fn an_escrow_pays_the_seller_by_reference() {
+fn an_escrow_pays_by_withdrawal_and_names_nobody() {
+    use sha2::{Digest, Sha256};
+    let commit = |a: &[u8; 32], id: &[u8; 32]| -> [u8; 32] { Sha256::digest([&a[..], &id[..]].concat()).into() };
     let mut c = Chain::open();
     let escrow = c.deploy(ALICE, "escrow", Vec::new());
     let id = [0xE5; 32];
-    let open = |seller: AccountId, deadline: u64| {
-        let mut i = vec![0];
-        i.extend_from_slice(&id);
-        i.extend_from_slice(&seller);
-        i.extend_from_slice(&deadline.to_le_bytes());
-        i
-    };
+    let open = |seller: [u8; 32], deadline: u64| [vec![0], id.to_vec(), commit(&seller, &id).to_vec(), deadline.to_le_bytes().to_vec()].concat();
+    let act = |a: u8, id: &[u8; 32]| [vec![a], id.to_vec()].concat();
     c.call(BOB, escrow, open(CAROL, 5), vec![(ZEC, 25 * WAD)]);
     let (op, _) = c.call_op(BOB, escrow, open(CAROL, 5), vec![(ZEC, WAD)]);
     assert_eq!(c.failed(op).1, "that escrow id is taken");
-    // Carol cannot release; Bob can.
-    let (op, _) = c.call_op(CAROL, escrow, [vec![1], id.to_vec()].concat(), vec![]);
+    // Only the buyer releases, and nobody withdraws before then.
+    let (op, _) = c.call_op(CAROL, escrow, act(1, &id), vec![]);
     assert_eq!(c.failed(op).1, "only the buyer releases");
-    let (_, claims, _) = c.call(BOB, escrow, [vec![1], id.to_vec()].concat(), vec![]);
-    let paid = pay_id(&escrow, &CAROL, &id);
-    assert_eq!(claims, vec![paid]);
-    c.redeem(CAROL, &[paid]);
+    let (op, _) = c.call_op(CAROL, escrow, act(3, &id), vec![]);
+    assert_eq!(c.failed(op).1, "nothing here is yours to withdraw");
+    c.call(BOB, escrow, act(1, &id), vec![]);
+    let (op, _) = c.call_op(BOB, escrow, act(3, &id), vec![]);
+    assert_eq!(c.failed(op).1, "nothing here is yours to withdraw", "the buyer released it");
+    let (_, claims, _) = c.call(CAROL, escrow, act(3, &id), vec![]);
+    c.redeem(CAROL, &claims);
     assert_eq!(c.balance(CAROL, ZEC), 125 * WAD);
-    let (op, _) = c.call_op(BOB, escrow, [vec![2], id.to_vec()].concat(), vec![]);
-    assert_eq!(c.failed(op).1, "the escrow is settled");
+    let (op, _) = c.call_op(CAROL, escrow, act(3, &id), vec![]);
+    assert_eq!(c.failed(op).1, "nothing here is yours to withdraw", "paid once");
 
     // A second deal the buyer takes back after its deadline.
     let id2 = [0xE6; 32];
-    let mut i = vec![0];
-    i.extend_from_slice(&id2);
-    i.extend_from_slice(&CAROL);
-    i.extend_from_slice(&1u64.to_le_bytes());
-    c.call(BOB, escrow, i, vec![(ZEC, 5 * WAD)]);
-    let (op, _) = c.call_op(BOB, escrow, [vec![2], id2.to_vec()].concat(), vec![]);
-    assert_eq!(c.failed(op).1, "only the seller refunds before the deadline");
+    let open2 = [vec![0], id2.to_vec(), commit(&CAROL, &id2).to_vec(), 1u64.to_le_bytes().to_vec()].concat();
+    c.call(BOB, escrow, open2, vec![(ZEC, 5 * WAD)]);
+    let (op, _) = c.call_op(BOB, escrow, act(3, &id2), vec![]);
+    assert_eq!(c.failed(op).1, "nothing here is yours to withdraw", "not before the deadline");
     c.seal();
     c.seal();
-    let (_, claims, _) = c.call(BOB, escrow, [vec![2], id2.to_vec()].concat(), vec![]);
+    let (_, claims, _) = c.call(BOB, escrow, act(3, &id2), vec![]);
     c.redeem(BOB, &claims);
     assert_eq!(c.balance(BOB, ZEC), 75 * WAD, "25 went to Carol, 5 came back");
+
+    // Nothing it serves names an account: not its view, not its storage.
+    let (v, _) = c.vm.view(&escrow, &act(4, &id), 1_000_000).unwrap();
+    let stored: Vec<u8> = c.vm.programs.programs[&escrow].storage.values().flatten().copied().collect();
+    for who in [BOB, CAROL] {
+        assert!(!v.windows(32).any(|w| w == who), "the view names an account");
+        assert!(!stored.windows(32).any(|w| w == who), "the storage holds an account");
+    }
 }
 
 #[test]
@@ -734,7 +739,7 @@ fn an_amm_program_pools_swaps_and_returns_liquidity() {
 }
 
 #[test]
-fn an_auction_refunds_the_outbid_and_settles_after_its_end() {
+fn an_auction_pays_by_withdrawal_and_names_nobody() {
     const ITEM: [u8; 32] = [0x17; 32];
     let mut c = Chain::open();
     c.mint(ALICE, ITEM, 1);
@@ -747,24 +752,201 @@ fn an_auction_refunds_the_outbid_and_settles_after_its_end() {
     c.call(BOB, auction, vec![0], vec![(ZEC, 5 * WAD)]);
     let (op, _) = c.call_op(CAROL, auction, vec![0], vec![(ZEC, 5 * WAD + WAD / 10)]);
     assert_eq!(c.failed(op).1, "a bid must beat the last by 5%");
-    let (_, claims, _) = c.call(CAROL, auction, vec![0], vec![(ZEC, 6 * WAD)]);
-    use sha2::{Digest, Sha256};
-    let r = |s: &[u8]| -> [u8; 32] { Sha256::digest(s).into() };
-    assert_eq!(claims, vec![pay_id(&auction, &BOB, &r(b"auction.refund"))]);
+    c.call(CAROL, auction, vec![0], vec![(ZEC, 6 * WAD)]);
+    // Bob was outbid: his bid waits for him to withdraw it.
+    let (op, _) = c.call_op(CAROL, auction, vec![4], vec![]);
+    assert_eq!(c.failed(op).1, "nothing waits for you");
+    let (_, claims, _) = c.call(BOB, auction, vec![4], vec![]);
     c.redeem(BOB, &claims);
     assert_eq!(c.balance(BOB, ZEC), 100 * WAD, "Bob is whole again");
 
-    let (op, _) = c.call_op(BOB, auction, vec![1], vec![]);
-    assert_eq!(c.failed(op).1, "not over yet, or settled");
+    let (op, _) = c.call_op(CAROL, auction, vec![5], vec![]);
+    assert_eq!(c.failed(op).1, "not over yet");
     for _ in 0..3 {
         c.seal();
     }
     let (op, _) = c.call_op(BOB, auction, vec![0], vec![(ZEC, 7 * WAD)]);
     assert_eq!(c.failed(op).1, "the auction is over");
-    let (_, claims, _) = c.call(BOB, auction, vec![1], vec![]);
-    assert_eq!(claims, vec![pay_id(&auction, &CAROL, &r(b"auction.item")), pay_id(&auction, &ALICE, &r(b"auction.price"))]);
-    c.redeem(CAROL, &claims[..1]);
-    c.redeem(ALICE, &claims[1..]);
+    let (op, _) = c.call_op(BOB, auction, vec![5], vec![]);
+    assert_eq!(c.failed(op).1, "nothing here is yours to collect");
+    let (_, claims, _) = c.call(CAROL, auction, vec![5], vec![]);
+    c.redeem(CAROL, &claims);
+    let (_, claims, _) = c.call(ALICE, auction, vec![5], vec![]);
+    c.redeem(ALICE, &claims);
     assert_eq!(c.balance(CAROL, ITEM), WAD);
     assert_eq!(c.balance(ALICE, ZEC), 106 * WAD);
+    let (op, _) = c.call_op(ALICE, auction, vec![5], vec![]);
+    assert_eq!(c.failed(op).1, "nothing here is yours to collect", "each is paid once");
+
+    let (v, _) = c.vm.view(&auction, &[2], 1_000_000).unwrap();
+    let stored: Vec<u8> = c.vm.programs.programs[&auction].storage.values().flatten().copied().collect();
+    for who in [ALICE, BOB, CAROL] {
+        assert!(!v.windows(32).any(|w| w == who), "the view names an account");
+        assert!(!stored.windows(32).any(|w| w == who), "the storage holds an account");
+    }
+}
+
+/// A devnet whose cycles cost something: 1e-9 ZEC.zy a cycle.
+fn priced() -> (Chain, i128) {
+    let mut c = Chain::new(DEVNET);
+    let price = WAD / 1_000_000_000;
+    c.ok(Op::SetProgramTerms { program: programs::terms_program(), fee_asset: ZEC, byte_price: Fixed::ZERO, cycle_price: Fixed(price), max_cycles: 20_000_000 });
+    for who in [ALICE, BOB, CAROL] {
+        c.mint(who, ZEC, 100);
+    }
+    (c, price)
+}
+
+/// A call with its cycle budget paid from the caller's notes.
+fn paid_call(c: &mut Chain, who: AccountId, target: [u8; 32], input: Vec<u8>, attach: Vec<([u8; 32], i128)>, budget: u64, price: i128) -> (Op, Hash) {
+    let mut owed: std::collections::BTreeMap<[u8; 32], i128> = attach.iter().copied().collect();
+    *owed.entry(ZEC).or_insert(0) += budget as i128 * price;
+    let (inputs, change) = {
+        let mut ins = Vec::new();
+        let mut ch = Vec::new();
+        for (a, v) in &owed {
+            let (i, x) = c.fund(who, *a, *v);
+            ins.extend(i);
+            ch.extend(x);
+        }
+        (ins, ch)
+    };
+    let code = c.vm.programs.programs[&target].code;
+    let nonce = c.fresh();
+    (Op::Call { caller: who, program: call_program(&code), target, input, attach: attach.into_iter().map(|(a, v)| (a, Fixed(v))).collect(), nonce, max_cycles: budget, inputs, change }, nonce)
+}
+
+#[test]
+fn where_cycles_cost_something_a_call_pays_for_what_it_used_and_gets_the_rest_back() {
+    let (mut c, price) = priced();
+    // Deploy pays its init's budget too.
+    let kit_code = elf("testkit");
+    let (op, kit) = {
+        let budget = 1_000_000u64;
+        let (inputs, change) = c.fund(ALICE, ZEC, budget as i128 * price);
+        let salt = c.fresh();
+        let nonce = c.fresh();
+        (Op::Deploy { deployer: ALICE, program: programs::deploy_program(), code_hash: code_hash(&kit_code), code: kit_code.clone(), salt, admin: None, allowance: 4096, init: vec![], nonce, max_cycles: budget, inputs, change }, program_address(&ALICE, &salt))
+    };
+    let r = c.ok(op);
+    let Some(Receipt::ProgramCharged { cycles, fee, refunds }) = r.last().cloned() else { panic!("{r:?}") };
+    assert_eq!(fee, Fixed(cycles as i128 * price));
+    assert_eq!(refunds.len(), 1);
+    c.redeem(ALICE, &refunds);
+    assert_eq!(c.balance(ALICE, ZEC), 100 * WAD - fee.0, "alice paid exactly the cycles her init used");
+    assert_eq!(c.vm.market.pol[&ZEC], fee);
+
+    // A call that brings no notes cannot pay for its cycles: refused before it runs.
+    let code = c.vm.programs.programs[&kit].code;
+    let nonce = c.fresh();
+    let free = Op::Call { caller: BOB, program: call_program(&code), target: kit, input: vec![0], attach: vec![], nonce, max_cycles: 20_000_000, inputs: vec![], change: vec![] };
+    let before = c.vm.sections();
+    assert_eq!(c.refused(free).0, "nothing funds it");
+    assert_eq!(c.vm.sections()[1..], before[1..]);
+
+    // A call that pays and succeeds: the unused budget comes back.
+    let (op, _) = paid_call(&mut c, BOB, kit, vec![255], vec![], 2_000_000, price);
+    let r = c.ok(op);
+    let Some(Receipt::ProgramCharged { cycles, fee, refunds }) = r.last().cloned() else { panic!("{r:?}") };
+    assert!(cycles < 2_000_000);
+    c.redeem(BOB, &refunds);
+    assert_eq!(c.balance(BOB, ZEC), 100 * WAD - fee.0);
+}
+
+#[test]
+fn a_paid_call_that_fails_keeps_its_cycles_and_returns_everything_else() {
+    let (mut c, price) = priced();
+    // Free deploy of the kit: give alice's init a budget.
+    let kit_code = elf("testkit");
+    let budget = 1_000_000u64;
+    let (inputs, change) = c.fund(ALICE, ZEC, budget as i128 * price);
+    let salt = c.fresh();
+    let nonce = c.fresh();
+    c.ok(Op::Deploy { deployer: ALICE, program: programs::deploy_program(), code_hash: code_hash(&kit_code), code: kit_code, salt, admin: None, allowance: 4096, init: vec![], nonce, max_cycles: budget, inputs, change });
+    let kit = program_address(&ALICE, &salt);
+
+    // Writes, emits, attaches 10 ZEC.zy, then aborts.
+    let (op, call_nonce) = paid_call(&mut c, BOB, kit, vec![5], vec![(ZEC, 10 * WAD)], 3_000_000, price);
+    let r = c.ok(op.clone());
+    let (Receipt::CallFailed { message, .. }, Receipt::ProgramCharged { cycles, fee, refunds }) = (&r[0], &r[1]) else { panic!("{r:?}") };
+    assert_eq!(message, b"after writing");
+    assert_eq!(*fee, Fixed(*cycles as i128 * price));
+    assert_eq!(c.storage(&kit, b"ghost"), None, "nothing the program did was kept");
+    assert_eq!(c.vm.programs.programs[&kit].balances.get(&ZEC), None);
+    // The notes were spent: what came back is a claim for the attachment
+    // and the unused budget, in one asset, under the refund source.
+    assert_eq!(refunds, &vec![market::claim_id(&programs::refund_source(&BOB, &call_nonce), 0)]);
+    assert_eq!(c.vm.market.claims[&refunds[0]].amount, Fixed(10 * WAD + 3_000_000 * price - fee.0));
+    let refunds = refunds.clone();
+    let fee = *fee;
+    c.redeem(BOB, &refunds);
+    assert_eq!(c.balance(BOB, ZEC), 100 * WAD - fee.0, "bob is out exactly the cycles he burned");
+
+    // The same nonce again while refunds wait would collide: refused first.
+    let (op2, _) = paid_call(&mut c, CAROL, kit, vec![5], vec![], 1_000_000, price);
+    let Op::Call { caller, program, target, input, attach, max_cycles, inputs, change, .. } = op2 else { unreachable!() };
+    c.ok(Op::Call { caller, program, target, input: input.clone(), attach: attach.clone(), nonce: call_nonce, max_cycles, inputs: inputs.clone(), change: change.clone() });
+    let (op3, _) = paid_call(&mut c, CAROL, kit, vec![255], vec![], 1_000_000, price);
+    let Op::Call { caller, program, target, input, attach, max_cycles, inputs, change, .. } = op3 else { unreachable!() };
+    assert_eq!(
+        c.refused(Op::Call { caller, program, target, input, attach, nonce: call_nonce, max_cycles, inputs, change }).0,
+        "that nonce still has claims to redeem"
+    );
+}
+
+#[test]
+fn a_paid_deploy_whose_init_fails_keeps_its_cycles_and_returns_its_bytes() {
+    let mut c = Chain::new(DEVNET);
+    let price = WAD / 1_000_000_000;
+    let byte = WAD / 1_000_000;
+    c.ok(Op::SetProgramTerms { program: programs::terms_program(), fee_asset: ZEC, byte_price: Fixed(byte), cycle_price: Fixed(price), max_cycles: 20_000_000 });
+    c.mint(ALICE, ZEC, 100);
+    let code = elf("multisig"); // its init aborts on an empty input
+    let budget = 2_000_000u64;
+    let bytes = code.len() as i128 + 4096 + programs::PROGRAM_OVERHEAD as i128;
+    let (inputs, change) = c.fund(ALICE, ZEC, bytes * byte + budget as i128 * price);
+    let (salt, nonce) = (c.fresh(), c.fresh());
+    let r = c.ok(Op::Deploy { deployer: ALICE, program: programs::deploy_program(), code_hash: code_hash(&code), code: code.clone(), salt, admin: None, allowance: 4096, init: vec![], nonce, max_cycles: budget, inputs, change });
+    let (Receipt::CallFailed { .. }, Receipt::ProgramCharged { fee, refunds, .. }) = (&r[0], &r[1]) else { panic!("{r:?}") };
+    assert!(!c.vm.programs.programs.contains_key(&program_address(&ALICE, &salt)), "no program was made");
+    assert!(!c.vm.programs.codes.contains_key(&code_hash(&code)), "nor its code kept");
+    let (fee, refunds) = (*fee, refunds.clone());
+    c.redeem(ALICE, &refunds);
+    assert_eq!(c.balance(ALICE, ZEC), 100 * WAD - fee.0, "alice paid only the cycles; the bytes came back");
+}
+
+#[test]
+fn two_states_never_share_a_root() {
+    // The review's forgery: the same bytes split differently between a key
+    // and its value, and code whose bytes are not its id's.
+    let mut c = Chain::open();
+    let p = c.deploy(ALICE, "counter", Vec::new());
+    for _ in 0..3 {
+        c.call(BOB, p, vec![], vec![]);
+    }
+    let honest = c.vm.clone();
+    let mut forged = honest.clone();
+    let prog = forged.programs.programs.get_mut(&p).unwrap();
+    let v = prog.storage.remove(b"n".as_slice()).unwrap();
+    assert_eq!(v, 3u64.to_le_bytes());
+    prog.storage.insert(vec![b'n', 3], vec![0; 7]);
+    assert_ne!(honest.state_root(), forged.state_root());
+
+    let mut forged2 = honest.clone();
+    let ch = forged2.programs.programs[&p].code;
+    forged2.programs.codes.get_mut(&ch).unwrap().bytes[18] ^= 1;
+    assert!(ObjectVm::decode(&forged2.encode()).is_none(), "code that is not its id's does not decode");
+}
+
+#[test]
+fn an_asset_a_program_issues_never_leaves_for_zcash() {
+    let mut c = Chain::open();
+    let vault = c.deploy(ALICE, "vault", Vec::new());
+    let share = program_asset(&vault, &ZEC);
+    let (_, claims, _) = c.call(BOB, vault, vec![0], vec![(ZEC, 3 * WAD)]);
+    c.redeem(BOB, &claims);
+    let (inputs, outputs) = c.fund(BOB, share, 3 * WAD);
+    let r = c.refused(Op::Withdraw { holder: BOB, program: program::withdraw(), inputs, asset: share, amount: Fixed(3 * WAD), destination: [7; 32], outputs });
+    assert_eq!(r.0, "only deposited assets leave for Zcash");
+    assert!(c.vm.exits.is_empty());
 }

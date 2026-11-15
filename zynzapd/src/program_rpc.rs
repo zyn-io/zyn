@@ -23,6 +23,8 @@ use serde_json::{json, Value};
 
 /// Events kept in memory per program; older ones stay in the file.
 pub const MAX_PER_PROGRAM: usize = 10_000;
+/// Events kept in memory in all: past it, the busiest program's oldest go.
+pub const MAX_IN_MEMORY: usize = 200_000;
 /// The most events one request returns.
 pub const MAX_PAGE: usize = 500;
 /// Cycles a view may use when the request names none.
@@ -122,6 +124,7 @@ impl Row {
 #[derive(Default)]
 pub struct Events {
     by_program: BTreeMap<[u8; 32], VecDeque<Row>>,
+    total: usize,
     file: Option<PathBuf>,
 }
 
@@ -130,10 +133,13 @@ impl Events {
     /// [`MAX_PER_PROGRAM`] of each program.
     pub fn open(dir: &Path, chain: u32) -> Events {
         let file = dir.join(format!("chain-{chain}.events"));
-        let mut e = Events { by_program: BTreeMap::new(), file: Some(file.clone()) };
-        if let Ok(text) = std::fs::read_to_string(&file) {
-            for line in text.lines() {
-                let Ok(v) = serde_json::from_str::<Value>(line) else { continue };
+        let mut e = Events { by_program: BTreeMap::new(), total: 0, file: Some(file.clone()) };
+        // A line at a time: the file holds every event ever, memory the caps.
+        if let Ok(f) = std::fs::File::open(&file) {
+            use std::io::BufRead;
+            for line in std::io::BufReader::new(f).lines() {
+                let Ok(line) = line else { break };
+                let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
                 let (Some(p), Some(t), Some(d)) = (
                     v["program"].as_str().and_then(hash32),
                     v["topic"].as_str().and_then(hash32),
@@ -150,8 +156,17 @@ impl Events {
     fn push(&mut self, program: [u8; 32], row: Row) {
         let q = self.by_program.entry(program).or_default();
         q.push_back(row);
-        while q.len() > MAX_PER_PROGRAM {
+        self.total += 1;
+        if q.len() > MAX_PER_PROGRAM {
             q.pop_front();
+            self.total -= 1;
+        }
+        while self.total > MAX_IN_MEMORY {
+            let Some(busiest) = self.by_program.iter().max_by_key(|(_, q)| q.len()).map(|(p, _)| *p) else { break };
+            if let Some(q) = self.by_program.get_mut(&busiest) {
+                q.pop_front();
+                self.total -= 1;
+            }
         }
     }
 
@@ -239,6 +254,7 @@ pub fn terms(vm: &ObjectVm) -> Value {
         Some(t) if active => json!({
             "fee_asset": hex(&t.fee_asset),
             "byte_price": t.byte_price.0.to_string(),
+            "cycle_price": t.cycle_price.0.to_string(),
             "max_cycles": t.max_cycles,
             "program_overhead": programs::PROGRAM_OVERHEAD,
             "entry_overhead": programs::ENTRY_OVERHEAD,
@@ -334,5 +350,22 @@ mod tests {
         assert_eq!(b.take("a", 2).map(|x| x.1), Some(3), "an older reading counts in the newer second");
         b.refund("e", 1, 5);
         assert!(b.take("a", 4).is_some(), "a new second");
+    }
+
+    #[test]
+    fn the_event_index_is_bounded_in_all_and_survives_a_restart() {
+        let dir = std::env::temp_dir().join(format!("zyn-events-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut e = Events::open(&dir, 7);
+        let ev = |p: u8| Receipt::ProgramEvent { program: [p; 32], topic: [9; 32], data: vec![p] };
+        e.record(1, 0, &[ev(1), ev(2)]);
+        e.record(2, 0, &[ev(1)]);
+        // A refused intent's receipts record nothing.
+        e.record(3, 0, &[Receipt::Refused("no"), ev(1)]);
+        assert_eq!(e.page(&[1; 32], 0, None, 100)["events"].as_array().unwrap().len(), 2);
+        let back = Events::open(&dir, 7);
+        assert_eq!(back.page(&[1; 32], 0, None, 100), e.page(&[1; 32], 0, None, 100));
+        assert_eq!(back.total, 3);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

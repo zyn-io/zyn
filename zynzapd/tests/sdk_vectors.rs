@@ -173,6 +173,7 @@ fn extra() -> Value {
         "program_address": hex(&target),
         "program_asset": hex(&pr::program_asset(&target, &ZEC)),
         "call_source": hex(&pr::call_source(&OWNER, &[0x6e; 32])),
+        "refund_source": hex(&pr::refund_source(&OWNER, &[0x6e; 32])),
         "pay_id": hex(&pr::pay_id(&target, &OWNER, &[0x77; 32])),
         "rules": { "program-deploy": hex(&pr::deploy_program().0), "program-fund": hex(&pr::fund_program().0), "program-admin": hex(&pr::admin_program().0) },
         "deploy": enc(&deploy), "call": enc(&call), "fund": enc(&fund), "upgrade": enc(&upgrade), "upload": enc(&upload),

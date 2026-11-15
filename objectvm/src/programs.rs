@@ -234,10 +234,14 @@ impl Caller {
 /// What the operator sets before anyone may deploy.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Terms {
-    /// The asset storage is paid in.
+    /// The asset storage and cycles are paid in.
     pub fee_asset: Address,
     /// The price of one byte of storage, or of code, in `fee_asset`.
     pub byte_price: Fixed,
+    /// The price of one cycle, in `fee_asset`. A call pays for the budget it
+    /// names up front, keeps paying only for the cycles it used, and pays for
+    /// those even when it fails. Zero gives compute away (a devnet).
+    pub cycle_price: Fixed,
     /// The most cycles one intent may name.
     pub max_cycles: u64,
 }
@@ -300,6 +304,18 @@ pub fn program_asset(program: &Address, tag: &Hash) -> Address {
 pub fn call_source(caller: &AccountId, nonce: &Hash) -> Hash {
     id(b"objectvm.program.call.v1", &[caller, nonce])
 }
+
+/// Where what a call paid and did not use comes back to its signer: the
+/// unused part of its cycle budget, and when it failed, everything but the
+/// cycles it burned (attachments, a deploy's byte fee). Claim `k` is the
+/// `k`-th such asset in byte order.
+pub fn refund_source(caller: &AccountId, nonce: &Hash) -> Hash {
+    id(b"objectvm.program.refund.v1", &[caller, nonce])
+}
+
+/// The most refund claims one intent can leave: every attached asset and the
+/// fee asset.
+pub const MAX_REFUNDS: u8 = MAX_ATTACH as u8 + 1;
 
 /// Where a program's payment to someone other than its caller is claimable.
 pub fn pay_id(program: &Address, account: &AccountId, reference: &Hash) -> Hash {
@@ -372,13 +388,13 @@ impl Programs {
     /// with its storage and balance roots, and the issued-asset table.
     pub fn leaf(&self) -> Hash {
         let mut e = Encoder::new();
-        e.bytes(b"objectvm.programs.v1");
+        e.bytes(b"objectvm.programs.v2");
         match &self.terms {
             None => {
                 e.u8(0);
             }
             Some(t) => {
-                e.u8(1).bytes(&t.fee_asset).fixed(t.byte_price).u64(t.max_cycles);
+                e.u8(1).bytes(&t.fee_asset).fixed(t.byte_price).fixed(t.cycle_price).u64(t.max_cycles);
             }
         }
         let codes: Vec<Hash> = self.codes.iter().map(|(h, c)| leaf_of(&[h, &c.uploader, &(c.bytes.len() as u64).to_be_bytes()])).collect();
@@ -389,13 +405,13 @@ impl Programs {
     }
 
     pub fn encode(&self, e: &mut Encoder) {
-        e.bytes(b"PROGRAM1");
+        e.bytes(b"PROGRAM2");
         match &self.terms {
             None => {
                 e.u8(0);
             }
             Some(t) => {
-                e.u8(1).bytes(&t.fee_asset).fixed(t.byte_price).u64(t.max_cycles);
+                e.u8(1).bytes(&t.fee_asset).fixed(t.byte_price).fixed(t.cycle_price).u64(t.max_cycles);
             }
         }
         e.u32(self.codes.len() as u32);
@@ -421,13 +437,13 @@ impl Programs {
     }
 
     pub fn decode(d: &mut Decoder) -> Option<Programs> {
-        if d.take_bytes(8).ok()? != b"PROGRAM1" {
+        if d.take_bytes(8).ok()? != b"PROGRAM2" {
             return None;
         }
         let mut out = Programs::default();
         out.terms = match d.u8().ok()? {
             0 => None,
-            1 => Some(Terms { fee_asset: d.hash().ok()?, byte_price: d.fixed().ok()?, max_cycles: d.u64().ok()? }),
+            1 => Some(Terms { fee_asset: d.hash().ok()?, byte_price: d.fixed().ok()?, cycle_price: d.fixed().ok()?, max_cycles: d.u64().ok()? }),
             _ => return None,
         };
         for _ in 0..d.u32().ok()? {
@@ -438,6 +454,11 @@ impl Programs {
                 return None;
             }
             let bytes = d.take_bytes(n).ok()?.to_vec();
+            // The section commits a code by its id: bytes that do not hash to
+            // it would be a second state under the same root (S5).
+            if code_hash(&bytes) != h {
+                return None;
+            }
             out.codes.insert(h, Code { bytes, uploader });
         }
         for _ in 0..d.u32().ok()? {
@@ -477,8 +498,14 @@ fn leaf_of(parts: &[&[u8]]) -> Hash {
     id(b"objectvm.programs.leaf.v1", parts)
 }
 
+/// One stored entry's leaf: the key and the value each with its length, so
+/// no split of the same bytes between key and value hashes alike (S5).
+fn entry_leaf(k: &[u8], v: &[u8]) -> Hash {
+    id(b"objectvm.programs.entry.v1", &[&(k.len() as u32).to_be_bytes(), k, &(v.len() as u32).to_be_bytes(), v])
+}
+
 fn program_leaf(a: &Address, p: &Program) -> Hash {
-    let storage: Vec<Hash> = p.storage.iter().map(|(k, v)| leaf_of(&[k, v])).collect();
+    let storage: Vec<Hash> = p.storage.iter().map(|(k, v)| entry_leaf(k, v)).collect();
     let balances: Vec<Hash> = p.balances.iter().map(|(asset, v)| leaf_of(&[asset, &v.0.to_be_bytes()])).collect();
     let admin = p.admin.unwrap_or([0u8; 32]);
     leaf_of(&[
@@ -1287,11 +1314,54 @@ fn recover_eth(hash: &[u8; 32], sig: &[u8; 64], recid: u32) -> Option<[u8; 20]> 
     Some(out)
 }
 
-/// What a deploy or call changes, before it changes it.
+/// What an op that runs no program changes, before it changes it.
 pub struct Outcome {
     pub receipts: Vec<Receipt>,
     changes: Changes,
     fee: Option<(Address, Fixed)>,
+}
+
+/// What a deploy or a call owes before it runs, all paid by its notes.
+struct Bill {
+    /// Per asset: attachments, the byte fee and the cycle budget together.
+    owed: BTreeMap<Address, i128>,
+    fee_asset: Address,
+    /// Storage and code bought: kept on success, returned on failure.
+    byte_fee: i128,
+    /// The cycle budget at the cycle price, paid up front.
+    budget_fee: i128,
+    cycle_price: i128,
+}
+
+impl Bill {
+    fn new(t: &Terms, budget: u64, byte_fee: i128, attach: &[(Address, Fixed)]) -> Result<Bill, &'static str> {
+        let budget_fee = (budget as i128).checked_mul(t.cycle_price.0).ok_or("fee overflow")?;
+        let mut owed: BTreeMap<Address, i128> = BTreeMap::new();
+        for (a, v) in attach {
+            let e = owed.entry(*a).or_insert(0);
+            *e = e.checked_add(v.0).ok_or("overflow")?;
+        }
+        let fees = byte_fee.checked_add(budget_fee).ok_or("fee overflow")?;
+        if fees > 0 {
+            let e = owed.entry(t.fee_asset).or_insert(0);
+            *e = e.checked_add(fees).ok_or("overflow")?;
+        }
+        Ok(Bill { owed, fee_asset: t.fee_asset, byte_fee, budget_fee, cycle_price: t.cycle_price.0 })
+    }
+
+    fn list(&self) -> Vec<(Address, Fixed)> {
+        self.owed.iter().map(|(a, v)| (*a, Fixed(*v))).collect()
+    }
+
+    /// What `used` cycles cost, never above the budget paid.
+    fn cycle_fee(&self, used: u64) -> i128 {
+        (used as i128).saturating_mul(self.cycle_price).min(self.budget_fee)
+    }
+
+    /// Whether anything can come back, so the refund claims must be free.
+    fn may_refund(&self) -> bool {
+        self.budget_fee > 0 || self.byte_fee > 0
+    }
 }
 
 /// Bounds on an attachment list from an intent.
@@ -1308,11 +1378,20 @@ fn check_attach(attach: &[(Address, Fixed)]) -> Result<(), &'static str> {
     Ok(())
 }
 
+/// A failure that cost nothing: refused, and nothing was spent (S3).
 fn failed(f: Failure) -> Vec<Receipt> {
     vec![Receipt::Refused("the program failed"), Receipt::ProgramFailed { program: f.program, code: f.code, message: f.message }]
 }
 
 impl ObjectVm {
+    /// Whether `asset` was made on this ledger rather than deposited: pool
+    /// shares, launched and curve tokens, items, lending receipts, and the
+    /// assets programs issue. Nothing in the vault backs one, so none leaves
+    /// for Zcash, quotes a launch or a curve, or is bridged.
+    pub fn is_made_here(&self, asset: &Address) -> bool {
+        self.market.is_derived(asset) || self.programs.assets.contains_key(asset)
+    }
+
     pub fn programs_active(&self) -> bool {
         self.epoch >= programs_from(self.chain_id) || crate::probe::forced(crate::probe::Gate::Programs)
     }
@@ -1354,6 +1433,82 @@ impl ObjectVm {
         self.plan_funding(who, inputs, change, &owed).map(Some)
     }
 
+    /// The refund claims a bill may leave must be free before anything runs:
+    /// the same nonce used twice with claims still waiting would collide.
+    fn refunds_free(&self, bill: &Bill, src: &Hash) -> Result<(), &'static str> {
+        if bill.may_refund() && (0..MAX_REFUNDS).any(|k| self.market.claims.contains_key(&claim_id(src, k))) {
+            return Err("that nonce still has claims to redeem");
+        }
+        Ok(())
+    }
+
+    /// Settle a deploy or a call that ran. Success keeps the byte fee and the
+    /// cycles used and returns the rest of the budget; a failure keeps only
+    /// the cycles it burned and returns everything else, as claims under
+    /// `refund_source`; a failure that burned nothing paid is refused.
+    #[allow(clippy::too_many_arguments)]
+    fn settle_run(
+        &mut self,
+        who: &AccountId,
+        inputs: &[(Hash, Hash)],
+        plan: Option<crate::market::Funding>,
+        bill: &Bill,
+        src: &Hash,
+        used: u64,
+        ran: Result<(Vec<Receipt>, Changes), Failure>,
+    ) -> Vec<Receipt> {
+        let cycle_fee = bill.cycle_fee(used);
+        match ran {
+            Err(f) if cycle_fee == 0 => failed(f),
+            Err(f) => {
+                let mut back = bill.owed.clone();
+                *back.entry(bill.fee_asset).or_insert(0) -= cycle_fee;
+                if let Some(p) = plan {
+                    self.apply_funding(who, inputs, p);
+                }
+                self.keep(&bill.fee_asset, cycle_fee);
+                let refunds = self.refund(who, src, &back);
+                vec![
+                    Receipt::CallFailed { program: f.program, code: f.code, message: f.message },
+                    Receipt::ProgramCharged { cycles: used, fee: Fixed(cycle_fee), refunds },
+                ]
+            }
+            Ok((mut receipts, changes)) => {
+                if let Some(p) = plan {
+                    self.apply_funding(who, inputs, p);
+                }
+                let kept = cycle_fee + bill.byte_fee;
+                self.keep(&bill.fee_asset, kept);
+                self.commit_changes(changes);
+                if bill.may_refund() {
+                    let back: BTreeMap<Address, i128> = [(bill.fee_asset, bill.budget_fee - cycle_fee)].into_iter().collect();
+                    let refunds = self.refund(who, src, &back);
+                    receipts.push(Receipt::ProgramCharged { cycles: used, fee: Fixed(kept), refunds });
+                }
+                receipts
+            }
+        }
+    }
+
+    fn keep(&mut self, asset: &Address, fee: i128) {
+        if fee > 0 {
+            let e = self.market.pol.entry(*asset).or_insert(Fixed::ZERO);
+            e.0 += fee;
+        }
+    }
+
+    /// Claims for `who` under `src`, one per asset above nothing, `k` in
+    /// asset order. `refunds_free` checked the ids before anything ran.
+    fn refund(&mut self, who: &AccountId, src: &Hash, back: &BTreeMap<Address, i128>) -> Vec<Hash> {
+        let mut ids = Vec::new();
+        for (asset, v) in back.iter().filter(|(_, v)| **v > 0) {
+            let id = claim_id(src, ids.len() as u8);
+            self.market.claims.insert(id, Claim { owner: *who, asset: *asset, amount: Fixed(*v) });
+            ids.push(id);
+        }
+        ids
+    }
+
     fn settle_outcome(&mut self, who: &AccountId, inputs: &[(Hash, Hash)], plan: Option<crate::market::Funding>, o: Outcome) -> Vec<Receipt> {
         if let Some(f) = plan {
             self.apply_funding(who, inputs, f);
@@ -1366,15 +1521,22 @@ impl ObjectVm {
         o.receipts
     }
 
-    pub(crate) fn apply_set_program_terms(&mut self, fee_asset: &Address, byte_price: Fixed, max_cycles: u64) -> Result<Receipt, &'static str> {
-        if byte_price.0 < 0 {
+    pub(crate) fn apply_set_program_terms(&mut self, fee_asset: &Address, byte_price: Fixed, cycle_price: Fixed, max_cycles: u64) -> Result<Receipt, &'static str> {
+        if byte_price.0 < 0 || cycle_price.0 < 0 {
             return Err("a price cannot be below nothing");
         }
         if max_cycles == 0 || max_cycles > MAX_CYCLES {
             return Err("the cycle limit is outside what the VM allows");
         }
-        self.programs.terms = Some(Terms { fee_asset: *fee_asset, byte_price, max_cycles });
-        Ok(Receipt::ProgramTermsSet { fee_asset: *fee_asset, byte_price, max_cycles })
+        // Every fee a bill can add up must fit: the most code and storage at
+        // the byte price, the most cycles at the cycle price.
+        let most_bytes = (MAX_CODE as i128 + MAX_ALLOWANCE as i128 + PROGRAM_OVERHEAD as i128).checked_mul(byte_price.0);
+        let most_cycles = (MAX_CYCLES as i128).checked_mul(cycle_price.0);
+        if most_bytes.zip(most_cycles).and_then(|(a, b)| a.checked_add(b)).is_none_or(|t| t > crate::MAX_LISTING_PRICE) {
+            return Err("a price that high could not be paid");
+        }
+        self.programs.terms = Some(Terms { fee_asset: *fee_asset, byte_price, cycle_price, max_cycles });
+        Ok(Receipt::ProgramTermsSet { fee_asset: *fee_asset, byte_price, cycle_price, max_cycles })
     }
 
     /// Code given inline (checked against its hash) or already uploaded.
@@ -1424,29 +1586,35 @@ impl ObjectVm {
             }
             let new_code = self.resolve_code(code_hash, code)?;
             let bytes = new_code.as_ref().map_or(0, |c| c.bytes.len() as u64) + allowance + PROGRAM_OVERHEAD;
-            let fee = self.fee_for(bytes)?;
-            let plan = self.plan_paying(deployer, inputs, change, fee.as_slice())?;
-            Ok((budget, addr, new_code, fee, plan))
+            let byte_fee = self.fee_for(bytes)?.map_or(0, |(_, f)| f.0);
+            let bill = Bill::new(&self.terms()?, budget, byte_fee, &[])?;
+            let src = refund_source(deployer, nonce);
+            self.refunds_free(&bill, &src)?;
+            let plan = self.plan_paying(deployer, inputs, change, &bill.list())?;
+            Ok((budget, addr, new_code, bill, src, plan))
         })();
-        let (budget, addr, new_code, fee, plan) = match r {
+        let (budget, addr, new_code, bill, src, plan) = match r {
             Ok(x) => x,
             Err(why) => return vec![Receipt::Refused(why)],
         };
-        let mut s = Session::new(self, *deployer, Some(call_source(deployer, nonce)), budget, true);
-        if let Some(mut c) = new_code {
-            c.uploader = *deployer;
-            s.new_codes.insert(*code_hash, c);
-        }
-        s.add_program(addr, Program { code: *code_hash, admin, creator: *deployer, allowance, used: 0, storage: BTreeMap::new(), balances: BTreeMap::new() });
-        let out = match s.run(&addr, Caller::Account(*deployer), init, Vec::new(), abi::ENTRY_INIT) {
-            Ok(out) => out,
-            Err(f) => return failed(f),
+        let (ran, used) = {
+            let mut s = Session::new(self, *deployer, Some(call_source(deployer, nonce)), budget, true);
+            if let Some(mut c) = new_code {
+                c.uploader = *deployer;
+                s.new_codes.insert(*code_hash, c);
+            }
+            s.add_program(addr, Program { code: *code_hash, admin, creator: *deployer, allowance, used: 0, storage: BTreeMap::new(), balances: BTreeMap::new() });
+            let r = s.run(&addr, Caller::Account(*deployer), init, Vec::new(), abi::ENTRY_INIT);
+            let used = s.cycles();
+            let ran = r.map(|out| {
+                let mut receipts = vec![Receipt::Deployed { program: addr, code: *code_hash }];
+                receipts.push(Receipt::Called { program: addr, cycles: used, output: out, claims: s.claim_ids().to_vec() });
+                receipts.extend(s.events().iter().map(|e| Receipt::ProgramEvent { program: e.program, topic: e.topic, data: e.data.clone() }));
+                receipts
+            });
+            (ran.map(|r| (r, s.finish())), used)
         };
-        let mut receipts = vec![Receipt::Deployed { program: addr, code: *code_hash }];
-        receipts.push(Receipt::Called { program: addr, cycles: s.cycles(), output: out, claims: s.claim_ids().to_vec() });
-        receipts.extend(s.events().iter().map(|e| Receipt::ProgramEvent { program: e.program, topic: e.topic, data: e.data.clone() }));
-        let o = Outcome { receipts, changes: s.finish(), fee };
-        self.settle_outcome(deployer, inputs, plan, o)
+        self.settle_run(deployer, inputs, plan, &bill, &src, used, ran)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1472,27 +1640,33 @@ impl ObjectVm {
                 return Err("the input is too long");
             }
             check_attach(attach)?;
-            let plan = self.plan_paying(caller, inputs, change, attach)?;
-            Ok((budget, plan))
+            let bill = Bill::new(&self.terms()?, budget, 0, attach)?;
+            let src = refund_source(caller, nonce);
+            self.refunds_free(&bill, &src)?;
+            let plan = self.plan_paying(caller, inputs, change, &bill.list())?;
+            Ok((budget, bill, src, plan))
         })();
-        let (budget, plan) = match r {
+        let (budget, bill, src, plan) = match r {
             Ok(x) => x,
             Err(why) => return vec![Receipt::Refused(why)],
         };
-        let mut s = Session::new(self, *caller, Some(call_source(caller, nonce)), budget, true);
-        for (asset, v) in attach {
-            if s.credit(target, asset, v.0).is_err() {
-                return vec![Receipt::Refused("balance overflow")];
+        let (ran, used) = {
+            let mut s = Session::new(self, *caller, Some(call_source(caller, nonce)), budget, true);
+            for (asset, v) in attach {
+                if s.credit(target, asset, v.0).is_err() {
+                    return vec![Receipt::Refused("balance overflow")];
+                }
             }
-        }
-        let out = match s.run(target, Caller::Account(*caller), input, attach.to_vec(), abi::ENTRY_CALL) {
-            Ok(out) => out,
-            Err(f) => return failed(f),
+            let r = s.run(target, Caller::Account(*caller), input, attach.to_vec(), abi::ENTRY_CALL);
+            let used = s.cycles();
+            let ran = r.map(|out| {
+                let mut receipts = vec![Receipt::Called { program: *target, cycles: used, output: out, claims: s.claim_ids().to_vec() }];
+                receipts.extend(s.events().iter().map(|e| Receipt::ProgramEvent { program: e.program, topic: e.topic, data: e.data.clone() }));
+                receipts
+            });
+            (ran.map(|r| (r, s.finish())), used)
         };
-        let mut receipts = vec![Receipt::Called { program: *target, cycles: s.cycles(), output: out, claims: s.claim_ids().to_vec() }];
-        receipts.extend(s.events().iter().map(|e| Receipt::ProgramEvent { program: e.program, topic: e.topic, data: e.data.clone() }));
-        let o = Outcome { receipts, changes: s.finish(), fee: None };
-        self.settle_outcome(caller, inputs, plan, o)
+        self.settle_run(caller, inputs, plan, &bill, &src, used, ran)
     }
 
     pub(crate) fn apply_fund_program(&mut self, funder: &AccountId, target: &Address, bytes: u64, inputs: &[(Hash, Hash)], change: &[Output]) -> Vec<Receipt> {
@@ -1575,6 +1749,20 @@ impl ObjectVm {
         c.new_codes.insert(h, new_code);
         let o = Outcome { receipts: vec![Receipt::CodeUploaded { code: h }], changes: c, fee };
         self.settle_outcome(uploader, inputs, plan, o)
+    }
+
+    /// What a view reads, and nothing else: the chain's id and clock, the
+    /// programs, the posted prices and the Zcash clock. Small enough to copy
+    /// after every intent that changes programs, so views run on a copy and
+    /// never hold the node.
+    pub fn view_state(&self) -> ObjectVm {
+        let mut v = <ObjectVm as zyn_vm::spec::MicrochainVm>::genesis(self.chain_id, self.limits);
+        v.epoch = self.epoch;
+        v.seq = self.seq;
+        v.programs = self.programs.clone();
+        v.market.lend.prices = self.market.lend.prices.clone();
+        v.market.dao_clock = self.market.dao_clock;
+        v
     }
 
     /// Run `target` read-only: what a front end asks a program without an

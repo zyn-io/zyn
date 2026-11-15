@@ -658,7 +658,7 @@ impl ObjectVm {
         }
         let source = curve_source(creator, nonce);
         self.fresh_source(&source)?;
-        if !self.issued.contains_key(quote) || self.market.is_derived(quote) {
+        if !self.issued.contains_key(quote) || self.is_made_here(quote) {
             return Err("a curve is priced in an asset people can deposit");
         }
         let terms = self.market.curve_terms.unwrap_or_default();

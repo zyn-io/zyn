@@ -1871,7 +1871,7 @@ impl ObjectVm {
         if closes_at_epoch < self.epoch {
             return Err("that sale would already be closed");
         }
-        if !self.issued.contains_key(quote) || self.market.is_derived(quote) {
+        if !self.issued.contains_key(quote) || self.is_made_here(quote) {
             return Err("a sale is priced in an asset people can deposit");
         }
         self.issue(token, total_supply)?;

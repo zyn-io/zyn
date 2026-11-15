@@ -602,7 +602,7 @@ Door: public.
 
 No request fields.
 
-Result: `{ fee_asset, byte_price, max_cycles, program_overhead, entry_overhead, max_code, max_input, deploy_program, fund_program, admin_program }`, or null.
+Result: `{ fee_asset, byte_price, cycle_price, max_cycles, program_overhead, entry_overhead, max_code, max_input, deploy_program, fund_program, admin_program }`, or null. A call pays `max_cycles × cycle_price` up front and gets the unused part back.
 
 ### zyn_view
 

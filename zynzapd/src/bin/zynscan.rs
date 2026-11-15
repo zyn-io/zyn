@@ -326,7 +326,11 @@ fn describe(op: &Op, receipts: &[Receipt]) -> (&'static str, bool, Value) {
         Op::CloseBond { witness, .. } => ("Witness bond burned", false, json!({ "witness": hex(witness) })),
         // A program is public like a pool: its address and code, never who
         // deployed or called it, or what they attached.
-        Op::SetProgramTerms { byte_price, max_cycles, .. } => ("Program terms set", true, json!({ "byte_price": byte_price.0.to_string(), "max_cycles": max_cycles })),
+        Op::SetProgramTerms { byte_price, cycle_price, max_cycles, .. } => (
+            "Program terms set",
+            true,
+            json!({ "byte_price": byte_price.0.to_string(), "cycle_price": cycle_price.0.to_string(), "max_cycles": max_cycles }),
+        ),
         Op::Deploy { code_hash, .. } => ("Program deployed", false, from_receipt(&|r| match r {
             Receipt::Deployed { program, .. } => Some(json!({ "program": hex(program), "code": hex(code_hash) })),
             _ => None,

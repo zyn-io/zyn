@@ -54,13 +54,19 @@ pub struct Image {
     pub end: u32,
 }
 
+// Offsets come from the file, so every sum is checked: on a 32-bit host
+// (a zkVM guest) an offset near the top of usize must not wrap or panic.
+fn at(o: usize, n: usize) -> Result<core::ops::Range<usize>, ElfError> {
+    Ok(o..o.checked_add(n).ok_or(ElfError::Truncated)?)
+}
+
 fn u16_at(b: &[u8], o: usize) -> Result<u16, ElfError> {
-    let s = b.get(o..o + 2).ok_or(ElfError::Truncated)?;
+    let s = b.get(at(o, 2)?).ok_or(ElfError::Truncated)?;
     Ok(u16::from_le_bytes([s[0], s[1]]))
 }
 
 fn u32_at(b: &[u8], o: usize) -> Result<u32, ElfError> {
-    let s = b.get(o..o + 4).ok_or(ElfError::Truncated)?;
+    let s = b.get(at(o, 4)?).ok_or(ElfError::Truncated)?;
     Ok(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
 }
 
@@ -90,11 +96,12 @@ pub fn parse(bytes: &[u8], mem_size: u32) -> Result<Image, ElfError> {
         if u32_at(bytes, o)? != PT_LOAD {
             continue;
         }
-        let offset = u32_at(bytes, o + 4)? as usize;
-        let vaddr = u32_at(bytes, o + 8)?;
-        let filesz = u32_at(bytes, o + 16)?;
-        let memsz = u32_at(bytes, o + 20)?;
-        let flags = u32_at(bytes, o + 24)?;
+        let field = |k: usize| o.checked_add(k).ok_or(ElfError::Truncated).and_then(|x| u32_at(bytes, x));
+        let offset = field(4)? as usize;
+        let vaddr = field(8)?;
+        let filesz = field(16)?;
+        let memsz = field(20)?;
+        let flags = field(24)?;
         if memsz == 0 {
             continue;
         }
@@ -109,14 +116,14 @@ pub fn parse(bytes: &[u8], mem_size: u32) -> Result<Image, ElfError> {
             return Err(ElfError::TooLarge);
         }
         let data = bytes.get(offset..offset.checked_add(filesz as usize).ok_or(ElfError::Truncated)?).ok_or(ElfError::Truncated)?;
-        if segments.iter().any(|s| vaddr < s.vaddr + s.memsz && s.vaddr < end) {
+        if segments.iter().any(|s| vaddr < s.vaddr.saturating_add(s.memsz) && s.vaddr < end) {
             return Err(ElfError::Overlap);
         }
         segments.push(Segment { vaddr, memsz, data: data.to_vec(), exec: flags & PF_X != 0 });
     }
-    if !segments.iter().any(|s| s.exec && entry >= s.vaddr && entry < s.vaddr + s.memsz) || entry % 4 != 0 {
+    if !segments.iter().any(|s| s.exec && entry >= s.vaddr && entry < s.vaddr.saturating_add(s.memsz)) || entry % 4 != 0 {
         return Err(ElfError::EntryNotExecutable);
     }
-    let end = segments.iter().map(|s| s.vaddr + s.memsz).max().unwrap_or(crate::GUARD);
+    let end = segments.iter().map(|s| s.vaddr.saturating_add(s.memsz)).max().unwrap_or(crate::GUARD);
     Ok(Image { entry, segments, end })
 }

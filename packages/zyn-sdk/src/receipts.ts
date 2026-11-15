@@ -201,7 +201,8 @@ export const RECEIPT_VARIANTS = [
   'VoucherPosted', 'SaleCreditFunded', 'CreditPosted', 'CreditRedeemed', 'BridgedRegistered',
   'DepositWaiting', 'Lent', 'WitnessBonded', 'BondReleased', 'Locked', 'Unlocked', 'WitnessSpent',
   'EquivocationClaimed', 'EquivocationPaid', 'BondBurned',
-  'ProgramTermsSet', 'Deployed', 'Called', 'ProgramEvent', 'ProgramFailed', 'ProgramFunded', 'ProgramUpgraded', 'CodeUploaded',
+  'ProgramTermsSet', 'Deployed', 'Called', 'ProgramEvent', 'ProgramFailed', 'CallFailed', 'ProgramCharged', 'ProgramFunded',
+  'ProgramUpgraded', 'CodeUploaded',
   'Refused', 'Sealed',
 ] as const;
 
@@ -233,9 +234,10 @@ export const RECEIPT_V1: Readonly<Record<(typeof RECEIPT_VARIANTS)[number], Reco
   Unlocked: { notes: N }, WitnessSpent: { spent: HS, created: HS },
   EquivocationClaimed: { witness: H, claimed: A }, EquivocationPaid: { witness: H, paid: A },
   BondBurned: { witness: H, burned: A },
-  ProgramTermsSet: { fee_asset: H, byte_price: A, max_cycles: N }, Deployed: { program: H, code: H },
+  ProgramTermsSet: { fee_asset: H, byte_price: A, cycle_price: A, max_cycles: N }, Deployed: { program: H, code: H },
   Called: { program: H, cycles: N, output: 'bytes', claims: HS }, ProgramEvent: { program: H, topic: H, data: 'bytes' },
-  ProgramFailed: { program: H, code: N, message: 'bytes' }, ProgramFunded: { program: H, allowance: N },
+  ProgramFailed: { program: H, code: N, message: 'bytes' }, CallFailed: { program: H, code: N, message: 'bytes' },
+  ProgramCharged: { cycles: N, fee: A, refunds: HS }, ProgramFunded: { program: H, allowance: N },
   ProgramUpgraded: { program: H, code: H, admin: 'optHash' }, CodeUploaded: { code: H },
   Refused: { reason: 'string' }, Sealed: { checkpoint: 'checkpoint' },
 };
