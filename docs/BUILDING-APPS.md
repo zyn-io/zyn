@@ -3,8 +3,9 @@
 Zyn is an application execution layer built for Zcash. This page is for two kinds of builder: someone writing a
 front end or service against the chain that runs today, and someone adding a rule to the VM itself.
 
-What it is not, today: there is no way to deploy your own program to a running chain, and no Zcash smart contracts.
-Rules are compiled into the node by the Zyn team. The staged path to programs is at the end, stated as future.
+What it is not, today: there is no way to deploy your own program to mainnet or testnet, and no Zcash smart contracts.
+Their rules are compiled into the node by the Zyn team. Programs (rv32im code anyone deploys) are built and run on the
+devnet chain 7: `docs/PROGRAMS.md`. They are off on 26460 and 212 until an activation epoch is set.
 
 ## Trust model, two lines
 
@@ -177,16 +178,22 @@ node release. The steps, in order:
    tag, field order and program match Rust, and `sdk_vectors.rs` checks the round trip, field order and program.
 9. **Docs.** `docs/RPC.md` regenerates from `src/rpc-methods.ts` if you add an RPC method.
 
-## The path to programs (future, not available)
+## Programs (built; devnet only)
 
-`DECISIONS.md` §2.5 and §131.6 describe three stages: **stage 0** compiled-in rules (today); **stage 1** programs as
-rv32im ELF binaries run and proved elsewhere, where the `program` field already named in every intent would name the
-program and the transaction would not change shape; **stage 2** permissionless deployment. Stages 1 and 2 do not exist:
-no loader, no prover, no deployment path. Do not plan an app around them. Describe Zyn as an application execution
-layer, not as a platform anyone can deploy to and not as Zcash smart contracts (§103.5).
+`DECISIONS.md` §2.5 describes three stages: **stage 0** compiled-in rules; **stage 1** programs as rv32im ELF
+binaries, where the `program` field already named in every intent names the program's code; **stage 2**
+permissionless deployment. Stages 1 and 2 are built (§197): `zyn-rv` runs the ELF, `objectvm::programs` holds programs
+and their value, `programs/zyn-program` is the SDK to write one, and the TypeScript SDK and Nap deploy and call them.
+Everything is in `docs/PROGRAMS.md`.
+
+They run on the devnet chain 7. On mainnet and testnet every program op is refused until an activation epoch is set
+after a journal scan, like the other gated rules. Until then, describe Zyn as an application execution layer, not as a
+platform anyone can deploy to and not as Zcash smart contracts (§103.5). Nothing proves a program's transitions:
+settlement stays threshold-signed (§131).
 
 ## Reference
 
 - `docs/RPC.md`: every node method, its fields and door.
+- `docs/PROGRAMS.md`: writing, deploying and calling programs.
 - `SPEC.md` S1, S5, S10-S14: the rules a new op must keep.
 - `packages/zyn-sdk/src`: the code; `test/` shows each call used.

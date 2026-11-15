@@ -116,9 +116,15 @@ The point of the layering is that ZynZap does not move as Zyn opens up.
 
 | Stage | How an application ships | Who may deploy | ZynZap changes |
 |---|---|---|---|
-| **0 — today** | a Rust crate implementing `MicrochainVm`, compiled into the node | operator | — |
+| **0** | a Rust crate implementing `MicrochainVm`, compiled into the node | operator | — |
 | **1** | an `rv32im` ELF, run in an interpreter behind the same ABI | operator admits | **none** — it already builds for the target |
 | **2** | same, plus registration, cycle metering, isolation | permissionless | **none** |
+
+**Built (DECISIONS §197), as programs inside the object ledger** rather than as separate microchains: `zyn-rv` is the
+interpreter and ELF loader, `objectvm::programs` deploys and runs programs (cycle-metered, storage bought by the byte,
+isolated memory, no re-entry), and `programs/zyn-program` is the Rust SDK. The host interface grew from two calls to
+the syscalls a ledger program needs (storage, value, calls, events, hashes, signatures): `docs/PROGRAMS.md`. On the
+devnet chain 7 from genesis; mainnet and testnet wait on an activation epoch.
 
 Stage 0 → 1 is a change to how ZynZap is *compiled*, not to what it *is*. The
 crate already builds for `riscv32im-unknown-none-elf` and is verified to do so
@@ -145,9 +151,9 @@ host supplies them with proofs — the same journal design a zkVM needs anyway. 
 is real work and it changes the ABI, so it should be done once, deliberately,
 before Stage 2 rather than during it.
 
-**Metering.** `MAX_BATCH` is a decode-time sanity limit, not metering. Real
-metering is cycle counting inside the executor, and it does not exist yet.
-Nothing permissionless can ship without it.
+**Metering.** Built for programs (§197): one cycle per instruction plus a
+charge per syscall, a budget named by every intent and capped by the chain's
+terms. The microchain-level `MAX_BATCH` is still only a decode-time limit.
 
 **If native speed becomes the binding constraint.** Do not add WASM as a second
 execution path — that reintroduces the exact problem rv32im was chosen to avoid.

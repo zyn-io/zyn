@@ -379,10 +379,13 @@ which are true of every VM.
 - **Cross-VM composition.** Two microchains cannot call each other. Atomicity
   stops at one VM's transition, which is why ZynZap holds all its pools in one
   execution environment rather than one per pair.
-- **Permissionless deployment.** The spec is what a third party would implement;
-  the process for *admitting* one — registration, resource limits, whether they
-  share a settlement vault — is a later document, and a governance question more
-  than a technical one.
+- **Permissionless deployment of microchains.** The spec is what a third party
+  would implement; the process for *admitting* one — registration, resource
+  limits, whether they share a settlement vault — is a later document, and a
+  governance question more than a technical one. Programs *inside* the object
+  ledger are a different thing and are built (DECISIONS §197, `docs/PROGRAMS.md`):
+  they share its vault and its conservation check, so open question 1 below does
+  not arise for them.
 - **Proof-carrying settlement.** `swapvm::guest` is shaped for it and the crate
   builds for `riscv32im-unknown-none-elf`, but V1 settles with threshold
   signatures. The spec is written so that swapping one for the other does not
