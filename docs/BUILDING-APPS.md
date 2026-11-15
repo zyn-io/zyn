@@ -187,9 +187,9 @@ and their value, `programs/zyn-program` is the SDK to write one, and the TypeScr
 Everything is in `docs/PROGRAMS.md`.
 
 They run on the devnet chain 7. On mainnet and testnet every program op is refused until an activation epoch is set
-after a journal scan, like the other gated rules. Until then, describe Zyn as an application execution layer, not as a
-platform anyone can deploy to and not as Zcash smart contracts (§103.5). Nothing proves a program's transitions:
-settlement stays threshold-signed (§131).
+after a journal scan, like the other gated rules. Until then, describe Zyn as an application execution layer,
+not as a platform anyone can deploy to and not as Zcash smart contracts (§103.5).
+Nothing proves a program's transitions: settlement stays threshold-signed (§131).
 
 ## Reference
 
