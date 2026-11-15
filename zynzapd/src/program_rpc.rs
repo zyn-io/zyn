@@ -161,16 +161,28 @@ impl Events {
             q.pop_front();
             self.total -= 1;
         }
-        // Over the cap, trim a tenth in one pass: every program keeps the
-        // same share of its newest rows, so the cost is one walk of the
-        // programs per many thousand events, not one per event.
+        // Over the cap, trim to nine tenths in one pass, from the busiest
+        // programs down: find the highest per-program cap the total fits
+        // under, and only queues above it lose their oldest rows. A program
+        // that emits little keeps all of it however much another emits.
+        // One sort of the programs per many thousand events.
         if self.total > MAX_IN_MEMORY {
             let keep = MAX_IN_MEMORY - MAX_IN_MEMORY / 10;
-            let total = self.total;
+            let mut lens: Vec<usize> = self.by_program.values().map(|q| q.len()).collect();
+            lens.sort_unstable();
+            let mut cap = usize::MAX;
+            let mut below = 0usize;
+            for (i, &len) in lens.iter().enumerate() {
+                let rest = lens.len() - i;
+                if below + len * rest > keep {
+                    cap = (keep - below) / rest;
+                    break;
+                }
+                below += len;
+            }
             self.total = 0;
             for q in self.by_program.values_mut() {
-                let share = q.len() * keep / total;
-                while q.len() > share {
+                while q.len() > cap {
                     q.pop_front();
                 }
                 self.total += q.len();
@@ -359,6 +371,27 @@ mod tests {
         assert_eq!(b.take("a", 2).map(|x| x.1), Some(3), "an older reading counts in the newer second");
         b.refund("e", 1, 5);
         assert!(b.take("a", 4).is_some(), "a new second");
+    }
+
+    #[test]
+    fn a_flood_from_one_program_trims_only_the_busiest() {
+        let mut e = Events::default();
+        let row = |seq| Row { seq, epoch: 0, topic: [0; 32], data: Vec::new() };
+        for seq in 0..5 {
+            e.push([1; 32], row(seq));
+        }
+        for p in 2..=21u8 {
+            for seq in 0..MAX_PER_PROGRAM as u64 {
+                e.push([p; 32], row(seq));
+            }
+        }
+        assert!(e.total <= MAX_IN_MEMORY);
+        assert_eq!(e.by_program[&[1; 32]].len(), 5, "the quiet program keeps every row");
+        // The busy ones were trimmed, and keep their newest rows.
+        let q = &e.by_program[&[2; 32]];
+        assert!(q.len() < MAX_PER_PROGRAM);
+        assert_eq!(q.back().unwrap().seq, MAX_PER_PROGRAM as u64 - 1);
+        assert_eq!(e.total, e.by_program.values().map(|q| q.len()).sum::<usize>());
     }
 
     #[test]
