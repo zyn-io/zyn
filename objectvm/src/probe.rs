@@ -31,10 +31,12 @@ pub enum Gate {
     ExitRules,
     /// The witnessed-note ops (offline payments).
     Witness,
+    /// Programs: deploy, call, fund, upgrade, upload, and their terms.
+    Programs,
 }
 
 impl Gate {
-    pub const ALL: [Gate; 7] = [
+    pub const ALL: [Gate; 8] = [
         Gate::ListingPrice,
         Gate::ListingNullifiers,
         Gate::Ciphertext,
@@ -42,6 +44,7 @@ impl Gate {
         Gate::CreditStaysUnbacked,
         Gate::ExitRules,
         Gate::Witness,
+        Gate::Programs,
     ];
 
     fn bit(self) -> u32 {
@@ -58,6 +61,7 @@ impl Gate {
             Gate::CreditStaysUnbacked => "credit-stays-unbacked",
             Gate::ExitRules => "exit-rules",
             Gate::Witness => "witness",
+            Gate::Programs => "programs",
         }
     }
 
@@ -69,6 +73,8 @@ impl Gate {
             Gate::ExitRules => "objectvm::TESTNET_EXIT_RULES_FROM",
             Gate::Witness if main => "objectvm::witness::MAINNET_WITNESS_FROM",
             Gate::Witness => "objectvm::witness::TESTNET_WITNESS_FROM",
+            Gate::Programs if main => "objectvm::programs::MAINNET_PROGRAMS_FROM",
+            Gate::Programs => "objectvm::programs::TESTNET_PROGRAMS_FROM",
             _ if main => "objectvm::MAINNET_HARDENING_FROM",
             _ => "objectvm::TESTNET_HARDENING_FROM",
         }

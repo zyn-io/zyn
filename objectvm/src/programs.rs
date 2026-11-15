@@ -1314,7 +1314,7 @@ fn failed(f: Failure) -> Vec<Receipt> {
 
 impl ObjectVm {
     pub fn programs_active(&self) -> bool {
-        self.epoch >= programs_from(self.chain_id)
+        self.epoch >= programs_from(self.chain_id) || crate::probe::forced(crate::probe::Gate::Programs)
     }
 
     fn terms(&self) -> Result<Terms, &'static str> {
