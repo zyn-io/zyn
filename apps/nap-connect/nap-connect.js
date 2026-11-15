@@ -43,6 +43,11 @@
 //   zyn_lendBid {lot, pay}, zyn_lendInsure {asset, amount} (rules v2: a gift to the pool's insurance)
 //     (Zyn Lend; assets are ledger addresses, amounts decimal strings. What
 //     lending pays arrives as claims — collect with zyn_collect.)
+//   zyn_programInfo {program}, zyn_programView {program, input?} (public)
+//   zyn_programCall {program, input?, attach?: [{asset, amount}], code?,
+//     maxCycles?, title?} → {output, cycles, events, collected}
+//     (programs, §197: input and output hex; what is attached is the most a
+//     call can take; code refuses if the program's code is not that)
 //
 // Call `request` from a click. Opening Nap's window is a popup, and browsers
 // only allow a popup that a click asked for.
