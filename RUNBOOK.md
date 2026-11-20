@@ -3209,7 +3209,7 @@ certify anything and necessary for anything to be certified. Both moved off.
 
 | identity | host | init | port |
 |---|---|---|---|
-| `9ce67be6…` | Oracle `levu-paperd` 92.5.12.15 | systemd `zyn-signer1` | 8100 |
+| `9ce67be6…` | ~~Oracle `levu-paperd` 92.5.12.15~~ removed 20 Nov (below) | ~~systemd `zyn-signer1`~~ | 8100 |
 | `27048d32…` | Air 192.168.1.27 (user `zhang`) | launchd `dev.zyn.signer2` | 8101 |
 | `cc158dc4…` | Windows box | systemd `zyn-signer` | — |
 
@@ -3255,6 +3255,18 @@ testnet that replaced it (chain 212) settles through the FROST custodians
 instead, so the signer set they belong to has no live chain at all. Erase them
 when mainnet 26460 next anchors from this set, or when the keys are rotated —
 not on a condition that cannot occur.
+
+**20 Nov 2026: the Oracle box is wiped, Zyn and Levu both.** The user is deploying something else to `levu-paperd`
+(92.5.12.15). Zyn had three things there, all for retired chain 11 and all dead: `zyn-signer1` (halted, root
+unreproducible at epoch 9190), a `zyn-signer2` process left running since 22 Sep after its unit file was deleted
+(halted at epoch 258), and `zyn-tunnel` (every connection refused). Levu had `paperd` (the paper exchange behind
+levu.lol, settling to Robinhood Chain testnet), its market watcher and two watchdogs, the `levu` user, and the Caddy
+route `92-5-12-15.sslip.io`. All of it was stopped, archived, then deleted; the archive is on the Mac at
+`~/.zyn/retired/oracle-levu-paperd-2026-11-20.tar.gz` (0600, sha256 `68099b11…2a8c`, 85,448 entries, Levu's
+sequencer keystore included) with the watchdog's state beside it. Left on the box: Ubuntu, SSH, Caddy with no sites,
+its certificate for the sslip name, the Rust toolchain in `~ubuntu` (≈600 MB), and the hostname `levu-paperd`.
+**Still owed:** the tunnel key's line in Hetzner's `authorized_keys` (`oracle-signer-tunnel`,
+`SHA256:tYtb8lzqr49tjGyxdKDTsWPK3BwhWew6RlImbLt9ChE`), once Hetzner is back.
 
 ## 5f-ter. The tunnel watchdog (22 Sep 2026)
 
