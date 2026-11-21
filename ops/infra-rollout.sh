@@ -825,11 +825,21 @@ phase1() {
   for e in $MIRRORS; do
     h=$(host_of "$e") u=$(unit_of "$e")
     build "$h" zyn-mirror
+    # The mirror serves both chains: every index it serves now must still be
+    # there after. A chain's index appears with its first published bundle, so
+    # one that has never anchored (mainnet, 21 Nov 2026) has none yet, and
+    # that is no reason to stop; this net's own index must be there.
+    served=""
+    for c in 212 26460; do
+      ro "$h" "$R_MIRROR_GATE" "$u" "$MIRROR_PORT" "$c" >/dev/null 2>&1 && served="$served $c"
+    done
+    case " $served " in *" $CHAIN "*) ;; *) fail_phase "$e does not serve chain-$CHAIN's index" ;; esac
+    say "  ok    $e serves the index of chain(s)$served"
     # The fence keys: without them the mirror writes no handoff, and a promotion
     # cannot publish its term.
     apply_unit "$h" "$u" "$(bin_path "$h" zyn-mirror)" - - 60 "ZYN_FENCE_KEYS=$FK" || fail_phase "$e did not come back"
-    # The mirror serves both chains: both indexes must still be there.
-    ro "$h" "$R_MIRROR_GATE" "$u" "$MIRROR_PORT" 212 26460 || fail_phase "$e does not serve both chains' indexes"
+    # shellcheck disable=SC2086  # $served: chain ids, split on purpose
+    ro "$h" "$R_MIRROR_GATE" "$u" "$MIRROR_PORT" $served || fail_phase "$e no longer serves chain(s)$served"
   done
   for e in $REPLICAS; do
     h=$(host_of "$e") u=$(unit_of "$e")
