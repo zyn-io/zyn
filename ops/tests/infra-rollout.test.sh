@@ -465,6 +465,13 @@ fresh r9; cp "$work/state-tn1/"* "$ZYN_ROLLOUT_STATE/"
 SOL_TESTNET=1 run 2 testnet --execute --yes
 expect "R-9 a testnet custodian with a Solana share too passes phase 2 and is pinned by its Zcash share" "[ \"\$(rc)\" = 0 ] && journal hetzner zyn-custodian | grep -q 'share zcash a1a1[0-9a-f]*, solana ' && envf hetzner zyn-object-node | grep -q \"127.0.0.1:8210@$pin\"" "$(out | tail -8)"
 
+section "phase 1 again on hosts it already changed (a new commit, 21 Nov 2026)"
+fresh again1 tn1
+statedrop ' testnet 1 '
+# No anchor since (as on testnet 21 Nov): the replica logs no new verified line.
+NO_ANCHORS=212 run 1 testnet --execute --yes
+expect "phase 1 rerun: nothing restarts, the replica's verified line from its current run counts, and it passes" "[ \"\$(rc)\" = 0 ] && grep -q 'zyn-object-replica already runs this build with this env' \"\$FAKE_DIR/out\" && grep -q 'testnet 1 passed' \"\$ZYN_ROLLOUT_STATE/state.log\"" "$(out | tail -8)"
+
 section "custodians whose env is only Environment= lines in the unit (21 Nov 2026)"
 fresh inl; cp "$work/state-tn1/"* "$ZYN_ROLLOUT_STATE/"
 INLINE_ENV=1 run 2 testnet

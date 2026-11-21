@@ -862,9 +862,13 @@ phase1() {
     fi
     mut "$h" "make $dir for $u, writable to it" "$R_MKDIR_OWNED" "$dir" "$(kv user "$info")" "$u" || fail_phase "cannot make $dir on $h"
     t=$(host_now "$h") || fail_phase "cannot read the clock of $h"
+    APPLY_NOOP=0
     apply_unit "$h" "$u" "$(bin_path "$h" zyn-object-replica)" "following sequencer handoffs && attesting chain $CHAIN's unpaid exits as replica $pub" \
       "DISAGREES|no ZYN_FENCE_KEYS|attestation not written|attestation not published" 120 \
       "ZYN_REPLICA_DIR=$dir" "ZYN_FENCE_KEYS=$FK" "ZYN_REPLICA_ATTEST_KEY=$key" || fail_phase "$e did not start as a fenced, attesting follower"
+    # Nothing restarted (a rerun on a new commit): its verified line is from
+    # this run of the unit, before now. Read the whole run.
+    [ "$APPLY_NOOP" = 0 ] || t=-
     if [ "$DRY" = 1 ]; then
       say "  [dry-run] $h: gate: $u verifies through the last anchor (epoch ${target:-?}) within 90 min, never DISAGREES"
       say "  [dry-run] $(host_of "${MIRRORS%% *}"): gate: the mirror serves chain-$CHAIN/attest/$pub.bin within 30 min"
@@ -1666,7 +1670,9 @@ phase5() {
   for e in $REPLICAS; do
     h=$(host_of "$e") u=$(unit_of "$e")
     t=$(host_now "$h") || fail_phase "cannot read the clock of $h"
+    APPLY_NOOP=0
     apply_unit "$h" "$u" "$(bin_path "$h" zyn-object-replica)" "following sequencer handoffs" "DISAGREES" 120 || fail_phase "$e did not come back"
+    [ "$APPLY_NOOP" = 0 ] || t=-   # nothing restarted: read the unit's whole run
     [ "$DRY" = 1 ] || ro "$h" "$R_REPLICA_GATE" "$u" "$(anchored_epoch)" 5400 "$t" || fail_phase "$e does not verify after its restart"
   done
   upload "$(host_of "$SCAN")" "$(bin_path "$(host_of "$SCAN")" zynscan)" "$STAGE/zynscan-preflight" || die "upload"
