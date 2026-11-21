@@ -688,6 +688,13 @@ fn check_books(vm: &ObjectVm) {
 /// believing a prefix of itself. Rename is atomic on the filesystems this
 /// runs on, so a crash leaves either the old state or the new one.
 fn save(dir: &str, chain: u32, vm: &ObjectVm) {
+    // Halted, the state on disk stays the last one the journal agrees with:
+    // the restart replays the journal from there (`replay_journal_tail`).
+    // On 21 Nov 2026 testnet's node saved, while halted, a state holding an
+    // intent its journal had refused, and the two disagreed at seq 766,487.
+    if halted().is_some() {
+        return;
+    }
     let path = state_path(dir, chain);
     let tmp = zynzapd::object_exit::temp_beside(&path);
     // Synced before the rename, so a crash cannot leave the new name on
@@ -825,6 +832,53 @@ fn load(dir: &str, chain: u32) -> Option<ObjectVm> {
         std::process::exit(1);
     }
     Some(vm)
+}
+
+/// The saved state is written after the journal, so a crash or a full disk
+/// between the two leaves the journal one or two records ahead (testnet, 17
+/// Nov 2026: seq 766,487 journalled, the state not saved). Apply those records
+/// before anything new is sequenced, exactly as a replica would. A seal in
+/// that tail, a journal behind the state, or a record that does not decode
+/// stops the node: those need an operator, not a guess.
+fn replay_journal_tail(mut vm: ObjectVm, dir: &str, chain: u32) -> Result<(ObjectVm, usize), String> {
+    let jdir = zyn::journal::dir_for(dir, chain);
+    // Nothing may be journalled beyond the epoch the state is in.
+    if let Ok(entries) = std::fs::read_dir(&jdir) {
+        for e in entries.flatten() {
+            let name = e.file_name();
+            let later = name
+                .to_str()
+                .and_then(|n| n.strip_prefix("epoch-")?.strip_suffix(".intents")?.parse::<u64>().ok())
+                .is_some_and(|n| n > vm.epoch);
+            if later {
+                return Err(format!("the journal holds {} but the saved state is in epoch {}", name.to_string_lossy(), vm.epoch));
+            }
+        }
+    }
+    let path = zyn::journal::epoch_path(dir, chain, vm.epoch);
+    let Ok(raw) = std::fs::read(&path) else {
+        return Ok((vm, 0)); // nothing journalled in this epoch yet
+    };
+    let file = zyn::journal::read_epoch(&raw).map_err(|e| format!("{} does not read: {e:?}", path.display()))?;
+    if let Some((last, _)) = file.records.last() {
+        if *last < vm.seq {
+            return Err(format!("the saved state is at seq {} but the journal ends at {last}: the state holds intents the journal lacks", vm.seq));
+        }
+    }
+    let mut applied = 0;
+    let saved = vm.seq;
+    for (at, bytes) in file.records.iter().filter(|(s, _)| *s > saved) {
+        if *at != vm.seq + 1 {
+            return Err(format!("the journal jumps from seq {} to {at}", vm.seq));
+        }
+        let op = zyn_vm::verify::decode_committed_intent::<ObjectVm>(bytes).map_err(|e| format!("journal record {at} does not decode: {e:?}"))?;
+        if <ObjectVm as MicrochainVm>::is_seal(&op) {
+            return Err(format!("journal record {at} is a seal the saved state never took; its checkpoint is not in the anchoring store"));
+        }
+        vm.apply(*at, &op);
+        applied += 1;
+    }
+    Ok((vm, applied))
 }
 
 /// Pools and sales, public by design. Amounts are raw WAD integers as
@@ -4942,6 +4996,9 @@ fn apply_authorized(
             // nobody made.
             if let Err(err) = j.record(epoch_for_record, step.seq, &encoded) {
                 halt(format!("could not journal seq {}: {err}", step.seq));
+                // Applied in memory, not on disk: nothing after this may be
+                // written, or the state would claim what the journal lacks.
+                return vec![objectvm::Receipt::Refused("the node could not record this intent and has stopped; nothing was kept")];
             }
             if step.sealed.is_some() {
                 let seal = zyn_vm::verify::encode_authorized::<ObjectVm>(
@@ -5572,7 +5629,18 @@ fn main() {
     let anchor_idle: u64 = env("ZYN_ANCHOR_IDLE_SECS", "0").parse().unwrap_or(0);
     let policy = anchor_policy(epoch_secs, anchor_idle, anchoring.is_some());
 
-    let vm = match load(&dir, chain) {
+    let vm = match load(&dir, chain).map(|v| match replay_journal_tail(v, &dir, chain) {
+        Ok((v, 0)) => v,
+        Ok((v, n)) => {
+            eprintln!("zyn-object-node: applied {n} journal record(s) the saved state did not hold");
+            save(&dir, chain, &v);
+            v
+        }
+        Err(why) => {
+            eprintln!("zyn-object-node: {why}. Refusing to start; see RUNBOOK (the journal and the saved state).");
+            std::process::exit(1);
+        }
+    }) {
         Some(v) => {
             eprintln!(
                 "zyn-object-node: resumed chain {} at epoch {} seq {} with {} object(s)",
@@ -9443,5 +9511,83 @@ mod pay_rpc_tests {
         assert!(v.get("payer").is_none());
         assert_eq!(v["at"], 5);
         assert_eq!(v["reference"], hex(&[0xEE; 32]));
+    }
+}
+
+/// The journal and the saved state after a failed write (testnet 212, 17 and
+/// 21 Nov 2026).
+#[cfg(test)]
+mod journal_tail {
+    use super::*;
+    use zyn_vm::verify::{encode_authorized, Authorized};
+    use zyn_vm::Fixed;
+
+    const CHAIN: u32 = 212;
+
+    fn mint(n: u8) -> Op {
+        Op::Mint { asset: [0x0e; 32], amount: Fixed::whole(1), owner: [n; 32], nonce: [n; 32] }
+    }
+
+    /// A fresh data directory with `ops` journalled in epoch 0, and the
+    /// state saved after the first `saved` of them.
+    fn chain(name: &str, ops: &[Op], saved: usize) -> (String, ObjectVm) {
+        let dir = std::env::temp_dir().join(format!("zyn-tail-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let dir = dir.to_string_lossy().into_owned();
+        let mut j = Journal::open(&dir, CHAIN).unwrap();
+        let mut vm = ObjectVm::genesis(CHAIN, objectvm::Limits { max_io: 16 });
+        let mut full = vm.clone();
+        for (i, op) in ops.iter().enumerate() {
+            let seq = i as u64 + 1;
+            j.record(0, seq, &encode_authorized::<ObjectVm>(&Authorized::operator(op.clone()))).unwrap();
+            full.apply(seq, op);
+            if i < saved {
+                vm.apply(seq, op);
+            }
+        }
+        j.sync().unwrap();
+        save(&dir, CHAIN, &vm);
+        (dir, full)
+    }
+
+    #[test]
+    fn a_record_the_state_never_saved_is_applied_before_anything_new() {
+        let (dir, full) = chain("ahead", &[mint(1), mint(2)], 1);
+        let (vm, n) = replay_journal_tail(load(&dir, CHAIN).unwrap(), &dir, CHAIN).unwrap();
+        assert_eq!(n, 1);
+        assert_eq!(vm.seq, 2);
+        assert_eq!(vm, full, "the same state a replica reaches from the journal");
+        // Nothing to do when the two agree.
+        let (dir, _) = chain("level", &[mint(1), mint(2)], 2);
+        assert_eq!(replay_journal_tail(load(&dir, CHAIN).unwrap(), &dir, CHAIN).unwrap().1, 0);
+    }
+
+    #[test]
+    fn a_state_ahead_of_its_journal_refuses_to_start() {
+        let (dir, _) = chain("behind", &[mint(1), mint(2)], 2);
+        // The journal loses its last record: the state now holds seq 2 alone.
+        let path = zyn::journal::epoch_path(&dir, CHAIN, 0);
+        let raw = std::fs::read(&path).unwrap();
+        let file = zyn::journal::read_epoch(&raw).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let mut j = Journal::open(&dir, CHAIN).unwrap();
+        j.record(0, 1, &file.records[0].1).unwrap();
+        j.sync().unwrap();
+        let why = replay_journal_tail(load(&dir, CHAIN).unwrap(), &dir, CHAIN).unwrap_err();
+        assert!(why.contains("the state holds intents the journal lacks"), "{why}");
+    }
+
+    #[test]
+    fn a_seal_the_state_never_took_or_a_later_epoch_refuses_to_start() {
+        let (dir, _) = chain("seal", &[mint(1), ObjectVm::seal_intent()], 1);
+        let why = replay_journal_tail(load(&dir, CHAIN).unwrap(), &dir, CHAIN).unwrap_err();
+        assert!(why.contains("is a seal"), "{why}");
+        let (dir, _) = chain("later", &[mint(1)], 1);
+        let mut j = Journal::open(&dir, CHAIN).unwrap();
+        j.record(1, 2, &encode_authorized::<ObjectVm>(&Authorized::operator(mint(2)))).unwrap();
+        j.sync().unwrap();
+        let why = replay_journal_tail(load(&dir, CHAIN).unwrap(), &dir, CHAIN).unwrap_err();
+        assert!(why.contains("epoch-1.intents"), "{why}");
     }
 }
