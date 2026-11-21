@@ -15,7 +15,7 @@ import { chromium } from 'playwright-core';
 import { createPrivateKey, sign } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { unlockNap } from './unlock.mjs';
+import { unlockNap, signAll } from './unlock.mjs';
 import { b58encode } from '../../nap-web/src/solana.js';
 
 const JADE = process.env.JADE || 'http://localhost:4391';
@@ -94,6 +94,7 @@ await popup.waitForSelector('#yes', { timeout: 10 * 60_000 });
 const approval = await popup.textContent('main');
 ok(approval.includes(`Buy ${SYM}`) && approval.includes('SOL.zy'), `after ${Math.round((Date.now() - before) / 1000)} s the buy is in Nap: ${approval.replace(/\s+/g, ' ').slice(0, 120)}…`);
 await popup.click('#yes');
+ok((await signAll(popup)).every((c) => /Sign: /.test(c)), 'Nap showed the signed fields before signing');
 await page.waitForFunction(() => /Filled|Not filled|Settled/.test(document.querySelector('#trade-status').textContent), null, { timeout: 240_000 }).catch(() => {});
 ok(/Filled/.test(await page.textContent('#trade-status')), `the buy: ${await page.textContent('#trade-status')}`);
 await page.screenshot({ path: `${S}/jade-fund-done.png` });

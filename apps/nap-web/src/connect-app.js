@@ -30,9 +30,11 @@
 import { peekSession, saveSession, touchSession } from './session.js';
 import { deriveIdentity, forgetIdentity, openSealedWallet } from './core.js';
 import { deriveZecKeys, stopZec, ZecAccount } from './zec/client.js';
-import { ERR, METHODS, ProviderError, session } from './connect-ops.js';
+import { ERR, METHODS, ProviderError, session, signReviewer } from './connect-ops.js';
+import { withReviewer } from './ledger.js';
 import { allowed, connectedTo, paySchedulesOf, SCOPES, scopesOf, withConnection, withPaySchedule, withScope, without } from './connect-grants.js';
 import { endpoint, IN_EXTENSION } from './origin.js';
+import { approveGuard } from './approve-guard.js';
 import './styles.css';
 import './connect.css';
 
@@ -283,10 +285,19 @@ async function handle(job) {
   if (siteGone(job)) throw new ProviderError(ERR.REJECTED, 'The site went away before this ran; nothing was sent');
   tell(job, { nap: 'progress', id: job.id, stage: 'approved' });
   working_(plan.title + '…');
-  const result = await plan.run((s) => {
+  // Every intent the request signs is shown field by field first (S13).
+  const review = await signReviewer(context(), async (card) => {
+    if (siteGone(job)) return false;
+    tell(job, { nap: 'attention' });
+    show(signCard(card));
+    const yes = await decide();
+    if (yes) working_(plan.title + '…');
+    return yes;
+  });
+  const result = await withReviewer(review, () => plan.run((s) => {
     if (s?.proving) working_('Proving the transaction — about half a minute…');
     else if (s?.to) working_(`Syncing ${Number(s.at).toLocaleString('en-US')} of ${Number(s.to).toLocaleString('en-US')}…`);
-  });
+  }));
   flash(`Done: ${plan.title}.`);
   return result;
 }
@@ -447,6 +458,23 @@ function approvalCard(plan) {
     <div class="actions"><button class="quiet" id="no">Reject</button><button class="primary${plan.danger ? ' danger' : ''}" id="yes">Approve <span>→</span></button></div>`;
 }
 
+/// One part of a signed field: text Nap wrote, or an id. The official badge
+/// is its own element, from the official set only; a name comes last, quoted,
+/// and has passed `safeName`.
+function partHtml(p) {
+  if ('text' in p) return esc(p.text);
+  if (p.you) return '<b>you</b>';
+  return `<code class="cn-id">${esc(p.id)}</code>${p.official ? ' <span class="cn-badge">official</span>' : ''}${p.name ? ` <span class="cn-name">"${esc(p.name)}"</span>` : ''}`;
+}
+
+/// The fields of the exact intent Nap is about to sign.
+function signCard(card) {
+  return `<p class="kicker">SIGN FOR ${esc(new URL(site).host)}</p><h2>${esc(card.title)}.</h2>
+    <dl class="rows cn-sign">${card.rows.map((r) => `<dt>${esc(r.label)}</dt><dd>${r.parts.map(partHtml).join('')}</dd>`).join('')}</dl>
+    <p class="muted">${esc(card.note)}</p>
+    <div class="actions"><button class="quiet" id="no">Reject</button><button class="primary${card.danger ? ' danger' : ''}" id="yes">Sign <span>→</span></button></div>`;
+}
+
 /// Put a screen up. A card that asks something clears the last result; the
 /// waiting and resting screens keep it on show.
 function show(inner, { keep = false } = {}) {
@@ -455,17 +483,40 @@ function show(inner, { keep = false } = {}) {
   const yes = root.querySelector('#yes');
   const no = root.querySelector('#no');
   if (yes) {
-    // Armed after a moment: a double click meant for the last screen must not
-    // land on this one's Approve.
-    yes.disabled = true;
-    setTimeout(() => { yes.disabled = false; }, 500);
-    yes.onclick = () => { void touchSession(); const a = answer; answer = null; a?.(true); };
+    // Armed after a moment, and only while this window has the holder's
+    // attention: a double click meant for the last screen, or for the site
+    // that just pulled this window in front, must not land on Approve.
+    guard.drawn();
+    syncYes();
+    yes.onclick = (event) => {
+      if (!guard.click({ keyboard: event.detail === 0 })) { syncYes(); return; }
+      void touchSession(); const a = answer; answer = null; a?.(true);
+    };
   }
   // A click on a card is the holder at the keyboard: the one thing in this
   // window, besides unlocking, that keeps the session from lapsing.
   if (no) no.onclick = () => { void touchSession(); const a = answer; answer = null; a?.(false); };
   root.querySelector('#disconnect')?.addEventListener('click', () => { forget(site); render(); });
 }
+
+// NAP-4: the site places this window and may focus it mid-gesture.
+const attentive = () => document.hasFocus() && document.visibilityState === 'visible';
+const guard = approveGuard({ focused: attentive });
+let rearm = null;
+/// Approve looks as armed as it is, and checks again when the wait is over.
+function syncYes() {
+  const yes = root.querySelector('#yes');
+  clearTimeout(rearm);
+  if (!yes) return;
+  yes.disabled = !guard.ready();
+  const wait = guard.wait();
+  if (yes.disabled && wait !== null && wait > 0) rearm = setTimeout(syncYes, wait + 10);
+}
+window.addEventListener('blur', () => { guard.blur(); syncYes(); });
+window.addEventListener('focus', () => { guard.focus(); syncYes(); });
+document.addEventListener('visibilitychange', () => { if (attentive()) guard.focus(); else guard.blur(); syncYes(); });
+window.addEventListener('pointermove', () => { if (!guard.ready()) { guard.move(); syncYes(); } }, true);
+window.addEventListener('pointerdown', (event) => guard.down({ pointerType: event.pointerType }), true);
 
 function frame(inner) {
   return `<div class="grain"></div><header class="cn-head"><span class="brand"><img src="/nap-mark.png" alt=""><span>Nap</span></span>${config ? `<span class="network"><i></i>${esc(config.network)}</span>` : ''}</header>

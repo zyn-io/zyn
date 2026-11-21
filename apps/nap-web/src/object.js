@@ -165,7 +165,9 @@ export function scan(published, { secret, nkey, owner }) {
     }
 
     const asset = hex(note.asset);
-    held.push({ commitment: hex(commit), asset, amount: note.amount });
+    // The nonce is the note's opening: an offline payment hands it to the
+    // recipient, and the node's lock proof is asked with it.
+    held.push({ commitment: hex(commit), asset, amount: note.amount, nonce: hex(note.nonce) });
     byAsset.set(asset, (byAsset.get(asset) || 0n) + note.amount);
   }
   return { held, balances: byAsset, gone };
@@ -229,6 +231,8 @@ export function registerIntent(account, viewing) {
 // ---------------------------------------------------------------------------
 
 import * as ed from '@noble/ed25519';
+import { verifyStrict } from './ed25519-strict.js';
+import { checkedUrl } from './secure-url.js';
 
 const AUTH_DOMAIN = te.encode('zyn.auth.v1');
 const ACCOUNT_DOMAIN = te.encode('zyn.account.v1');
@@ -307,6 +311,7 @@ export async function signedFrame(secretKey, chain, validUntilEpoch, intentBytes
 const BUSY = new Set([429, 503]);
 const WRITES = /submit|put|delete|mint|relay|reveal/i;
 export async function rpcPost(url, payload, { timeout = 15000, attempts = 6 } = {}) {
+  checkedUrl(url, 'The chain\'s address');
   for (let attempt = 1; ; attempt++) {
     let response;
     try {
@@ -484,5 +489,5 @@ export async function verifyContentProof(token, hash, proof, chain) {
   // A v2 proof must name the chain it is checked for; a v1 proof names none.
   if (proof.v === 2 && proof.chain !== chain) return false;
   const message = contentMessage(token, hash, proof.v === 2 ? proof.chain : null);
-  try { return await ed.verifyAsync(signature, message, publicKey); } catch { return false; }
+  return verifyStrict(signature, message, publicKey);
 }

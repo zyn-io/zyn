@@ -23,7 +23,7 @@ const { hex, unhex } = await import('../src/object.js');
 const { deriveIdentity } = await import('../src/core.js');
 
 const ZEC = '0e212262cb35bf6e88bc7d0a52b60a5cc70c2859b65966a2557229d2ea469201';
-const config = { id: 'testnet', chain: 212, rpcUrl: 'http://chain.test/', zecAsset: ZEC, collections: [], bridges: {} };
+const config = { id: 'testnet', chain: 212, rpcUrl: 'https://chain.test/', zecAsset: ZEC, collections: [], bridges: {} };
 const identity = deriveIdentity('abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon art');
 const counter = `nap.market.n.${config.chain}.${identity.accountHex}`;
 const nonceAt = (n) => mk.marketNonce(identity.secretKey, n);
@@ -289,7 +289,7 @@ test('a node without Pay is not asked about it again this session', async () => 
       assert.deepEqual(asked, [], 'the next refresh sends no pay requests to that node');
       assert.deepEqual(again.pay, { schedules: [], failed: false });
       // Another node is asked for itself.
-      await P.loadPocket({ ...config, rpcUrl: 'http://other.test/' }, identity);
+      await P.loadPocket({ ...config, rpcUrl: 'https://other.test/' }, identity);
       assert.ok(asked.length > 0);
     } finally { globalThis.fetch = inner; }
   });

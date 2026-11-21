@@ -52,3 +52,28 @@ chrome.runtime.onMessage.addListener((msg, sender, reply) => {
   openConnect().then(() => reply({ ok: true }), (e) => reply({ error: e.message }));
   return true;
 });
+
+// The unlocked wallet's keys (nap-web/src/session.js) are gone when its idle
+// deadline passes, not when something next reads them (NAP-10): an alarm at
+// the deadline removes them, and each change to the session moves the alarm.
+// Nothing a site reaches used lapsed keys before (every read checks `until`);
+// this makes "locked" mean "not in memory".
+const SESSION = 'nap.session';
+const PURGE = 'nap.session.purge';
+
+async function purgeLapsed() {
+  const kept = (await chrome.storage.session.get(SESSION))[SESSION];
+  if (!kept) { await chrome.alarms.clear(PURGE); return; }
+  if (!(kept.until > Date.now())) { await chrome.storage.session.remove(SESSION); await chrome.alarms.clear(PURGE); return; }
+  await chrome.alarms.create(PURGE, { when: kept.until + 1000 });
+}
+
+chrome.storage.onChanged.addListener((changes, area) => {
+  if (area === 'session' && SESSION in changes) purgeLapsed().catch(() => {});
+});
+chrome.alarms.onAlarm.addListener((alarm) => {
+  if (alarm.name === PURGE) purgeLapsed().catch(() => {});
+});
+// A worker that starts after a deadline passed (the browser asleep, say)
+// clears what lapsed while it was not running.
+purgeLapsed().catch(() => {});

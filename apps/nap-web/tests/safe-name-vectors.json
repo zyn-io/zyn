@@ -1,0 +1,77 @@
+{
+  "about": "safeName: a label is shown only if, after NFKC, it is plain ASCII [A-Za-z0-9 ._-] (1-32), never the word official or 64 hex. Shared by packages/zyn-sdk (src/typed.ts) and Nap (src/typed-intent.js); keep the two copies identical.",
+  "cases": [
+    {
+      "name": "ZEC",
+      "safe": "ZEC"
+    },
+    {
+      "name": "ＺＥＣ",
+      "safe": "ZEC"
+    },
+    {
+      "name": "  CAVE  coin ",
+      "safe": "CAVE coin"
+    },
+    {
+      "name": "cave.zy",
+      "safe": "cave.zy"
+    },
+    {
+      "name": "E‍TH",
+      "safe": null
+    },
+    {
+      "name": "ET​H",
+      "safe": null
+    },
+    {
+      "name": "ЕТН",
+      "safe": null
+    },
+    {
+      "name": "BΟLD",
+      "safe": null
+    },
+    {
+      "name": "SοL",
+      "safe": null
+    },
+    {
+      "name": "ETH‮",
+      "safe": null
+    },
+    {
+      "name": "café",
+      "safe": null
+    },
+    {
+      "name": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "safe": null
+    },
+    {
+      "name": "",
+      "safe": null
+    },
+    {
+      "name": "Official",
+      "safe": null
+    },
+    {
+      "name": "off icial",
+      "safe": null
+    },
+    {
+      "name": "0e212262cb35bf6e88bc7d0a52b60a5cc70c2859b65966a2557229d2ea469201",
+      "safe": null
+    },
+    {
+      "name": "[official]",
+      "safe": null
+    },
+    {
+      "name": "\"ETH\"",
+      "safe": null
+    }
+  ]
+}

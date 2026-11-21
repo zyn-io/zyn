@@ -10,8 +10,9 @@ export async function onRequest({ request, env, params }) {
   const parts = Array.isArray(params.path) ? params.path : [params.path].filter(Boolean);
   const net = parts.length === 2 ? parts[0] : '';
   const door = parts[parts.length - 1];
+  // Own keys only: `in` would take `constructor` for a network or a door (NAP-8).
+  if (!Object.hasOwn(NETWORKS, net) || !Object.hasOwn(DOORS, door)) return json({ error: 'no such door' }, 404);
   const base = env[NETWORKS[net]];
-  if (!(net in NETWORKS) || !(door in DOORS)) return json({ error: 'no such door' }, 404);
   if (request.method === 'OPTIONS') return new Response(null, { status: 204 });
   if (request.method !== DOORS[door]) return new Response('method not allowed', { status: 405, headers: { allow: DOORS[door] } });
   if (!base) return json({ error: 'Certificates are not handed out on this network yet.' }, 503);

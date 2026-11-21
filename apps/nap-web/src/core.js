@@ -7,6 +7,7 @@ import {
 } from './object.js';
 import { generateMnemonic, mnemonicToSeedSync, validateMnemonic } from '@scure/bip39';
 import { wordlist } from '@scure/bip39/wordlists/english.js';
+import { checkedUrl } from './secure-url.js';
 
 ed.hashes.sha512 = sha512;
 
@@ -322,6 +323,7 @@ export function signedFrame(identity, chain, epoch, intent) {
 }
 
 export async function rpc(url, method, params = []) {
+  checkedUrl(url, 'The chain\'s address');
   const id = crypto.randomUUID();
   const response = await fetch(url, {
     // text/plain: no CORS preflight (see object.js rpcPost).
@@ -345,6 +347,72 @@ export function checkedEpoch(status, chain) {
   u64(epoch + 100n);
   return epoch;
 }
+
+// The chain's epoch, bounded by this device's clock (WAL-8). A frame is
+// signed valid until `epoch + VALIDITY`; a node that reports an epoch far
+// ahead would get frames a relay could hold and land later. So the epoch is
+// trusted only up to a checkpoint shipped with Nap plus the time since, at
+// the fastest an epoch can seal (the node's floor, zynzapd::epoch_floor;
+// MIN_EPOCH_MS in offline.js) and at most DRIFT epochs beyond the nominal
+// 10 s rate. Nothing the node says ever moves the bound, and nothing is kept
+// on the device to be corrupted or reset.
+
+/// Per chain: an epoch the chain had not passed at `at` (unix ms), read from
+/// each chain's ZynScan (replay agreeing) on 8 Nov 2026. Refresh at each Nap
+/// release with `ops/epoch-checkpoint.sh`: an old one only loosens the bound.
+export const EPOCH_CHECKPOINTS = Object.freeze({
+  26460: Object.freeze({ epoch: '2614', at: Date.UTC(2026, 10, 8, 14, 51, 3) }),
+  212: Object.freeze({ epoch: '178263', at: Date.UTC(2026, 10, 8, 14, 51, 28) }),
+});
+const FLOOR_MS = 1_000; // zynzapd::epoch_floor::min_epoch_ms
+const NOMINAL_MS = 10_000;
+/// The most a chain may run ahead of the nominal rate since the checkpoint.
+const DRIFT = 8_640n;
+const EPOCH_SLACK = 360n;
+
+/// The latest epoch the chain can be at, at `now`, from `checkpoint`
+/// (`{ epoch: decimal string, at: unix ms }`). Throws when there is none.
+export function epochCeiling(checkpoint, now = Date.now()) {
+  if (!checkpoint || typeof checkpoint.epoch !== 'string' || !/^(0|[1-9]\d{0,19})$/.test(checkpoint.epoch) || !Number.isSafeInteger(checkpoint.at)) {
+    throw new Error('Nap has no trusted epoch for this chain, so it cannot judge the chain\'s clock. Nothing was signed.');
+  }
+  const elapsed = Math.max(0, now - checkpoint.at);
+  const fastest = BigInt(Math.ceil(elapsed / FLOOR_MS));
+  const nominal = BigInt(Math.floor(elapsed / NOMINAL_MS)) + DRIFT;
+  return BigInt(checkpoint.epoch) + (fastest < nominal ? fastest : nominal) + EPOCH_SLACK;
+}
+
+/// The first reading this page took per chain, and when: in memory only, so
+/// nothing on the device can be corrupted into trusting more. Its bound is
+/// tighter than an older checkpoint's.
+const firstSeen = new Map();
+
+/// `checkedEpoch`, and no later than every bound Nap trusts: the shipped
+/// checkpoint for `chain`, the config's `checkpoint` (it can only tighten;
+/// alone it serves a chain Nap does not ship), and the first reading this
+/// session. With no checkpoint at all, nothing is signed.
+export function clockedEpoch(status, chain, { now = Date.now(), checkpoint } = {}) {
+  const epoch = checkedEpoch(status, chain);
+  const shipped = EPOCH_CHECKPOINTS[chain];
+  let ceiling = epochCeiling(shipped ?? checkpoint, now);
+  if (shipped && checkpoint) {
+    const c = epochCeiling(checkpoint, now);
+    if (c < ceiling) ceiling = c;
+  }
+  const first = firstSeen.get(chain);
+  if (first && now >= first.at) {
+    const c = epochCeiling({ epoch: first.epoch.toString(), at: first.at }, now);
+    if (c < ceiling) ceiling = c;
+  }
+  if (epoch > ceiling) {
+    throw new Error(`The chain reports epoch ${epoch}, later than this device's clock allows (${ceiling}). Nothing was signed. Check the device's date and time, or update Nap.`);
+  }
+  if (!first) firstSeen.set(chain, { epoch, at: now });
+  return epoch;
+}
+
+/// Forget this session's first readings (tests).
+export const resetEpochSession = () => firstSeen.clear();
 
 export function forgetIdentity(identity) {
   identity?.secretKey?.fill(0);

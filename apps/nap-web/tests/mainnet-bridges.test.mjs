@@ -56,7 +56,7 @@ test('mainnet SOL is the Squads multisig\'s vault, as SOL.zy on network solana (
 });
 
 const identity = deriveIdentity('abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon art');
-const config = { ...mainnet, rpcUrl: 'http://chain.test/' };
+const config = { ...mainnet, rpcUrl: 'https://chain.test/' };
 let bridged = [];
 let vault = null; // what assets(2) answers; an Error to fail
 const asked = [];

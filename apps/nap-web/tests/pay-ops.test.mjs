@@ -24,14 +24,17 @@ const ledger = await import('../src/ledger.js');
 
 const WAD = 10n ** 18n;
 const ZEC = '0e212262cb35bf6e88bc7d0a52b60a5cc70c2859b65966a2557229d2ea469201';
-const BOLD = 'b01d'.repeat(16);
+// Testnet's official BOLD.zy: Nap names a bridged asset only from the official set.
+const BOLD = '8c1a1b0616cef63250e9f5bab8b20908320cc47ead0f60215a229d34b5c93ac2';
+// Its Sepolia token: a bridged row's asset must derive from it.
+const BOLD_TOKEN = '0xD58C9e3EeBE83fda55D59C186E86b37aa5d0f79a';
 const ITEM = '17e3'.repeat(16);
 const PAYEE = 'cc'.repeat(32);
 const NOBODY = 'dd'.repeat(32);
 const REF = 'ee'.repeat(32);
 const config = {
-  id: 'testnet', chain: 212, rpcUrl: 'http://chain.test/', zecAsset: ZEC, collections: [],
-  bridges: { eth: { chainId: 11155111, tokens: [{ address: `0x${'b0'.repeat(20)}`, symbol: 'BOLD' }] } },
+  id: 'testnet', chain: 212, rpcUrl: 'https://chain.test/', zecAsset: ZEC, collections: [],
+  bridges: { eth: { chainId: 11155111, tokens: [{ address: BOLD_TOKEN, symbol: 'BOLD' }] } },
 };
 const identity = deriveIdentity('abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon art');
 const counter = `nap.market.n.${config.chain}.${identity.accountHex}`;
@@ -91,7 +94,7 @@ globalThis.fetch = async (url, init) => {
   const ids = String(body.ids || '').split(',').filter(Boolean);
   switch (body.method) {
     case 'zyn_market': return answer({ epoch: 5, epoch_seconds: 10, pools: [], curves: [] });
-    case 'zyn_bridged': return answer([{ asset: BOLD, network: 'eip155:11155111', decimals: 18, origin: 'b0'.repeat(20) }]);
+    case 'zyn_bridged': return answer([{ asset: BOLD, network: 'eip155:11155111', decimals: 18, origin: BOLD_TOKEN.slice(2).toLowerCase() }]);
     case 'zyn_offers': return answer({ offers: [] });
     case 'zyn_items': return answer(String(body.assets).split(',').filter((a) => a === ITEM).map((asset) => ({ asset, collection: 'c0'.repeat(32), serial: 7 })));
     case 'zyn_published': return answer(published());

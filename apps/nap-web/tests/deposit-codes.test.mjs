@@ -16,7 +16,7 @@ const mk = await import('../src/market.js');
 
 const CONFIG = JSON.parse(readFileSync(new URL('../public/config.json', import.meta.url), 'utf8'));
 const testnet = CONFIG.networks.find((n) => n.id === 'testnet');
-const config = { ...testnet, rpcUrl: 'http://chain.test/' };
+const config = { ...testnet, rpcUrl: 'https://chain.test/' };
 const identity = deriveIdentity(`${'abandon '.repeat(23)}art`);
 const ctx = { config, identity };
 const SOL = bridgesOf(config).find((b) => b.key === 'sol').asset;

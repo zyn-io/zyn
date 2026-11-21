@@ -5,7 +5,7 @@
 //   PHRASE_FILE=<wallet holding what it sells>  POOL=<pool hex>  SELL=<asset hex>
 //   AMOUNT=0.1  IN=TESTZ.zy OUT=TGRAD  node tests/swap.e2e.mjs
 import { chromium } from 'playwright-core';
-import { unlockNap } from './unlock.mjs';
+import { unlockNap, signAll } from './unlock.mjs';
 import { createServer } from 'node:http';
 import { readFileSync } from 'node:fs';
 
@@ -66,6 +66,7 @@ const approval = (await popup.textContent('main')).replace(/\s+/g, ' ');
 ok((!process.env.IN || approval.includes(`Swap ${process.env.IN} for ${process.env.OUT}`)) && /At least/.test(approval), `Nap's approval: ${approval.slice(0, 160)}`);
 await popup.screenshot({ path: `${S}/swap-approve.png` });
 await popup.click('#yes');
+ok((await signAll(popup)).every((c) => /Sign: /.test(c)), 'Nap showed the signed fields before signing');
 const placed = await answer();
 ok(/^[0-9a-f]{64}$/.test(placed.order || ''), `the order is in the batch (${String(placed.order || placed.error).slice(0, 16)}…)`);
 

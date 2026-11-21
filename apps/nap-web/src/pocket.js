@@ -9,7 +9,9 @@ import { claimIntent, decodeMeta, fund, lendAsset, redeem, WAD } from './market.
 import { bridgedName, call, loadBridged, loadOwed, loadWaiting, PER_CLAIM, submitIntent } from './ledger.js';
 import { objectCall, PROGRAM, registerIntent, scan, sealNote, spendIntent } from './object.js';
 import { endpoint } from './origin.js';
+import { displayName } from './official.js';
 import { CAVE_Z, itemName } from './items.js';
+import { pinDepositAddress } from './bridges.js';
 
 // ---------------------------------------------------------------------------
 // Networks.
@@ -80,7 +82,8 @@ export async function loadPocket(config, identity) {
     const market = await objectCall(config.rpcUrl, 'zyn_market');
     for (const c of market.curves || []) {
       const m = /^[0-9a-f]{64}$/.test(c.token) && typeof c.meta === 'string' ? decodeMeta(c.meta) : null;
-      if (m) { names.set(c.token, m.symbol); origin.set(c.token, 'Launchpad'); }
+      // A ticker that could pass for an official coin is shown as the address, unverified (WAL-6).
+      if (m) { names.set(c.token, displayName(config.chain, c.token, m.symbol, { zecAsset: zec }) || `${c.token.slice(0, 8)}…`); origin.set(c.token, 'Launchpad'); }
     }
     for (const b of await loadBridged(config)) {
       names.set(b.asset, bridgedName(config, b));
@@ -170,9 +173,7 @@ export async function depositAddress(config, identity) {
     await submitIntent(config, identity, registerIntent(identity.account, x25519.getPublicKey(identity.viewing)));
     r = await objectCall(config.rpcUrl, 'zyn_depositAddress', { account: identity.accountHex });
   }
-  const address = String(r?.address || '');
-  if (!address.startsWith(config.zcashPrefix)) throw new Error(`The node answered with an address that is not ${config.zcash}`);
-  return address;
+  return pinDepositAddress(config, identity.accountHex, r?.address);
 }
 
 // ---------------------------------------------------------------------------
@@ -181,18 +182,24 @@ export async function depositAddress(config, identity) {
 /// Who a recipient is, decided before anything is signed: a Zyn account, a
 /// Zcash address that belongs to one (paid on Zyn), or an outside Zcash
 /// address (only ZEC.zy may go there, as a withdrawal).
-export async function resolveRecipient(config, identity, raw, { isZec, isItem }) {
+///
+/// Which account a Zcash address belongs to is the node's word alone until
+/// the custodians sign the addresses they issue (NAP-2). So a resolved
+/// address comes back as `via` beside the account, for the review to show
+/// both, and `onZcash` skips the node and pays the address on Zcash — the
+/// holder's choice when the account is not the one they meant.
+export async function resolveRecipient(config, identity, raw, { isZec, isItem, onZcash = false }) {
   const text = String(raw).trim();
-  let to = null, external = null;
+  let to = null, external = null, via = null;
   if (/^[0-9a-f]{64}$/i.test(text)) to = text.toLowerCase();
   else if (text.startsWith(config.zcashPrefix) || /^t[a-z0-9]{20,}$/i.test(text)) {
-    const r = await objectCall(config.rpcUrl, 'zyn_resolveAddress', { address: text });
-    if (r && /^[0-9a-f]{64}$/.test(String(r.account))) to = r.account;
+    const r = onZcash ? null : await objectCall(config.rpcUrl, 'zyn_resolveAddress', { address: text });
+    if (r && /^[0-9a-f]{64}$/.test(String(r.account))) { to = r.account; via = text; }
     else external = text;
   } else throw new Error(`That is neither an account ID nor a ${config.zcash} address`);
   if (external && !isZec) throw new Error(isItem ? 'An item cannot leave Zyn. Send it to a Zyn account.' : 'Only ZEC in apps can be paid to an outside Zcash address.');
   if (to && (/^0{64}$/.test(to) || to === identity.accountHex)) throw new Error('Choose a different recipient');
-  return { to, external };
+  return { to, external, via };
 }
 
 /// Pay another Zyn account: retire notes this wallet holds and make one
@@ -209,7 +216,7 @@ export async function payOnZyn(config, identity, held, assetHex, amount, toHex) 
 
 // Exits waiting to be told where they go — the same record app.js keeps.
 // ZEC out, and the exits waiting to be revealed, live in bridges.js.
-export { revealExits, withdrawZec } from './bridges.js';
+export { revealExits, withdrawZec, zecWithdrawQuote } from './bridges.js';
 
 // ---------------------------------------------------------------------------
 // What this wallet did, as this device saw it. The ledger publishes no

@@ -13,7 +13,8 @@
 // site claims, and the site's claim is checked against it.
 
 import { forgetIdentity, parseAmount, WAD } from './core.js';
-import { contentHash, contentProof, hex, nullifierOf, unhex } from './object.js';
+import { contentHash, contentProof, hex, nullifierOf, openNote, unhex } from './object.js';
+import { describe, ownNotesProblem, rowText, typedIntent, unknownProgram, withoutNonce } from './typed-intent.js';
 import * as mk from './market.js';
 import * as ledger from './ledger.js';
 import * as bridges from './bridges.js';
@@ -23,6 +24,7 @@ import { sha256 } from '@noble/hashes/sha2.js';
 import { parsePaymentRequest, zatoshiOf } from './zip321.js';
 import { CAVE_Z, itemName } from './items.js';
 import * as payCard from './pay.js';
+import { displayName, looksOfficial, officialSet } from './official.js';
 
 export { itemName };
 
@@ -50,6 +52,37 @@ const zecText = (zat) => { const v = BigInt(zat); const f = (v % ZAT).toString()
 const wadText = (raw) => { const v = BigInt(raw); const f = (v % WAD).toString().padStart(18, '0').replace(/0+$/, ''); return `${v / WAD}${f ? `.${f}` : ''}`; };
 /// An amount a site sent, or a parameter error that says which.
 const amountOf = (v, what) => { try { return parseAmount(String(v ?? '')); } catch (e) { throw bad(`${what}: ${e.message}`); } };
+/// A program call's input: hex, at most 16 KiB.
+function programInput(v) {
+  if (v === undefined || v === '') return new Uint8Array();
+  if (typeof v !== 'string' || v.length % 2 !== 0 || !/^[0-9a-f]*$/.test(v)) throw bad('input must be lowercase hex');
+  if (v.length / 2 > mk.MAX_CALL_INPUT) throw bad('input is at most 16 KiB');
+  return unhex(v);
+}
+
+/// What a call attaches: `[{ asset, amount }]`, each asset once, above nothing.
+function programAttach(v) {
+  if (v === undefined) return [];
+  if (!Array.isArray(v) || v.length > mk.MAX_ATTACH) throw bad(`attach is a list of at most ${mk.MAX_ATTACH} { asset, amount }`);
+  const seen = new Set();
+  return v.map((a) => {
+    if (!a || !isHex(a.asset) || seen.has(a.asset)) throw bad('each attachment names a different asset (64 hex characters)');
+    seen.add(a.asset);
+    const amount = amountOf(a.amount, 'attach amount');
+    if (amount <= 0n) throw bad('an attachment must be above nothing');
+    return { asset: a.asset, amount };
+  });
+}
+
+/// A program's own words, shown as text: from hex, printable ASCII only.
+const programMessage = (h) => {
+  const s = typeof h === 'string' && /^[0-9a-f]*$/.test(h) ? String.fromCharCode(...unhex(h)) : '';
+  return s.replace(/[^\x20-\x7e]/g, '?').slice(0, 96) || 'no reason given';
+};
+
+/// A site's label for what it asks: printable ASCII, at most 40 characters.
+const safeLabel = (s) => s.replace(/[^\x20-\x7e]/g, '').trim().slice(0, 40);
+
 const NO_ZEC = 'This wallet has no Zcash keys on this device yet. Open Nap, choose Zcash, add your Zcash wallet, then try again.';
 const isHex = (v) => typeof v === 'string' && /^[0-9a-f]{64}$/.test(v);
 
@@ -99,6 +132,18 @@ const teamRule = (z) => (z?.rule === 'weighted' ? `the team's account casts ${Nu
 
 /// This wallet's items of `collection`, as the DAO's member proofs: refused
 /// when it holds none, so a site learns only that this wallet is not a member.
+/// What a vote card says a proposal is: the chain holds only its text's
+/// SHA-256, so the words are shown only when the site hands them over and
+/// they hash to exactly that (NAP-6). Otherwise the card says it cannot show
+/// them, and the vote is marked danger: a site could describe proposal #N as
+/// anything.
+export function proposalText(hash, given) {
+  if (typeof given === 'string' && given && hex(sha256(new TextEncoder().encode(given))) === String(hash)) {
+    return { text: given, danger: false };
+  }
+  return { text: 'Nap cannot show this proposal\'s text. Read it on the DAO page before you vote.', danger: true };
+}
+
 async function daoItems(ctx, collection) {
   const h = await holdings(ctx);
   const mine = h.held.map((note) => ({ note, item: h.items.get(note.asset) })).filter((x) => x.item?.collection === collection && BigInt(x.note.amount) === mk.ITEM_UNIT);
@@ -198,14 +243,18 @@ async function namer(ctx, market) {
   // Lending receipts, named from the asset they are a share of.
   const receipts = new Map([[ctx.config.zecAsset, 'ZEC.zy'], ...bridged.map((x) => [x.asset, ledger.bridgedName(ctx.config, x)])]
     .map(([u, n]) => [hex(mk.lendAsset(unhex(u))), `l${n}`]));
+  const official = officialSet(ctx.config.chain);
   return (a) => {
     if (a === ctx.config.zecAsset) return 'ZEC.zy';
+    if (official.has(a)) return official.get(a);
     const b = bridged.find((x) => x.asset === a);
     if (b) return ledger.bridgedName(ctx.config, b);
     if (receipts.has(a)) return receipts.get(a);
     const c = (market.curves || []).find((x) => x.token === a);
     const meta = c && isHex(c.meta) ? mk.decodeMeta(c.meta) : null;
-    return meta?.symbol || `${a.slice(0, 8)}…`;
+    // A launch ticker is anyone's pick: one that could pass for an official
+    // coin shows as the short address, marked unverified.
+    return displayName(ctx.config.chain, a, meta?.symbol) || `${a.slice(0, 8)}…`;
   };
 }
 
@@ -401,6 +450,58 @@ export async function submitPayCancel(ctx, s) {
 /// without a card; 'write' after the holder approves its card. A read that
 /// names a `scope` (connect-grants.js) also waits for the holder to allow
 /// that scope to the site, once.
+// ---------------------------------------------------------------------------
+// Signing what was approved (S13).
+// ---------------------------------------------------------------------------
+
+/// Labels for ids, and the official set. Official is by exact address only
+/// (DECISIONS §66.16): the set shipped in official.js and the config's ZEC,
+/// and the lending receipts of those. A coin's name from its launch is a
+/// label anyone can pick: shown (cleaned) beside the address, never badged.
+async function signLabels(ctx) {
+  const market = await ledger.call(ctx.config, 'zyn_market').catch(() => ({}));
+  // The set Nap ships, and the ZEC of its own config: never the node's
+  // list (WAL-6).
+  const official = officialSet(ctx.config.chain);
+  official.set(ctx.config.zecAsset, 'ZEC.zy');
+  official.set(hex(mk.lendAsset(unhex(ctx.config.zecAsset))), 'lZEC.zy');
+  const coin = (a) => {
+    const c = (market?.curves || []).find((x) => x.token === a);
+    const meta = c && isHex(c.meta) ? mk.decodeMeta(c.meta) : null;
+    return meta?.symbol && !looksOfficial(meta.symbol) ? meta.symbol : undefined;
+  };
+  return { name: (a) => official.get(a) ?? coin(a), official: (a) => official.has(a) };
+}
+
+/// The reviewer a host runs a site's approved request under: before Nap
+/// signs any intent, `ask(card)` is shown every typed field of those exact
+/// bytes (`card`: `{ title, rows, text, note, danger }`, `rows` structured,
+/// `text` as `[label, text]`) and must answer true. A retry that only took
+/// Nap's next nonce is not asked again. A note sent back to the holder that
+/// would not open with their key is refused outright.
+export async function signReviewer(ctx, ask) {
+  const labels = await signLabels(ctx);
+  let approved = null;
+  return async (bytes, validUntilEpoch) => {
+    let typed;
+    try { typed = typedIntent(bytes); } catch (e) { throw new ProviderError(ERR.REJECTED, `${e.message}. Nothing was signed.`); }
+    const problem = ownNotesProblem(bytes, ctx.identity.accountHex, ctx.identity.viewing, openNote);
+    if (problem) throw new ProviderError(ERR.REJECTED, problem);
+    const key = withoutNonce(typed);
+    if (approved === key) return;
+    const shown = describe(typed, { me: ctx.identity.accountHex, ...labels, validUntilEpoch });
+    const card = {
+      title: `Sign: ${shown.title}`,
+      rows: shown.rows,
+      text: shown.rows.map((r) => [r.label, rowText(r)]),
+      note: 'These are the fields Nap signs, read from the intent itself. Each address is shown in full; only an exact official address is marked official.',
+      danger: unknownProgram(shown),
+    };
+    if (!(await ask(card))) throw new ProviderError(ERR.REJECTED, 'The holder did not sign the intent');
+    approved = key;
+  };
+}
+
 export const METHODS = {
   nap_connect: { kind: 'connect' },
   nap_session: { kind: 'session' },
@@ -1131,6 +1232,109 @@ export const METHODS = {
     },
   },
 
+  // ------------------------------------------------------------- programs
+  // A site asks Nap to call a program (objectvm::programs, DECISIONS §197).
+  // Nap reads the program's record from the chain itself and signs for the
+  // code it runs now. What the call attaches is the most it can take from
+  // this wallet: a program never reaches any other note. What it pays back
+  // waits as claims under the call's nonce, which Nap collects.
+
+  zyn_programInfo: {
+    kind: 'public',
+    run: async (ctx, p) => {
+      if (!isHex(p.program)) throw bad('program must be 64 hex characters');
+      return ledger.call(ctx.config, 'zyn_program', { program: p.program });
+    },
+  },
+
+  zyn_programView: {
+    kind: 'public',
+    run: async (ctx, p) => {
+      if (!isHex(p.program)) throw bad('program must be 64 hex characters');
+      const input = programInput(p.input);
+      const r = await ledger.call(ctx.config, 'zyn_view', { program: p.program, input: hex(input) });
+      if (r?.failed) throw bad(`The program refused: ${programMessage(r.failed.message)}`);
+      return { output: r.output, cycles: r.cycles };
+    },
+  },
+
+  zyn_programCall: {
+    kind: 'write',
+    async prepare(ctx, p) {
+      if (!isHex(p.program)) throw bad('program must be 64 hex characters');
+      const input = programInput(p.input);
+      const attach = programAttach(p.attach);
+      const maxCycles = p.maxCycles === undefined ? 5_000_000 : Number(p.maxCycles);
+      if (!Number.isSafeInteger(maxCycles) || maxCycles < 1 || maxCycles > 50_000_000) throw bad('maxCycles must be a whole number from 1 to 50,000,000');
+      const rec = await ledger.call(ctx.config, 'zyn_program', { program: p.program });
+      if (!rec || !isHex(rec.code)) throw bad('There is no program at that address on this chain');
+      const terms = await ledger.call(ctx.config, 'zyn_programTerms');
+      if (!terms || !isHex(terms.fee_asset) || !isInt(terms.cycle_price)) throw bad('Programs are not open on this chain');
+      if (maxCycles > terms.max_cycles) throw bad(`maxCycles is above this chain's limit of ${terms.max_cycles}`);
+      // The cycle budget is paid up front; what it does not use comes back.
+      const budgetFee = BigInt(maxCycles) * BigInt(terms.cycle_price);
+      // A site that names the code it expects is refused if the program's
+      // admin changed it since: the holder approves the code they were shown.
+      if (p.code !== undefined && p.code !== rec.code) throw bad('That program\'s code is not the code the site expected. Nothing was signed.');
+      const name = await namer(ctx, await ledger.call(ctx.config, 'zyn_market').catch(() => ({})));
+      // Everything the notes pay, per asset: the attachments and the budget.
+      const owed = new Map(attach.map((a) => [a.asset, a.amount]));
+      if (budgetFee > 0n) owed.set(terms.fee_asset, (owed.get(terms.fee_asset) ?? 0n) + budgetFee);
+      for (const [asset, amount] of owed) await mustHold(ctx, asset, amount, name(asset));
+      const short = (h) => `${h.slice(0, 8)}…${h.slice(-4)}`;
+      const site = typeof p.title === 'string' && p.title.trim() ? safeLabel(p.title) : null;
+      return {
+        title: site ? `Run "${site}" on a program` : 'Run a program',
+        // Value leaves this wallet only through what is attached; a program
+        // whose admin can swap its code is worth a second look when it does.
+        danger: attach.length > 0 && rec.upgradable !== false,
+        rows: [
+          ['Program', p.program],
+          ['Code', rec.code],
+          ['Code can change', rec.upgradable === false ? 'no: it is fixed' : 'yes: its admin can replace it'],
+          ['You attach', attach.length ? attach.map((a) => `${wadText(a.amount)} ${name(a.asset)} · ${short(a.asset)}`).join('; ') : 'nothing'],
+          ['Most this can take', attach.length ? 'what you attach, and nothing else' : 'nothing'],
+          ['Cycles', budgetFee > 0n ? `up to ${maxCycles.toLocaleString('en-US')}, at most ${wadText(budgetFee)} ${name(terms.fee_asset)}; what it does not use comes back` : `up to ${maxCycles.toLocaleString('en-US')}, free on this chain`],
+          ['Input', input.length ? `${input.length} bytes` : 'none'],
+        ],
+        note: 'Nap cannot read what a program does. It can keep what you attach, never more. If it fails you pay only for the cycles it used and everything else comes back. Anything it pays you arrives as claims that Nap collects.',
+        run: async () => {
+          const h = await holdings(ctx);
+          const taken = new Set();
+          const inputs = [], change = [];
+          for (const [asset, amount] of owed) {
+            const f = mk.fund(ctx.identity, h.held, unhex(asset), amount, taken);
+            inputs.push(...f.inputs);
+            change.push(...f.change);
+          }
+          const { nonce, result } = await ledger.submitFreshResult(ctx.config, ctx.identity, (n) => mk.callIntent({
+            caller: ctx.identity.account, codeHash: unhex(rec.code), target: unhex(p.program), input,
+            attach: attach.map((a) => ({ asset: unhex(a.asset), amount: a.amount })), nonce: n, maxCycles: BigInt(maxCycles), inputs, change,
+          }));
+          const items = result?.receipts_json?.items || [];
+          const called = items.find((r) => r.type === 'Called');
+          const failed = items.find((r) => r.type === 'CallFailed');
+          const charged = items.find((r) => r.type === 'ProgramCharged');
+          const events = items.filter((r) => r.type === 'ProgramEvent').map((e) => ({ program: e.program, topic: e.topic, data: e.data }));
+          // Collect what came back now: what the program paid, and the unused
+          // budget (or, if it failed, all but the cycles it burned). The ids
+          // derive from this call's nonce, which only this wallet holds.
+          const ids = [...mk.claimIds(mk.callSource(ctx.identity.account, nonce)), ...mk.refundIds(ctx.identity.account, nonce)].map(hex);
+          const back = await ledger.call(ctx.config, 'zyn_claims', { ids: ids.join(',') }).catch(() => []);
+          const mine = Array.isArray(back) ? back.filter((c) => ids.includes(c.id)) : [];
+          for (let i = 0; i < mine.length; i += ledger.PER_CLAIM) {
+            await ledger.submitIntent(ctx.config, ctx.identity, mk.claimIntent(mk.redeem(ctx.identity, mine.slice(i, i + ledger.PER_CLAIM))));
+          }
+          if (failed) {
+            const paid = charged ? `${wadText(BigInt(charged.fee))} ${name(terms.fee_asset)} for its cycles` : 'nothing';
+            throw new ProviderError(ERR.REJECTED, `The program refused: ${programMessage(failed.message)}. You paid ${paid}; the rest came back.`);
+          }
+          return { output: called?.output ?? '', cycles: called?.cycles ?? 0, fee: charged?.fee ?? '0', events, collected: mine.length };
+        },
+      };
+    },
+  },
+
   zec_pay: {
     kind: 'write',
     async prepare(ctx, p) {
@@ -1205,7 +1409,7 @@ export const METHODS = {
       if (key === 'zec') {
         const r = await ledger.call(ctx.config, 'zyn_depositAddress', { account: ctx.identity.accountHex });
         if (typeof r?.address !== 'string') throw bad('The node has no deposit address for this account yet');
-        return { key, address: r.address };
+        return { key, address: bridges.pinDepositAddress(ctx.config, ctx.identity.accountHex, r.address) };
       }
       const b = bridges.bridgesOf(ctx.config).find((x) => x.key === key);
       if (!b) throw bad(`No ${key.toUpperCase() || 'such'} bridge on this network`);
@@ -1252,19 +1456,24 @@ export const METHODS = {
       const to = String(p?.to || '').trim();
       const amount = amountOf(p?.amount, 'amount');
       const st = await bridges.bridgeState(ctx.config);
-      const fee = (amount * st.bps) / 10_000n;
+      // The fee on the card is the fee signed (RED-WEB-2): read once, held to
+      // Nap's ceiling, and passed to the withdrawal as approved.
+      let bps;
+      try { bps = bridges.checkFeeBps(key === 'zec' ? await bridges.bridgeFeeBps(ctx.config) : st.bps); } catch (e) { throw bad(e.message); }
+      const fee = (amount * bps) / 10_000n;
+      const feeRow = (symbol) => ['Bridge fee', `${wadText(fee)} ${symbol} (${Number(bps) / 100}%)`];
       if (key === 'zec') {
         if (!to.startsWith(ctx.config.zcashPrefix) && !/^t[mu]?[1-9A-HJ-NP-Za-km-z]{30,40}$/.test(to)) throw bad('That is not a Zcash address for this network');
         await mustHold(ctx, ctx.config.zecAsset, amount + fee, 'ZEC.zy');
         return {
           title: 'Withdraw ZEC',
           danger: true,
-          rows: [['You send', `${wadText(amount)} ZEC.zy`], ['Bridge fee', `${wadText(fee)} ZEC.zy`], ['To', to]],
+          rows: [['You send', `${wadText(amount)} ZEC.zy`], feeRow('ZEC.zy'), ['To', to]],
           note: 'Paid from the vault once two custodians sign; the Zcash network fee comes out of the amount. A shielded address keeps the payout private.',
           run: async () => {
             const h = await holdings(ctx);
             // `exit`: the commitment its holder follows it by (ZynScan /api/exit).
-            return { ok: true, exit: await bridges.withdrawZec(ctx.config, ctx.identity, h.held, to, wadText(amount)) };
+            return { ok: true, exit: await bridges.withdrawZec(ctx.config, ctx.identity, h.held, to, wadText(amount), bps) };
           },
         };
       }
@@ -1275,11 +1484,11 @@ export const METHODS = {
       return {
         title: `Withdraw ${b.symbol}`,
         danger: true,
-        rows: [['You send', `${wadText(amount)} ${b.zy}`], ['Bridge fee', `${wadText(fee)} ${b.zy}`], ['To', to], ['On', b.chainName]],
+        rows: [['You send', `${wadText(amount)} ${b.zy}`], feeRow(b.zy), ['To', to], ['On', b.chainName]],
         note: `${b.chainName} will show this address receiving the amount from the vault${b.safe ? '; the Safe owners approve each payout, which can take hours' : b.multisig ? "; the multisig's owners approve each payout, which can take hours" : ''}.`,
         run: async () => {
           const h = await holdings(ctx);
-          return { ok: true, exit: await bridges.bridgeOut(ctx.config, ctx.identity, h.held, b, to, amount, st.bps) };
+          return { ok: true, exit: await bridges.bridgeOut(ctx.config, ctx.identity, h.held, b, to, amount, bps) };
         },
       };
     },
@@ -1307,6 +1516,9 @@ export const METHODS = {
   /// its holder can open it later and nobody else can match it to the deposit.
   zyn_receiptHash: {
     kind: 'read',
+    // Asked for any commitment, the answer says whether that deposit is this
+    // wallet's (NAP-5): the same link the notes card is about.
+    scope: 'notes',
     async run(ctx, p) {
       if (!isHex(p?.commitment)) throw bad('commitment: 64 hex characters');
       const chain = String(p?.chain || '');
@@ -1606,10 +1818,12 @@ export const METHODS = {
       const pays = prop.pay ? `${wadText(BigInt(prop.pay.amount))} ${await quoteName(ctx, prop.pay.asset)} to ${shortHex(prop.pay.to)}` : 'nothing';
       const word = { back: 'Back', yes: 'Vote yes on', no: 'Vote no on' }[p.choice];
       const zyn = prop.track === 'zyn';
+      const shown = proposalText(prop.text, p.text);
       return {
         title: `${word} ${zyn ? 'Zyn ' : ''}proposal #${id}`,
+        danger: shown.danger,
         rows: [
-          ['Text', `hash ${prop.text.slice(0, 16)}…`],
+          ['Text', shown.text],
           zyn ? ['Team vote', `${teamRule(dao.zyn)}; so far ${prop.team === 'none' || !prop.team ? 'not cast' : prop.team}`] : ['Treasury pays', pays],
           ['Items', `${mine.length} of yours, one vote each; any that voted before are skipped`],
         ],

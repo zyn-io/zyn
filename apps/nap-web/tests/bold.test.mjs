@@ -59,14 +59,14 @@ test('a token that would take a coin\'s key, or has no asset id, is left out', (
 test('the chain\'s BOLD row is named BOLD.zy; ETH stays ETH.zy', () => {
   assert.equal(bridgedName(testnet, { asset: BOLD_ZY, network: 'eip155:11155111', origin: TEST_BOLD.slice(2).toLowerCase(), decimals: 18 }), 'BOLD.zy');
   assert.equal(bridgedName(testnet, { asset: ETH_ZY, network: 'eip155:11155111', origin: '', decimals: 18 }), 'ETH.zy');
-  // The same contract on another chain is not this BOLD.
-  assert.match(bridgedName(testnet, { asset: 'aa'.repeat(32), network: 'eip155:1', origin: TEST_BOLD.slice(2).toLowerCase(), decimals: 18 }), /^d58c9e3e…\.zy$/);
+  // The same contract on another chain is not this BOLD, and gets no .zy name (WAL-6).
+  assert.equal(bridgedName(testnet, { asset: 'aa'.repeat(32), network: 'eip155:1', origin: TEST_BOLD.slice(2).toLowerCase(), decimals: 18 }), 'aaaaaaaa… (unverified bridged)');
 });
 
 // ------------------------------------------------------------- Nap Connect
 
 const identity = deriveIdentity('abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon art');
-const config = { ...testnet, rpcUrl: 'http://chain.test/' };
+const config = { ...testnet, rpcUrl: 'https://chain.test/' };
 const ctx = { config, identity };
 store.set(`nap.market.n.${config.chain}.${identity.accountHex}`, '1');
 let bridged = [];

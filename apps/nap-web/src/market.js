@@ -123,6 +123,26 @@ export const commitId = (buyer, nonce) => id('objectvm.commit.v1', buyer, nonce)
 export const liquidityId = (provider, nonce) => id('objectvm.liquidity.v1', provider, nonce);
 export const claimId = (source, k) => id('objectvm.claim.v1', source, new Uint8Array([k]));
 
+// Programs (`objectvm::programs`, DECISIONS §197): code anyone deploys. Nap
+// calls one for the holder: what the call attaches is the most it can take,
+// and what the program pays back waits under the call's nonce.
+export const CALL_TAG = 92;
+export const programCodeHash = (code) => id('objectvm.program.code.v1', code);
+/// The `program` a call into code `codeHash` names: `program::of_code`.
+export const callProgram = (codeHash) => leaf(te.encode('zyn.program.code.v1'), codeHash);
+export const programAddress = (creator, salt) => id('objectvm.program.v1', creator, salt);
+export const programAsset = (program, tag) => id('objectvm.program.asset.v1', program, tag);
+export const callSource = (caller, nonce) => id('objectvm.program.call.v1', caller, nonce);
+/// Where a call's unused cycle budget comes back (and, if it failed, all
+/// but the cycles it burned): claims k = 0.. per asset in byte order.
+export const callRefundSource = (caller, nonce) => id('objectvm.program.refund.v1', caller, nonce);
+export const MAX_REFUNDS = 9;
+export const refundIds = (caller, nonce) => Array.from({ length: MAX_REFUNDS }, (_, k) => claimId(callRefundSource(caller, nonce), k));
+export const payId = (program, account, reference) => id('objectvm.program.pay.v1', program, account, reference);
+/// The most input one call takes, and attachments.
+export const MAX_CALL_INPUT = 16 * 1024;
+export const MAX_ATTACH = 8;
+
 function inputs(list) {
   const parts = [u32be(list.length)];
   for (const i of list) parts.push(i.commitment, i.nullifier);
@@ -508,6 +528,14 @@ export const lendRemoveCollateralIntent = (o) => concatBytes(
 );
 
 /// Anyone adding to a pool's insurance (§160): no shares, no claim back.
+/// A call into a program: `objectvm::Op::Call` (tag 92). `codeHash` is the
+/// code the target runs, read from the chain; the call is signed for it.
+export const callIntent = (o) => concatBytes(
+  new Uint8Array([CALL_TAG]), o.caller, callProgram(o.codeHash), o.target, u32be(o.input.length), o.input,
+  u32be(o.attach.length), ...o.attach.flatMap((a) => [a.asset, i128Bytes(a.amount)]),
+  o.nonce, u64be(o.maxCycles), inputs(o.inputs), outputs(o.change),
+);
+
 export const lendInsureIntent = (o) => concatBytes(
   new Uint8Array([TAG.lendInsure]), o.donor, prog('lendInsure'), o.asset, i128Bytes(o.amount), inputs(o.inputs), outputs(o.change),
 );
