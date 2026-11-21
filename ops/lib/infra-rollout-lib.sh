@@ -451,7 +451,11 @@ out=/root/zyn-rollout-backup-$name.tgz
 [ ! -e "$out" ] || { echo "EXISTS $out $(sha256sum "$out" | cut -d" " -f1)"; exit 0; }
 umask 077
 paths=""
-for p in "$@"; do [ -e "$p" ] && paths="$paths $p"; done
+# unit:<name> is that unit's own file (a unit like zynscan keeps its env there).
+for p in "$@"; do
+  case $p in unit:*) p=$(systemctl show -p FragmentPath --value "${p#unit:}" 2>/dev/null || true) ;; esac
+  [ -n "$p" ] && [ -e "$p" ] && paths="$paths $p"
+done
 [ -n "$paths" ] || { echo "FAIL nothing to back up for $name"; exit 1; }
 # The journal is on every mirror and is large: the state beside it is what matters.
 # A live sequencer writes its files while they are read. Each is written whole

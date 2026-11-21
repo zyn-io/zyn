@@ -776,7 +776,7 @@ phase0() {
     info=$(ro "$h" "$R_PROBE_UNIT" "$u" ZYN_CUSTODY_SHARE ZYN_REPLICA_DIR) || die "cannot read $e for its backup"
     # shellcheck disable=SC2046
     mut "$h" "back up $u (env$( [ -n "$(kv env.ZYN_CUSTODY_SHARE "$info")" ] && echo ", policy files and public.bin; never the share"))" "$R_BACKUP" "$STAMP-$u" \
-      $(kv envfiles "$info" | tr ',' ' ') $(kv env.ZYN_CUSTODY_SHARE "$info") $(kv env.ZYN_REPLICA_DIR "$info") || die "the backup of $u on $h failed"
+      $(kv envfiles "$info" | tr ',' ' ') $(kv env.ZYN_CUSTODY_SHARE "$info") $(kv env.ZYN_REPLICA_DIR "$info") "unit:$u" || die "the backup of $u on $h failed"
   done
   # Every later apply runs as a transient unit started from an ssh session
   # that then ends (on WSL, wsl.exe returns too). Prove on each host that such
