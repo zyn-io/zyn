@@ -3,10 +3,10 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Zyn — applications for private ZEC</title>
-  <meta name="description" content="Zyn is an application execution layer built for Zcash. It runs deterministic application state machines, batches their activity, and anchors state commitments to Zcash.">
+  <title>Zyn — the app layer for shielded ZEC</title>
+  <meta name="description" content="Zyn is the app layer for shielded ZEC: swap, lend, launch and collect with ZEC from a shielded address. Operator-run; who holds and trades what is not published.">
   <meta name="theme-color" content="#06110E">
-  <meta property="og:title" content="Zyn — Private finance for every asset, powered by Zcash.">
+  <meta property="og:title" content="Zyn — Private finance for ZEC holders.">
   <meta property="og:description" content="An application execution layer built for Zcash: a wallet, lending, a market, a launchpad, a collection and bridges, with the trust model stated up front.">
   <meta property="og:image" content="https://zyn-network.com/assets/og.png">
   <meta property="og:type" content="website">
@@ -45,8 +45,8 @@
     </div>
 
     <div class="hero-copy">
-      <h1 data-cubes="hero"><span class="line">Private finance</span> <span class="line">for every asset,</span> <span class="line jade">powered</span> <span class="line jade">by Zcash.</span></h1>
-      <p class="lede">Swap, lend, launch, collect and bridge with ZEC. Zyn runs the apps in batches and anchors the results to Zcash.</p>
+      <h1 data-cubes="hero"><span class="line">Private finance</span> <span class="line">for</span> <span class="line jade">ZEC holders.</span></h1>
+      <p class="lede">Swap, lend, launch, collect and bridge with ZEC from a shielded address. Zyn runs the apps in batches and anchors to Zcash when ZEC moves in or out.</p>
       <p class="actions">
         <a class="button" href="https://lend.zyn-network.com/">Try ZECfi</a>
         <a class="quiet" href="#trust">What you are trusting <span aria-hidden="true">↓</span></a>
@@ -60,7 +60,7 @@
     <section id="strata" class="strata">
       <div class="strata-copy">
         <h2 data-cubes="section">Sealed on Zyn.<br>Anchored in Zcash.</h2>
-        <p>Every epoch seals the ledger into one state root, laid down on top of the last. The operator writes those roots into ordinary Zcash transactions, so each anchored layer is pinned to a Zcash block that anyone can look up. Every ZEC withdrawal carries one; otherwise one goes out at most once a day.</p>
+        <p>Every epoch seals the ledger into one state root, laid down on top of the last. The operator writes those roots into ordinary Zcash transactions, so each anchored layer is pinned to a Zcash block that anyone can look up. A ZEC deposit or withdrawal asks for one; a quiet ledger goes without.</p>
         <div class="switch" role="tablist" aria-label="Network">
           <button role="tab" aria-selected="true" data-net="testnet">Testnet</button>
           <button role="tab" aria-selected="false" data-net="mainnet">Mainnet</button>
@@ -214,7 +214,7 @@
           </details>
           <details class="qa">
             <summary>What does anchored mean?</summary>
-            <p>Each sealed epoch has a state root. The operator writes that root into an ordinary Zcash transaction, so it is timestamped in a Zcash block anyone can look up, and it cannot later be rewritten without contradicting that block. Zcash stores the commitment; it does not check the state behind it. The anchor rides in the same transaction as a ZEC withdrawal's payout; with no withdrawals, one goes out at most once a day, paid from the operator's fee reserve.</p>
+            <p>Each sealed epoch has a state root. The operator writes that root into an ordinary Zcash transaction, so it is timestamped in a Zcash block anyone can look up, and it cannot later be rewritten without contradicting that block. Zcash stores the commitment; it does not check the state behind it. The anchor rides in the same transaction as a ZEC withdrawal's payout, and a deposit asks for one too; with no ZEC moving, none goes out.</p>
           </details>
           <details class="qa">
             <summary>What if the operator stops or refuses my transaction?</summary>

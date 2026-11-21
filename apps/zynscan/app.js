@@ -27,6 +27,7 @@ async function solanaRef(sig) {
 const short = (h, n = 8) => (isHex(h) ? `${h.slice(0, n)}…${h.slice(-4)}` : esc(h));
 const hash = (h) => `<span class="hash" title="${esc(h)}">${short(h)}</span>`;
 const num = (n) => (typeof n === 'number' ? n.toLocaleString('en-US') : '—');
+const utc = (secs) => (typeof secs === 'number' ? new Date(secs * 1000).toISOString().replace('T', ' ').replace(/\.\d+Z$/, ' UTC') : '—');
 const WAD = 10n ** 18n;
 
 function ago(t) {
@@ -106,6 +107,8 @@ function detail(t) {
   if (d.root) parts.push(`root ${hash(d.root)}`);
   if (d.items !== undefined) parts.push(`${num(d.items)} in order`);
   if (d.burn) parts.push(`burn ${hash(d.burn)}`);
+  // The operator's clocks: the time each post moved the clock to.
+  if (d.at !== undefined && (t.kind === 'Pay clock' || t.kind === 'Lending clock')) parts.push(esc(utc(d.at)));
   // Sale credit (§182): the team's funding and a burn's credit, in ZEC.
   if (d.amount !== undefined && (t.kind === 'Sale credit funded' || t.kind === 'Burn credited')) parts.push(`${wad(d.amount)} ZEC`);
   if (d.coin) parts.push(`<b>${esc(d.coin)}</b>`);
@@ -249,6 +252,45 @@ async function payoutLink(d, sig) {
   return hash(d.payout);
 }
 
+/// A lock or vesting grant by id: its public terms and the releases it has
+/// made. The API never serves a payer or a destination, so neither shows.
+/// Amounts at full precision and the same words as the Zyn Pay lock page.
+function lockView(l) {
+  const states = { active: 'Active', unfunded: 'Waiting for payment', ended: 'Ended', cancelled: 'Stopped' };
+  const planned = l.periods == null ? null : l.index + l.periods;
+  const every = planned === 1 ? 'once' : l.every?.months != null ? `every ${l.every.months === 1 ? 'month' : `${num(l.every.months)} months`}` : `every ${l.every?.days === 1 ? 'day' : `${num(l.every?.days)} days`}`;
+  // After a stop, the releases made are all there will be.
+  const total = l.state === 'cancelled' ? num(l.index) : planned == null ? 'until stopped' : num(planned);
+  const state = Object.hasOwn(states, l.state) ? states[l.state] : esc(l.state);
+  const txid = (t) => {
+    if (!t) return '<span class="dim">not yet</span>';
+    return network === 'mainnet'
+      ? `<a href="https://mainnet.zcashexplorer.app/transactions/${esc(t)}" rel="noreferrer" class="mono small">${short(t, 6)}</a>`
+      : hash(t);
+  };
+  const rows = (l.exits || []).map((e) => `<tr><td class="mono">#${num(e.index)}</td><td>${e.kind === 'refund' ? 'refund' : 'release'}</td><td class="mono">${wad(e.amount, 8)} ZEC</td><td>${txid(e.paid_by)}</td></tr>`).join('');
+  return `
+    <nav class="crumbs"><a href="/" data-link>Home</a> / Lock</nav>
+    <section class="panel">
+      <h1>Lock</h1>
+      <dl class="facts">
+        <div class="wide"><dt>Lock</dt><dd>${hash(l.id)}</dd></div>
+        <div><dt>Amount per release</dt><dd class="mono">${wad(l.amount, 8)} ZEC ${every}</dd></div>
+        <div><dt>First release</dt><dd>${utc(l.first_due)}</dd></div>
+        <div><dt>Releases</dt><dd class="mono">${total}</dd></div>
+        <div><dt>Released</dt><dd class="mono">${wad(l.released, 8)} ZEC · ${num(l.index)} paid out</dd></div>
+        <div><dt>Stop</dt><dd>${l.stop === 'payer' ? 'Grantor can stop it' : 'No one can stop it'}</dd></div>
+        <div><dt>State</dt><dd>${state}</dd></div>
+      </dl>
+      <h2>Releases paid</h2>
+      ${rows ? `<div class="scroll"><table><thead><tr><th>Exit</th><th>Kind</th><th>Amount</th><th>Zcash transaction</th></tr></thead><tbody>${rows}</tbody></table></div>` : '<p class="empty">No release has been made yet.</p>'}
+    </section>`;
+}
+
+async function lockPage(id) {
+  return lockView(await get(`/api/lock/${id}`));
+}
+
 async function assetsPage() {
   const { market, status: st } = await get('/api/market');
   const m = market || {};
@@ -340,6 +382,9 @@ function route() {
   if ((m = p.match(/^\/epoch\/(\d+)$/))) return () => epochPage(Number(m[1]));
   if ((m = p.match(/^\/tx\/(\d+)$/))) return () => txPage(Number(m[1]));
   if ((m = p.match(/^\/find\/([^/]+)$/))) return () => findPage(decodeURIComponent(m[1]));
+  if ((m = p.match(/^\/lock\/([0-9a-f]{64})$/))) return () => lockPage(m[1]);
+  // The id may sit in the fragment, where a link from elsewhere keeps it out of requests.
+  if ((m = location.hash.match(/^#\/lock\/([0-9a-f]{64})$/))) return () => lockPage(m[1]);
   if (p === '/assets') return assetsPage;
   return home;
 }
@@ -391,6 +436,7 @@ document.getElementById('search').addEventListener('submit', (e) => {
   search(document.getElementById('q').value);
 });
 window.addEventListener('popstate', render);
+window.addEventListener('hashchange', render);
 
 render();
 // Epochs seal every few seconds when busy: refresh the front page quietly.

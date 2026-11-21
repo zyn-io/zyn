@@ -116,6 +116,7 @@ fn item(r: &Receipt) -> (&'static str, Value) {
         BridgedRegistered { asset } => ("BridgedRegistered", json!({ "asset": h(asset) })),
         DepositWaiting { key, amount } => ("DepositWaiting", json!({ "key": h(key), "amount": f(*amount) })),
         Lent { id } => ("Lent", json!({ "id": h(id) })),
+        Paid { id } => ("Paid", json!({ "id": h(id) })),
         WitnessBonded { witness, bond } => ("WitnessBonded", json!({ "witness": h(witness), "bond": f(*bond) })),
         BondReleased { witness } => ("BondReleased", json!({ "witness": h(witness) })),
         Locked { witness, notes } => ("Locked", json!({ "witness": h(witness), "notes": notes })),

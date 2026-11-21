@@ -689,7 +689,7 @@ fn check_books(vm: &ObjectVm) {
 /// runs on, so a crash leaves either the old state or the new one.
 fn save(dir: &str, chain: u32, vm: &ObjectVm) {
     let path = state_path(dir, chain);
-    let tmp = path.with_extension("tmp");
+    let tmp = zynzapd::object_exit::temp_beside(&path);
     // Synced before the rename, so a crash cannot leave the new name on
     // contents that never reached the disk.
     let wrote = (|| -> std::io::Result<()> {
@@ -781,7 +781,7 @@ fn published_path(dir: &str, chain: u32) -> std::path::PathBuf {
 fn save_published(dir: &str, chain: u32, p: &Published) {
     let out = zynzapd::published_log::encode(&p.outputs, &p.nullifiers);
     let path = published_path(dir, chain);
-    let tmp = path.with_extension("tmp");
+    let tmp = zynzapd::object_exit::temp_beside(&path);
     if std::fs::write(&tmp, out)
         .and_then(|_| std::fs::rename(&tmp, &path))
         .is_err()
@@ -1144,6 +1144,81 @@ fn issued_json(vm: &ObjectVm) -> String {
     format!("{{{}}}", rows.join(","))
 }
 
+/// One Zyn Pay schedule as `zyn_paySchedules` serves it. Never the payer.
+/// `planned`: for a public lock or grant, the releases its terms name (the
+/// intake's `periods`), when this node holds the intake.
+fn pay_schedule_json(id: &[u8; 32], s: &objectvm::pay::Schedule, planned: Option<u32>) -> serde_json::Value {
+    use objectvm::pay::{due_at, Every, ScheduleState};
+    let (unit, count) = match s.every {
+        Every::Days(n) => ("days", n),
+        Every::Months(n) => ("months", n),
+    };
+    // Only a schedule that can still pay has a next due date.
+    let next = match s.state {
+        ScheduleState::Active | ScheduleState::Unfunded => due_at(s.first_due, s.every, s.index),
+        ScheduleState::Ended | ScheduleState::Cancelled => None,
+    };
+    let mut row = serde_json::json!({
+        "id": hex(id),
+        "payee": hex(&s.payee),
+        "asset": hex(&s.asset),
+        "amount": s.amount.0.to_string(),
+        "every": { "unit": unit, "count": count },
+        "firstDue": s.first_due,
+        "nextDue": next,
+        "index": s.index,
+        "remaining": s.remaining,
+        "pot": s.pot.0.to_string(),
+        "reference": hex(&s.reference),
+        "state": match s.state {
+            ScheduleState::Active => "active",
+            ScheduleState::Unfunded => "unfunded",
+            ScheduleState::Ended => "ended",
+            ScheduleState::Cancelled => "cancelled",
+        },
+        "public": s.ext.map(|x| x.public).unwrap_or(false),
+        "stop": s.ext.map(|x| match x.stop {
+            objectvm::pay::Stop::Payer => "payer",
+            objectvm::pay::Stop::Nobody => "nobody",
+        }),
+        "released": (i128::from(s.index) * s.amount.0).to_string(),
+        "exit": s.ext.is_some(),
+    });
+    // A schedule paid out through a vault exit has no Zyn payee, and never
+    // shows where it pays: only that it does.
+    if s.ext.is_some() {
+        if let Some(o) = row.as_object_mut() {
+            o.remove("payee");
+        }
+    }
+    // A public lock or grant also names its payer (the hidden account that
+    // may stop it, zero for none) and how many releases its terms plan, so
+    // a page can say "funded n of planned". `planned` is null when this node
+    // does not hold the intake. Never for a private schedule.
+    if s.ext.is_some_and(|x| x.public) {
+        if let Some(o) = row.as_object_mut() {
+            o.insert("payer".into(), serde_json::json!(hex(&s.payer)));
+            o.insert("planned".into(), serde_json::json!(planned));
+        }
+    }
+    row
+}
+
+/// One Zyn Pay payment as `zyn_payPayments` serves it. Never the payer.
+fn pay_payment_json(id: &[u8; 32], r: &objectvm::pay::PaymentRecord) -> serde_json::Value {
+    serde_json::json!({
+        "id": hex(id),
+        "payee": hex(&r.payee),
+        "asset": hex(&r.asset),
+        "amount": r.amount.0.to_string(),
+        "fee": r.fee.0.to_string(),
+        "refunded": r.refunded.0.to_string(),
+        "refunds": r.refunds,
+        "at": r.at,
+        "reference": hex(&r.reference),
+    })
+}
+
 fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{:02x}", x)).collect()
 }
@@ -1341,6 +1416,22 @@ fn lend_clock_next(time: u64) -> u64 {
     }
 }
 
+/// Zyn Pay is the operator's to switch on: the node posts the pay clock only
+/// with `ZYN_PAY=on`. Until then it never posts, so a chain keeps every root
+/// it had, and pay ops are refused because the clock has not started.
+fn pay_switched_on(v: Option<&str>) -> bool {
+    v.is_some_and(|v| v.trim() == "on")
+}
+
+/// The pay clock's next post, or `None` when it would not move: now on the
+/// first post (that is how the clock leaves 0), then never more than the
+/// ledger's hour past where it stands, so a node back from downtime catches
+/// up an hour per post.
+fn pay_clock_next(last: u64, now: u64) -> Option<u64> {
+    let at = if last == 0 { now } else { now.min(last.saturating_add(objectvm::pay::MAX_PAY_CLOCK_STEP_SECS)) };
+    (at > last).then_some(at)
+}
+
 /// Deposits the vault holds for accounts that have not registered yet.
 static PENDING_ZAT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -1348,6 +1439,1036 @@ static PENDING_ZAT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64:
 /// pick them up, and the file they are also written to.
 static NEW_REVEALS: Mutex<Vec<zynzapd::object_exit::Reveal>> = Mutex::new(Vec::new());
 static REVEALS_PATH: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+
+/// One destination of an intake, held until a deposit funds it: the canonical
+/// address string, what it parses to, and the salt its commitment was made with.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Lodging {
+    address: String,
+    dest: zyn_custody::payout::Destination,
+    salt: [u8; 32],
+}
+
+impl Lodging {
+    fn reveal(&self) -> zynzapd::object_exit::Reveal {
+        zynzapd::object_exit::Reveal { address: self.dest, salt: self.salt }
+    }
+    /// The line `zyn_exitReveal` files: `<address> <salt hex>`.
+    fn line(&self) -> String {
+        format!("{} {}", self.address, hex(&self.salt))
+    }
+}
+
+/// A scheduled-ZEC intake: its terms and the two destinations to reveal to the
+/// settler once a deposit has funded it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PayIntake {
+    terms: objectvm::pay::PayTerms,
+    payout: Lodging,
+    refund: Lodging,
+    /// When the node handed it out, in unix seconds; an unfunded intake
+    /// leaves memory [`INTAKE_EXPIRY_SECS`] later.
+    created: u64,
+}
+
+/// Scheduled-ZEC intakes handed out, by intake id: a deposit to one funds the
+/// lock or vesting grant its terms describe. Loaded at start from
+/// `chain-{chain}.pay-intakes`, one intake per line:
+/// `<terms hex> <payout address> <payout salt hex> <refund address> <refund salt hex> <created>`
+/// (lines written before `<created>` existed have five fields). The bridge
+/// pass reads it under its lock.
+///
+/// An intake with no deposit after [`INTAKE_EXPIRY_SECS`] leaves memory for
+/// `chain-{chain}.pay-intakes.archive` (audit, 27 Oct 2026). Its id stays in
+/// the deposit-accounts register, so a late deposit is still attributed: an
+/// id handed out and not live is looked up in the archive (read line by line
+/// with no lock held), made live again and funded as usual. New intakes are limited at the door ([`IntakeRate`], and a
+/// ceiling on how many are live).
+static PAY_INTAKES: std::sync::OnceLock<Mutex<std::collections::BTreeMap<zyn_vm::spec::AccountId, PayIntake>>> =
+    std::sync::OnceLock::new();
+
+/// The most intakes the node holds in memory.
+const MAX_PAY_INTAKES: usize = 1_000_000;
+
+fn pay_intakes() -> &'static Mutex<std::collections::BTreeMap<zyn_vm::spec::AccountId, PayIntake>> {
+    PAY_INTAKES.get_or_init(|| Mutex::new(std::collections::BTreeMap::new()))
+}
+
+fn pay_intakes_path(dir: &str, chain: u32) -> std::path::PathBuf {
+    std::path::Path::new(dir).join(format!("chain-{chain}.pay-intakes"))
+}
+
+fn pay_archive_path(dir: &str, chain: u32) -> std::path::PathBuf {
+    std::path::Path::new(dir).join(format!("chain-{chain}.pay-intakes.archive"))
+}
+
+/// How long an intake with no deposit stays live: 14 days.
+const INTAKE_EXPIRY_SECS: u64 = 14 * 86_400;
+
+/// How often the node looks for expired intakes, and how often at most it
+/// rewrites the intakes file without the archived ones.
+const INTAKE_EXPIRY_EVERY_SECS: u64 = 3_600;
+const INTAKE_COMPACT_EVERY_SECS: u64 = 86_400;
+
+/// Where the intake files are and how to read them, set once at start.
+struct PayFiles {
+    live: std::path::PathBuf,
+    archive: std::path::PathBuf,
+    /// `chain-{chain}.pay-kept`: one intake id per line (see [`PAY_KEPT`]).
+    kept: std::path::PathBuf,
+    network: zcash_protocol::consensus::Network,
+}
+
+/// Intakes whose deposit the ledger kept whole: below 0.001 ZEC and short
+/// of one release, so no schedule and no exit exist, and the ledger records
+/// nothing a status call could find (the deposit set holds the Zcash txid,
+/// not the intake). The bridge writes the id down when such a PayFund is
+/// credited; `zyn_payIntakeStatus` answers "kept" for it. Bounded by real
+/// deposits, each a Zcash transaction.
+static PAY_KEPT: Mutex<std::collections::BTreeSet<zyn_vm::spec::AccountId>> = Mutex::new(std::collections::BTreeSet::new());
+
+fn pay_kept_path(dir: &str, chain: u32) -> std::path::PathBuf {
+    std::path::Path::new(dir).join(format!("chain-{chain}.pay-kept"))
+}
+
+/// Whether a PayFund for `terms`, just credited, left nothing behind: no
+/// schedule under its id and no exit to its refund. Under the node lock.
+fn pay_fund_kept(vm: &ObjectVm, terms: &objectvm::pay::PayTerms) -> bool {
+    !vm.market.pay.schedules.contains_key(&objectvm::pay::intake_id(terms)) && exits_to(vm, &terms.ext.refund).is_empty()
+}
+
+/// Remember that an intake's deposit was kept: in memory, and appended to
+/// the kept file whole and synced. A failed write is logged; the status then
+/// reads "waiting" after a restart, as it did before this existed.
+fn record_kept(id: &zyn_vm::spec::AccountId) {
+    if !PAY_KEPT.lock().unwrap().insert(*id) {
+        return;
+    }
+    if let Some(files) = PAY_FILES.get() {
+        if let Err(e) = append_whole_lines(&files.kept, &format!("{}\n", hex(id)), |l| l.trim().len() == 64 && unhex(l.trim()).is_some()) {
+            eprintln!("zyn-object-node: could not record kept intake {}: {e}", hex(id));
+        }
+    }
+}
+
+static PAY_FILES: std::sync::OnceLock<PayFiles> = std::sync::OnceLock::new();
+
+/// One writer at a time on the intakes file: an append (a new intake, a
+/// restore) or the daily rewrite. Taken before the intakes lock, never
+/// after it, so the file's IO never runs under the intakes lock that the
+/// node-lock holders (the bridge pass, `zyn_paySchedules`) wait on.
+static PAY_FILE_WRITE: Mutex<()> = Mutex::new(());
+
+/// Debt accounts already looked up in the archive this run: a debt is
+/// checked once, not on every bridge pass.
+static PAY_DEBTS_CHECKED: Mutex<std::collections::BTreeSet<zyn_vm::spec::AccountId>> =
+    Mutex::new(std::collections::BTreeSet::new());
+
+/// Whether an intake was funded: a schedule under its id, or an exit (paid
+/// or not) to either of its destinations.
+fn intake_was_funded(vm: &ObjectVm, id: &zyn_vm::spec::AccountId, i: &PayIntake, exit_to: &impl Fn(&[u8; 32]) -> bool) -> bool {
+    vm.market.pay.schedules.contains_key(id) || exit_to(&i.terms.ext.payout) || exit_to(&i.terms.ext.refund)
+}
+
+/// The intakes created more than [`INTAKE_EXPIRY_SECS`] before `now` with
+/// no deposit: what [`expire_pay_intakes`] moves to the archive. No IO, so
+/// it can run under the node lock and the intakes lock.
+fn expire_intakes(
+    vm: &ObjectVm,
+    live: &std::collections::BTreeMap<zyn_vm::spec::AccountId, PayIntake>,
+    now: u64,
+) -> Vec<PayIntake> {
+    live.iter()
+        .filter(|(_, i)| i.created.saturating_add(INTAKE_EXPIRY_SECS) <= now)
+        .filter(|(id, i)| !intake_was_funded(vm, id, i, &|c| !exits_to(vm, c).is_empty()))
+        .map(|(_, i)| i.clone())
+        .collect()
+}
+
+/// Rewrite the intakes file with `lines` (the live intakes) and the lines
+/// in it that do not decode: a temporary file, synced, renamed over it, and
+/// the directory synced. Takes no lock; the caller holds [`PAY_FILE_WRITE`]
+/// so nothing is appended meanwhile.
+fn compact_intakes(lines: &[String], path: &std::path::Path, network: zcash_protocol::consensus::Network) -> std::io::Result<()> {
+    use std::io::Write as _;
+    // Lines this build cannot decode are carried through unchanged: the
+    // live map never held them, and they may be the only copy of an intake
+    // (audit, 27 Oct 2026). A last line without its newline was never
+    // acknowledged and is not.
+    let old = std::fs::read_to_string(path).unwrap_or_default();
+    let mut body = String::new();
+    for line in old.split_inclusive('\n') {
+        let whole = line.ends_with('\n');
+        let text = line.trim_end_matches('\n');
+        let decodes = parse_intake_line(text, network).is_some();
+        if whole && !text.trim().is_empty() && !decodes {
+            body.push_str(line);
+        }
+    }
+    for l in lines {
+        body.push_str(l);
+        body.push('\n');
+    }
+    let tmp = zynzapd::object_exit::temp_beside(path);
+    let mut f = std::fs::File::create(&tmp)?;
+    f.write_all(body.as_bytes())?;
+    f.sync_all()?;
+    std::fs::rename(&tmp, path)?;
+    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+        std::fs::File::open(dir)?.sync_all()?;
+    }
+    Ok(())
+}
+
+/// The archived intakes among `wanted`, read from the archive line by line
+/// and stopping once all are found. Takes no lock: the archive can be large,
+/// and nothing else waits on this read.
+fn find_archived(
+    archive: &std::path::Path,
+    network: zcash_protocol::consensus::Network,
+    wanted: &std::collections::BTreeSet<zyn_vm::spec::AccountId>,
+) -> Vec<PayIntake> {
+    use std::io::BufRead as _;
+    let mut found = Vec::new();
+    if wanted.is_empty() {
+        return found;
+    }
+    let Ok(f) = std::fs::File::open(archive) else {
+        return found;
+    };
+    let mut seen = std::collections::BTreeSet::new();
+    for line in std::io::BufReader::new(f).lines() {
+        let Ok(line) = line else {
+            break;
+        };
+        // The terms alone say whose line it is; the addresses are parsed
+        // only for a match.
+        let Some(terms) = line
+            .split_whitespace()
+            .next()
+            .and_then(unhex)
+            .and_then(|b| objectvm::pay::decode_terms(&mut zyn_vm::read::Decoder::new(&b)))
+        else {
+            continue;
+        };
+        let id = objectvm::pay::intake_id(&terms);
+        if wanted.contains(&id) && !seen.contains(&id) {
+            if let Some(i) = parse_intake_line(&line, network) {
+                seen.insert(id);
+                found.push(i);
+                if seen.len() == wanted.len() {
+                    break;
+                }
+            }
+        }
+    }
+    found
+}
+
+/// Make archived intakes live again, for deposits that reached them late:
+/// each line is appended to the intakes file whole and synced, and the
+/// intake is back in `live` with a fresh `created`. One already live is
+/// left as it is. Run under [`PAY_FILE_WRITE`]; `live` is locked only to
+/// check and to insert, never across the write. Returns how many came back.
+fn restore_intakes(
+    found: Vec<PayIntake>,
+    live: &Mutex<std::collections::BTreeMap<zyn_vm::spec::AccountId, PayIntake>>,
+    files: &PayFiles,
+    now: u64,
+) -> usize {
+    let mut n = 0;
+    for mut i in found {
+        let id = objectvm::pay::intake_id(&i.terms);
+        if live.lock().unwrap().contains_key(&id) {
+            continue;
+        }
+        i.created = now;
+        // Live again in memory even if the intakes file cannot take the line:
+        // a deposit has reached it, and its reveals must reach the settler
+        // this run. The archive still holds the line, and the start-up
+        // reconciliation looks there for funded intakes.
+        if let Err(e) = append_whole_lines(&files.live, &format!("{}\n", intake_line(&i)), |l| parse_intake_line(l, files.network).is_some()) {
+            eprintln!("zyn-object-node: archived intake {} is live again in memory only: {e}", hex(&id));
+        } else {
+            eprintln!("zyn-object-node: a deposit reached archived intake {}; it is live again", hex(&id));
+        }
+        live.lock().unwrap().insert(id, i);
+        n += 1;
+    }
+    n
+}
+
+/// The archived intakes `funded` accepts, read line by line with no lock
+/// held: at start, the ones a schedule or an unpaid exit names, which a race
+/// between expiry and a credit can leave in the archive (final review m2).
+fn archived_funded(
+    archive: &std::path::Path,
+    network: zcash_protocol::consensus::Network,
+    funded: impl Fn(&zyn_vm::spec::AccountId, &objectvm::pay::PayTerms) -> bool,
+) -> Vec<PayIntake> {
+    use std::io::BufRead as _;
+    let Ok(f) = std::fs::File::open(archive) else {
+        return Vec::new();
+    };
+    let mut seen = std::collections::BTreeSet::new();
+    let mut out = Vec::new();
+    for line in std::io::BufReader::new(f).lines() {
+        let Ok(line) = line else {
+            break;
+        };
+        let Some(terms) = line
+            .split_whitespace()
+            .next()
+            .and_then(unhex)
+            .and_then(|b| objectvm::pay::decode_terms(&mut zyn_vm::read::Decoder::new(&b)))
+        else {
+            continue;
+        };
+        let id = objectvm::pay::intake_id(&terms);
+        if funded(&id, &terms) && seen.insert(id) {
+            if let Some(i) = parse_intake_line(&line, network) {
+                out.push(i);
+            }
+        }
+    }
+    out
+}
+
+/// Bring back from the archive whichever of `ids` were handed out (in the
+/// deposit-accounts register) and are not live. The archive is read with
+/// no lock held; the intakes lock is taken again to restore, and an id that
+/// became live meanwhile is left alone.
+fn restore_archived(ids: impl IntoIterator<Item = zyn_vm::spec::AccountId>) {
+    let Some(files) = PAY_FILES.get() else {
+        return;
+    };
+    let issued = |a: &zyn_vm::spec::AccountId| {
+        ISSUED.get().is_some_and(|(reg, _)| {
+            reg.lock().is_ok_and(|m| m.get(zyn_custody::shielded::deposit_index(a).as_bytes()) == Some(a))
+        })
+    };
+    let wanted: std::collections::BTreeSet<_> = {
+        let live = pay_intakes().lock().unwrap();
+        ids.into_iter().filter(|a| !live.contains_key(a)).collect()
+    };
+    let wanted: std::collections::BTreeSet<_> = wanted.into_iter().filter(issued).collect();
+    if wanted.is_empty() {
+        return;
+    }
+    let found = find_archived(&files.archive, files.network, &wanted);
+    if !found.is_empty() {
+        let _file = PAY_FILE_WRITE.lock().unwrap_or_else(|e| e.into_inner());
+        restore_intakes(found, pay_intakes(), files, now_secs());
+    }
+}
+
+/// One expiry pass over the registry: under the node lock, then the intakes
+/// lock. Compacts the intakes file at most once a day after archiving.
+fn expire_pay_intakes(node: &Arc<Mutex<Node<ObjectVm>>>) {
+    static LAST_COMPACT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let Some(files) = PAY_FILES.get() else {
+        return;
+    };
+    // A line that did not decode keeps the bridge off; nothing rewrites the
+    // file around it until the operator repairs it.
+    if PAY_INTAKES_UNREADABLE.load(std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
+    // 1. Under the locks, choose; no IO.
+    let chosen = match node.lock() {
+        Ok(n) => expire_intakes(n.state(), &pay_intakes().lock().unwrap(), now_secs()),
+        Err(_) => return,
+    };
+    if chosen.is_empty() {
+        return;
+    }
+    // 2. Archive them, holding no lock.
+    let body: String = chosen.iter().map(|i| format!("{}\n", intake_line(i))).collect();
+    if let Err(e) = append_whole_lines(&files.archive, &body, |l| parse_intake_line(l, files.network).is_some()) {
+        eprintln!("zyn-object-node: could not archive {} expired intake(s): {e}", chosen.len());
+        return;
+    }
+    // 3. Out of memory, under the locks again, unless one was funded
+    // meanwhile (it stays live; its archived line is never read).
+    let live_after = match node.lock() {
+        Ok(n) => {
+            let mut live = pay_intakes().lock().unwrap();
+            for i in &chosen {
+                let id = objectvm::pay::intake_id(&i.terms);
+                if !intake_was_funded(n.state(), &id, i, &|c| !exits_to(n.state(), c).is_empty()) {
+                    live.remove(&id);
+                }
+            }
+            live.len()
+        }
+        Err(_) => return,
+    };
+    eprintln!("zyn-object-node: {} unfunded intake(s) older than 14 days archived; {live_after} live", chosen.len());
+    // 4. At most daily, rewrite the intakes file without them: a snapshot of
+    // the live lines under the intakes lock, the rewrite under the file lock
+    // alone, so appends wait and nothing else does.
+    let now = now_secs();
+    if now.saturating_sub(LAST_COMPACT.load(std::sync::atomic::Ordering::SeqCst)) >= INTAKE_COMPACT_EVERY_SECS {
+        let _file = PAY_FILE_WRITE.lock().unwrap_or_else(|e| e.into_inner());
+        let lines: Vec<String> = pay_intakes().lock().unwrap().values().map(intake_line).collect();
+        match compact_intakes(&lines, &files.live, files.network) {
+            Ok(()) => LAST_COMPACT.store(now, std::sync::atomic::Ordering::SeqCst),
+            Err(e) => eprintln!("zyn-object-node: could not compact {}: {e}", files.live.display()),
+        }
+    }
+}
+
+/// Whether this node's deposit bridge and exit settler are running: an
+/// intake is a promise to credit a deposit and to pay its releases, and the
+/// node takes none it cannot carry out (audit, 27 Oct 2026).
+static PAY_BRIDGE_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static PAY_SETTLER_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(test)]
+thread_local! {
+    /// Per test thread, so tests that need the services on or off do not
+    /// race over the process-wide flags.
+    static PAY_SERVICES_TEST: std::cell::Cell<Option<(bool, bool)>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+fn set_pay_services_for_test(bridge: bool, settler: bool) {
+    PAY_SERVICES_TEST.with(|c| c.set(Some((bridge, settler))));
+}
+
+/// The bridge's and the settler's state, as [`intake_services`] reads it.
+fn pay_services() -> (bool, bool) {
+    #[cfg(test)]
+    if let Some(v) = PAY_SERVICES_TEST.with(|c| c.get()) {
+        return v;
+    }
+    (
+        PAY_BRIDGE_ON.load(std::sync::atomic::Ordering::SeqCst),
+        PAY_SETTLER_ON.load(std::sync::atomic::Ordering::SeqCst),
+    )
+}
+
+/// Whether the node takes intakes with its bridge and settler as given.
+fn intake_services((bridge, settler): (bool, bool)) -> Result<(), &'static str> {
+    if bridge && settler {
+        Ok(())
+    } else {
+        Err("this node is not taking scheduled payments right now")
+    }
+}
+
+/// A node-wide limit on new intakes: at most `max` in any `window`. The
+/// clock is monotonic (audit, 27 Oct 2026): with wall-clock stamps, a clock
+/// stepped backwards kept every stamp inside the window and refused all
+/// intakes until it caught up. It is passed in, so the limit is testable.
+struct IntakeRate {
+    stamps: std::collections::VecDeque<std::time::Instant>,
+}
+
+impl IntakeRate {
+    const MAX: usize = 30;
+    const WINDOW: std::time::Duration = std::time::Duration::from_secs(60);
+
+    const fn new() -> Self {
+        IntakeRate { stamps: std::collections::VecDeque::new() }
+    }
+
+    /// Record one intake at `now` if the limit allows it.
+    fn allow(&mut self, now: std::time::Instant) -> bool {
+        while self.stamps.front().is_some_and(|t| now.saturating_duration_since(*t) >= Self::WINDOW) {
+            self.stamps.pop_front();
+        }
+        if self.stamps.len() >= Self::MAX {
+            return false;
+        }
+        self.stamps.push_back(now);
+        true
+    }
+}
+
+static INTAKE_RATE: Mutex<IntakeRate> = Mutex::new(IntakeRate::new());
+
+/// An address a caller gave, as one canonical string and its destination. The
+/// string is a re-encoding of what it parsed to, never the caller's own text:
+/// a unified address may carry unknown receivers up to the request size, and
+/// the settler's file must not grow by the caller's choice.
+fn canonical_destination(
+    address: &str,
+    network: zcash_protocol::consensus::Network,
+) -> Result<(String, zyn_custody::payout::Destination), String> {
+    let address = address.trim();
+    if address.len() > 256 {
+        return Err("that address is too long".to_string());
+    }
+    let Some(dest) = zynzapd::settle::parse_destination(address, network) else {
+        if shielded_without_orchard(address, network) {
+            return Err(NO_ORCHARD.to_string());
+        }
+        return Err("not a transparent or unified address for this network".to_string());
+    };
+    let kind = match network {
+        zcash_protocol::consensus::Network::MainNetwork => zcash_protocol::consensus::NetworkType::Main,
+        zcash_protocol::consensus::Network::TestNetwork => zcash_protocol::consensus::NetworkType::Test,
+    };
+    Ok((zyn_custody::payout::encode_destination(&dest, kind), dest))
+}
+
+/// Why a shielded address the vault cannot pay is refused.
+const NO_ORCHARD: &str = "use a unified address with an Orchard receiver";
+
+/// Whether `address` is a shielded address for `network` that the vault
+/// cannot pay: a Sapling address, or a unified address with no Orchard
+/// receiver (audit, 27 Oct 2026). Said plainly rather than as "not an
+/// address", since the holder's wallet gave it to them as one.
+fn shielded_without_orchard(address: &str, network: zcash_protocol::consensus::Network) -> bool {
+    use zcash_protocol::PoolType;
+    let ours = match network {
+        zcash_protocol::consensus::Network::MainNetwork => ["zs1", "u1"],
+        zcash_protocol::consensus::Network::TestNetwork => ["ztestsapling1", "utest1"],
+    };
+    ours.iter().any(|p| address.starts_with(p))
+        && zcash_address::ZcashAddress::try_from_encoded(address).is_ok_and(|a| {
+            a.can_receive_as(PoolType::SAPLING) && !a.can_receive_as(PoolType::ORCHARD)
+        })
+}
+
+/// The store format of one intake.
+fn intake_line(i: &PayIntake) -> String {
+    let mut e = zyn_vm::commit::Encoder::new();
+    objectvm::pay::encode_terms(&mut e, &i.terms);
+    format!("{} {} {} {}", hex(&e.finish()), i.payout.line(), i.refund.line(), i.created)
+}
+
+/// Read one store line back, or `None` if it does not decode. A line from
+/// before `<created>` existed reads as created at 0; the loader dates it.
+fn parse_intake_line(line: &str, network: zcash_protocol::consensus::Network) -> Option<PayIntake> {
+    let f: Vec<&str> = line.split_whitespace().collect();
+    let created = match f.len() {
+        5 => 0,
+        6 => f[5].parse::<u64>().ok()?,
+        _ => return None,
+    };
+    let bytes = unhex(f[0])?;
+    let terms = objectvm::pay::decode_terms(&mut zyn_vm::read::Decoder::new(&bytes))?;
+    let lodging = |address: &str, salt: &str| -> Option<Lodging> {
+        let (address, dest) = canonical_destination(address, network).ok()?;
+        let salt = <[u8; 32]>::try_from(unhex(salt)?).ok()?;
+        Some(Lodging { address, dest, salt })
+    };
+    Some(PayIntake { terms, payout: lodging(f[1], f[2])?, refund: lodging(f[3], f[4])?, created })
+}
+
+/// Read the intakes file into the registry and return how many there are.
+/// A final line with no newline that does not decode is a write that never
+/// finished (the node writes each line whole and answers only after it is
+/// synced), so it is skipped with a warning. Any other line that does not
+/// decode is an error: the caller keeps the bridge off, because a deposit to
+/// that intake would be owed to an id nobody can credit (audit, 27 Oct 2026).
+/// The lines that do decode are loaded either way.
+fn load_pay_intakes(path: &std::path::Path, network: zcash_protocol::consensus::Network) -> Result<usize, String> {
+    let text = std::fs::read_to_string(path).unwrap_or_default();
+    let torn = !text.is_empty() && !text.ends_with('\n');
+    let count = text.lines().count();
+    let mut map = pay_intakes().lock().unwrap();
+    let mut bad = Vec::new();
+    for (n, line) in text.lines().enumerate() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        match parse_intake_line(line, network) {
+            Some(mut i) => {
+                // A line from before `<created>`: dated now, so it gets its
+                // full 14 days from this start.
+                if i.created == 0 {
+                    i.created = now_secs();
+                }
+                map.insert(objectvm::pay::intake_id(&i.terms), i);
+            }
+            None if torn && n + 1 == count => {
+                eprintln!("zyn-object-node: {} ends in an unfinished line {}; skipped", path.display(), n + 1);
+            }
+            None => bad.push(n + 1),
+        }
+    }
+    if !bad.is_empty() {
+        return Err(format!("{} has {} line(s) that do not decode, first line {}", path.display(), bad.len(), bad[0]));
+    }
+    Ok(map.len())
+}
+
+/// Set when the intakes file had a line that does not decode: the bridge
+/// stays off until the operator repairs it and restarts.
+static PAY_INTAKES_UNREADABLE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// One writer at a time on the reveals file, across the bridge pass, the
+/// start-up reconciliation and `zyn_exitReveal` (audit, 27 Oct 2026): each
+/// reads the file to skip lines it already has, then appends.
+static REVEALS_WRITE: Mutex<()> = Mutex::new(());
+
+/// Append `body` (whole lines, each ending in a newline) to the file at
+/// `path` in one `write_all`, then `sync_data`. Split writes could interleave
+/// two writers' lines, and a crash between them left a line without its
+/// newline. A file whose tail lacks its newline is repaired first: a tail
+/// `valid` accepts was a whole line and gets its newline; anything else is a
+/// write that never finished and is cut off, so it cannot end up in the
+/// middle of the file.
+fn append_whole_lines(path: &std::path::Path, body: &str, valid: impl Fn(&str) -> bool) -> std::io::Result<()> {
+    use std::io::{Read as _, Seek as _, Write as _};
+    let mut f = std::fs::OpenOptions::new().create(true).read(true).append(true).open(path)?;
+    let len = f.metadata()?.len();
+    let mut lead = "";
+    if len > 0 {
+        let window = len.min(64 * 1024);
+        f.seek(std::io::SeekFrom::Start(len - window))?;
+        let mut tail = Vec::new();
+        f.read_to_end(&mut tail)?;
+        let mut base = len - window;
+        if tail.last() != Some(&b'\n') && !tail.contains(&b'\n') && window < len {
+            f.seek(std::io::SeekFrom::Start(0))?;
+            tail.clear();
+            f.read_to_end(&mut tail)?;
+            base = 0;
+        }
+        if tail.last() != Some(&b'\n') {
+            let start = tail.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
+            if std::str::from_utf8(&tail[start..]).is_ok_and(&valid) {
+                lead = "\n";
+            } else {
+                eprintln!(
+                    "zyn-object-node: {} ended in {} byte(s) of an unfinished line; cut off",
+                    path.display(),
+                    tail.len() - start
+                );
+                f.set_len(base + start as u64)?;
+            }
+        }
+    }
+    f.write_all(format!("{lead}{body}").as_bytes())?;
+    f.sync_data()
+}
+
+/// Whether `line` is a whole reveals-file line: `<address> <salt hex>`, or a
+/// comment.
+fn reveal_line_whole(line: &str) -> bool {
+    let line = line.split('#').next().unwrap_or("").trim();
+    let f: Vec<&str> = line.split_whitespace().collect();
+    line.is_empty() || (f.len() == 2 && f[1].len() == 64 && unhex(f[1]).is_some())
+}
+
+/// Hand the destinations of funded intakes to the settler: into the reveals
+/// file, in the format `zyn_exitReveal` uses, and into the queue the settler
+/// drains. The file is read once; only the lines it lacks are appended (in one
+/// pass, after a newline if the file lacks its last one) and only those are
+/// queued, since the settler loaded the file's own reveals when it started.
+/// With no file, everything is queued. Returns each intake whose write failed,
+/// with the error; the reconciliation at the next start retries those.
+fn lodge_many(intakes: &[PayIntake], file: Option<&std::path::Path>) -> Vec<([u8; 32], String)> {
+    // Held from the read to the write, so two lodgers never add one line twice.
+    let _w = REVEALS_WRITE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut have: std::collections::HashSet<String> = file
+        .map(|p| std::fs::read_to_string(p).unwrap_or_default())
+        .map(|t| t.lines().map(|l| l.trim().to_string()).collect())
+        .unwrap_or_default();
+    let mut body = String::new();
+    let mut wrote = Vec::new();
+    let mut queue = Vec::new();
+    for i in intakes {
+        let mut new = false;
+        for l in [&i.payout, &i.refund] {
+            let line = l.line();
+            if !have.insert(line.clone()) {
+                continue;
+            }
+            queue.push(l.reveal());
+            body.push_str(&line);
+            body.push('\n');
+            new = true;
+        }
+        if new {
+            wrote.push(objectvm::pay::intake_id(&i.terms));
+        }
+    }
+    let mut failures = Vec::new();
+    if let (Some(p), false) = (file, body.is_empty()) {
+        if let Err(e) = append_whole_lines(p, &body, reveal_line_whole) {
+            failures = wrote.into_iter().map(|id| (id, e.to_string())).collect();
+        }
+    }
+    if let Ok(mut v) = NEW_REVEALS.lock() {
+        v.extend(queue);
+    }
+    failures
+}
+
+/// One intake's reveals, as [`lodge_many`] does for many.
+fn lodge_reveals(i: &PayIntake, file: Option<&std::path::Path>) -> Result<(), String> {
+    match lodge_many(std::slice::from_ref(i), file).pop() {
+        Some((_, e)) => Err(e),
+        None => Ok(()),
+    }
+}
+
+/// Lodge the reveals of an intake and say so loudly if the file write fails.
+fn lodge_funded(id: &zyn_vm::spec::AccountId) {
+    // Restored from the archive if it expired between the decision and the
+    // credit: a funded intake's reveals must reach the settler.
+    restore_archived([*id]);
+    let intake = pay_intakes().lock().unwrap().get(id).cloned();
+    if let Some(i) = intake {
+        if let Err(e) = lodge_reveals(&i, REVEALS_PATH.get().map(|p| p.as_path())) {
+            eprintln!("zyn-object-node: could not lodge the reveals for intake {}: {e}", hex(id));
+        }
+    }
+}
+
+/// After a start: the intakes the ledger shows as funded. Funded means its id
+/// is a schedule, or an unpaid exit pays one of its two destinations (a fund
+/// that created no schedule, only a refund). Cheap, and meant to run under the
+/// node lock; the lodging itself ([`lodge_many`]) is not.
+fn funded_intakes(
+    vm: &ObjectVm,
+    intakes: &std::collections::BTreeMap<zyn_vm::spec::AccountId, PayIntake>,
+) -> Vec<PayIntake> {
+    let owed: std::collections::HashSet<[u8; 32]> =
+        vm.exits.iter().filter(|e| e.paid_by.is_none()).map(|e| e.destination).collect();
+    intakes
+        .iter()
+        .filter(|(id, i)| {
+            vm.market.pay.schedules.contains_key(*id)
+                || owed.contains(&i.terms.ext.payout)
+                || owed.contains(&i.terms.ext.refund)
+        })
+        .map(|(_, i)| i.clone())
+        .collect()
+}
+
+/// Lodge the reveals of every funded intake and log any failure by intake id.
+/// Covers a crash between the credit and the lodge. Returns how many intakes
+/// were funded. The node does the same in two steps, so the lodging runs
+/// after the locks are released.
+#[cfg(test)]
+fn reconcile_pay_reveals(
+    vm: &ObjectVm,
+    intakes: &std::collections::BTreeMap<zyn_vm::spec::AccountId, PayIntake>,
+    file: Option<&std::path::Path>,
+) -> usize {
+    let funded = funded_intakes(vm, intakes);
+    log_lodge_failures(lodge_many(&funded, file));
+    funded.len()
+}
+
+fn log_lodge_failures(failures: Vec<([u8; 32], String)>) {
+    for (id, e) in failures {
+        eprintln!("zyn-object-node: could not lodge the reveals for intake {}: {e}", hex(&id));
+    }
+}
+
+/// The ledger's exits by destination commitment, kept beside the node and
+/// extended with the exits added since the last look (audit, 27 Oct 2026):
+/// a status call or a reveal check reads it instead of scanning every exit
+/// under the node lock. `exits` only grows; a shorter list, or a last
+/// scanned exit that no longer matches, means another ledger, and the index
+/// is rebuilt.
+#[derive(Default)]
+struct ExitIndex {
+    scanned: usize,
+    last: Option<([u8; 32], i128)>,
+    by_destination: std::collections::BTreeMap<[u8; 32], Vec<u32>>,
+}
+
+impl ExitIndex {
+    fn catch_up(&mut self, exits: &[objectvm::PendingExit]) {
+        let same = exits.len() >= self.scanned
+            && match (self.scanned.checked_sub(1).and_then(|i| exits.get(i)), self.last) {
+                (Some(e), Some((d, a))) => e.destination == d && e.amount.0 == a,
+                (None, None) => true,
+                _ => false,
+            };
+        if !same {
+            *self = ExitIndex::default();
+        }
+        for (i, e) in exits.iter().enumerate().skip(self.scanned) {
+            self.by_destination.entry(e.destination).or_default().push(i as u32);
+        }
+        self.scanned = exits.len();
+        self.last = exits.last().map(|e| (e.destination, e.amount.0));
+    }
+}
+
+#[cfg(not(test))]
+static EXIT_INDEX: Mutex<ExitIndex> = Mutex::new(ExitIndex { scanned: 0, last: None, by_destination: std::collections::BTreeMap::new() });
+
+#[cfg(test)]
+thread_local! {
+    /// Per test thread: tests run many ledgers side by side.
+    static EXIT_INDEX_TEST: std::cell::RefCell<ExitIndex> = std::cell::RefCell::new(ExitIndex::default());
+}
+
+/// The indices of the exits to `destination`, in ledger order. Call it with
+/// the node lock held, so `vm` is the ledger's current state.
+fn exits_to(vm: &ObjectVm, destination: &[u8; 32]) -> Vec<u32> {
+    let look = |ix: &mut ExitIndex| {
+        ix.catch_up(&vm.exits);
+        ix.by_destination.get(destination).cloned().unwrap_or_default()
+    };
+    #[cfg(test)]
+    return EXIT_INDEX_TEST.with(|ix| look(&mut ix.borrow_mut()));
+    #[cfg(not(test))]
+    return look(&mut EXIT_INDEX.lock().unwrap_or_else(|e| e.into_inner()));
+}
+
+/// Public extended schedules (locks and vesting grants) by payer, for
+/// `zyn_payByPayer`, newest first: the ledger keeps no creation time, so
+/// "newest" is the latest first release, then the id. Schedules are never
+/// removed, so the index is current while the schedule count matches; a
+/// PayFund the node applies adds its schedule here directly, and any other
+/// change in the count rebuilds the index on the next call.
+#[derive(Default)]
+struct PayerIndex {
+    seen: usize,
+    by_payer: std::collections::BTreeMap<[u8; 32], std::collections::BTreeSet<(std::cmp::Reverse<u64>, std::cmp::Reverse<[u8; 32]>)>>,
+}
+
+impl PayerIndex {
+    const fn new() -> Self {
+        PayerIndex { seen: 0, by_payer: std::collections::BTreeMap::new() }
+    }
+
+    fn add(&mut self, id: &[u8; 32], s: &objectvm::pay::Schedule) {
+        if s.ext.is_some_and(|x| x.public) {
+            self.by_payer.entry(s.payer).or_default().insert((std::cmp::Reverse(s.first_due), std::cmp::Reverse(*id)));
+        }
+    }
+
+    fn catch_up(&mut self, pay: &objectvm::pay::Pay) {
+        if pay.schedules.len() != self.seen {
+            *self = PayerIndex::new();
+            for (id, s) in &pay.schedules {
+                self.add(id, s);
+            }
+            self.seen = pay.schedules.len();
+        }
+    }
+
+    /// A PayFund just applied: its schedule, if it made one, is the only
+    /// new one.
+    fn note(&mut self, pay: &objectvm::pay::Pay, op: &Op) {
+        let Op::PayFund { terms, .. } = op else {
+            return;
+        };
+        let id = objectvm::pay::intake_id(terms);
+        if pay.schedules.len() == self.seen + 1 {
+            if let Some(s) = pay.schedules.get(&id) {
+                self.add(&id, s);
+                self.seen += 1;
+            }
+        }
+    }
+
+    fn of(&self, payer: &[u8; 32], max: usize) -> Vec<[u8; 32]> {
+        self.by_payer.get(payer).map_or_else(Vec::new, |set| set.iter().take(max).map(|(_, id)| id.0).collect())
+    }
+}
+
+#[cfg(not(test))]
+static PAYER_INDEX: Mutex<PayerIndex> = Mutex::new(PayerIndex::new());
+
+#[cfg(test)]
+thread_local! {
+    static PAYER_INDEX_TEST: std::cell::RefCell<PayerIndex> = const { std::cell::RefCell::new(PayerIndex::new()) };
+}
+
+fn with_payer_index<R>(f: impl FnOnce(&mut PayerIndex) -> R) -> R {
+    #[cfg(test)]
+    return PAYER_INDEX_TEST.with(|ix| f(&mut ix.borrow_mut()));
+    #[cfg(not(test))]
+    return f(&mut PAYER_INDEX.lock().unwrap_or_else(|e| e.into_inner()));
+}
+
+/// The most ids `zyn_payByPayer` returns.
+const PAY_BY_PAYER_MAX: usize = 100;
+
+/// Where an intake stands, as `zyn_payIntakeStatus` says it: never an
+/// address, a commitment or an amount.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum IntakeStatus {
+    /// No schedule, and nothing sent back. Also what an unknown id gets, so
+    /// the answer does not say which ids exist.
+    Waiting,
+    /// A schedule exists under the id.
+    Scheduled,
+    /// No schedule, and an exit pays the intake's refund destination: the
+    /// payment did not set up the schedule and goes back. `paid` once every
+    /// such exit is settled.
+    Returned { paid: bool },
+    /// Funded, but below 0.001 ZEC and short of a release: no schedule, no
+    /// exit, the whole deposit went to the pot.
+    Kept,
+}
+
+/// The funded test of [`funded_intakes`] for one intake, with whether the
+/// refund was settled: a schedule under its id, or an exit to its refund.
+/// `kept`: the bridge recorded the intake's deposit as kept whole.
+fn intake_status(vm: &ObjectVm, id: &zyn_vm::spec::AccountId, intake: Option<&PayIntake>, kept: bool) -> IntakeStatus {
+    if vm.market.pay.schedules.contains_key(id) {
+        return IntakeStatus::Scheduled;
+    }
+    let none = if kept { IntakeStatus::Kept } else { IntakeStatus::Waiting };
+    let Some(i) = intake else {
+        return none;
+    };
+    let back = exits_to(vm, &i.terms.ext.refund);
+    if back.is_empty() {
+        return none;
+    }
+    IntakeStatus::Returned { paid: back.iter().all(|x| vm.exits[*x as usize].paid_by.is_some()) }
+}
+
+/// How far the pay clock may fall behind the wall clock before the node stops
+/// handing out intakes: a clock that stood still would let a deposit fund a
+/// lock whose dates the clock no longer checks.
+const PAY_CLOCK_STALE_SECS: u64 = 120;
+
+/// The most releases one intake may have.
+const MAX_INTAKE_PERIODS: u32 = 1200;
+/// The longest step between releases, in days (`d:N`) and months (`m:N`).
+const MAX_INTAKE_DAYS: u32 = 3660;
+const MAX_INTAKE_MONTHS: u32 = 120;
+/// How far after now an intake's last release may fall: 100 years.
+const MAX_INTAKE_HORIZON_SECS: u64 = 36_525 * 86_400;
+const TOO_LONG: &str = "the schedule is too long";
+
+/// Whether an intake's last release falls within [`MAX_INTAKE_HORIZON_SECS`]
+/// of `now`. Pure, so the handler runs it before it takes the node lock.
+fn intake_horizon(terms: &objectvm::pay::PayTerms, now: u64) -> Result<(), &'static str> {
+    let last = terms.periods.unwrap_or(1).saturating_sub(1);
+    match objectvm::pay::due_at(terms.first_due, terms.every, last) {
+        Some(t) if t <= now.saturating_add(MAX_INTAKE_HORIZON_SECS) => Ok(()),
+        _ => Err(TOO_LONG),
+    }
+}
+
+/// Whether the node takes a new intake with its pay clock at `pay_time` and
+/// the wall clock at `now`.
+fn intake_clock(pay_time: u64, now: u64) -> Result<(), &'static str> {
+    if pay_time == 0 {
+        return Err("the pay clock has not started");
+    }
+    if pay_clock_stale(pay_time, now) {
+        return Err("scheduled payments are paused on this node");
+    }
+    Ok(())
+}
+
+/// Whether the pay clock at `pay_time` stands more than
+/// [`PAY_CLOCK_STALE_SECS`] behind the wall clock at `now`.
+fn pay_clock_stale(pay_time: u64, now: u64) -> bool {
+    now > pay_time.saturating_add(PAY_CLOCK_STALE_SECS)
+}
+
+/// Why a stop is refused while the pay clock catches up.
+const PAY_CATCHING_UP: &str = "scheduled payments are catching up; try again in a few minutes";
+
+/// Whether the node sequences `op` now, for the pay clock's sake (audit, 27
+/// Oct 2026). A stop decides what is due by the pay clock, so one sequenced
+/// while the clock catches up after an outage would send releases that fell
+/// due meanwhile back to the payer. Stops on extended schedules wait until
+/// the clock is within [`PAY_CLOCK_STALE_SECS`] of the wall clock.
+fn pay_stop_clock(vm: &ObjectVm, op: &Op, now: u64) -> Result<(), &'static str> {
+    let Op::PayCancel { schedule, .. } = op else {
+        return Ok(());
+    };
+    let pay = &vm.market.pay;
+    if pay.schedules.get(schedule).is_some_and(|s| s.ext.is_some()) && pay_clock_stale(pay.time, now) {
+        return Err(PAY_CATCHING_UP);
+    }
+    Ok(())
+}
+
+/// The terms and the two destinations a `zyn_payIntake` request describes.
+/// Parses and commits; whether the terms may be funded, and when, is the
+/// caller's.
+fn intake_terms(
+    body: &str,
+    zec: [u8; 32],
+    network: zcash_protocol::consensus::Network,
+    salts: [[u8; 32]; 2],
+) -> Result<PayIntake, String> {
+    use objectvm::pay::{Every, PayTerms, ScheduleExt, Stop};
+    let num = |name: &str| -> Result<u64, String> {
+        field(body, name)
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .ok_or_else(|| format!("{name} is not a whole number"))
+    };
+    let hash = |name: &str| -> Result<[u8; 32], String> {
+        field(body, name)
+            .and_then(|h| unhex(h.trim()))
+            .and_then(|b| <[u8; 32]>::try_from(b).ok())
+            .ok_or_else(|| format!("{name} is not 32 hex bytes"))
+    };
+    let zat = num("amount")?;
+    let amount = zyn_vm::Fixed::raw(
+        i128::from(zat)
+            .checked_mul(10_000_000_000)
+            .ok_or_else(|| "amount is too large".to_string())?,
+    );
+    let every = field(body, "every").unwrap_or_default();
+    let every = match every.trim().split_once(':') {
+        Some(("d", n)) => n.parse::<u32>().ok().map(Every::Days),
+        Some(("m", n)) => n.parse::<u32>().ok().map(Every::Months),
+        _ => None,
+    }
+    .ok_or_else(|| "every is d:N for days or m:N for months".to_string())?;
+    let first_due = num("first_due")?;
+    let periods = u32::try_from(num("periods")?).map_err(|_| "periods is too large".to_string())?;
+    // Caps at the door (audit, 27 Oct 2026): nothing a request names reaches
+    // the calendar maths at sizes no lock or grant needs.
+    let long = match every {
+        Every::Days(n) => n > MAX_INTAKE_DAYS,
+        Every::Months(n) => n > MAX_INTAKE_MONTHS,
+    };
+    if long || periods > MAX_INTAKE_PERIODS {
+        return Err(TOO_LONG.to_string());
+    }
+    let stop = match field(body, "stop").unwrap_or_default().trim() {
+        "payer" => Stop::Payer,
+        "nobody" => Stop::Nobody,
+        _ => return Err("stop is payer or nobody".to_string()),
+    };
+    let payer = match field(body, "payer").map(|p| p.trim().to_string()).filter(|p| !p.is_empty()) {
+        None => [0; 32],
+        Some(_) => hash("payer")?,
+    };
+    let nonce = hash("nonce")?;
+    let lodging = |name: &str, salt: &[u8; 32]| -> Result<Lodging, String> {
+        let (address, dest) = canonical_destination(&field(body, name).unwrap_or_default(), network)
+            .map_err(|e| if e.starts_with("not a") { format!("{name} is not a transparent or unified address for this network") } else { e })?;
+        Ok(Lodging { address, dest, salt: *salt })
+    };
+    let payout = lodging("payout_address", &salts[0])?;
+    // The pages promise a shielded payout; a refund may go back anywhere.
+    if matches!(payout.dest, zyn_custody::payout::Destination::Transparent(_)) {
+        return Err("use a shielded address for the beneficiary".to_string());
+    }
+    let refund = lodging("refund_address", &salts[1])?;
+    let terms = PayTerms {
+        payer,
+        asset: zec,
+        amount,
+        every,
+        first_due,
+        periods: Some(periods),
+        reference: [0; 32],
+        nonce,
+        ext: ScheduleExt {
+            payout: zynzapd::settle::zcash_commitment(&payout.dest, &salts[0]),
+            refund: zynzapd::settle::zcash_commitment(&refund.dest, &salts[1]),
+            stop,
+            public: true,
+        },
+    };
+    Ok(PayIntake { terms, payout, refund, created: 0 })
+}
 
 fn issued_path(dir: &str, chain: u32) -> std::path::PathBuf {
     std::path::Path::new(dir).join(format!("chain-{chain}.deposit-accounts"))
@@ -1371,36 +2492,46 @@ fn load_issued(register: &AddressRegister, path: &std::path::Path) -> usize {
 /// this, an unregistered account is asked to register first (RPC-5). The
 /// method is open, and every address it remembers is a line on disk and an
 /// entry the scanner checks, for good; registered accounts are bounded by the
-/// door's registration budget and are always remembered.
+/// door's registration budget and are always remembered, as are the node's
+/// own scheduled-payment intakes (bounded by the intake caps).
 const MAX_HANDED_OUT: usize = 200_000;
 
-/// Remember that `account` was given an address, once. False when the
-/// register is full and the account has not registered.
-fn remember_issued(account: &zyn_vm::spec::AccountId, registered: bool) -> bool {
+/// Remember that `account` was given an address, once: the line is appended
+/// whole and synced before this returns. `Ok(false)` when the register is full
+/// and the account has not registered. The scanner recognises the address
+/// from now on even if the write fails; the error says the file lacks it.
+fn remember_issued(account: &zyn_vm::spec::AccountId, registered: bool) -> Result<bool, String> {
     let Some((register, path)) = ISSUED.get() else {
-        return true;
+        return Ok(true);
     };
     remember_in(register, path, account, registered, MAX_HANDED_OUT)
 }
 
-fn remember_in(register: &AddressRegister, path: &std::path::Path, account: &zyn_vm::spec::AccountId, registered: bool, cap: usize) -> bool {
+fn remember_in(register: &AddressRegister, path: &std::path::Path, account: &zyn_vm::spec::AccountId, registered: bool, cap: usize) -> Result<bool, String> {
     let index = *zyn_custody::shielded::deposit_index(account).as_bytes();
-    let Ok(mut map) = register.lock() else {
-        return false;
-    };
-    if map.get(&index) == Some(account) {
-        return true;
+    {
+        let Ok(mut map) = register.lock() else {
+            return Ok(false);
+        };
+        if map.get(&index) == Some(account) {
+            return Ok(true);
+        }
+        if !registered && map.len() >= cap {
+            return Ok(false);
+        }
+        map.insert(index, *account);
     }
-    if !registered && map.len() >= cap {
-        return false;
-    }
-    map.insert(index, *account);
-    use std::io::Write as _;
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
-        let _ = writeln!(f, "{}", hex(account));
-    }
-    true
+    // The append and its fsync run off the register lock, which the bridge
+    // pass takes under the node lock (final review N-1); its own lock keeps
+    // one writer on the file.
+    let _write = ISSUED_WRITE.lock().unwrap_or_else(|e| e.into_inner());
+    append_whole_lines(path, &format!("{}\n", hex(account)), |l| l.trim().len() == 64 && unhex(l.trim()).is_some())
+        .map(|()| true)
+        .map_err(|e| format!("could not record deposit account {}: {e}", hex(account)))
 }
+
+/// One writer at a time on the deposit-accounts file.
+static ISSUED_WRITE: Mutex<()> = Mutex::new(());
 
 /// The zatoshi the vault holds for others: issued ZEC.zy, exits owed, and
 /// deposits waiting for their account to register.
@@ -1764,6 +2895,13 @@ fn issues_on_its_word(op: &Op) -> bool {
         // ledger or by their own rules, never on the submitter's word.
         Op::SetProgramTerms { .. } | Op::Deploy { .. } | Op::Call { .. } | Op::FundProgram { .. } | Op::Upgrade { .. }
         | Op::UploadCode { .. } => false,
+        // Zyn Pay moves a payer's own notes into and out of a schedule, and
+        // the clock pays what is due from it.
+        Op::PayCreate { .. } | Op::PayTopUp { .. } | Op::PayCancel { .. } | Op::PayOnce { .. } | Op::PayRefund { .. }
+        | Op::PayClock { .. } => false,
+        // Funds a schedule from a vault deposit: the deposit bridge sends it
+        // from what Zcash shows; through this door it would be the word alone.
+        Op::PayFund { .. } => true,
     }
 }
 
@@ -2047,6 +3185,57 @@ fn handle(
                 };
                 if let Some(v) = lend_position_json(n.state(), &key) {
                     rows.push(v);
+                }
+            }
+            format!("{{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}}", serde_json::Value::Array(rows))
+        }
+        // Zyn Pay, by id. A schedule id is `schedule_id(payer, nonce)` and a
+        // payment id derives from it or from the payer's nonce, so only the
+        // payer and the payee it was handed to can ask. The payer is never
+        // in the answer.
+        // The public locks and vesting grants a payer (a hidden account)
+        // made, by id, newest first: what lets the holder of a stop key find
+        // their grants again. Open: public schedules are public by id
+        // already, and a private one is never listed.
+        "zyn_payByPayer" => {
+            let Some(payer) = field(body, "payer")
+                .map(|p| p.trim().to_string())
+                .filter(|p| p.len() == 64)
+                .and_then(|p| unhex(&p))
+                .and_then(|b| <[u8; 32]>::try_from(b).ok())
+            else {
+                return err("payer must be 64 hex characters");
+            };
+            let ids = {
+                let n = node.lock().unwrap();
+                with_payer_index(|ix| {
+                    ix.catch_up(&n.state().market.pay);
+                    ix.of(&payer, PAY_BY_PAYER_MAX)
+                })
+            };
+            let ids: Vec<String> = ids.iter().map(|id| hex(id)).collect();
+            format!("{{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}}", serde_json::json!({ "ids": ids }))
+        }
+        "zyn_paySchedules" | "zyn_payPayments" => {
+            let Some(list) = field(body, "ids") else {
+                return err("no ids");
+            };
+            let n = node.lock().unwrap();
+            let pay = &n.state().market.pay;
+            // After the node lock, as the bridge pass takes them.
+            let intakes = pay_intakes().lock().unwrap();
+            let mut rows = Vec::new();
+            for id in list.split(',').filter(|s| !s.is_empty()).take(256) {
+                let Some(key) = unhex(id).and_then(|b| <[u8; 32]>::try_from(b).ok()) else {
+                    return err("an id is not 32 hex bytes");
+                };
+                if method == "zyn_paySchedules" {
+                    if let Some(s) = pay.schedules.get(&key) {
+                        let planned = intakes.get(&key).and_then(|i| i.terms.periods);
+                        rows.push(pay_schedule_json(&key, s, planned));
+                    }
+                } else if let Some(r) = pay.payments.get(&key) {
+                    rows.push(pay_payment_json(&key, r));
                 }
             }
             format!("{{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}}", serde_json::Value::Array(rows))
@@ -2626,8 +3815,12 @@ fn handle(
                 let n = node.lock().unwrap();
                 n.state().viewing.contains_key(&account)
             };
-            if !remember_issued(&account, registered) {
-                return err("this vault has handed out as many addresses to unregistered accounts as it keeps; register a viewing key first, then ask again");
+            match remember_issued(&account, registered) {
+                Ok(true) => {}
+                Ok(false) => {
+                    return err("this vault has handed out as many addresses to unregistered accounts as it keeps; register a viewing key first, then ask again")
+                }
+                Err(e) => eprintln!("zyn-object-node: {e}"),
             }
             format!(
                 "{{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{{\"address\":\"{}\",\"registered\":{},\"note\":\"{}\"}}}}",
@@ -2679,8 +3872,13 @@ fn handle(
             let Some(salt) = unhex(&salt).and_then(|b| <[u8; 32]>::try_from(b).ok()) else {
                 return err("the salt is not 32 hex bytes");
             };
-            let Some(dest) = zynzapd::settle::parse_destination(address.trim(), consensus_network(keys.1)) else {
-                return err("not a transparent or unified address for this network");
+            // The canonical form, as for intakes: capped, re-encoded from what
+            // it parses to, so the reveals file never holds the caller's own
+            // text. The commitment is over the destination, which the
+            // re-encoding does not change.
+            let (canon, dest) = match canonical_destination(&address, consensus_network(keys.1)) {
+                Ok(c) => c,
+                Err(e) => return err(&e),
             };
             // The vault's own address can never be paid: its payment would be
             // change, which no custodian counts as the exit (review H1).
@@ -2700,28 +3898,121 @@ fn handle(
             // must reproduce the commitment the holder already signed.
             let waiting = {
                 let n = node.lock().unwrap();
-                n.state().exits.iter().any(|e| e.paid_by.is_none() && e.destination == commitment)
+                exits_to(n.state(), &commitment).iter().any(|i| n.state().exits[*i as usize].paid_by.is_none())
             };
             if !waiting {
                 return err("no unpaid exit names that address and salt");
             }
             let reveal = zynzapd::object_exit::Reveal { address: dest, salt };
+            if let Some(path) = REVEALS_PATH.get() {
+                let _w = REVEALS_WRITE.lock().unwrap_or_else(|e| e.into_inner());
+                let known = std::fs::read_to_string(path).unwrap_or_default();
+                let line = format!("{canon} {}", hex(&salt));
+                if !known.lines().any(|l| l.trim() == line)
+                    && append_whole_lines(path, &format!("{line}\n"), reveal_line_whole).is_err()
+                {
+                    return err("the node could not record that reveal; try again");
+                }
+            }
             if let Ok(mut v) = NEW_REVEALS.lock() {
                 if !v.contains(&reveal) {
                     v.push(reveal);
                 }
             }
-            if let Some(path) = REVEALS_PATH.get() {
-                use std::io::Write as _;
-                let known = std::fs::read_to_string(path).unwrap_or_default();
-                let line = format!("{} {}", address.trim(), hex(&salt));
-                if !known.lines().any(|l| l.trim() == line) {
-                    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
-                        let _ = writeln!(f, "{line}");
-                    }
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"filed\":true}}".to_string()
+        }
+        // Where a lock or vesting intake stands, for its page: waiting for
+        // the payment, scheduled, or sent back to the refund address (and
+        // whether that has been paid). Public: it never says an address, a
+        // commitment or an amount, and an unknown id reads as waiting.
+        "zyn_payIntakeStatus" => {
+            let Some(id) = field(body, "intake").and_then(|h| unhex(h.trim())).and_then(|b| <[u8; 32]>::try_from(b).ok()) else {
+                return err("intake is not 32 hex bytes");
+            };
+            let intake = pay_intakes().lock().unwrap().get(&id).cloned();
+            let kept = PAY_KEPT.lock().unwrap().contains(&id);
+            let status = intake_status(node.lock().unwrap().state(), &id, intake.as_ref(), kept);
+            let result = match status {
+                IntakeStatus::Waiting => "{\"state\":\"waiting\"}".to_string(),
+                IntakeStatus::Scheduled => "{\"state\":\"scheduled\"}".to_string(),
+                IntakeStatus::Returned { paid } => format!("{{\"state\":\"returned\",\"paid\":{paid}}}"),
+                IntakeStatus::Kept => "{\"state\":\"kept\"}".to_string(),
+            };
+            format!("{{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{result}}}")
+        }
+        // A lock or vesting grant from any Zcash wallet (scheduled ZEC). The
+        // caller names the terms and two destinations; the node commits to
+        // both with fresh salts, derives the intake's own deposit address, and
+        // files the reveals so the settler can pay them. ZEC sent to that
+        // address funds the schedule. Open: it creates no money, only an
+        // address and two lines in files bounded below.
+        "zyn_payIntake" => {
+            use rand::RngCore as _;
+            let Some(keys) = vault.as_ref() else {
+                return err("this node custodies no vault, so it takes no scheduled payments");
+            };
+            if let Err(why) = intake_services(pay_services()) {
+                return err(why);
+            }
+            let mut salts = [[0u8; 32]; 2];
+            for s in salts.iter_mut() {
+                rand::rngs::OsRng.fill_bytes(s);
+            }
+            let intake = match intake_terms(body, zec_asset(), consensus_network(keys.1), salts) {
+                Ok(t) => t,
+                Err(e) => return err(&e),
+            };
+            let intake = PayIntake { created: now_secs(), ..intake };
+            let terms = intake.terms;
+            if let Err(why) = intake_horizon(&terms, now_secs()) {
+                return err(why);
+            }
+            {
+                let n = node.lock().unwrap();
+                let now = n.state().market.pay.time;
+                if let Err(why) = intake_clock(now, now_secs()) {
+                    return err(why);
+                }
+                if terms.first_due < now {
+                    return err("the first release is already past");
+                }
+                if let Err(why) = n.state().check_terms(&terms) {
+                    return err(why);
                 }
             }
-            "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"filed\":true}}".to_string()
+            let id = objectvm::pay::intake_id(&terms);
+            // The file lock first and held to the insert, so the daily rewrite
+            // never sees the line without the intake or the intake without the
+            // line; the intakes lock only briefly, so the fsync below never
+            // holds up the bridge pass.
+            let file = PAY_FILE_WRITE.lock().unwrap_or_else(|e| e.into_inner());
+            if pay_intakes().lock().unwrap().len() >= MAX_PAY_INTAKES {
+                return err("the node holds as many scheduled payments as it can");
+            }
+            if !INTAKE_RATE.lock().unwrap().allow(std::time::Instant::now()) {
+                return err("too many scheduled payments are being set up; try again in a minute");
+            }
+            // The file first, whole and synced: an address handed out that the
+            // node could not remember would take a deposit it cannot attribute.
+            let network = consensus_network(keys.1);
+            let line = format!("{}\n", intake_line(&intake));
+            if append_whole_lines(&pay_intakes_path(dir, chain), &line, |l| parse_intake_line(l, network).is_some()).is_err() {
+                return err("the node could not record that scheduled payment");
+            }
+            // The settler hears of the destinations only once a deposit has
+            // funded the intake (see `lodge_funded`).
+            pay_intakes().lock().unwrap().insert(id, intake);
+            drop(file);
+            if let Err(e) = remember_issued(&id, true) {
+                eprintln!("zyn-object-node: {e}");
+                return err("the node could not record that scheduled payment");
+            }
+            format!(
+                "{{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{{\"intake\":\"{}\",\"address\":\"{}\",\"payout\":\"{}\"}}}}",
+                hex(&id),
+                keys.0.deposit_address(&id, keys.1),
+                hex(&terms.ext.payout)
+            )
         }
         // The holders' door. A frame is a signed envelope around one intent,
         // exactly as the journal will record it: `decode_authorized` checks
@@ -2805,6 +4096,9 @@ fn handle(
                 if stood {
                     return err("lending waits: the lending clock has not moved for five minutes; try again shortly");
                 }
+            }
+            if let Err(why) = pay_stop_clock(node.lock().unwrap().state(), authorized.intent(), now_secs()) {
+                return err(why);
             }
             // The free budget is charged last, once every check above has
             // passed, and given back if the replay index or the VM refuses:
@@ -2902,7 +4196,7 @@ fn unknown_method(method: &str) -> String {
     };
     format!(
         "this chain is an object ledger and does not serve {named}. It serves \
-         zyn_status, zyn_published, zyn_submitSigned, zyn_anchors, zyn_offers, zyn_market, zyn_tickets, zyn_saleDraw, zyn_bridged, zyn_waiting, zyn_bridgeReveal, zyn_lendMarkets, zyn_lendPositions, zyn_claims, zyn_depositAddress, zyn_resolveAddress, zyn_viewingKey, zyn_items, zyn_dao, zyn_memberPass, zyn_exitCommitment, zyn_exitReveal, zyn_program, zyn_code, zyn_programTerms, zyn_view and zyn_programEvents"
+         zyn_status, zyn_published, zyn_submitSigned, zyn_anchors, zyn_offers, zyn_market, zyn_tickets, zyn_saleDraw, zyn_bridged, zyn_waiting, zyn_bridgeReveal, zyn_lendMarkets, zyn_lendPositions, zyn_claims, zyn_depositAddress, zyn_resolveAddress, zyn_viewingKey, zyn_items, zyn_dao, zyn_memberPass, zyn_paySchedules, zyn_payPayments, zyn_payByPayer, zyn_payIntake, zyn_payIntakeStatus, zyn_exitCommitment, zyn_exitReveal, zyn_program, zyn_code, zyn_programTerms, zyn_view and zyn_programEvents"
     )
 }
 
@@ -3033,6 +4327,10 @@ fn build_bridge(
     >,
 ) -> Option<Bridge> {
     let seed_hex = std::env::var("ZYN_BRIDGE_SEED").ok().filter(|s| !s.is_empty())?;
+    if PAY_INTAKES_UNREADABLE.load(std::sync::atomic::Ordering::SeqCst) {
+        eprintln!("zyn-object-node: the scheduled-payment intakes file has a line that does not decode — the bridge stays off");
+        return None;
+    }
     let Some(seed) = unhex(&seed_hex) else {
         eprintln!("zyn-object-node: ZYN_BRIDGE_SEED is not hex — the bridge stays off");
         return None;
@@ -3230,6 +4528,29 @@ fn bridge_pass(
         }
     };
 
+    // A deposit to an intake that expired to the archive, or a debt owed to
+    // one, brings it back before the pass decides. Accounts with a viewing
+    // key are not intakes; the archive is read with no lock held, and each
+    // debt is looked up once per run.
+    {
+        let mut ids: Vec<zyn_vm::spec::AccountId> = actions
+            .iter()
+            .filter_map(|a| match a {
+                zyn_custody::watcher::WatcherAction::Credit { account, .. } => Some(*account),
+                _ => None,
+            })
+            .collect();
+        let mut checked = PAY_DEBTS_CHECKED.lock().unwrap();
+        ids.extend(bridge.pending.debts().iter().map(|d| d.account).filter(|a| checked.insert(*a)));
+        drop(checked);
+        if let Ok(n) = node.lock() {
+            ids.retain(|a| !n.state().viewing.contains_key(a));
+        }
+        if !ids.is_empty() {
+            restore_archived(ids);
+        }
+    }
+
     // Retries go down the same road as live credits, deliberately: a retry
     // with its own path would be a path nothing tests.
     let decided = {
@@ -3239,7 +4560,12 @@ fn bridge_pass(
         };
         let vm = n.state();
         refresh_deposit_addresses(&bridge.addresses, vm);
-        actions.extend(bridge.pending.replayable(vm));
+        // Debts owed to an intake id replay too, once the intake is known
+        // (a repaired intakes file brings its deposit back to PayFund).
+        {
+            let known = pay_intakes().lock().unwrap();
+            actions.extend(bridge.pending.replayable_with(vm, |a| known.contains_key(a)));
+        }
         if actions.is_empty() {
             // Nothing to credit, but the watcher still moved. Writing the
             // cursor down here is what stops a restart from rescanning every
@@ -3251,7 +4577,22 @@ fn bridge_pass(
             );
             return Ok(0);
         }
-        zynzapd::object_bridge::decide(vm, &bridge.seed, bridge.zec, &actions, vault)
+        {
+            // Only the intakes these actions credit, not the whole registry.
+            let intakes: std::collections::BTreeMap<_, _> = {
+                let all = pay_intakes().lock().unwrap();
+                actions
+                    .iter()
+                    .filter_map(|a| match a {
+                        zyn_custody::watcher::WatcherAction::Credit { account, .. } => {
+                            all.get(account).map(|i| (*account, i.terms))
+                        }
+                        _ => None,
+                    })
+                    .collect()
+            };
+            zynzapd::object_bridge::decide(vm, &bridge.seed, bridge.zec, &actions, vault, &intakes)
+        }
     };
 
     let items = match decided {
@@ -3299,6 +4640,14 @@ fn bridge_pass(
                 // intent: dropping a debt in that window is the loss this
                 // whole list exists to prevent.
                 bridge.pending.settle(&txid);
+                // A funded intake: its destinations go to the settler now, and
+                // a deposit the ledger kept whole is written down for its status.
+                if let Op::PayFund { terms, .. } = &*op {
+                    if node.lock().is_ok_and(|n| pay_fund_kept(n.state(), terms)) {
+                        record_kept(&objectvm::pay::intake_id(terms));
+                    }
+                    lodge_funded(&objectvm::pay::intake_id(terms));
+                }
                 credited += 1;
                 eprintln!("zyn-object-node: credited deposit {}", hex(&txid));
             }
@@ -3306,8 +4655,9 @@ fn bridge_pass(
                 account,
                 amount,
                 txid,
+                asset,
             } => {
-                bridge.pending.owe(account, amount, txid, from);
+                bridge.pending.owe_in(account, amount, txid, from, asset);
                 eprintln!(
                     "zyn-object-node: deposit {} is owed to an account that has not \
                      registered a viewing key — the ZEC stays in the vault and nothing \
@@ -3318,6 +4668,16 @@ fn bridge_pass(
             zynzapd::object_bridge::Decided::AlreadyCredited { txid } => {
                 // On the ledger already, so the debt (if any) is discharged.
                 bridge.pending.settle(&txid);
+            }
+            zynzapd::object_bridge::Decided::Held { account, amount, txid, asset, why } => {
+                if !bridge.pending.owes(&txid) {
+                    eprintln!(
+                        "zyn-object-node: deposit {} to intake {} is held as owed: {why}",
+                        hex(&txid),
+                        hex(&account)
+                    );
+                }
+                bridge.pending.owe_in(account, amount, txid, from, asset);
             }
             zynzapd::object_bridge::Decided::Rejected { txid, why } => {
                 eprintln!(
@@ -3460,6 +4820,15 @@ fn lend_rules_v2_once(
     }
 }
 
+/// Why a PayFund is not sequenced, if it is one whose terms name another
+/// asset than the vault's ZEC.
+fn pay_fund_asset(op: &Op, zec: &[u8; 32]) -> Option<&'static str> {
+    match op {
+        Op::PayFund { terms, .. } if terms.asset != *zec => Some("a scheduled payment is funded only in ZEC"),
+        _ => None,
+    }
+}
+
 fn apply_operator(
     op: &Op,
     node: &Arc<Mutex<Node<ObjectVm>>>,
@@ -3501,6 +4870,14 @@ fn apply_authorized(
             eprintln!("zyn-object-node: refused an intent: {why}");
             return vec![objectvm::Receipt::Refused("this sequencer may not sequence right now (fenced, or waiting on its lease); nothing was applied")];
         }
+        // The ledger cannot tell ZEC from any other deposited coin, so the
+        // node is the guard: a PayFund issues its asset against the vault's
+        // ZEC, and none for another asset is ever sequenced, whichever door
+        // it came in by (audit, 27 Oct 2026).
+        if let Some(why) = pay_fund_asset(authorized.intent(), &zec_asset()) {
+            eprintln!("zyn-object-node: refused a PayFund: {why}");
+            return vec![objectvm::Receipt::Refused(why)];
+        }
         let op = authorized.intent().clone();
         let encoded = zyn_vm::verify::encode_authorized::<ObjectVm>(&authorized);
         let mut n = node.lock().unwrap();
@@ -3535,6 +4912,7 @@ fn apply_authorized(
             return vec![objectvm::Receipt::Refused("this sequencer waits for the build that carries the next activation; nothing was applied")];
         }
         let step = n.submit(authorized, now_secs());
+        with_payer_index(|ix| ix.note(&n.state().market.pay, &op));
         
         // Write the intent down before anything derived from it is served.
         // A chain nobody can replay is a chain nobody can check, and the
@@ -3939,6 +5317,45 @@ fn build_anchoring(chain: u32, dir: &str) -> Option<Anchoring> {
     eprintln!("zyn-object-node: {given} deposit address(es) handed out before, recognised whether or not their account has registered");
     let _ = ISSUED.set((addresses.clone(), issued_path(dir, chain)));
     let _ = PROGRAM_EVENTS.set(Mutex::new(zynzapd::program_rpc::Events::open(std::path::Path::new(dir), chain)));
+    let intakes = match load_pay_intakes(
+        &pay_intakes_path(dir, chain),
+        match network {
+            Network::Mainnet => zcash_protocol::consensus::Network::MainNetwork,
+            _ => zcash_protocol::consensus::Network::TestNetwork,
+        },
+    ) {
+        Ok(n) => n,
+        Err(e) => {
+            eprintln!(
+                "zyn-object-node: {e}. The deposit bridge stays OFF so no deposit to that intake \
+                 is credited to an id nobody can fund; repair the line and restart"
+            );
+            PAY_INTAKES_UNREADABLE.store(true, std::sync::atomic::Ordering::SeqCst);
+            pay_intakes().lock().unwrap().len()
+        }
+    };
+    let pay_network = match network {
+        Network::Mainnet => zcash_protocol::consensus::Network::MainNetwork,
+        _ => zcash_protocol::consensus::Network::TestNetwork,
+    };
+    let _ = PAY_FILES.set(PayFiles {
+        live: pay_intakes_path(dir, chain),
+        archive: pay_archive_path(dir, chain),
+        kept: pay_kept_path(dir, chain),
+        network: pay_network,
+    });
+    {
+        let text = std::fs::read_to_string(pay_kept_path(dir, chain)).unwrap_or_default();
+        let mut kept = PAY_KEPT.lock().unwrap();
+        kept.extend(text.lines().filter_map(|l| unhex(l.trim())).filter_map(|b| <[u8; 32]>::try_from(b).ok()));
+    }
+    let ids: Vec<_> = pay_intakes().lock().unwrap().keys().copied().collect();
+    for id in &ids {
+        if let Err(e) = remember_issued(id, true) {
+            eprintln!("zyn-object-node: {e}");
+        }
+    }
+    eprintln!("zyn-object-node: {intakes} scheduled-payment intake(s) loaded, each address recognised");
     // How many blocks one scan step covers before the trees are written down.
     //
     // Smaller is not slower: the work per block is the same, and the batch
@@ -4532,6 +5949,44 @@ fn main() {
         });
     }
 
+    // Zyn Pay: with ZYN_PAY=on, the pay clock is posted at startup and then
+    // every ZYN_PAY_TICK_SECS (default 10 s, at least 5), whether or not the
+    // chain has pay state yet: the first post starts the clock, and pay ops
+    // are refused until it has. Each post moves it at most an hour, so after
+    // downtime it catches up over several posts, paying each due period in
+    // order. Without ZYN_PAY=on it never posts, and the chain keeps its roots.
+    if pay_switched_on(std::env::var("ZYN_PAY").ok().as_deref()) {
+        let every: u64 = std::env::var("ZYN_PAY_TICK_SECS").ok().and_then(|v| v.parse().ok()).unwrap_or(10).max(5);
+        let node = Arc::clone(&node);
+        let journal = Arc::clone(&journal);
+        let pub_log = Arc::clone(&pub_log);
+        let dir = dir.clone();
+        eprintln!("zyn-object-node: Zyn Pay on; the pay clock posts every {every} s");
+        std::thread::spawn(move || {
+            let mut first = true;
+            loop {
+                if !std::mem::take(&mut first) {
+                    std::thread::sleep(std::time::Duration::from_secs(every));
+                }
+                if halted().is_some() {
+                    continue;
+                }
+                let Ok(last) = node.lock().map(|n| n.state().market.pay.time) else {
+                    continue;
+                };
+                let Some(at) = pay_clock_next(last, now_secs()) else {
+                    continue;
+                };
+                let op = Op::PayClock { program: zyn_vm::program::pay_clock(), at };
+                for r in apply_operator(&op, &node, &journal, &pub_log, &dir, chain) {
+                    if let objectvm::Receipt::Refused(why) = r {
+                        eprintln!("zyn-object-node: pay clock refused: {why}");
+                    }
+                }
+            }
+        });
+    }
+
     // Seal on a timer, so a chain with no traffic still advances and a wallet
     // scanning it sees epochs go by rather than wondering if it is alive.
     {
@@ -4730,6 +6185,7 @@ fn main() {
                 addresses.clone(),
             )
         };
+        PAY_BRIDGE_ON.store(bridge.is_some(), std::sync::atomic::Ordering::SeqCst);
         if bridge.is_none() {
             eprintln!(
                 "zyn-object-node: deposit bridge OFF — no ZYN_BRIDGE_SEED, so no Zcash \
@@ -4853,6 +6309,7 @@ fn main() {
 
     // Carry roots to Zcash, and publish what lets anyone check them.
     if let Some((mut settler, da_dir, da_key, data_dir, mut exits)) = anchoring {
+        PAY_SETTLER_ON.store(exits.is_some(), std::sync::atomic::Ordering::SeqCst);
         // Repair, deliberately awkward to reach (§50.6), as on the retired
         // chain: when a fork took a settled anchor off Zcash, the operator
         // names its epoch here and restarts. The anchor is re-sent from the
@@ -4915,6 +6372,49 @@ fn main() {
                     floor.store(backing_zat(owed), std::sync::atomic::Ordering::SeqCst);
                 }
             }
+            // Once per start: reveals owed to funded scheduled payments.
+            static PAY_RECONCILED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            // Unfunded intakes older than 14 days go to the archive: at the
+            // first pass after a start, then hourly.
+            static PAY_EXPIRED_AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            if now_secs().saturating_sub(PAY_EXPIRED_AT.load(std::sync::atomic::Ordering::SeqCst)) >= INTAKE_EXPIRY_EVERY_SECS {
+                PAY_EXPIRED_AT.store(now_secs(), std::sync::atomic::Ordering::SeqCst);
+                expire_pay_intakes(&node);
+            }
+            if exits.is_some() && !PAY_RECONCILED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                // A funded intake that a race left in the archive comes back
+                // first: the ids with an extended schedule and the unpaid exit
+                // destinations, under the node lock; the archive read without.
+                if let Some(files) = PAY_FILES.get() {
+                    let marks = node.lock().map(|n| {
+                        let vm = n.state();
+                        let schedules: std::collections::BTreeSet<[u8; 32]> =
+                            vm.market.pay.schedules.iter().filter(|(_, s)| s.ext.is_some()).map(|(id, _)| *id).collect();
+                        let owed: std::collections::BTreeSet<[u8; 32]> =
+                            vm.exits.iter().filter(|e| e.paid_by.is_none()).map(|e| e.destination).collect();
+                        (schedules, owed)
+                    });
+                    if let Ok((schedules, owed)) = marks {
+                        let back = archived_funded(&files.archive, files.network, |id, t| {
+                            schedules.contains(id) || owed.contains(&t.ext.payout) || owed.contains(&t.ext.refund)
+                        });
+                        if !back.is_empty() {
+                            let _file = PAY_FILE_WRITE.lock().unwrap_or_else(|e| e.into_inner());
+                            let n = restore_intakes(back, pay_intakes(), files, now_secs());
+                            eprintln!("zyn-object-node: {n} funded intake(s) found in the archive and made live again");
+                        }
+                    }
+                }
+                // Only the cheap selection under the locks (node, then
+                // intakes), cloning the funded intakes alone; the lodging
+                // after both are released.
+                let funded = node
+                    .lock()
+                    .map(|n| funded_intakes(n.state(), &pay_intakes().lock().unwrap()))
+                    .unwrap_or_default();
+                log_lodge_failures(lodge_many(&funded, REVEALS_PATH.get().map(|p| p.as_path())));
+                eprintln!("zyn-object-node: {} funded scheduled payment(s) have their reveals lodged", funded.len());
+            }
             // ZEC exits ready to pay ride on the next anchor (§159).
             let mut waiting_exits = false;
             if let Some(ex) = exits.as_mut() {
@@ -4932,11 +6432,16 @@ fn main() {
                 // while an exit payment is confirming.
                 settler.hold_sends(ex.paying());
             }
-            let polled = settler.poll_once(&node, now_secs());
+            // The exits an anchor carries are recorded by the exit settler
+            // before the anchor is broadcast; a record that fails sends no
+            // anchor.
+            let polled = settler.poll_once_recording(&node, now_secs(), &mut |txid, covers, expiry| match exits.as_mut() {
+                Some(ex) => ex.carried(txid, covers, expiry),
+                None => Err("exit payments are off, so no exit can ride".to_string()),
+            });
             if let Some(ex) = exits.as_mut() {
-                if let Some((txid, covers)) = settler.take_carried() {
-                    ex.carried(txid, covers);
-                }
+                // Recorded already, above.
+                let _ = settler.take_carried();
                 if let Some((riders, why)) = settler.take_refused() {
                     let offered: Vec<_> = riders.iter().map(|r| (r.index, r.to)).collect();
                     ex.refused(&offered, &why, now_secs());
@@ -5615,11 +7120,11 @@ mod signed_door {
         let path = std::path::Path::new(&r.dir).join("issued");
         let register: AddressRegister = Arc::new(Mutex::new(std::collections::BTreeMap::new()));
         for i in 0..3u8 {
-            assert!(remember_in(&register, &path, &[i; 32], false, 3));
+            assert!(remember_in(&register, &path, &[i; 32], false, 3).unwrap());
         }
-        assert!(!remember_in(&register, &path, &[9; 32], false, 3), "a fourth stranger is not kept");
-        assert!(remember_in(&register, &path, &[0; 32], false, 3), "one already kept is still known");
-        assert!(remember_in(&register, &path, &[10; 32], true, 3), "a registered account always is");
+        assert!(!remember_in(&register, &path, &[9; 32], false, 3).unwrap(), "a fourth stranger is not kept");
+        assert!(remember_in(&register, &path, &[0; 32], false, 3).unwrap(), "one already kept is still known");
+        assert!(remember_in(&register, &path, &[10; 32], true, 3).unwrap(), "a registered account always is");
         assert_eq!(register.lock().unwrap().len(), 4);
         assert_eq!(std::fs::read_to_string(&path).unwrap().lines().count(), 4);
     }
@@ -6217,6 +7722,1166 @@ mod market_door {
         }
     }
 
+    /// Zyn Pay through the door: a schedule and a one-off payment are read
+    /// back by id, with the payee and never the payer; unknown ids are skipped.
+    #[test]
+    fn pay_schedules_and_payments_by_id_never_the_payer() {
+        use objectvm::pay;
+        let r = rig("pay");
+        let alice = SigningKey::from_bytes(&[23u8; 32]);
+        let a = account(&alice);
+        let shop = [0x5E; 32];
+        r.operator(Op::Register { account: shop, program: zyn_vm::program::register_viewing_key(), viewing: [0x42; 32] });
+        r.operator(Op::Mint { asset: ZEC, amount: Fixed::whole(100), owner: a, nonce: [1; 32] });
+        // Pay ops wait for the operator's first pay clock post.
+        r.operator(Op::PayClock { program: zyn_vm::program::pay_clock(), at: 1_793_491_200 - 86_400 });
+        let (c, _) = r.live(&a, ZEC)[0];
+        let v = r.signed(&alice, Op::PayCreate {
+            payer: a,
+            program: zyn_vm::program::pay_create(),
+            payee: shop,
+            asset: ZEC,
+            amount: Fixed::whole(10),
+            every: pay::Every::Months(1),
+            first_due: 1_793_491_200,
+            periods: Some(12),
+            fund_periods: 2,
+            reference: [0xEF; 32],
+            nonce: [0x71; 32],
+            inputs: vec![(c, zyn_vm::object::nullifier(&[1; 32], &c))],
+            change: vec![output(a, ZEC, Fixed::whole(80), 0x62)],
+        });
+        assert!(v["result"]["receipts"].as_str().unwrap().contains("Paid"), "{v}");
+        let (c, _) = r.live(&a, ZEC)[0];
+        let v = r.signed(&alice, Op::PayOnce {
+            payer: a,
+            program: zyn_vm::program::pay_once(),
+            payee: shop,
+            asset: ZEC,
+            amount: Fixed::whole(5),
+            reference: [0xEE; 32],
+            nonce: [0x72; 32],
+            inputs: vec![(c, zyn_vm::object::nullifier(&[1; 32], &c))],
+            change: vec![output(a, ZEC, Fixed::whole(75), 0x63)],
+        });
+        assert!(v["result"]["receipts"].as_str().unwrap().contains("Paid"), "{v}");
+
+        let schedule = pay::schedule_id(&a, &[0x71; 32]);
+        let v = r.call(&format!("{{\"method\":\"zyn_paySchedules\",\"ids\":\"{},{}\"}}", hex(&schedule), hex(&[0x99; 32])));
+        let rows = v["result"].as_array().expect("rows");
+        assert_eq!(rows.len(), 1, "{v}");
+        assert_eq!(rows[0]["id"], hex(&schedule));
+        assert_eq!(rows[0]["payee"], hex(&shop));
+        assert_eq!(rows[0]["pot"], Fixed::whole(20).0.to_string());
+        assert_eq!(rows[0]["state"], "active");
+        assert_eq!(rows[0]["nextDue"], 1_793_491_200u64);
+        assert!(!v.to_string().contains(&hex(&a)), "the payer must not appear: {v}");
+
+        let once = pay::pay_once_id(&a, &[0x72; 32]);
+        let v = r.call(&format!("{{\"method\":\"zyn_payPayments\",\"ids\":\"{}\"}}", hex(&once)));
+        let rows = v["result"].as_array().expect("rows");
+        assert_eq!(rows.len(), 1, "{v}");
+        assert_eq!(rows[0]["amount"], Fixed::whole(5).0.to_string());
+        assert_eq!(rows[0]["reference"], hex(&[0xEE; 32]));
+        assert!(rows[0].get("payer").is_none());
+        assert!(!v.to_string().contains(&hex(&a)), "the payer must not appear: {v}");
+
+        // A schedule id is not a payment id, and a malformed id is refused.
+        let v = r.call(&format!("{{\"method\":\"zyn_payPayments\",\"ids\":\"{}\"}}", hex(&schedule)));
+        assert_eq!(v["result"], serde_json::json!([]));
+        let v = r.call("{\"method\":\"zyn_paySchedules\",\"ids\":\"abcd\"}");
+        assert!(v["error"]["message"].as_str().unwrap().contains("32 hex bytes"), "{v}");
+    }
+
+    /// `zyn_payIntake` through the door, with a vault: bad terms are refused
+    /// in plain sentences; good ones return the per-intake deposit address,
+    /// remember the terms, and lodge both reveals for the settler.
+    #[test]
+    fn intake_refuses_bad_terms_and_returns_an_address() {
+        use zcash_protocol::consensus::NetworkType;
+        let r = rig("intake");
+        set_pay_services_for_test(true, true);
+        let keys = (zyn_custody::shielded::VaultKeys::from_spending_key([7u8; 32]).unwrap(), NetworkType::Test);
+        let call = |body: &str| -> serde_json::Value {
+            let out = handle(body, &r.node, &r.journal, false, &r.pub_log, &r.dir, CHAIN, None, &r.sync, Some(&keys), "ip:127.0.0.1");
+            serde_json::from_str(&out).expect("JSON")
+        };
+        let payout = keys.0.address(21, keys.1);
+        let refund = keys.0.address(22, keys.1);
+        let body = |amount: &str, first_due: u64| format!(
+            "{{\"method\":\"zyn_payIntake\",\"amount\":\"{amount}\",\"every\":\"d:30\",\"first_due\":\"{first_due}\",\"periods\":\"4\",\"stop\":\"nobody\",\"payer\":\"\",\"nonce\":\"{}\",\"payout_address\":\"{payout}\",\"refund_address\":\"{refund}\"}}",
+            hex(&[0x44; 32])
+        );
+        let msg = |v: &serde_json::Value| v["error"]["message"].as_str().unwrap_or_default().to_string();
+
+        // The clock is the wall clock's, since a stale one pauses intakes.
+        let t0 = now_secs();
+        let due = t0 + 86_400;
+        // The pay clock has not started.
+        let v = call(&body("2000000", due));
+        assert!(msg(&v).contains("pay clock"), "{v}");
+
+        // Started, but standing more than two minutes behind: paused.
+        r.operator(Op::PayClock { program: zyn_vm::program::pay_clock(), at: t0 - 600 });
+        let v = call(&body("2000000", due));
+        assert_eq!(msg(&v), "scheduled payments are paused on this node", "{v}");
+        r.operator(Op::PayClock { program: zyn_vm::program::pay_clock(), at: t0 });
+        // Below the minimum: check_terms' own sentence.
+        let v = call(&body("999999", due));
+        assert!(msg(&v).contains("below the minimum"), "{v}");
+        // A first release already in the past.
+        let v = call(&body("2000000", t0 - 1));
+        assert!(msg(&v).contains("first release"), "{v}");
+        // Not an address.
+        let v = call(&body("2000000", due).replace(&payout, "nonsense"));
+        assert!(msg(&v).contains("address"), "{v}");
+        // A transparent beneficiary: the pages promise a shielded payout.
+        let v = call(&body("2000000", due).replace(&payout, T_ADDR));
+        assert_eq!(msg(&v), "use a shielded address for the beneficiary", "{v}");
+
+        let v = call(&body("2000000", due));
+        assert!(v["error"].is_null(), "{v}");
+        let intake = v["result"]["intake"].as_str().expect("intake");
+        assert_eq!(intake.len(), 64);
+        assert!(v["result"]["address"].as_str().unwrap().starts_with("utest"), "{v}");
+        assert_eq!(v["result"]["payout"].as_str().unwrap().len(), 64);
+        // The address is the vault's deposit address for the intake id.
+        let id: [u8; 32] = unhex(intake).unwrap().try_into().unwrap();
+        assert_eq!(v["result"]["address"].as_str().unwrap(), keys.0.deposit_address(&id, keys.1));
+        // Remembered, so the bridge pass funds a deposit to it.
+        assert!(pay_intakes().lock().unwrap().contains_key(&id));
+        // Nothing is handed to the settler yet: no deposit has funded it.
+        let dest = zynzapd::settle::parse_destination(&payout, consensus_network(keys.1)).unwrap();
+        assert!(!NEW_REVEALS.lock().unwrap().iter().any(|r| r.address == dest), "reveals wait for the funding");
+        // The intakes file holds terms, then both destinations with their salts.
+        let file = std::fs::read_to_string(pay_intakes_path(&r.dir, CHAIN)).unwrap();
+        assert_eq!(file.lines().count(), 1);
+        let f: Vec<&str> = file.lines().next().unwrap().split(' ').collect();
+        assert_eq!((f.len(), f[1], f[3]), (6, payout.as_str(), refund.as_str()));
+        assert!(f[5].parse::<u64>().unwrap() >= t0, "dated when handed out");
+        // Funded: the reveals reach the settler, and reproduce the commitments.
+        let intake = pay_intakes().lock().unwrap().get(&id).cloned().unwrap();
+        lodge_reveals(&intake, None).unwrap();
+        assert!(NEW_REVEALS.lock().unwrap().iter().any(|r| {
+            zynzapd::settle::zcash_commitment(&r.address, &r.salt) == intake.terms.ext.payout
+        }));
+
+        // Without a vault there is nothing to deposit to.
+        let out = handle(&body("2000000", due), &r.node, &r.journal, false, &r.pub_log, &r.dir, CHAIN, None, &r.sync, None, "ip:127.0.0.1");
+        assert!(out.contains("custodies no vault, so it takes no scheduled payments"), "{out}");
+    }
+
+    /// The request becomes terms and reveal lines, as a pure function: the
+    /// destinations are commitments to the addresses under the salts.
+    #[test]
+    fn intake_terms_commit_to_both_destinations() {
+        use zcash_protocol::consensus::NetworkType;
+        let keys = (zyn_custody::shielded::VaultKeys::from_spending_key([7u8; 32]).unwrap(), NetworkType::Test);
+        let payout = keys.0.address(11, keys.1);
+        let refund = keys.0.address(12, keys.1);
+        let payer = hex(&[0xA1; 32]);
+        let body = format!(
+            "{{\"amount\":\"2000000\",\"every\":\"m:1\",\"first_due\":\"1793491200\",\"periods\":\"12\",\"stop\":\"payer\",\"payer\":\"{payer}\",\"nonce\":\"{}\",\"payout_address\":\"{payout}\",\"refund_address\":\"{refund}\"}}",
+            hex(&[0x44; 32])
+        );
+        let zec = [0x10; 32];
+        let PayIntake { terms: t, payout: pl, refund: rl, .. } = intake_terms(&body, zec, consensus_network(keys.1), [[1; 32], [2; 32]]).unwrap();
+        let lines = [pl.line(), rl.line()];
+        assert_eq!(t.asset, zec);
+        assert_eq!(t.payer, [0xA1; 32]);
+        assert_eq!(t.amount, Fixed::raw(2_000_000 * 10_000_000_000));
+        assert_eq!(t.every, objectvm::pay::Every::Months(1));
+        assert_eq!(t.periods, Some(12));
+        assert_eq!(t.reference, [0; 32]);
+        assert!(t.ext.public);
+        assert_eq!(t.ext.stop, objectvm::pay::Stop::Payer);
+        let dest = zynzapd::settle::parse_destination(&payout, consensus_network(keys.1)).unwrap();
+        assert_eq!(t.ext.payout, zynzapd::settle::zcash_commitment(&dest, &[1; 32]));
+        assert_eq!(lines[0], format!("{payout} {}", hex(&[1; 32])));
+        assert_eq!(lines[1], format!("{refund} {}", hex(&[2; 32])));
+        // A stoppable grant names its payer; a bad `every` is said plainly.
+        let v = intake_terms(&body.replace(&payer, ""), zec, consensus_network(keys.1), [[1; 32], [2; 32]]);
+        assert!(v.is_ok(), "check_terms, not the parser, refuses a missing payer");
+        let e = intake_terms(&body.replace("m:1", "weekly"), zec, consensus_network(keys.1), [[1; 32], [2; 32]]).unwrap_err();
+        assert!(e.contains("every"), "{e}");
+    }
+
+    /// A transparent testnet address.
+    const T_ADDR: &str = "tm9iMLAuYMzJ6jtFLcA7rzUmfreGuKvr7Ma";
+
+    /// A `zyn_payIntake` body for the door or for `intake_terms`.
+    #[allow(clippy::too_many_arguments)]
+    fn intake_body(payout: &str, refund: &str, stop: &str, payer: &str, nonce: u8, first_due: u64, periods: u32, zat: u64) -> String {
+        format!(
+            "{{\"method\":\"zyn_payIntake\",\"amount\":\"{zat}\",\"every\":\"d:1\",\"first_due\":\"{first_due}\",\"periods\":\"{periods}\",\"stop\":\"{stop}\",\"payer\":\"{payer}\",\"nonce\":\"{}\",\"payout_address\":\"{payout}\",\"refund_address\":\"{refund}\"}}",
+            hex(&[nonce; 32])
+        )
+    }
+
+    /// The whole money path offline (final review F4): intake terms through
+    /// the store line, a deposit credited by `object_bridge::decide`, the
+    /// PayFund applied, the reveals lodged, the clock past the first release,
+    /// and the settler's own `payable_from` naming the beneficiary's address
+    /// with the release less its fee. Then a stoppable grant: the hidden
+    /// account's signed stop makes the refund payable.
+    #[test]
+    fn the_money_path_from_intake_to_a_payable_exit() {
+        // A PayFund is sequenced only in the node's ZEC.
+        let zec = zec_asset();
+        use objectvm::pay::{fee_of_exit, intake_id};
+        use zyn_custody::watcher::WatcherAction;
+        use zynzapd::object_exit::{load_reveals, payable_from, Payable};
+        const ZAT: i128 = 10_000_000_000;
+        let r = rig("moneypath");
+        let keys = test_keys();
+        let net = consensus_network(keys.1);
+        let first_due: u64 = 1_793_491_200;
+        r.operator(Op::PayClock { program: zyn_vm::program::pay_clock(), at: first_due - 600 });
+        let dir = std::path::PathBuf::from(&r.dir);
+        let reveals_file = dir.join("reveals");
+
+        // Credit a deposit to an intake through the bridge's own decision.
+        let credit = |terms: &objectvm::pay::PayTerms, gross_zat: i128, txid: u8| {
+            let id = intake_id(terms);
+            let op = {
+                let n = r.node.lock().unwrap();
+                let vm = n.state();
+                let vault = Fixed::raw(vm.issued.get(&zec).map_or(0, |v| v.0) + gross_zat * ZAT);
+                let actions = [WatcherAction::Credit { account: id, amount: Fixed::raw(gross_zat * ZAT), index: 0, external_ref: [txid; 32], asset: None }];
+                let intakes = std::collections::BTreeMap::from([(id, *terms)]);
+                match zynzapd::object_bridge::decide(vm, b"a bridge seed", zec, &actions, vault, &intakes) {
+                    zynzapd::object_bridge::Pass::Apply(d) => match &d[..] {
+                        [zynzapd::object_bridge::Decided::Credit { op, txid: t }] if *t == [txid; 32] => (**op).clone(),
+                        other => panic!("expected one credit: {other:?}"),
+                    },
+                    other => panic!("expected Apply: {other:?}"),
+                }
+            };
+            assert!(matches!(op, Op::PayFund { .. }), "{op:?}");
+            r.operator(op);
+        };
+
+        // 1. A lock: terms from a request, through the store line and back.
+        let payout = keys.0.address(41, keys.1);
+        let refund = keys.0.address(42, keys.1);
+        let made = intake_terms(&intake_body(&payout, &refund, "nobody", "", 0x61, first_due, 4, 2_000_000), zec, net, [[0x51; 32], [0x52; 32]]).unwrap();
+        let lock = parse_intake_line(&intake_line(&made), net).expect("the store line decodes");
+        assert_eq!(lock, made);
+        let id = intake_id(&lock.terms);
+        // 2-3. The deposit, decided and applied as the operator.
+        credit(&lock.terms, 8_000_000, 0x71);
+        assert!(r.node.lock().unwrap().state().market.pay.schedules.contains_key(&id));
+        // 4. Both reveals lodged, once each.
+        assert!(lodge_many(std::slice::from_ref(&lock), Some(&reveals_file)).is_empty());
+        let reveals = load_reveals(&reveals_file, net).unwrap();
+        assert_eq!(reveals.len(), 2);
+        // 5. The clock past the first release.
+        r.operator(Op::PayClock { program: zyn_vm::program::pay_clock(), at: first_due + 1 });
+        // 6. The settler would pay the beneficiary the release less its fee.
+        let amount = lock.terms.amount;
+        let net_zat = ((amount.0 - fee_of_exit(amount).0) / ZAT) as u64;
+        assert_eq!(net_zat, 2_000_000 - 10_000);
+        let exits = r.node.lock().unwrap().state().exits.clone();
+        let (ready, blocked) = payable_from(&exits, &zec, &reveals);
+        assert!(blocked.is_empty(), "{blocked:?}");
+        let to_payout = zynzapd::settle::parse_destination(&payout, net).unwrap();
+        assert_eq!(ready, vec![Payable { index: 0, zatoshi: net_zat, to: to_payout }]);
+
+        // 7. A stoppable grant: the hidden account signs the stop.
+        let hidden = SigningKey::from_bytes(&[0x31; 32]);
+        let payer = account(&hidden);
+        let payout2 = keys.0.address(43, keys.1);
+        let refund2 = keys.0.address(44, keys.1);
+        let grant = intake_terms(
+            &intake_body(&payout2, &refund2, "payer", &hex(&payer), 0x62, first_due + 86_400, 4, 2_000_000),
+            zec,
+            net,
+            [[0x53; 32], [0x54; 32]],
+        )
+        .unwrap();
+        let grant = parse_intake_line(&intake_line(&grant), net).unwrap();
+        credit(&grant.terms, 8_000_000, 0x72);
+        assert!(lodge_many(std::slice::from_ref(&grant), Some(&reveals_file)).is_empty());
+        let reveals = load_reveals(&reveals_file, net).unwrap();
+        assert_eq!(reveals.len(), 4);
+        let v = r.signed(&hidden, Op::PayCancel { payer, program: zyn_vm::program::pay_manage(), schedule: intake_id(&grant.terms) });
+        assert!(v["error"].is_null(), "{v}");
+        assert!(!v["result"]["receipts"].as_str().unwrap().contains("Refused"), "{v}");
+        let exits = r.node.lock().unwrap().state().exits.clone();
+        let (ready, _) = payable_from(&exits, &zec, &reveals);
+        let to_refund = zynzapd::settle::parse_destination(&refund2, net).unwrap();
+        assert_eq!(ready, vec![Payable { index: 0, zatoshi: net_zat, to: to_payout }, Payable { index: 1, zatoshi: 8_000_000, to: to_refund }]);
+        assert_eq!(r.node.lock().unwrap().state().conserved(), Ok(()));
+    }
+
+    /// `zyn_payIntakeStatus`: waiting, scheduled, or returned (and whether
+    /// the return is paid); an unknown id reads as waiting, and no answer
+    /// carries an address, a commitment or an amount.
+    #[test]
+    fn intake_status_says_waiting_scheduled_or_returned() {
+        // A PayFund is sequenced only in the node's ZEC.
+        let zec = zec_asset();
+        use objectvm::pay::intake_id;
+        let r = rig("intakestatus");
+        let keys = test_keys();
+        let net = consensus_network(keys.1);
+        let first_due: u64 = 1_793_491_200;
+        r.operator(Op::PayClock { program: zyn_vm::program::pay_clock(), at: first_due - 600 });
+        let status = |id: &[u8; 32]| r.call(&format!("{{\"method\":\"zyn_payIntakeStatus\",\"intake\":\"{}\"}}", hex(id)));
+        let make = |nonce: u8| {
+            let i = intake_terms(
+                &intake_body(&keys.0.address(45, keys.1), &keys.0.address(46, keys.1), "nobody", "", nonce, first_due, 2, 2_000_000),
+                zec,
+                net,
+                [[nonce; 32], [nonce ^ 0xFF; 32]],
+            )
+            .unwrap();
+            pay_intakes().lock().unwrap().insert(intake_id(&i.terms), i.clone());
+            i
+        };
+        let fund = |i: &PayIntake, zat: i128, txid: u8| {
+            r.operator(Op::PayFund { program: zyn_vm::program::pay_fund(), terms: i.terms, gross: Fixed::raw(zat * 10_000_000_000), external_ref: [txid; 32] });
+        };
+        let short = make(0x81);
+        let full = make(0x82);
+        let (sid, fid) = (intake_id(&short.terms), intake_id(&full.terms));
+        let state = |v: serde_json::Value| v["result"].clone();
+
+        assert_eq!(state(status(&[0x99; 32])), serde_json::json!({ "state": "waiting" }));
+        assert_eq!(state(status(&sid)), serde_json::json!({ "state": "waiting" }));
+        // Under one release: no schedule, everything goes back.
+        fund(&short, 1_000_000, 0x91);
+        assert_eq!(state(status(&sid)), serde_json::json!({ "state": "returned", "paid": false }));
+        let index = r.node.lock().unwrap().state().exits.iter().position(|e| e.destination == short.terms.ext.refund).unwrap() as u32;
+        r.operator(Op::SettleExit { program: zyn_vm::program::settle_exit(), index, txid: [0xEE; 32] });
+        assert_eq!(state(status(&sid)), serde_json::json!({ "state": "returned", "paid": true }));
+        // Enough for the lock: scheduled, whatever its refund exits.
+        fund(&full, 4_000_000, 0x92);
+        assert_eq!(state(status(&fid)), serde_json::json!({ "state": "scheduled" }));
+        // Below 0.001 ZEC: no schedule, no exit; the bridge records it as
+        // kept and the status says so (audit N10). An unknown id still waits.
+        let dust = make(0x83);
+        let did = intake_id(&dust.terms);
+        fund(&dust, 50_000, 0x93);
+        assert_eq!(state(status(&did)), serde_json::json!({ "state": "waiting" }), "nothing on the ledger says it");
+        assert!(pay_fund_kept(r.node.lock().unwrap().state(), &dust.terms));
+        assert!(!pay_fund_kept(r.node.lock().unwrap().state(), &short.terms), "sent back");
+        assert!(!pay_fund_kept(r.node.lock().unwrap().state(), &full.terms), "scheduled");
+        record_kept(&did);
+        assert_eq!(state(status(&did)), serde_json::json!({ "state": "kept" }));
+        assert_eq!(state(status(&[0x98; 32])), serde_json::json!({ "state": "waiting" }));
+        // Not an id.
+        let v = r.call("{\"method\":\"zyn_payIntakeStatus\",\"intake\":\"abcd\"}");
+        assert!(v["error"]["message"].as_str().unwrap().contains("32 hex bytes"), "{v}");
+        // The pure decision agrees, and needs the intake to say "returned".
+        let n = r.node.lock().unwrap();
+        assert_eq!(intake_status(n.state(), &sid, None, false), IntakeStatus::Waiting);
+        assert_eq!(intake_status(n.state(), &sid, Some(&short), false), IntakeStatus::Returned { paid: true });
+    }
+
+    /// Reveals from many writers at once land as whole lines, each once
+    /// (audit N2): the bridge's lodging and `zyn_exitReveal` share one lock
+    /// and write each batch in one call.
+    #[test]
+    fn concurrent_reveal_writers_leave_only_whole_lines() {
+        let keys = test_keys();
+        let net = consensus_network(keys.1);
+        let dir = std::env::temp_dir().join(format!("zyn-reveals-many-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("reveals");
+        let intakes: Vec<PayIntake> = (0..48u8)
+            .map(|k| {
+                intake_terms(
+                    &intake_body(&keys.0.address(60, keys.1), T_ADDR, "nobody", "", k, 1_793_491_200, 2, 2_000_000),
+                    ZEC,
+                    net,
+                    [[k; 32], [k ^ 0x80; 32]],
+                )
+                .unwrap()
+            })
+            .collect();
+        std::thread::scope(|sc| {
+            for chunk in intakes.chunks(6) {
+                let file = &file;
+                sc.spawn(move || {
+                    for i in chunk {
+                        assert!(lodge_many(std::slice::from_ref(i), Some(file)).is_empty());
+                        // The same lines again, as a reconciliation would.
+                        assert!(lodge_many(std::slice::from_ref(i), Some(file)).is_empty());
+                    }
+                });
+            }
+        });
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(text.ends_with('\n'));
+        assert!(text.lines().all(reveal_line_whole), "a torn or joined line");
+        assert_eq!(text.lines().count(), 96);
+        assert_eq!(zynzapd::object_exit::load_reveals(&file, net).unwrap().len(), 96);
+    }
+
+    /// An append after a crash: a whole last line missing only its newline
+    /// gets one; a line cut off mid-write is removed, so it can never end up
+    /// in the middle of the file.
+    #[test]
+    fn an_append_repairs_an_unfinished_tail() {
+        let dir = std::env::temp_dir().join(format!("zyn-append-tail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let line = |b: u8| format!("{T_ADDR} {}", hex(&[b; 32]));
+        let whole = dir.join("whole");
+        std::fs::write(&whole, line(1)).unwrap();
+        append_whole_lines(&whole, &format!("{}\n", line(2)), reveal_line_whole).unwrap();
+        assert_eq!(std::fs::read_to_string(&whole).unwrap(), format!("{}\n{}\n", line(1), line(2)));
+        let torn = dir.join("torn");
+        std::fs::write(&torn, format!("{}\n{}", line(1), &line(3)[..50])).unwrap();
+        append_whole_lines(&torn, &format!("{}\n", line(2)), reveal_line_whole).unwrap();
+        assert_eq!(std::fs::read_to_string(&torn).unwrap(), format!("{}\n{}\n", line(1), line(2)));
+        let only = dir.join("only");
+        std::fs::write(&only, &line(3)[..20]).unwrap();
+        append_whole_lines(&only, &format!("{}\n", line(2)), reveal_line_whole).unwrap();
+        assert_eq!(std::fs::read_to_string(&only).unwrap(), format!("{}\n", line(2)));
+    }
+
+    /// Unfunded intakes older than 14 days move to the archive (audit N7):
+    /// the line is appended there and the intake leaves the live map; a
+    /// funded one and a young one stay. A late deposit to an archived intake
+    /// restores it and still funds it. The ceiling counts live intakes.
+    #[test]
+    fn expired_intakes_move_to_the_archive_and_a_late_deposit_still_funds() {
+        use zyn_custody::watcher::WatcherAction;
+        use zynzapd::object_bridge::{decide, Decided, Pass};
+        let keys = test_keys();
+        let net = consensus_network(keys.1);
+        let dir = std::env::temp_dir().join(format!("zyn-expiry-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let files = PayFiles { live: dir.join("chain-212.pay-intakes"), archive: dir.join("chain-212.pay-intakes.archive"), kept: dir.join("chain-212.pay-kept"), network: net };
+        let now = 1_800_000_000;
+        let make = |nonce: u8, created: u64| {
+            let mut i = intake_terms(
+                &intake_body(&keys.0.address(70, keys.1), T_ADDR, "nobody", "", nonce, 1_793_491_200, 2, 2_000_000),
+                ZEC,
+                net,
+                [[nonce; 32], [nonce ^ 0x80; 32]],
+            )
+            .unwrap();
+            i.created = created;
+            i
+        };
+        let stale = make(0x91, now - INTAKE_EXPIRY_SECS);
+        let funded = make(0x92, now - INTAKE_EXPIRY_SECS - 1);
+        let refunded = make(0x93, now - 2 * INTAKE_EXPIRY_SECS);
+        let young = make(0x94, now - INTAKE_EXPIRY_SECS + 1);
+        let mut vm = ObjectVm::genesis(CHAIN, objectvm::Limits { max_io: 8 });
+        vm.market.pay.schedules.insert(objectvm::pay::intake_id(&funded.terms), objectvm::pay::Schedule {
+            payer: [0; 32], payee: [0; 32], asset: ZEC, amount: funded.terms.amount, every: funded.terms.every,
+            first_due: funded.terms.first_due, index: 0, remaining: Some(2), pot: Fixed::ZERO, reference: [0; 32],
+            state: objectvm::pay::ScheduleState::Active, ext: Some(funded.terms.ext),
+        });
+        // A refund already paid still marks the intake as funded.
+        vm.exits.push(objectvm::PendingExit { asset: ZEC, amount: Fixed::whole(1), destination: refunded.terms.ext.refund, since_epoch: 0, paid_by: Some([1; 32]) });
+        let mut live: std::collections::BTreeMap<_, _> =
+            [&stale, &funded, &refunded, &young].into_iter().map(|i| (objectvm::pay::intake_id(&i.terms), i.clone())).collect();
+        let sid = objectvm::pay::intake_id(&stale.terms);
+
+        let gone = expire_intakes(&vm, &live, now);
+        assert_eq!(gone, vec![stale.clone()]);
+        // What expire_pay_intakes does with them: archived (no lock held),
+        // then out of memory.
+        append_whole_lines(&files.archive, &format!("{}\n", intake_line(&stale)), |l| parse_intake_line(l, net).is_some()).unwrap();
+        live.remove(&sid);
+        assert_eq!(live.len(), 3, "the ceiling counts these three");
+        let text = std::fs::read_to_string(&files.archive).unwrap();
+        assert_eq!(text, format!("{}\n", intake_line(&stale)), "the same line format");
+        // A second pass chooses nothing more.
+        assert!(expire_intakes(&vm, &live, now).is_empty());
+        // Compacting leaves only the live lines.
+        let all: Vec<String> = [&stale, &funded, &refunded, &young].iter().map(|i| intake_line(i)).collect();
+        std::fs::write(&files.live, all.join("\n") + "\n").unwrap();
+        let lines: Vec<String> = live.values().map(intake_line).collect();
+        compact_intakes(&lines, &files.live, net).unwrap();
+        let kept = std::fs::read_to_string(&files.live).unwrap();
+        assert_eq!(kept.lines().count(), 3);
+        assert!(!kept.contains(&intake_line(&stale)));
+
+        // A late deposit: the archive has it, it is live again (in memory
+        // and in the intakes file), and the bridge funds it.
+        // The lookup takes no lock and reads a large archive line by line:
+        // 20,000 other lines before the one wanted.
+        let filler: String = (0..20_000u32).map(|_| format!("{}\n", intake_line(&young))).collect();
+        let text = std::fs::read_to_string(&files.archive).unwrap();
+        std::fs::write(&files.archive, format!("{filler}{text}")).unwrap();
+        let found = find_archived(&files.archive, net, &std::collections::BTreeSet::from([sid]));
+        assert_eq!(found.len(), 1);
+        assert!(find_archived(&files.archive, net, &std::collections::BTreeSet::from([[0x55; 32]])).is_empty(), "an id the archive lacks");
+        let live = Mutex::new(live);
+        assert_eq!(restore_intakes(found.clone(), &live, &files, now + 5), 1);
+        assert_eq!(restore_intakes(found, &live, &files, now + 6), 0, "already live");
+        let back = live.lock().unwrap()[&sid].clone();
+        assert_eq!(back.terms, stale.terms);
+        assert_eq!(back.created, now + 5);
+        assert!(std::fs::read_to_string(&files.live).unwrap().lines().any(|l| parse_intake_line(l, net).is_some_and(|i| i.terms == stale.terms)));
+        let gross = Fixed::raw(4_000_000 * 10_000_000_000);
+        let credit = [WatcherAction::Credit { account: sid, amount: gross, index: 0, external_ref: [0x76; 32], asset: None }];
+        let intakes = std::collections::BTreeMap::from([(sid, back.terms)]);
+        match decide(&vm, b"a bridge seed", ZEC, &credit, gross, &intakes) {
+            Pass::Apply(d) => assert!(matches!(&d[..], [Decided::Credit { op, .. }] if matches!(**op, Op::PayFund { .. })), "{d:?}"),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// A funded intake that a race left in the archive is found at start
+    /// and made live again, even when the intakes file cannot take its line
+    /// (final review m2).
+    #[test]
+    fn a_funded_intake_in_the_archive_is_found_and_restored() {
+        let keys = test_keys();
+        let net = consensus_network(keys.1);
+        let dir = std::env::temp_dir().join(format!("zyn-archived-funded-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let archive = dir.join("archive");
+        let funded = PayIntake { created: 5, ..sample_intake(&keys, false) };
+        let mut idle = PayIntake { created: 6, ..sample_intake(&keys, true) };
+        idle.terms.ext.refund = [0x33; 32];
+        let fid = objectvm::pay::intake_id(&funded.terms);
+        std::fs::write(&archive, format!("{}\n{}\n{}\n", intake_line(&idle), intake_line(&funded), intake_line(&funded))).unwrap();
+        let back = archived_funded(&archive, net, |id, _| *id == fid);
+        assert_eq!(back, vec![funded.clone()], "once, and only the funded one");
+        // By its refund commitment too (a fund that made only a refund).
+        let refund = funded.terms.ext.refund;
+        assert_eq!(archived_funded(&archive, net, |_, t| t.ext.refund == refund).len(), 1);
+        // The intakes file cannot be written: live in memory all the same.
+        let files = PayFiles { live: dir.join("no-such-dir").join("live"), archive, kept: dir.join("kept"), network: net };
+        let live = Mutex::new(std::collections::BTreeMap::new());
+        assert_eq!(restore_intakes(back, &live, &files, 99), 1);
+        assert_eq!(live.lock().unwrap()[&fid].created, 99);
+    }
+
+    /// The intakes rewrite never deletes a line it cannot decode (final
+    /// review I-3): such a line is the only copy of that intake. A last line
+    /// cut off before its newline was never acknowledged and is not kept.
+    /// The rewrite takes no lock (final review m1).
+    #[test]
+    fn the_intakes_rewrite_keeps_lines_it_cannot_decode() {
+        let keys = test_keys();
+        let net = consensus_network(keys.1);
+        let dir = std::env::temp_dir().join(format!("zyn-compact-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("chain-212.pay-intakes");
+        let a = intake_line(&PayIntake { created: 5, ..sample_intake(&keys, false) });
+        let b = intake_line(&PayIntake { created: 6, ..sample_intake(&keys, true) });
+        let future = "ff00 a line a later build wrote";
+        std::fs::write(&path, format!("{a}\n{future}\n{b}\n{}", &a[..40])).unwrap();
+        // Only `b` is live now.
+        compact_intakes(std::slice::from_ref(&b), &path, net).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(text, format!("{future}\n{b}\n"));
+    }
+
+    /// A stop on an extended schedule waits while the pay clock is more than
+    /// two minutes behind the wall clock (audit N1): the releases that fell
+    /// due meanwhile are the beneficiary's.
+    #[test]
+    fn a_stop_waits_while_the_pay_clock_catches_up() {
+        use objectvm::pay::intake_id;
+        let r = rig("stopclock");
+        let keys = test_keys();
+        let net = consensus_network(keys.1);
+        let t0 = now_secs();
+        r.operator(Op::PayClock { program: zyn_vm::program::pay_clock(), at: t0 - 600 });
+        let hidden = SigningKey::from_bytes(&[0x32; 32]);
+        let payer = account(&hidden);
+        let grant = intake_terms(
+            &intake_body(&keys.0.address(47, keys.1), &keys.0.address(48, keys.1), "payer", &hex(&payer), 0x63, t0 + 86_400, 4, 2_000_000),
+            zec_asset(),
+            net,
+            [[0x55; 32], [0x56; 32]],
+        )
+        .unwrap();
+        r.operator(Op::PayFund { program: zyn_vm::program::pay_fund(), terms: grant.terms, gross: Fixed::raw(8_000_000 * 10_000_000_000), external_ref: [0x73; 32] });
+        let schedule = intake_id(&grant.terms);
+        let stop = || r.signed(&hidden, Op::PayCancel { payer, program: zyn_vm::program::pay_manage(), schedule });
+        let v = stop();
+        assert_eq!(v["error"]["message"], "scheduled payments are catching up; try again in a few minutes", "{v}");
+        assert!(r.node.lock().unwrap().state().market.pay.schedules[&schedule].state == objectvm::pay::ScheduleState::Active);
+        // Caught up: the stop goes through.
+        r.operator(Op::PayClock { program: zyn_vm::program::pay_clock(), at: t0 });
+        let v = stop();
+        assert!(v["error"].is_null(), "{v}");
+        assert!(!v["result"]["receipts"].as_str().unwrap().contains("Refused"), "{v}");
+        // The pure rule: only extended schedules, and only a stale clock.
+        let n = r.node.lock().unwrap();
+        let cancel = Op::PayCancel { payer, program: zyn_vm::program::pay_manage(), schedule: [0x99; 32] };
+        assert_eq!(pay_stop_clock(n.state(), &cancel, t0 + 3600), Ok(()), "no such schedule: the ledger refuses it");
+        let cancel = Op::PayCancel { payer, program: zyn_vm::program::pay_manage(), schedule };
+        assert_eq!(pay_stop_clock(n.state(), &cancel, t0 + PAY_CLOCK_STALE_SECS), Ok(()));
+        assert_eq!(pay_stop_clock(n.state(), &cancel, t0 + PAY_CLOCK_STALE_SECS + 1), Err(PAY_CATCHING_UP));
+    }
+
+    /// No intakes unless the deposit bridge and the exit settler both run
+    /// (audit N8): a deposit would not be credited, or a release not paid.
+    #[test]
+    fn intakes_wait_for_the_bridge_and_the_settler() {
+        let r = rig("intakeservices");
+        let keys = test_keys();
+        r.operator(Op::PayClock { program: zyn_vm::program::pay_clock(), at: now_secs() });
+        let body = intake_body(&keys.0.address(80, keys.1), &keys.0.address(81, keys.1), "nobody", "", 0x47, now_secs() + 86_400, 2, 2_000_000);
+        let call = || -> serde_json::Value {
+            serde_json::from_str(&handle(&body, &r.node, &r.journal, false, &r.pub_log, &r.dir, CHAIN, None, &r.sync, Some(&keys), "ip:127.0.0.1")).unwrap()
+        };
+        for (bridge, settler) in [(false, false), (true, false), (false, true)] {
+            set_pay_services_for_test(bridge, settler);
+            assert_eq!(call()["error"]["message"], "this node is not taking scheduled payments right now");
+        }
+        set_pay_services_for_test(true, true);
+        let v = call();
+        assert!(v["error"].is_null(), "{v}");
+    }
+
+    /// A PayFund whose terms name another asset than the node's ZEC is never
+    /// sequenced, by any door (audit N9): refused before the journal, with
+    /// no schedule, no supply and no exit.
+    #[test]
+    fn a_pay_fund_in_another_asset_is_never_sequenced() {
+        let r = rig("payfundasset");
+        let keys = test_keys();
+        r.operator(Op::PayClock { program: zyn_vm::program::pay_clock(), at: 1_793_491_200 - 600 });
+        let other = intake_terms(
+            &intake_body(&keys.0.address(82, keys.1), T_ADDR, "nobody", "", 0x48, 1_793_491_200, 2, 2_000_000),
+            [0x10; 32],
+            consensus_network(keys.1),
+            [[0x57; 32], [0x58; 32]],
+        )
+        .unwrap();
+        assert_ne!(other.terms.asset, zec_asset());
+        let fund = Op::PayFund { program: zyn_vm::program::pay_fund(), terms: other.terms, gross: Fixed::raw(4_000_000 * 10_000_000_000), external_ref: [0x77; 32] };
+        let seq = r.node.lock().unwrap().state().seq;
+        let receipts = apply_operator(&fund, &r.node, &r.journal, &r.pub_log, &r.dir, CHAIN);
+        assert_eq!(receipts, vec![objectvm::Receipt::Refused("a scheduled payment is funded only in ZEC")]);
+        let n = r.node.lock().unwrap();
+        assert_eq!(n.state().seq, seq, "nothing sequenced");
+        assert!(n.state().market.pay.schedules.is_empty());
+        assert!(n.state().issued.get(&[0x10; 32]).is_none() && n.state().exits.is_empty());
+        assert_eq!(pay_fund_asset(&fund, &zec_asset()), Some("a scheduled payment is funded only in ZEC"));
+        let zec_terms = objectvm::pay::PayTerms { asset: zec_asset(), ..other.terms };
+        assert_eq!(pay_fund_asset(&Op::PayFund { program: zyn_vm::program::pay_fund(), terms: zec_terms, gross: Fixed::raw(1), external_ref: [1; 32] }, &zec_asset()), None);
+    }
+
+    /// The exit index answers what a full scan answers, as exits are added
+    /// (audit N11), and starts again for another ledger.
+    #[test]
+    fn the_exit_index_matches_a_full_scan() {
+        let exit = |d: u8, paid: bool| objectvm::PendingExit {
+            asset: ZEC, amount: Fixed::whole(1), destination: [d; 32], since_epoch: 0, paid_by: paid.then_some([9; 32]),
+        };
+        let mut vm = ObjectVm::genesis(CHAIN, objectvm::Limits { max_io: 8 });
+        let scan = |vm: &ObjectVm, d: u8| -> Vec<u32> {
+            vm.exits.iter().enumerate().filter(|(_, e)| e.destination == [d; 32]).map(|(i, _)| i as u32).collect()
+        };
+        for round in 0..5u8 {
+            for k in 0..40u8 {
+                vm.exits.push(exit(k % 7, (k + round) % 3 == 0));
+            }
+            for d in 0..9u8 {
+                assert_eq!(exits_to(&vm, &[d; 32]), scan(&vm, d), "round {round} destination {d}");
+            }
+        }
+        // Another ledger, shorter or with a different last exit: rebuilt.
+        let mut other = ObjectVm::genesis(CHAIN, objectvm::Limits { max_io: 8 });
+        other.exits.push(exit(3, false));
+        assert_eq!(exits_to(&other, &[3; 32]), vec![0]);
+        for _ in 0..300 {
+            other.exits.push(exit(8, false));
+        }
+        assert_eq!(exits_to(&other, &[3; 32]), vec![0]);
+        assert_eq!(exits_to(&other, &[8; 32]).len(), 300);
+    }
+
+    /// A Sapling address, or a unified address with no Orchard receiver, is
+    /// refused with what to use instead (audit N13).
+    #[test]
+    fn a_shielded_address_without_orchard_says_what_to_use() {
+        use zcash_address::unified::{Address as Ua, Encoding, Receiver};
+        use zcash_address::ToAddress as _;
+        use zcash_protocol::consensus::{Network, NetworkType};
+        let net = Network::TestNetwork;
+        let sapling = zcash_address::ZcashAddress::from_sapling(NetworkType::Test, [7; 43]).encode();
+        assert!(sapling.starts_with("ztestsapling1"), "{sapling}");
+        assert_eq!(canonical_destination(&sapling, net).unwrap_err(), "use a unified address with an Orchard receiver");
+        let ua = Ua::try_from_items(vec![Receiver::Sapling([7; 43]), Receiver::P2pkh([1; 20])]).unwrap().encode(&NetworkType::Test);
+        assert_eq!(canonical_destination(&ua, net).unwrap_err(), "use a unified address with an Orchard receiver");
+        // Through the door's parser too, for the payout and the refund.
+        let keys = test_keys();
+        let ok = keys.0.address(11, keys.1);
+        let body = intake_body(&sapling, &ok, "nobody", "", 0x49, 1_793_491_200, 2, 2_000_000);
+        assert_eq!(intake_terms(&body, ZEC, net, [[1; 32], [2; 32]]).unwrap_err(), "use a unified address with an Orchard receiver");
+        // A mainnet Sapling address on testnet, or nonsense, is not an address here.
+        let main = zcash_address::ZcashAddress::from_sapling(NetworkType::Main, [7; 43]).encode();
+        assert_eq!(canonical_destination(&main, net).unwrap_err(), "not a transparent or unified address for this network");
+        assert_eq!(canonical_destination("nonsense", net).unwrap_err(), "not a transparent or unified address for this network");
+    }
+
+    /// `zyn_payByPayer` (audit N14): a payer's public extended schedules,
+    /// newest first; private ones and other payers' are absent; bad hex is
+    /// an error.
+    #[test]
+    fn pay_by_payer_lists_a_payers_public_grants_only() {
+        use objectvm::pay::intake_id;
+        let r = rig("paybypayer");
+        let keys = test_keys();
+        let net = consensus_network(keys.1);
+        let t0: u64 = 1_793_491_200;
+        r.operator(Op::PayClock { program: zyn_vm::program::pay_clock(), at: t0 - 600 });
+        let (alice, bob) = ([0xA7; 32], [0xB7; 32]);
+        let fund = |payer: [u8; 32], nonce: u8, first_due: u64, public: bool| {
+            let mut i = intake_terms(
+                &intake_body(&keys.0.address(90, keys.1), T_ADDR, "payer", &hex(&payer), nonce, first_due, 2, 2_000_000),
+                zec_asset(),
+                net,
+                [[nonce; 32], [nonce ^ 0x80; 32]],
+            )
+            .unwrap();
+            i.terms.ext.public = public;
+            r.operator(Op::PayFund { program: zyn_vm::program::pay_fund(), terms: i.terms, gross: Fixed::raw(4_000_000 * 10_000_000_000), external_ref: [nonce; 32] });
+            pay_intakes().lock().unwrap().insert(intake_id(&i.terms), i.clone());
+            intake_id(&i.terms)
+        };
+        let call = |payer: &str| r.call(&format!("{{\"method\":\"zyn_payByPayer\",\"payer\":\"{payer}\"}}"));
+        let ids = |v: serde_json::Value| -> Vec<String> {
+            v["result"]["ids"].as_array().unwrap().iter().map(|x| x.as_str().unwrap().to_string()).collect()
+        };
+        // Asked before any schedule exists: the index starts empty.
+        assert!(ids(call(&hex(&alice))).is_empty());
+        let early = fund(alice, 0xC1, t0 + 86_400, true);
+        let late = fund(alice, 0xC2, t0 + 10 * 86_400, true);
+        let private = fund(alice, 0xC3, t0 + 20 * 86_400, false);
+        let other = fund(bob, 0xC4, t0 + 86_400, true);
+        assert!(r.node.lock().unwrap().state().market.pay.schedules.contains_key(&private));
+        assert_eq!(ids(call(&hex(&alice))), vec![hex(&late), hex(&early)]);
+        assert_eq!(ids(call(&hex(&bob))), vec![hex(&other)]);
+        assert!(ids(call(&hex(&[0xC0; 32]))).is_empty());
+        // Built from scratch, it says the same.
+        let mut fresh = PayerIndex::new();
+        fresh.catch_up(&r.node.lock().unwrap().state().market.pay);
+        assert_eq!(fresh.of(&alice, 100), vec![late, early]);
+        for bad in ["abcd", &"zz".repeat(32), &"ab".repeat(33)] {
+            assert_eq!(call(bad)["error"]["message"], "payer must be 64 hex characters");
+        }
+        let v = r.call("{\"method\":\"zyn_payByPayer\"}");
+        assert_eq!(v["error"]["message"], "payer must be 64 hex characters");
+        // zyn_paySchedules names the payer and the planned releases of a
+        // public grant (round 2, F3), and neither for a private one.
+        let v = r.call(&format!("{{\"method\":\"zyn_paySchedules\",\"ids\":\"{},{}\"}}", hex(&late), hex(&private)));
+        let rows = v["result"].as_array().unwrap();
+        assert_eq!(rows.len(), 2, "{v}");
+        let row = |id: &[u8; 32]| rows.iter().find(|x| x["id"] == hex(id)).unwrap().clone();
+        assert_eq!(row(&late)["payer"], hex(&alice));
+        assert_eq!(row(&late)["planned"], 2);
+        assert!(row(&private).get("payer").is_none() && row(&private).get("planned").is_none());
+    }
+
+    /// `zyn_exitReveal` files the canonical address (round 2, F2): a padded
+    /// unified address reproduces the same commitment and is written as its
+    /// Orchard-only re-encoding; one past the cap is refused.
+    #[test]
+    fn an_exit_reveal_is_filed_in_canonical_form() {
+        use zcash_address::unified::{Address as Ua, Container, Encoding, Receiver};
+        let r = rig("revealcanon");
+        let keys = test_keys();
+        let net = consensus_network(keys.1);
+        let t0: u64 = 1_793_491_200;
+        r.operator(Op::PayClock { program: zyn_vm::program::pay_clock(), at: t0 - 600 });
+        let plain = keys.0.address(95, keys.1);
+        let salt = [0x5C; 32];
+        let i = intake_terms(&intake_body(&keys.0.address(94, keys.1), &plain, "nobody", "", 0x4A, t0, 2, 2_000_000), zec_asset(), net, [[0x5B; 32], salt]).unwrap();
+        // Under one release: everything goes back to the refund, as an exit.
+        r.operator(Op::PayFund { program: zyn_vm::program::pay_fund(), terms: i.terms, gross: Fixed::raw(1_000_000 * 10_000_000_000), external_ref: [0x78; 32] });
+        let (_, ua) = <Ua as Encoding>::decode(&plain).unwrap();
+        let mut items = ua.items();
+        items.push(Receiver::Unknown { typecode: 0xC0, data: vec![0x5A; 60] });
+        let padded = Ua::try_from_items(items.clone()).unwrap().encode(&keys.1);
+        let path = std::env::temp_dir().join(format!("zyn-reveal-canon-{}", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let _ = REVEALS_PATH.set(path);
+        let path = REVEALS_PATH.get().unwrap().clone();
+        let call = |method: &str, address: &str| -> serde_json::Value {
+            let body = format!("{{\"method\":\"{method}\",\"address\":\"{address}\",\"salt\":\"{}\"}}", hex(&salt));
+            serde_json::from_str(&handle(&body, &r.node, &r.journal, false, &r.pub_log, &r.dir, CHAIN, None, &r.sync, Some(&keys), "ip:127.0.0.1")).unwrap()
+        };
+        // The same commitment either way, and the one the exit carries.
+        assert_eq!(call("zyn_exitCommitment", &padded)["result"], call("zyn_exitCommitment", &plain)["result"]);
+        assert_eq!(call("zyn_exitCommitment", &plain)["result"]["destination"], hex(&i.terms.ext.refund));
+        let v = call("zyn_exitReveal", &padded);
+        assert_eq!(v["result"]["filed"], true, "{v}");
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.lines().any(|l| l == format!("{plain} {}", hex(&salt))), "{text}");
+        assert!(!text.contains(&padded));
+        // Past the cap: refused, nothing filed.
+        items.push(Receiver::Unknown { typecode: 0xC1, data: vec![0x5A; 600] });
+        let huge = Ua::try_from_items(items).unwrap().encode(&keys.1);
+        assert_eq!(call("zyn_exitReveal", &huge)["error"]["message"], "that address is too long");
+    }
+
+    /// Caps at the door (audit N0): releases, the step between them and the
+    /// last release's distance from now are bounded, in one sentence.
+    #[test]
+    fn intake_caps_refuse_a_schedule_that_is_too_long() {
+        use objectvm::pay::Every;
+        let keys = test_keys();
+        let net = consensus_network(keys.1);
+        let (payout, refund) = (keys.0.address(11, keys.1), keys.0.address(12, keys.1));
+        let body = |every: &str, periods: u32| {
+            intake_body(&payout, &refund, "nobody", "", 0x44, 1_793_491_200, periods, 2_000_000).replace("d:1", every)
+        };
+        let parse = |every: &str, periods: u32| intake_terms(&body(every, periods), ZEC, net, [[1; 32], [2; 32]]);
+        for (every, periods) in [("d:3661", 2), ("m:121", 2), ("d:1", 1201), ("m:4294967295", 80_000_001)] {
+            assert_eq!(parse(every, periods).unwrap_err(), "the schedule is too long", "{every} {periods}");
+        }
+        for (every, periods) in [("d:3660", 2), ("m:120", 2), ("d:1", 1200)] {
+            assert!(parse(every, periods).is_ok(), "{every} {periods}");
+        }
+        // The last release at most 100 years after now.
+        let now = 1_793_491_200;
+        let mut t = parse("d:3650", 11).unwrap().terms;
+        t.first_due = now;
+        assert_eq!(intake_horizon(&t, now), Ok(()), "10 x 3650 days is under 100 years");
+        t.every = Every::Days(3660);
+        assert_eq!(intake_horizon(&t, now), Err("the schedule is too long"));
+        t.every = Every::Months(120);
+        t.periods = Some(12);
+        assert_eq!(intake_horizon(&t, now), Err("the schedule is too long"), "1320 months");
+        t.periods = Some(10);
+        assert_eq!(intake_horizon(&t, now), Ok(()), "1080 months");
+    }
+
+    /// The audit's request (`m:4294967295`, 80000001 releases) is refused, and
+    /// the node keeps answering: its lock is not poisoned. The ledger's own
+    /// check of such terms, under the lock, is an error and not a panic.
+    #[test]
+    fn the_audits_calendar_request_is_refused_and_the_node_keeps_answering() {
+        let r = rig("intakecal");
+        let keys = test_keys();
+        set_pay_services_for_test(true, true);
+        r.operator(Op::PayClock { program: zyn_vm::program::pay_clock(), at: now_secs() });
+        let (payout, refund) = (keys.0.address(11, keys.1), keys.0.address(12, keys.1));
+        let call = |body: &str| -> serde_json::Value {
+            let out = handle(body, &r.node, &r.journal, false, &r.pub_log, &r.dir, CHAIN, None, &r.sync, Some(&keys), "ip:127.0.0.1");
+            serde_json::from_str(&out).expect("JSON")
+        };
+        let body = intake_body(&payout, &refund, "nobody", "", 0x44, now_secs() + 86_400, 80_000_001, 2_000_000)
+            .replace("d:1", "m:4294967295");
+        let v = call(&body);
+        assert_eq!(v["error"]["message"], "the schedule is too long", "{v}");
+        // The terms past the door's caps still get an error from the ledger.
+        let mut t = intake_terms(&intake_body(&payout, &refund, "nobody", "", 0x44, now_secs() + 86_400, 2, 2_000_000), ZEC, consensus_network(keys.1), [[1; 32], [2; 32]]).unwrap().terms;
+        t.every = objectvm::pay::Every::Months(u32::MAX);
+        t.periods = Some(80_000_001);
+        assert!(r.node.lock().unwrap().state().check_terms(&t).is_err());
+        assert!(!r.node.is_poisoned());
+        let v = call("{\"method\":\"zyn_status\"}");
+        assert!(v["error"].is_null(), "{v}");
+    }
+
+    /// The beneficiary must be shielded; the refund may go to either kind.
+    #[test]
+    fn intake_terms_refuse_a_transparent_payout_but_not_a_transparent_refund() {
+        let keys = test_keys();
+        let net = consensus_network(keys.1);
+        let shielded = keys.0.address(11, keys.1);
+        let body = |payout: &str, refund: &str| format!(
+            "{{\"amount\":\"2000000\",\"every\":\"d:30\",\"first_due\":\"1793491200\",\"periods\":\"4\",\"stop\":\"nobody\",\"payer\":\"\",\"nonce\":\"{}\",\"payout_address\":\"{payout}\",\"refund_address\":\"{refund}\"}}",
+            hex(&[0x44; 32])
+        );
+        let e = intake_terms(&body(T_ADDR, &shielded), [0x10; 32], net, [[1; 32], [2; 32]]).unwrap_err();
+        assert_eq!(e, "use a shielded address for the beneficiary");
+        let ok = intake_terms(&body(&shielded, T_ADDR), [0x10; 32], net, [[1; 32], [2; 32]]).unwrap();
+        assert!(matches!(ok.refund.dest, zyn_custody::payout::Destination::Transparent(_)));
+        assert!(matches!(ok.payout.dest, zyn_custody::payout::Destination::Shielded(_)));
+    }
+
+    /// Intakes need a pay clock that has started and is at most two minutes
+    /// behind the wall clock.
+    #[test]
+    fn intakes_pause_while_the_pay_clock_is_stale() {
+        let now = 1_800_000_000;
+        assert_eq!(intake_clock(0, now), Err("the pay clock has not started"));
+        assert_eq!(intake_clock(now, now), Ok(()));
+        assert_eq!(intake_clock(now - PAY_CLOCK_STALE_SECS, now), Ok(()));
+        assert_eq!(intake_clock(now - PAY_CLOCK_STALE_SECS - 1, now), Err("scheduled payments are paused on this node"));
+        // A clock ahead of the wall clock (a node whose own clock lags) is not stale.
+        assert_eq!(intake_clock(now + 30, now), Ok(()));
+    }
+
+    fn test_keys() -> (zyn_custody::shielded::VaultKeys, zcash_protocol::consensus::NetworkType) {
+        (zyn_custody::shielded::VaultKeys::from_spending_key([7u8; 32]).unwrap(), zcash_protocol::consensus::NetworkType::Test)
+    }
+
+    fn sample_intake(keys: &(zyn_custody::shielded::VaultKeys, zcash_protocol::consensus::NetworkType), payer_stop: bool) -> PayIntake {
+        let payout = keys.0.address(11, keys.1);
+        let refund = keys.0.address(12, keys.1);
+        let body = format!(
+            "{{\"amount\":\"2000000\",\"every\":\"d:30\",\"first_due\":\"1793491200\",\"periods\":\"4\",\"stop\":\"{}\",\"payer\":\"{}\",\"nonce\":\"{}\",\"payout_address\":\"{payout}\",\"refund_address\":\"{refund}\"}}",
+            if payer_stop { "payer" } else { "nobody" },
+            if payer_stop { hex(&[0xA1; 32]) } else { String::new() },
+            hex(&[0x44; 32])
+        );
+        intake_terms(&body, [0x10; 32], consensus_network(keys.1), [[5; 32], [6; 32]]).unwrap()
+    }
+
+    /// An intake survives the store format: same id, same reveals.
+    #[test]
+    fn an_intake_line_round_trips_through_the_store() {
+        let keys = test_keys();
+        let net = consensus_network(keys.1);
+        for stop in [true, false] {
+            let i = sample_intake(&keys, stop);
+            let back = parse_intake_line(&intake_line(&i), net).expect("decodes");
+            assert_eq!(objectvm::pay::intake_id(&back.terms), objectvm::pay::intake_id(&i.terms));
+            assert_eq!(back, i);
+            assert_eq!(back.payout.reveal(), i.payout.reveal());
+            assert_eq!(back.refund.line(), i.refund.line());
+        }
+        assert!(parse_intake_line("zz", net).is_none());
+        assert!(parse_intake_line(&format!("{} a b c", intake_line(&sample_intake(&keys, true)).split(' ').next().unwrap()), net).is_none());
+        // Loading: a line that does not decode is an error (the bridge stays
+        // off), and the lines that decode are still loaded.
+        let path = std::env::temp_dir().join(format!("zyn-intakes-{}", std::process::id()));
+        let i = PayIntake { created: 1_793_000_000, ..sample_intake(&keys, true) };
+        std::fs::write(&path, format!("{}\nnot a line\n", intake_line(&i))).unwrap();
+        assert!(load_pay_intakes(&path, net).unwrap_err().contains("line 2"));
+        assert_eq!(pay_intakes().lock().unwrap().get(&objectvm::pay::intake_id(&i.terms)), Some(&i));
+        // A final line cut off before its newline was never acknowledged:
+        // skipped, and the rest loads.
+        let line = intake_line(&i);
+        std::fs::write(&path, format!("{line}\n{}", &line[..line.len() / 2])).unwrap();
+        assert!(load_pay_intakes(&path, net).is_ok());
+        // A five-field line from before `<created>` is dated at load.
+        let old = intake_line(&PayIntake { created: 0, ..i.clone() });
+        let old = old.rsplit_once(' ').unwrap().0;
+        std::fs::write(&path, format!("{old}\n")).unwrap();
+        assert!(load_pay_intakes(&path, net).is_ok());
+        assert!(pay_intakes().lock().unwrap()[&objectvm::pay::intake_id(&i.terms)].created >= 1_793_000_000);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// A deposit to an intake the node did not know (its line lost) is owed
+    /// to the intake id; once the intake is known again, the debt replays
+    /// through PayFund (audit N3).
+    #[test]
+    fn a_debt_to_an_intake_replays_once_the_intake_is_known() {
+        use zyn_custody::watcher::WatcherAction;
+        use zynzapd::object_bridge::{decide, Decided, Pass};
+        let keys = test_keys();
+        let i = sample_intake(&keys, false);
+        let id = objectvm::pay::intake_id(&i.terms);
+        let vm = ObjectVm::genesis(CHAIN, objectvm::Limits { max_io: 8 });
+        let gross = Fixed::raw(4_000_000 * 10_000_000_000);
+        let credit = [WatcherAction::Credit { account: id, amount: gross, index: 0, external_ref: [0x75; 32], asset: None }];
+        // Not known: owed to the id, as an unregistered account would be.
+        let mut pending = zynzapd::object_ingress::pending::Pending::default();
+        match decide(&vm, b"a bridge seed", ZEC, &credit, gross, &Default::default()) {
+            Pass::Apply(d) => match &d[..] {
+                [Decided::Owed { account, amount, txid, asset }] => pending.owe_in(*account, *amount, *txid, 100, *asset),
+                other => panic!("{other:?}"),
+            },
+            other => panic!("{other:?}"),
+        }
+        assert!(pending.replayable(&vm).is_empty(), "an intake id has no viewing key");
+        assert!(pending.replayable_with(&vm, |_| false).is_empty());
+        // Known again: replayed, and the bridge funds it.
+        let replay = pending.replayable_with(&vm, |a| *a == id);
+        assert_eq!(replay.len(), 1);
+        let intakes = std::collections::BTreeMap::from([(id, i.terms)]);
+        match decide(&vm, b"a bridge seed", ZEC, &replay, gross, &intakes) {
+            Pass::Apply(d) => match &d[..] {
+                [Decided::Credit { op, txid }] => {
+                    assert_eq!(*txid, [0x75; 32]);
+                    assert!(matches!(**op, Op::PayFund { gross: g, .. } if g == gross), "{op:?}");
+                }
+                other => panic!("{other:?}"),
+            },
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// What reaches the settler's file reproduces the commitments the terms
+    /// carry, once and only once.
+    #[test]
+    fn lodged_reveals_reproduce_both_commitments_without_duplicates() {
+        let keys = test_keys();
+        let i = sample_intake(&keys, false);
+        let path = std::env::temp_dir().join(format!("zyn-reveals-{}", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        lodge_reveals(&i, Some(&path)).unwrap();
+        lodge_reveals(&i, Some(&path)).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(text.lines().count(), 2, "{text}");
+        let revealed = zynzapd::object_exit::load_reveals(&path, consensus_network(keys.1)).unwrap();
+        let commitments: Vec<[u8; 32]> = revealed.iter().map(|r| zynzapd::settle::zcash_commitment(&r.address, &r.salt)).collect();
+        assert_eq!(commitments, vec![i.terms.ext.payout, i.terms.ext.refund]);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// A unified address padded with unknown receivers is stored as the
+    /// Orchard-only re-encoding, and one too long to be real is refused.
+    #[test]
+    fn a_padded_address_is_stored_canonically_or_refused() {
+        use zcash_address::unified::{Address as Ua, Encoding, Receiver};
+        let keys = test_keys();
+        let net = consensus_network(keys.1);
+        let plain = keys.0.address(11, keys.1);
+        let (_, parsed) = <Ua as Encoding>::decode(&plain).unwrap();
+        let orchard = <Ua as zcash_address::unified::Container>::items(&parsed);
+        let mut items = orchard.clone();
+        items.push(Receiver::Unknown { typecode: 0xC0, data: vec![0x5A; 60] });
+        let padded = Ua::try_from_items(items).unwrap().encode(&keys.1);
+        assert!(padded.len() > plain.len() && padded.len() <= 256, "{}", padded.len());
+        let (canon, dest) = canonical_destination(&padded, net).unwrap();
+        assert_eq!(canon, plain);
+        assert_eq!(Some(dest), zynzapd::settle::parse_destination(&plain, net));
+        // The commitment is over the destination, so it does not change.
+        assert_eq!(
+            zynzapd::settle::zcash_commitment(&dest, &[1; 32]),
+            zynzapd::settle::zcash_commitment(&zynzapd::settle::parse_destination(&padded, net).unwrap(), &[1; 32])
+        );
+        let mut items = orchard;
+        items.push(Receiver::Unknown { typecode: 0xC0, data: vec![0x5A; 600] });
+        let huge = Ua::try_from_items(items).unwrap().encode(&keys.1);
+        assert!(huge.len() > 256);
+        assert_eq!(canonical_destination(&huge, net).unwrap_err(), "that address is too long");
+    }
+
+    #[test]
+    fn new_intakes_are_limited_to_thirty_a_minute() {
+        let t0 = std::time::Instant::now();
+        let at = |s: u64| t0 + std::time::Duration::from_secs(s);
+        let mut r = IntakeRate::new();
+        for _ in 0..30 {
+            assert!(r.allow(at(1_000)));
+        }
+        assert!(!r.allow(at(1_000)));
+        assert!(!r.allow(at(1_059)));
+        assert!(r.allow(at(1_060)), "the window rolls");
+    }
+
+    /// The limiter runs on a monotonic clock (audit N12): stamps are
+    /// `Instant`s, so a wall clock stepped back an hour changes nothing, and
+    /// an instant earlier than a stamp (which a monotonic clock never gives)
+    /// still cannot hold the window shut past a minute of real time.
+    #[test]
+    fn a_wall_clock_stepped_back_cannot_lock_intakes() {
+        let t0 = std::time::Instant::now();
+        let at = |s: u64| t0 + std::time::Duration::from_secs(s);
+        let mut r = IntakeRate::new();
+        for _ in 0..30 {
+            assert!(r.allow(at(3_600)));
+        }
+        // An earlier instant: refused, not recorded.
+        assert!(!r.allow(at(10)));
+        assert_eq!(r.stamps.len(), 30);
+        // A minute of monotonic time after the stamps, the window is open.
+        assert!(r.allow(at(3_660)));
+    }
+
+    /// After a crash between credit and lodge, the next start lodges the
+    /// reveals of every funded intake, and only those.
+    #[test]
+    fn reconciliation_lodges_reveals_for_funded_intakes_only() {
+        let keys = test_keys();
+        let funded = sample_intake(&keys, false);
+        let refund_only = {
+            let mut i = sample_intake(&keys, true);
+            i.terms.nonce = [0x45; 32];
+            i.payout = Lodging { salt: [9; 32], ..i.payout };
+            i.refund = Lodging { salt: [10; 32], ..i.refund };
+            i.terms.ext.payout = zynzapd::settle::zcash_commitment(&i.payout.dest, &[9; 32]);
+            i.terms.ext.refund = zynzapd::settle::zcash_commitment(&i.refund.dest, &[10; 32]);
+            i
+        };
+        let idle = {
+            let mut i = sample_intake(&keys, true);
+            i.terms.nonce = [0x46; 32];
+            i.payout = Lodging { salt: [11; 32], ..i.payout };
+            i.terms.ext.payout = zynzapd::settle::zcash_commitment(&i.payout.dest, &[11; 32]);
+            i
+        };
+        let mut vm = ObjectVm::genesis(212, objectvm::Limits { max_io: 8 });
+        vm.market.pay.schedules.insert(objectvm::pay::intake_id(&funded.terms), objectvm::pay::Schedule {
+            payer: [0; 32], payee: [0; 32], asset: [0x10; 32], amount: funded.terms.amount, every: funded.terms.every,
+            first_due: funded.terms.first_due, index: 0, remaining: Some(4), pot: zyn_vm::Fixed::ZERO, reference: [0; 32],
+            state: objectvm::pay::ScheduleState::Active, ext: Some(funded.terms.ext),
+        });
+        vm.exits.push(objectvm::PendingExit {
+            asset: [0x10; 32], amount: zyn_vm::Fixed::whole(1), destination: refund_only.terms.ext.refund, since_epoch: 0, paid_by: None,
+        });
+        let all: std::collections::BTreeMap<_, _> = [&funded, &refund_only, &idle]
+            .into_iter()
+            .map(|i| (objectvm::pay::intake_id(&i.terms), i.clone()))
+            .collect();
+        let path = std::env::temp_dir().join(format!("zyn-reconcile-{}", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(reconcile_pay_reveals(&vm, &all, Some(&path)), 2);
+        let text = std::fs::read_to_string(&path).unwrap();
+        for l in [&funded.payout, &funded.refund, &refund_only.payout, &refund_only.refund] {
+            assert!(text.lines().any(|x| x == l.line()), "{text}");
+        }
+        assert!(!text.contains(&idle.payout.line()));
+        assert_eq!(reconcile_pay_reveals(&vm, &all, Some(&path)), 2);
+        assert_eq!(std::fs::read_to_string(&path).unwrap().lines().count(), 4, "a second start adds nothing");
+        // A reveals file that cannot be written is reported, not swallowed.
+        let bad = std::path::Path::new("/nonexistent-dir/reveals");
+        assert!(lodge_reveals(&funded, Some(bad)).is_err());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Reconciling many intakes with some reveals already filed appends only
+    /// the missing lines, once each, and queues only those.
+    #[test]
+    fn reconciliation_appends_only_the_missing_reveals_once() {
+        let keys = test_keys();
+        let mut vm = ObjectVm::genesis(212, objectvm::Limits { max_io: 8 });
+        let mut all = std::collections::BTreeMap::new();
+        for n in 0..6u8 {
+            let mut i = sample_intake(&keys, false);
+            i.terms.nonce = [0x80 + n; 32];
+            i.payout = Lodging { salt: [0x80 + n; 32], ..i.payout };
+            i.refund = Lodging { salt: [0x90 + n; 32], ..i.refund };
+            i.terms.ext.payout = zynzapd::settle::zcash_commitment(&i.payout.dest, &i.payout.salt);
+            i.terms.ext.refund = zynzapd::settle::zcash_commitment(&i.refund.dest, &i.refund.salt);
+            let id = objectvm::pay::intake_id(&i.terms);
+            vm.market.pay.schedules.insert(id, objectvm::pay::Schedule {
+                payer: [0; 32], payee: [0; 32], asset: [0x10; 32], amount: i.terms.amount, every: i.terms.every,
+                first_due: i.terms.first_due, index: 0, remaining: Some(4), pot: zyn_vm::Fixed::ZERO, reference: [0; 32],
+                state: objectvm::pay::ScheduleState::Active, ext: Some(i.terms.ext),
+            });
+            all.insert(id, i);
+        }
+        let list: Vec<&PayIntake> = all.values().collect();
+        let path = std::env::temp_dir().join(format!("zyn-reconcile-many-{}", std::process::id()));
+        // Two intakes already filed, and the file lacks its final newline.
+        let pre = format!("{}\n{}\n{}", list[0].payout.line(), list[0].refund.line(), list[1].payout.line());
+        std::fs::write(&path, &pre).unwrap();
+        assert_eq!(reconcile_pay_reveals(&vm, &all, Some(&path)), 6);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(text.lines().count(), 12, "{text}");
+        let mut seen = std::collections::HashSet::new();
+        assert!(text.lines().all(|l| seen.insert(l.to_string())), "no line twice");
+        assert!(text.starts_with(&pre) && list.iter().all(|i| text.lines().any(|l| l == i.refund.line())));
+        {
+            // Other tests share the queue, so look for these reveals, not a count.
+            let q = NEW_REVEALS.lock().unwrap();
+            let queued = |l: &Lodging| q.iter().filter(|r| **r == l.reveal()).count();
+            assert_eq!(queued(&list[0].payout) + queued(&list[0].refund) + queued(&list[1].payout), 0, "already filed: not queued");
+            assert_eq!(queued(&list[1].refund) + queued(&list[5].payout) + queued(&list[5].refund), 3, "missing: queued once");
+        }
+        assert_eq!(reconcile_pay_reveals(&vm, &all, Some(&path)), 6);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text, "a second start changes nothing");
+        let _ = std::fs::remove_file(&path);
+    }
+
     #[test]
     fn a_pool_and_a_swap_through_the_door() {
         let r = rig("swap");
@@ -6680,5 +9345,95 @@ mod witness_door {
         assert!(ask([0x77; 32]).get("error").is_some());
         let p = objectvm::witness::prove_lock(node.lock().unwrap().state(), &ac).unwrap();
         assert_eq!(p.verify(), Ok(()));
+    }
+}
+
+#[cfg(test)]
+mod pay_rpc_tests {
+    use super::*;
+    use objectvm::pay::{Every, PaymentRecord, Schedule, ScheduleState};
+
+    #[test]
+    fn schedule_json_omits_the_payer_and_shows_the_next_due() {
+        let s = Schedule {
+            payer: [0xA1; 32], payee: [0x5E; 32], asset: [0xB1; 32], amount: zyn_vm::Fixed(10), every: Every::Months(1),
+            first_due: 1_793_491_200, index: 1, remaining: Some(11), pot: zyn_vm::Fixed(20), reference: [1; 32], state: ScheduleState::Active, ext: None,
+        };
+        let v = pay_schedule_json(&[9; 32], &s, None);
+        assert!(v.get("payer").is_none());
+        assert_eq!(v["state"], "active");
+        assert_eq!(v["every"]["unit"], "months");
+        assert_eq!(v["nextDue"], objectvm::pay::due_at(s.first_due, s.every, 1).unwrap());
+    }
+
+    #[test]
+    fn schedule_json_for_a_lock_hides_payee_and_destinations_and_names_its_payer() {
+        use objectvm::pay::{ScheduleExt, Stop};
+        let s = Schedule {
+            payer: [0xA1; 32], payee: [0x5E; 32], asset: [0xB1; 32], amount: zyn_vm::Fixed(10), every: Every::Days(30),
+            first_due: 1_793_491_200, index: 3, remaining: Some(9), pot: zyn_vm::Fixed(0), reference: [1; 32], state: ScheduleState::Active,
+            ext: Some(ScheduleExt { payout: [0x91; 32], refund: [0x92; 32], stop: Stop::Nobody, public: true }),
+        };
+        let v = pay_schedule_json(&[9; 32], &s, Some(12));
+        let text = v.to_string();
+        for key in ["payee", "payout", "refund"] {
+            assert!(v.get(key).is_none(), "{key} in {text}");
+        }
+        for hidden in [[0x5E; 32], [0x91; 32], [0x92; 32]] {
+            assert!(!text.contains(&hex(&hidden)), "{text}");
+        }
+        // A public lock or grant names its payer and its planned releases
+        // (round 2, F3); unknown planned is null.
+        assert_eq!(v["payer"], hex(&[0xA1; 32]));
+        assert_eq!(v["planned"], 12);
+        assert!(pay_schedule_json(&[9; 32], &s, None)["planned"].is_null());
+        assert!(pay_schedule_json(&[9; 32], &s, None).get("planned").is_some());
+        // A private one names neither.
+        let private = Schedule { ext: Some(ScheduleExt { public: false, ..s.ext.unwrap() }), ..s };
+        let hidden = pay_schedule_json(&[9; 32], &private, Some(12));
+        assert!(hidden.get("payer").is_none() && hidden.get("planned").is_none(), "{hidden}");
+        assert!(!hidden.to_string().contains(&hex(&[0xA1; 32])));
+        assert_eq!(v["public"], true);
+        assert_eq!(v["stop"], "nobody");
+        assert_eq!(v["released"], "30");
+        assert_eq!(v["exit"], true);
+        // A plain schedule still names its payee, and has no stop.
+        let plain = Schedule { ext: None, ..s };
+        let v = pay_schedule_json(&[9; 32], &plain, None);
+        assert!(v.get("payer").is_none() && v.get("planned").is_none());
+        assert_eq!(v["payee"], hex(&[0x5E; 32]));
+        assert_eq!(v["exit"], false);
+        assert_eq!(v["public"], false);
+        assert!(v["stop"].is_null());
+    }
+
+    #[test]
+    fn the_pay_clock_runs_only_when_switched_on() {
+        assert!(pay_switched_on(Some("on")));
+        assert!(pay_switched_on(Some(" on\n")));
+        for v in [None, Some(""), Some("off"), Some("1"), Some("ON?")] {
+            assert!(!pay_switched_on(v), "{v:?}");
+        }
+    }
+
+    #[test]
+    fn the_pay_clock_starts_at_now_then_steps_an_hour_at_most() {
+        let now = 1_793_491_200;
+        // Time 0 with no pay state: the first post is what starts it.
+        assert_eq!(pay_clock_next(0, now), Some(now));
+        assert_eq!(pay_clock_next(now - 10, now), Some(now));
+        assert_eq!(pay_clock_next(now - 86_400, now), Some(now - 86_400 + 3600));
+        assert_eq!(pay_clock_next(now, now), None);
+        assert_eq!(pay_clock_next(now + 5, now), None);
+    }
+
+    #[test]
+    fn payment_json_omits_the_payer() {
+        let r = PaymentRecord { payer: [0xA1; 32], payee: [0x5E; 32], asset: [0xB1; 32], amount: zyn_vm::Fixed(10), fee: zyn_vm::Fixed(0), refunded: zyn_vm::Fixed(0), refunds: 3, at: 5, reference: [0xEE; 32] };
+        let v = pay_payment_json(&[8; 32], &r);
+        assert_eq!(v["refunds"], 3);
+        assert!(v.get("payer").is_none());
+        assert_eq!(v["at"], 5);
+        assert_eq!(v["reference"], hex(&[0xEE; 32]));
     }
 }

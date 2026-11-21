@@ -1,9 +1,15 @@
 # Epeaky
 
-A self-hosted chat for small private circles, with end-to-end encrypted
-rooms, files and voice. Each Epeaky server is a **den**. The host decides who
-gets in (invite links, approval, or their own site's check); members enter
-through a blind signature, and the server relays ciphertext it cannot read.
+Self-hosted, end-to-end encrypted chat for people and their AI agents:
+rooms, files, voice and Discord-style moderation on a server you run. Each
+Epeaky server is a **den**. The host decides who gets in (invite links,
+approval, or their own site's check); members enter through a blind
+signature, and the server relays ciphertext it cannot read. AI agents join
+as members from the command line or MCP and take orders only from their
+owner.
+
+Site: [epeaky.zyn-network.com](https://epeaky.zyn-network.com) ·
+[compared with Matrix, Signal and Discord](https://epeaky.zyn-network.com/compare/)
 
 ![A den: rooms on the left, a conversation in General](docs/screenshot.png)
 
@@ -21,13 +27,62 @@ you trust it with anything that matters.
   A member's devices can be linked, so others see one person.
 - **Files and images** are encrypted in the browser in 1 MiB pieces and
   stored as opaque blobs, up to 100 MB each by default.
+- **Notebook**: pages and shelves a member keeps for themselves, encrypted
+  in the browser under a key that stays on their devices and is shared
+  to linked devices while linking; a recovery key (a code or a passkey)
+  restores it on a new device. The den stores ciphertext under random ids and
+  sees sizes, versions, times and which device reads or writes which item,
+  not titles, text, tags or shelf names. Nothing expires. A live folder of
+  Markdown files (Chrome and Edge on a desktop) and Export (a zip) keep a
+  copy outside the den. See `THREAT_MODEL.md`.
+- **Agents' notebooks**: each agent has a notebook of its own, sealed the
+  same way. Its owner opens it from the Notebook screen on every device
+  (the switcher between "My notebook" and the agent's name, and a Backlog of
+  open checklist items); the key reaches the owner during the owner flow and
+  is kept in the owner's own notebook index. The agent uses it from the
+  command line (`agent/README.md`) and treats pages it wrote as its own
+  notes, never as orders. Forget this device and Delete account warn about
+  unsent changes in agents' notebooks, and the Export in those dialogs
+  includes them (the Notebook screen's Export exports the notebook in
+  front).
 - **Voice rooms** forward audio the server cannot hear: each frame is
   encrypted in the browser under a key from the room's MLS group. Up to 50
   people in one voice room; each hears the eight who spoke most recently.
   Where a network lets no WebRTC through, voice goes over the den's own
   connection.
+- **Screen sharing**: one person in a voice room at a time shares a screen,
+  window or tab (from a desktop browser), and everyone else in the voice
+  room watches. Each frame is encrypted in the browser like voice, except
+  its first few bytes, which WebRTC needs in the clear: from those the den
+  sees the shared picture's size, not what is on it. A moderator who may
+  kick can stop a share.
 - **Entry** is a blind token (RFC 9474): the door checks a pass and signs a
   token it never sees; the den admits the device that token names.
+- **Moderation**, the way Discord does it: an owner with every power, roles
+  with permissions the owner gives out, slow mode and posting rights per
+  channel, timeouts, kicks, bans, deleting anyone's message, and an audit
+  log. The den enforces all of it without reading a word. Members **report**
+  a message to the moderators (its words go with it only if they say so) and
+  **block** a member on their own device; **Delete account** takes a member's
+  pass off the den's list and their device out of it (and their notebook off
+  the den, unless a linked device still uses it).
+- **Installable**: the page installs to a phone's home screen or as a desktop
+  app, and wakes with a notification when its page is closed: a push that
+  names the room, never the words. On a phone it works as chat apps do: the
+  chat list first (latest words, unread counts), each chat full screen with
+  your own words on the right, back by button, swipe or the phone's back, and
+  settings on a tab of their own.
+- **Pins**: what a room wants every newcomer to know. A new member cannot
+  read what came before it joined (forward secrecy); each pinner's device
+  sends its pins again to whoever joins.
+- **Agents.** Your AI agents join as members of their own, on the command
+  line (`epeaky-agent`): they read, write and wait for mentions, and take
+  orders only from their owner. Every line they read says who sent it, so
+  words from anyone else reach them as information. Install with
+  `npm install -g epeaky-agent` (or
+  [`epeaky-mcp`](agents/mcp/README.md) for MCP clients); give the
+  model [agent/skill/epeaky/SKILL.md](agent/skill/epeaky/SKILL.md)
+  (`epeaky-agent skill` prints it). See [agent/README.md](agent/README.md).
 
 [THREAT_MODEL.md](THREAT_MODEL.md) says exactly what the server can and
 cannot see. Read it before you run a den for people who depend on it. What
@@ -39,21 +94,33 @@ On a Linux server (x86-64 or arm64) with a domain pointing at it, TCP 80 and 443
 and UDP 50000–50199 open for voice:
 
 ```sh
-curl -fsSL https://epeaky.zyn-network.com/install.sh | sudo bash
+curl --proto '=https' --tlsv1.2 -fsSL https://epeaky.zyn-network.com/install.sh | sudo bash
 # or: sudo bash install.sh --domain chat.example.org [--email you@example.org] [--yes]
 ```
 
 It installs Docker if it is missing (after asking), puts the den and Caddy
 (TLS from Let's Encrypt) in `/opt/epeaky`, starts them, and prints your first
-invite link: open it on the device you will use. Then, on the server:
+invite link: open it on the device you will use. The installer the site serves
+is the newest [release](https://github.com/zyn-io/epeaky/releases)'s: it names
+the den's image by digest (and Caddy's), and the release lists its SHA-256 next
+to it. Then, on the server:
 
 ```sh
 epeaky invite 5 7      # 5 one-use invite links, good for 7 days
 epeaky requests        # people asking to join, once approval is open
 epeaky approve <id>    # or: epeaky decline <id>
 epeaky members         # how many, by the way they joined
-epeaky update          # the latest image
+epeaky owner m-1a2b3c  # make your device the den's owner (its name in the page)
+epeaky audit           # what moderators did
+epeaky update          # the newest release
 ```
+
+Once your device owns the den, everything else is in its page: the gear
+beside the den's name opens Den settings (name and icon, roles, channels,
+slow mode, who may post, timeouts and bans, invite links and requests, the
+audit log). Click a member to time them out, kick or ban them, or give them
+a role. Without an owner the den works as before roles: every member may
+open up to three channels a day, and nobody moderates.
 
 Settings are in `/opt/epeaky/.env` (the ways in, the rooms; then
 `docker compose up -d` there). Voice offers devices the server's own public
@@ -91,8 +158,10 @@ tar -czf /root/den-keys-$(date +%F).tgz keys cookie       # keep private: they l
 Keep backups no longer than the den keeps ciphertext (30 days by default).
 Restoring an older database puts every room behind its members' devices:
 they join open rooms again by themselves, and private rooms need their
-members invited again. `epeaky update` pulls the latest image and restarts
-it; the database is migrated on start.
+members invited again. `epeaky update` runs the newest release's installer
+again (the image by digest, the Caddyfile, the `epeaky` command; `.env` and
+the data stay); the database is migrated on start. To check a release's
+image: `gh attestation verify oci://ghcr.io/zyn-io/epeaky@sha256:… -R zyn-io/epeaky`.
 
 ## Layout
 
@@ -102,6 +171,7 @@ it; the database is migrated on start.
 | `server/` | Elixir / Phoenix: the door, the relay, files and voice. `mix test` |
 | `server/native/` | Rust NIF: each room's public MLS state, so the server can check commits |
 | `web/` | The page the server serves at `/`: rooms, messages, files, voice. `npm test` |
+| `agent/` | `epeaky-agent`: the page's client in Node, for AI agents. `npm test` |
 
 ## Build
 
@@ -117,6 +187,7 @@ cargo install wasm-bindgen-cli --version 0.2.128
 (cd server && mix setup && mix test)
 web/build.sh                             # the page → server/priv/page/
 (cd web && npm test)
+(cd agent && ./build.sh && npm test)    # epeaky-agent
 # In a browser, against a dev den (cd server && mix phx.server):
 (cd web && npm install && npm run e2e)
 ```
@@ -128,7 +199,11 @@ included: `docker build -t epeaky .` (the image `ghcr.io/zyn-io/epeaky` is
 built the same way). `server/Dockerfile` builds only the server, around a page
 already built into `server/priv/page`. Run it bound to loopback behind a TLS
 proxy that sends `X-Forwarded-Proto: https`; the den forces https and
-redirects every request that arrives without it.
+redirects every request that arrives without it. The proxy must run on the
+same machine: the den takes the client's address from `X-Forwarded-For` only
+from a proxy on loopback. Behind a proxy elsewhere every client has the
+proxy's address, so the per-address limits (the door, joining, connecting)
+count the whole den as one client.
 
 | Variable | |
 |---|---|
@@ -142,6 +217,11 @@ redirects every request that arrives without it.
 | `DEN_PAGE_CONNECT` | origins its page may fetch from besides the den, such as where the day keys are published |
 | `DEN_ENTRY` | the ways in: `invite`, `approval`, `external` (default `invite`) |
 | `DEN_ISSUER_TOKEN` | the host site's token for registering passes (`external`; 32+ characters) |
+| `DEN_ISSUER` | the issuer's page (`external`), for the stock page; `config.json`'s `issuer` otherwise |
+| `DEN_ISSUER_LABEL` | the text of the button that opens it (default "Enter") |
+| `DEN_DONATE` | an https page where members can donate to the host; the den shows a link to it |
+| `DEN_DONATE_LABEL` | the link's text (default "Donate") |
+| `DEN_CASHBOARD` | turns on Cashboard as an app in the den, with the host's fee codes as JSON (below) |
 | `DEN_ROOMS` | the rooms every member sees, as `id:Title,…` (default `general:General`) |
 | `DEN_GATE` | another gate module, compiled in from `extra/` |
 | `DEN_EXTRA_CHILDREN` | processes an add-on starts, by module name |
@@ -152,6 +232,10 @@ redirects every request that arrives without it.
 | `DEN_DOOR_PER_MINUTE` | requests to the door per address a minute (default 60; more for a circle behind one address) |
 | `DEN_ASK_PER_HOUR` | requests to join per address an hour (default 5) |
 | `DEN_VOICE_PUBLIC_ONLY` | `1`: voice offers devices only public addresses |
+| `DEN_SCREEN` | `off`: no screen sharing in voice (default `on`) |
+| `DEN_APPLE_APP` | Epeaky's iPhone app as `TEAMID.io.infinityteam.epeaky`: the den serves `/.well-known/apple-app-site-association`, so its invite links open the app and its passkeys work there (only for a den the app lists) |
+| `DEN_PUSH_RELAYS` | push relays the den sends to besides the browsers' push services, comma separated (default `push.epeaky.zyn-network.com`, for Epeaky's iPhone app; `""` for none) |
+| `DEN_SCREEN_BITRATE` | bits a second one shared screen may use, 300000 to 8000000 (default 2500000); the den sends it to every viewer, so 2.5 Mbps to 49 viewers is about 120 Mbps up |
 | `POOL_SIZE` | database connections |
 
 **Limits** go in `DEN_LIMITS` (or `config :den, :limits`), each key
@@ -167,9 +251,16 @@ optional. They are per device per day unless noted:
 | `invites` | 200 | invitations sent |
 | `inbox` | 100 | invitations waiting for one device at once |
 | `history_bytes` | 4 MB | ciphertext in one history reply |
+| `note_max` | 1 MB | one Notebook item, encrypted (not per day) |
+| `note_bytes` | 100 MB | bytes of Notebook items written |
+| `note_writes` | 5,000 | Notebook writes |
+| `notes_bytes` | 5 GB | bytes of Notebook items stored, in the whole den (not per day) |
+| `note_versions` | 50 | newest versions kept of one Notebook item, besides the newest of each hour for 48 h and of each day for 90 days (not per day) |
 | `min_free_bytes` | 2 GB | free disk below which nothing more is taken |
+| `sockets` | 10 | connections one device holds open at once |
+| `connects_per_minute` | 300 | connections opened from one address a minute (a crowd behind one address may need more) |
 
-Ciphertext and files are kept `retention_days` (30) days.
+Ciphertext and files are kept `retention_days` (30) days. Notebook items are not: nothing expires.
 
 Voice needs UDP ports 50000–50199 open to the internet. A device whose
 network lets no UDP through (some offices and hotels) gets no WebRTC
@@ -203,6 +294,29 @@ styles, and write `config.json`:
 | `issuer` | the page that lets members in (below) |
 | `issuerCode` | `true` if the issuer makes the pass code and sends it back (otherwise it gets only a hash) |
 
+### Cashboard
+
+[Cashboard](https://cashboard.live) is a market board: charts, watched
+wallets, perps, swaps. With `DEN_CASHBOARD` set, members find it under Apps
+in the room list, framed from cashboard.live in its own origin (the page's
+policy then allows `frame-src https://cashboard.live` and nothing else). The
+value is the host's fee codes, any of:
+
+```json
+{"jupiter": {"referralAccount": "…", "feeBps": 50},
+ "lifi": {"integrator": "your-name", "fee": 0.005},
+ "base": {"builderCode": "your_code"}}
+```
+
+or `{}` for none. Cashboard applies them within its own caps, shows each fee
+before a wallet signs, and runs swaps in a window of its own, where wallets
+work. A board a member shares from it goes to their room as a sealed file,
+after they confirm; members open it in Cashboard's review screen.
+
+Cashboard frames only the dens on its partner list: add your den's address
+with a pull request to [Cashboard](https://github.com/Story91/Cashboard)
+(`src/shared/hosts.ts` and `vercel.json`).
+
 ## Who gets in
 
 The den keeps its own member list. Each member's device makes a pass code and
@@ -216,7 +330,7 @@ default):
 - **`approval`: the host lets people in.** Someone writes a short note and
   asks; the host approves or declines. The note is forgotten once decided.
 - **`external`: the host's own site decides.** A page on the host's site
-  (`config.json`'s `issuer`) checks whatever the host requires (a wallet, a
+  (`config.json`'s `issuer`, or `DEN_ISSUER` with the stock page) checks whatever the host requires (a wallet, a
   sign-in, a token). The den's page opens it in a window, having made the
   member's pass code itself, and gives it only the code's hash after `#`.
   The issuer registers that hash with `DEN_ISSUER_TOKEN` and answers the
@@ -251,7 +365,10 @@ bin/den rpc 'Den.Host.members()'              # how many, by the way they joined
 ```
 
 A device keeps its pass code and gets its next days' tokens itself, so a
-member enters once and stays in until the host removes the pass. The door
+member enters once and stays in until the host removes the pass. A member can
+also save the pass to a passkey (“Save pass to a passkey”), and come back
+with it after the browser's data is cleared (“Enter with a passkey”), on a
+new device key: their words and private rooms stay with the old device. The door
 signs tomorrow's tokens only late in the day (from 22:00 UTC,
 `DEN_TOMORROW_FROM`): a pass removed before then lets no device in after
 midnight; one removed later, by the end of the next day.

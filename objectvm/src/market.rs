@@ -388,6 +388,8 @@ pub struct Market {
     pub waiting: BTreeMap<Hash, crate::bridge::Waiting>,
     /// Zyn Lend: pools, prices, positions and liquidation auctions.
     pub lend: crate::lend::Lend,
+    /// Zyn Pay: schedules, their pots, and refundable payment records.
+    pub pay: crate::pay::Pay,
 }
 
 impl Market {
@@ -419,6 +421,7 @@ impl Market {
             && self.bridged.is_empty()
             && self.waiting.is_empty()
             && self.lend.is_empty()
+            && self.pay.is_empty()
     }
 
     /// The terms an item trades under, if it is a registered collection's.
@@ -493,6 +496,10 @@ impl Market {
                 add_sum(&mut s, &asset, v);
             }
         }
+        // Zyn Pay: every schedule's pot (`Pay::holdings`).
+        for sch in self.pay.schedules.values() {
+            add(&mut s, &sch.asset, sch.pot.0);
+        }
         Some(s)
     }
 
@@ -559,6 +566,7 @@ impl Market {
             }
         }
         t = t.checked_add(self.lend.holdings(asset)?)?;
+        t = t.checked_add(self.pay.holdings(asset)?)?;
         t = t.checked_add(crate::dao::holdings(&self.daos, asset)?)?;
         Some(t)
     }
@@ -722,6 +730,11 @@ impl Market {
         if !self.open_terms.is_empty() {
             crate::sale::open_terms_section(&mut e, &self.open_terms);
         }
+        // And Zyn Pay, once a schedule, payment or clock exists, so every
+        // root sealed before keeps.
+        if !self.pay.is_empty() {
+            crate::pay::section(&mut e, &self.pay);
+        }
         // And the items unbacked credit paid for, once there are any (R-econ-1).
         if !self.credit_items.is_empty() {
             e.bytes(b"objectvm.credit-items.v1").u32(self.credit_items.len() as u32);
@@ -746,9 +759,11 @@ impl Market {
         // too, with the Zcash clock optional, since credit needs no clock.
         // MARKET18 (§187) once a sale has open-mint terms: it carries
         // MARKET17's tail too.
-        // MARKET19 (R-econ-1) once unbacked credit has paid for an item: it
-        // carries MARKET18's tail too.
-        let v19 = !self.credit_items.is_empty();
+        // MARKET19 (Zyn Pay) once pay has state: it carries MARKET18's tail too.
+        // MARKET20 (R-econ-1) once unbacked credit has paid for an item: it
+        // carries MARKET19's tail too. Pay took 19 on the live chains first.
+        let v20 = !self.credit_items.is_empty();
+        let v19 = v20 || !self.pay.is_empty();
         let v18 = v19 || !self.open_terms.is_empty();
         let v17 = v18 || !self.credits.is_empty();
         let v16 = v17 || self.daos.values().any(|d| d.zyn.is_some());
@@ -761,7 +776,7 @@ impl Market {
         // MARKET12 (§167) only while a route waits: it carries MARKET11 too.
         // MARKET13 (§168) once a sale is gated: it carries MARKET12's tail too.
         // MARKET14 (§172) once a collection has a DAO: it carries MARKET13's too.
-        e.bytes(if v19 { b"MARKET19" } else if v18 { b"MARKET18" } else if v17 { b"MARKET17" } else if v16 { b"MARKET16" } else if v15 { b"MARKET15" } else if v14 { b"MARKET14" } else if v13 { b"MARKET13" } else if v12 { b"MARKET12" } else if v11 { b"MARKET11" } else if v10 { b"MARKET10" } else { b"MARKET09" }).u32(self.pools.len() as u32);
+        e.bytes(if v20 { b"MARKET20" } else if v19 { b"MARKET19" } else if v18 { b"MARKET18" } else if v17 { b"MARKET17" } else if v16 { b"MARKET16" } else if v15 { b"MARKET15" } else if v14 { b"MARKET14" } else if v13 { b"MARKET13" } else if v12 { b"MARKET12" } else if v11 { b"MARKET11" } else if v10 { b"MARKET10" } else { b"MARKET09" }).u32(self.pools.len() as u32);
         for (pid, p) in &self.pools {
             e.bytes(pid)
                 .bytes(&p.a)
@@ -865,6 +880,9 @@ impl Market {
             crate::sale::encode_open_terms(e, &self.open_terms);
         }
         if v19 {
+            crate::pay::encode(e, &self.pay);
+        }
+        if v20 {
             e.u32(self.credit_items.len() as u32);
             for (a, own) in &self.credit_items {
                 e.bytes(a).fixed(*own);
@@ -885,7 +903,8 @@ impl Market {
         // v9 predates lending rules v2 (§160) and reads as rules 0.
         // v10 predates quote assets (§166) and reads as none named.
         let tag = d.take_bytes(8).ok()?;
-        let v19 = tag == b"MARKET19";
+        let v20 = tag == b"MARKET20";
+        let v19 = v20 || tag == b"MARKET19";
         let v18 = v19 || tag == b"MARKET18";
         let v17 = v18 || tag == b"MARKET17";
         let v16 = v17 || tag == b"MARKET16";
@@ -895,7 +914,7 @@ impl Market {
         let v12 = v13 || tag == b"MARKET12";
         let v11 = v12 || tag == b"MARKET11";
         let (v3, v4, v5, v6, v7, v8, v9, v10) = match tag {
-            b"MARKET19" | b"MARKET18" | b"MARKET17" | b"MARKET16" | b"MARKET15" | b"MARKET14" | b"MARKET13" | b"MARKET12" | b"MARKET11" | b"MARKET10" => (true, true, true, true, true, true, true, true),
+            b"MARKET20" | b"MARKET19" | b"MARKET18" | b"MARKET17" | b"MARKET16" | b"MARKET15" | b"MARKET14" | b"MARKET13" | b"MARKET12" | b"MARKET11" | b"MARKET10" => (true, true, true, true, true, true, true, true),
             b"MARKET09" => (true, true, true, true, true, true, true, false),
             b"MARKET08" => (true, true, true, true, true, true, false, false),
             b"MARKET07" => (true, true, true, true, true, false, false, false),
@@ -1060,6 +1079,9 @@ impl Market {
             m.open_terms = crate::sale::decode_open_terms(d)?;
         }
         if v19 {
+            m.pay = crate::pay::decode(d)?;
+        }
+        if v20 {
             for _ in 0..d.u32().ok()? {
                 m.credit_items.insert(d.hash().ok()?, d.fixed().ok()?);
             }
@@ -1548,6 +1570,7 @@ impl ObjectVm {
             // would share their legs and one would vanish (audit, 6 Oct 2026).
             || self.market.routes.iter().any(|r| &r.id == source)
             || crate::lend::source_in_use(&self.market.lend, source)
+            || crate::pay::source_in_use(&self.market.pay, source)
         {
             return Err("that nonce was already used");
         }

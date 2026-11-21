@@ -80,18 +80,21 @@ pub enum RpcError {
     NonIntegerAmount,
 }
 
+/// Whether a node's RPC error object is "no such transaction": the JSON-RPC
+/// code -5, read as a number. A text match also caught codes like -50 and
+/// any message mentioning "not found", and "not found" now lets an expired
+/// exit payment be paid again (final review m4).
+pub fn is_not_found(error: &str) -> bool {
+    serde_json::from_str::<Value>(error)
+        .ok()
+        .and_then(|v| v.get("code").and_then(Value::as_i64))
+        == Some(-5)
+}
+
 impl From<std::io::Error> for RpcError {
     fn from(e: std::io::Error) -> Self {
         RpcError::Io(e)
     }
-}
-
-/// Whether a node's error object is "no such transaction": JSON-RPC code
-/// exactly -5 (`RPC_INVALID_ADDRESS_OR_KEY`, what zcashd and Zebra answer for
-/// an unknown txid). Anything else, or an error that is not the JSON object,
-/// is not an answer.
-pub fn is_not_found(error: &str) -> bool {
-    serde_json::from_str::<Value>(error).ok().and_then(|v| v.get("code").and_then(Value::as_i64)) == Some(-5)
 }
 
 impl std::fmt::Display for RpcError {
@@ -813,6 +816,17 @@ mod not_found_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Only the code -5, as a number, is "not found" (final review m4).
+    #[test]
+    fn only_code_minus_five_is_not_found() {
+        assert!(is_not_found(r#"{"code":-5,"message":"No such mempool or main chain transaction"}"#));
+        assert!(!is_not_found(r#"{"code":-50,"message":"transaction not found in the index"}"#));
+        assert!(!is_not_found(r#"{"code":-25,"message":"-5 inputs missing"}"#));
+        assert!(!is_not_found(r#"{"code":-1,"message":"block not found"}"#));
+        assert!(!is_not_found("-5"));
+        assert!(!is_not_found("not found"));
+    }
 
     /// A node that answers every request with `result`, once per connection.
     fn node_answering(result: Value, replies: usize) -> Zebra {

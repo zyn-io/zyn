@@ -48,6 +48,7 @@ use std::vec as alloc_vec;
 
 pub mod bridge;
 pub mod lend;
+pub mod pay;
 /// The lending rules `lend` runs on (zyn-io/zyn-lend), for readers of its state.
 pub use zyn_lend;
 pub mod curve;
@@ -62,6 +63,7 @@ pub mod devkit;
 pub mod probe;
 pub mod typed;
 
+use crate::pay::Every;
 use zyn_vm::commit::{merkle_root, Encoder, Hash};
 use zyn_vm::derive::Address;
 use zyn_vm::note_enc::{EncryptedNote, ViewingKey};
@@ -894,6 +896,75 @@ pub enum Op {
         inputs: Vec<(Hash, Hash)>,
         change: Vec<Output>,
     },
+    /// Zyn Pay: start a scheduled payment. Moves `amount × fund_periods` out
+    /// of the payer's notes into the schedule's pot; the pay clock pays the
+    /// payee from it on each due date.
+    PayCreate {
+        payer: AccountId,
+        program: ProgramId,
+        payee: AccountId,
+        asset: Address,
+        amount: Fixed,
+        every: Every,
+        first_due: u64,
+        /// Total periods; `None` runs until cancelled.
+        periods: Option<u32>,
+        fund_periods: u32,
+        reference: Hash,
+        nonce: Hash,
+        inputs: Vec<(Hash, Hash)>,
+        change: Vec<Output>,
+    },
+    /// Zyn Pay: add `periods` more to a schedule's pot.
+    PayTopUp {
+        payer: AccountId,
+        program: ProgramId,
+        schedule: Hash,
+        periods: u32,
+        inputs: Vec<(Hash, Hash)>,
+        change: Vec<Output>,
+    },
+    /// Zyn Pay: end a schedule now; its pot comes back to the payer.
+    PayCancel {
+        payer: AccountId,
+        program: ProgramId,
+        schedule: Hash,
+    },
+    /// Zyn Pay: a one-off payment the payee can refund.
+    PayOnce {
+        payer: AccountId,
+        program: ProgramId,
+        payee: AccountId,
+        asset: Address,
+        amount: Fixed,
+        reference: Hash,
+        nonce: Hash,
+        inputs: Vec<(Hash, Hash)>,
+        change: Vec<Output>,
+    },
+    /// Zyn Pay: the payee pays back up to what a payment brought it; the
+    /// ledger routes it to the payer, whom the payee never names.
+    PayRefund {
+        payee: AccountId,
+        program: ProgramId,
+        payment: Hash,
+        amount: Fixed,
+        inputs: Vec<(Hash, Hash)>,
+        change: Vec<Output>,
+    },
+    /// Zyn Pay: the operator's pay clock. Pays what is due. Operator only.
+    PayClock {
+        program: ProgramId,
+        at: u64,
+    },
+    /// Scheduled ZEC: the operator funds a lock or vesting grant from a vault
+    /// deposit it has seen. Operator only.
+    PayFund {
+        program: ProgramId,
+        terms: pay::PayTerms,
+        gross: Fixed,
+        external_ref: Hash,
+    },
     Seal,
 }
 
@@ -982,6 +1053,8 @@ pub enum Receipt {
     ProgramFunded { program: Address, allowance: u64 },
     ProgramUpgraded { program: Address, code: Hash, admin: Option<AccountId> },
     CodeUploaded { code: Hash },
+    /// A Zyn Pay intent applied; `id` is the schedule or payment it touched.
+    Paid { id: Hash },
     Refused(&'static str),
     Sealed(Checkpoint),
 }
@@ -1025,6 +1098,10 @@ impl Op {
             | Op::FundProgram { inputs, .. }
             | Op::Upgrade { inputs, .. }
             | Op::UploadCode { inputs, .. }
+            | Op::PayCreate { inputs, .. }
+            | Op::PayTopUp { inputs, .. }
+            | Op::PayOnce { inputs, .. }
+            | Op::PayRefund { inputs, .. }
             | Op::Redeem { inputs, .. } => inputs,
             Op::WitnessedSpend { body, .. } => &body.inputs,
             Op::TakeOffer {
@@ -1067,6 +1144,10 @@ impl Op {
             | Op::LendAddCollateral { change, .. }
             | Op::LendInsure { change, .. }
             | Op::LendBid { change, .. }
+            | Op::PayCreate { change, .. }
+            | Op::PayTopUp { change, .. }
+            | Op::PayOnce { change, .. }
+            | Op::PayRefund { change, .. }
             | Op::Commit { change, .. } => change.iter().collect(),
             Op::ClaimItems { change, items, .. } | Op::ClaimVoucherItems { change, items, .. } => change.iter().chain(items.iter()).collect(),
             Op::MintOpen { change, item, .. } => change.iter().chain(std::iter::once(item)).collect(),
@@ -3159,6 +3240,43 @@ impl MicrochainVm for ObjectVm {
                     self.apply_upload_code(uploader, code, inputs, change)
                 }
             }
+            Op::PayCreate { payer, program, payee, asset, amount, every, first_due, periods, fund_periods, reference, nonce, inputs, change } => {
+                one(if *program != program::pay_create() {
+                    Err("wrong program for a scheduled payment")
+                } else {
+                    self.apply_pay_create(payer, payee, asset, *amount, *every, *first_due, *periods, *fund_periods, reference, nonce, inputs, change)
+                })
+            }
+            Op::PayTopUp { payer, program, schedule, periods, inputs, change } => one(if *program != program::pay_manage() {
+                Err("wrong program for a top-up")
+            } else {
+                self.apply_pay_top_up(payer, schedule, *periods, inputs, change)
+            }),
+            Op::PayCancel { payer, program, schedule } => one(if *program != program::pay_manage() {
+                Err("wrong program for a cancellation")
+            } else {
+                self.apply_pay_cancel(payer, schedule)
+            }),
+            Op::PayClock { program, at } => one(if *program != program::pay_clock() {
+                Err("wrong program for the pay clock")
+            } else {
+                self.apply_pay_clock(*at)
+            }),
+            Op::PayFund { program, terms, gross, external_ref } => one(if *program != program::pay_fund() {
+                Err("wrong program for a pay fund")
+            } else {
+                self.apply_pay_fund(terms, *gross, external_ref)
+            }),
+            Op::PayOnce { payer, program, payee, asset, amount, reference, nonce, inputs, change } => one(if *program != program::pay_once() {
+                Err("wrong program for a payment")
+            } else {
+                self.apply_pay_once(payer, payee, asset, *amount, reference, nonce, inputs, change)
+            }),
+            Op::PayRefund { payee, program, payment, amount, inputs, change } => one(if *program != program::pay_refund() {
+                Err("wrong program for a refund")
+            } else {
+                self.apply_pay_refund(payee, payment, *amount, inputs, change)
+            }),
             Op::Seal => {
                 // A cancelled listing's record lasts while its item does
                 // (VM-3); once the item has moved, its nullifier names nothing.
@@ -3325,6 +3443,9 @@ impl MicrochainVm for ObjectVm {
             Op::Upgrade { admin, .. } => vec![*admin],
             Op::UploadCode { uploader, .. } => vec![*uploader],
             // SetProgramTerms is operator-only.
+            Op::PayCreate { payer, .. } | Op::PayTopUp { payer, .. } | Op::PayCancel { payer, .. } | Op::PayOnce { payer, .. } => vec![*payer],
+            Op::PayRefund { payee, .. } => vec![*payee],
+            // PayClock and PayFund stay operator-only, like LendTime.
             // LendList, LendPrices, LendLimits, LendRules and LendTime stay
             // operator-only: no user signs them.
             _ => Vec::new(),
@@ -3977,6 +4098,44 @@ impl MicrochainVm for ObjectVm {
                 wire::blob(&mut e, code);
                 wire::inputs(&mut e, inputs);
                 wire::outputs(&mut e, change);
+            }
+            Op::PayCreate { payer, program, payee, asset, amount, every, first_due, periods, fund_periods, reference, nonce, inputs, change } => {
+                e.u8(69).bytes(payer).bytes(&program.0).bytes(payee).bytes(asset).fixed(*amount);
+                pay::encode_every(&mut e, *every);
+                e.u64(*first_due);
+                match periods {
+                    None => e.u8(0),
+                    Some(n) => e.u8(1).u32(*n),
+                };
+                e.u32(*fund_periods).bytes(reference).bytes(nonce);
+                wire::inputs(&mut e, inputs);
+                wire::outputs(&mut e, change);
+            }
+            Op::PayTopUp { payer, program, schedule, periods, inputs, change } => {
+                e.u8(70).bytes(payer).bytes(&program.0).bytes(schedule).u32(*periods);
+                wire::inputs(&mut e, inputs);
+                wire::outputs(&mut e, change);
+            }
+            Op::PayCancel { payer, program, schedule } => {
+                e.u8(71).bytes(payer).bytes(&program.0).bytes(schedule);
+            }
+            Op::PayOnce { payer, program, payee, asset, amount, reference, nonce, inputs, change } => {
+                e.u8(72).bytes(payer).bytes(&program.0).bytes(payee).bytes(asset).fixed(*amount).bytes(reference).bytes(nonce);
+                wire::inputs(&mut e, inputs);
+                wire::outputs(&mut e, change);
+            }
+            Op::PayRefund { payee, program, payment, amount, inputs, change } => {
+                e.u8(73).bytes(payee).bytes(&program.0).bytes(payment).fixed(*amount);
+                wire::inputs(&mut e, inputs);
+                wire::outputs(&mut e, change);
+            }
+            Op::PayClock { program, at } => {
+                e.u8(74).bytes(&program.0).u64(*at);
+            }
+            Op::PayFund { program, terms, gross, external_ref } => {
+                e.u8(75).bytes(&program.0);
+                pay::encode_terms(&mut e, terms);
+                e.fixed(*gross).bytes(external_ref);
             }
             Op::Seal => {
                 e.u8(0);
@@ -4774,6 +4933,60 @@ impl MicrochainVm for ObjectVm {
                 code: wire::read_blob(d, programs::MAX_CODE)?,
                 inputs: wire::read_inputs(d)?,
                 change: wire::read_outputs(d)?,
+            }),
+            69 => Some(Op::PayCreate {
+                payer: d.account().ok()?,
+                program: ProgramId(d.hash().ok()?),
+                payee: d.account().ok()?,
+                asset: d.hash().ok()?,
+                amount: d.fixed().ok()?,
+                every: pay::decode_every(d)?,
+                first_due: d.u64().ok()?,
+                periods: match d.u8().ok()? {
+                    0 => None,
+                    1 => Some(d.u32().ok()?),
+                    _ => return None,
+                },
+                fund_periods: d.u32().ok()?,
+                reference: d.hash().ok()?,
+                nonce: d.hash().ok()?,
+                inputs: wire::read_inputs(d)?,
+                change: wire::read_outputs(d)?,
+            }),
+            70 => Some(Op::PayTopUp {
+                payer: d.account().ok()?,
+                program: ProgramId(d.hash().ok()?),
+                schedule: d.hash().ok()?,
+                periods: d.u32().ok()?,
+                inputs: wire::read_inputs(d)?,
+                change: wire::read_outputs(d)?,
+            }),
+            71 => Some(Op::PayCancel { payer: d.account().ok()?, program: ProgramId(d.hash().ok()?), schedule: d.hash().ok()? }),
+            72 => Some(Op::PayOnce {
+                payer: d.account().ok()?,
+                program: ProgramId(d.hash().ok()?),
+                payee: d.account().ok()?,
+                asset: d.hash().ok()?,
+                amount: d.fixed().ok()?,
+                reference: d.hash().ok()?,
+                nonce: d.hash().ok()?,
+                inputs: wire::read_inputs(d)?,
+                change: wire::read_outputs(d)?,
+            }),
+            73 => Some(Op::PayRefund {
+                payee: d.account().ok()?,
+                program: ProgramId(d.hash().ok()?),
+                payment: d.hash().ok()?,
+                amount: d.fixed().ok()?,
+                inputs: wire::read_inputs(d)?,
+                change: wire::read_outputs(d)?,
+            }),
+            74 => Some(Op::PayClock { program: ProgramId(d.hash().ok()?), at: d.u64().ok()? }),
+            75 => Some(Op::PayFund {
+                program: ProgramId(d.hash().ok()?),
+                terms: pay::decode_terms(d)?,
+                gross: d.fixed().ok()?,
+                external_ref: d.hash().ok()?,
             }),
             _ => None,
         }

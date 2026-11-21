@@ -55,6 +55,9 @@
 use hkdf::Hkdf;
 use sha2::Sha256;
 
+use std::collections::BTreeMap;
+
+use objectvm::pay::PayTerms;
 use objectvm::{ingress, ObjectVm, Op};
 use zyn_custody::watcher::{AssetId, WatcherAction};
 use zyn_vm::note_enc::StaticSecret;
@@ -124,6 +127,10 @@ pub enum Planned {
         account: AccountId,
         amount: Fixed,
         txid: [u8; 32],
+        /// The coin that arrived, when it is not the bridge's own; `None`
+        /// for the bridge's coin. Kept with the debt, so a replay credits
+        /// the coin that came in.
+        asset: Option<AssetId>,
     },
     /// Already on the ledger. The normal result of a restart, and not a
     /// problem: the intent was built from the same seed and txid, so the
@@ -136,6 +143,17 @@ pub enum Planned {
     /// A deposit the watcher reported with a non-positive amount. A chain
     /// view that produces one is wrong, and crediting it would mint.
     Rejected { txid: [u8; 32], why: &'static str },
+    /// A deposit that cannot be credited as things stand, kept as a debt to
+    /// `account` rather than dropped: a deposit to a payment intake whose
+    /// terms name another asset than the coin that arrived.
+    Held {
+        account: AccountId,
+        amount: Fixed,
+        txid: [u8; 32],
+        /// As for [`Planned::AwaitingViewingKey`].
+        asset: Option<AssetId>,
+        why: &'static str,
+    },
 }
 
 /// Turn what the watcher saw into what the ledger should be told.
@@ -152,6 +170,7 @@ pub fn plan(
     seed: &[u8],
     zec: AssetId,
     actions: &[WatcherAction],
+    intakes: &BTreeMap<AccountId, PayTerms>,
 ) -> Vec<Planned> {
     actions
         .iter()
@@ -171,8 +190,41 @@ pub fn plan(
                 asset,
                 ..
             } => {
-                let asset = asset.unwrap_or(zec);
                 let txid = *external_ref;
+                // A deposit to a payment intake funds the lock or vesting
+                // grant it was made for. Checked first: an intake is no
+                // account, has no viewing key, and must not be owed to one.
+                if let Some(terms) = intakes.get(account) {
+                    return if vm.deposits.contains(&txid) {
+                        Planned::AlreadyCredited { txid }
+                    } else if amount.0 <= 0 {
+                        Planned::Rejected {
+                            txid,
+                            why: "the watcher reported a deposit of no value",
+                        }
+                    } else if asset.unwrap_or(zec) != terms.asset {
+                        // The coin that arrived is not the one the terms
+                        // name (an asset id changed under the intake): no
+                        // PayFund, which would issue an asset the vault does
+                        // not back. Held as a debt, not dropped.
+                        Planned::Held {
+                            account: *account,
+                            amount: *amount,
+                            txid,
+                            asset: asset.filter(|a| *a != zec),
+                            why: "a payment intake takes only the coin its terms name",
+                        }
+                    } else {
+                        Planned::Submit(Box::new(Op::PayFund {
+                            program: zyn_vm::program::pay_fund(),
+                            terms: *terms,
+                            gross: *amount,
+                            external_ref: txid,
+                        }))
+                    };
+                }
+                let arrived = asset.filter(|a| *a != zec);
+                let asset = asset.unwrap_or(zec);
                 match ingress::credit(
                     vm,
                     asset,
@@ -187,6 +239,7 @@ pub fn plan(
                         account: *account,
                         amount: *amount,
                         txid,
+                        asset: arrived,
                     },
                     Err(ingress::IngressError::AlreadyCredited) => {
                         Planned::AlreadyCredited { txid }
@@ -216,7 +269,7 @@ pub fn solvent(vm: &ObjectVm, asset: &AssetId, observed: Fixed) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use objectvm::{Limits, Receipt};
+    use objectvm::{Limits, Op, Receipt};
     use zyn_vm::note_enc::viewing_public;
     use zyn_vm::program;
     use zyn_vm::scan::{PublishedOutput, Scanner};
@@ -260,7 +313,7 @@ mod tests {
     #[test]
     fn a_confirmed_deposit_becomes_an_object_its_holder_can_find() {
         let mut vm = vm_with_alice_registered();
-        let planned = plan(&vm, SEED, ZEC, &[credit_of([0xDD; 32], 7)]);
+        let planned = plan(&vm, SEED, ZEC, &[credit_of([0xDD; 32], 7)], &BTreeMap::new());
 
         let Planned::Submit(op) = &planned[0] else {
             panic!("expected an intent, got {:?}", planned[0]);
@@ -291,9 +344,9 @@ mod tests {
     #[test]
     fn a_restarted_bridge_rebuilds_the_identical_intent() {
         let vm = vm_with_alice_registered();
-        let before = plan(&vm, SEED, ZEC, &[credit_of([0xDD; 32], 7)]);
+        let before = plan(&vm, SEED, ZEC, &[credit_of([0xDD; 32], 7)], &BTreeMap::new());
         // Same seed, same txid, a fresh process that remembers nothing.
-        let after = plan(&vm, SEED, ZEC, &[credit_of([0xDD; 32], 7)]);
+        let after = plan(&vm, SEED, ZEC, &[credit_of([0xDD; 32], 7)], &BTreeMap::new());
         assert_eq!(before, after, "a restart must not change the object");
     }
 
@@ -328,7 +381,7 @@ mod tests {
     #[test]
     fn a_deposit_for_an_unregistered_account_waits_rather_than_vanishing() {
         let vm = ObjectVm::genesis(212, Limits { max_io: 8 });
-        let planned = plan(&vm, SEED, ZEC, &[credit_of([0xDD; 32], 7)]);
+        let planned = plan(&vm, SEED, ZEC, &[credit_of([0xDD; 32], 7)], &BTreeMap::new());
         assert!(
             matches!(planned[0], Planned::AwaitingViewingKey { .. }),
             "got {:?}",
@@ -346,7 +399,7 @@ mod tests {
                 viewing: viewing_public(&alice_view()),
             },
         );
-        let planned = plan(&vm, SEED, ZEC, &[credit_of([0xDD; 32], 7)]);
+        let planned = plan(&vm, SEED, ZEC, &[credit_of([0xDD; 32], 7)], &BTreeMap::new());
         assert!(matches!(planned[0], Planned::Submit(_)), "got {:?}", planned[0]);
     }
 
@@ -355,11 +408,11 @@ mod tests {
     #[test]
     fn a_replayed_deposit_is_recognised_not_retried() {
         let mut vm = vm_with_alice_registered();
-        let planned = plan(&vm, SEED, ZEC, &[credit_of([0xDD; 32], 7)]);
+        let planned = plan(&vm, SEED, ZEC, &[credit_of([0xDD; 32], 7)], &BTreeMap::new());
         let Planned::Submit(op) = &planned[0] else { panic!() };
         vm.apply(2, op);
 
-        let again = plan(&vm, SEED, ZEC, &[credit_of([0xDD; 32], 7)]);
+        let again = plan(&vm, SEED, ZEC, &[credit_of([0xDD; 32], 7)], &BTreeMap::new());
         assert_eq!(again[0], Planned::AlreadyCredited { txid: [0xDD; 32] });
     }
 
@@ -378,6 +431,7 @@ mod tests {
                 },
                 credit_of([0xDD; 32], 7),
             ],
+            &BTreeMap::new(),
         );
         assert_eq!(
             planned[0],
@@ -393,7 +447,7 @@ mod tests {
     #[test]
     fn solvency_compares_what_the_vault_holds_against_what_was_issued() {
         let mut vm = vm_with_alice_registered();
-        let planned = plan(&vm, SEED, ZEC, &[credit_of([0xDD; 32], 7)]);
+        let planned = plan(&vm, SEED, ZEC, &[credit_of([0xDD; 32], 7)], &BTreeMap::new());
         let Planned::Submit(op) = &planned[0] else { panic!() };
         vm.apply(2, op);
 
@@ -410,7 +464,7 @@ mod tests {
     #[test]
     fn the_bridges_own_asset_is_named_by_configuration() {
         let vm = vm_with_alice_registered();
-        let planned = plan(&vm, SEED, ZEC, &[credit_of([0xDD; 32], 7)]);
+        let planned = plan(&vm, SEED, ZEC, &[credit_of([0xDD; 32], 7)], &BTreeMap::new());
         match &planned[0] {
             Planned::Submit(op) => match &**op {
                 Op::Deposit { asset, .. } => assert_eq!(*asset, ZEC),
@@ -428,6 +482,133 @@ mod tests {
         assert_eq!(EPHEMERAL_SALT, b"zyn.ingress.ephemeral.v1");
         assert_eq!(NONCE_INFO, b"nonce");
         assert_eq!(EPHEMERAL_INFO, b"ephemeral");
+    }
+
+    fn lock_terms() -> PayTerms {
+        PayTerms {
+            payer: [0; 32],
+            asset: ZEC,
+            amount: Fixed::whole(7),
+            every: objectvm::pay::Every::Days(30),
+            first_due: 1_793_491_200,
+            periods: Some(4),
+            reference: [0; 32],
+            nonce: [0x71; 32],
+            ext: objectvm::pay::ScheduleExt {
+                payout: [0x91; 32],
+                refund: [0x92; 32],
+                stop: objectvm::pay::Stop::Nobody,
+                public: true,
+            },
+        }
+    }
+
+    fn intake_credit(terms: &PayTerms, txid: [u8; 32], amount: i64) -> (BTreeMap<AccountId, PayTerms>, WatcherAction) {
+        let id = objectvm::pay::intake_id(terms);
+        let mut intakes = BTreeMap::new();
+        intakes.insert(id, *terms);
+        let a = WatcherAction::Credit {
+            account: id,
+            amount: Fixed::whole(amount),
+            index: 0,
+            external_ref: txid,
+            asset: None,
+        };
+        (intakes, a)
+    }
+
+    #[test]
+    fn a_deposit_to_an_intake_address_funds_its_schedule() {
+        let vm = vm_with_alice_registered();
+        let terms = lock_terms();
+        let (intakes, credit) = intake_credit(&terms, [0xDD; 32], 28);
+        let planned = plan(&vm, SEED, ZEC, &[credit], &intakes);
+        let Planned::Submit(op) = &planned[0] else {
+            panic!("expected an intent, got {:?}", planned[0]);
+        };
+        assert_eq!(
+            **op,
+            Op::PayFund {
+                program: program::pay_fund(),
+                terms,
+                gross: Fixed::whole(28),
+                external_ref: [0xDD; 32],
+            }
+        );
+    }
+
+    #[test]
+    fn an_intake_needs_no_viewing_key() {
+        // Nobody is registered: a normal credit would wait for a key.
+        let vm = ObjectVm::genesis(212, Limits { max_io: 8 });
+        let (intakes, credit) = intake_credit(&lock_terms(), [0xDD; 32], 28);
+        let planned = plan(&vm, SEED, ZEC, &[credit], &intakes);
+        assert!(matches!(planned[0], Planned::Submit(_)), "{:?}", planned[0]);
+    }
+
+    #[test]
+    fn an_intake_credit_seen_again_is_already_credited() {
+        let mut vm = vm_with_alice_registered();
+        vm.apply(2, &Op::PayClock { program: program::pay_clock(), at: 1_793_491_200 - 86_400 });
+        let terms = lock_terms();
+        let (intakes, credit) = intake_credit(&terms, [0xDD; 32], 28);
+        let Planned::Submit(op) = &plan(&vm, SEED, ZEC, &[credit.clone()], &intakes)[0] else { panic!() };
+        let receipts = vm.apply(3, op);
+        assert!(!ObjectVm::rejected(&receipts[0]), "{receipts:?}");
+        let again = plan(&vm, SEED, ZEC, &[credit], &intakes);
+        assert_eq!(again[0], Planned::AlreadyCredited { txid: [0xDD; 32] });
+    }
+
+    /// The coin that arrived must be the one the terms name, whether the
+    /// watcher names it or reports the bridge's own coin (`None`, read as
+    /// `zec`). Otherwise no PayFund: the deposit is held as a debt to the
+    /// intake, not dropped (audit N9).
+    #[test]
+    fn an_intake_takes_only_the_coin_its_terms_name() {
+        const OTHER: AssetId = [0x7b; 32];
+        let vm = ObjectVm::genesis(212, Limits { max_io: 8 });
+        let terms = lock_terms();
+        let (intakes, credit) = intake_credit(&terms, [0xDE; 32], 28);
+        let id = objectvm::pay::intake_id(&terms);
+        let held = |p: &Planned| matches!(p, Planned::Held { account, txid, .. } if *account == id && *txid == [0xDE; 32]);
+        // The bridge's coin is not the terms' asset any more.
+        assert!(held(&plan(&vm, SEED, OTHER, &[credit.clone()], &intakes)[0]));
+        // The watcher names another asset.
+        let WatcherAction::Credit { account, amount, index, external_ref, .. } = credit else { unreachable!() };
+        let named = WatcherAction::Credit { account, amount, index, external_ref, asset: Some(OTHER) };
+        assert!(held(&plan(&vm, SEED, ZEC, &[named], &intakes)[0]));
+        // The terms' own coin, named or not, funds it.
+        let named = WatcherAction::Credit { account, amount, index, external_ref, asset: Some(ZEC) };
+        assert!(matches!(plan(&vm, SEED, ZEC, &[named], &intakes)[0], Planned::Submit(_)));
+    }
+
+    /// A held debt keeps the coin that arrived (final review m3): its replay
+    /// names that coin, so it is held again rather than funded as ZEC. Old
+    /// debt files, and files with no such debt, keep the first format.
+    #[test]
+    fn a_held_debt_remembers_the_coin_that_arrived() {
+        const OTHER: AssetId = [0x7b; 32];
+        let vm = ObjectVm::genesis(212, Limits { max_io: 8 });
+        let terms = lock_terms();
+        let (intakes, credit) = intake_credit(&terms, [0xDF; 32], 28);
+        let WatcherAction::Credit { account, amount, index, external_ref, .. } = credit else { unreachable!() };
+        let named = WatcherAction::Credit { account, amount, index, external_ref, asset: Some(OTHER) };
+        let Planned::Held { asset, .. } = plan(&vm, SEED, ZEC, &[named], &intakes)[0] else { panic!() };
+        assert_eq!(asset, Some(OTHER));
+        let mut owed = pending::Pending::default();
+        owed.owe_in(account, amount, external_ref, 100, asset);
+        owed.owe(ALICE, amount, [0xE0; 32], 100);
+        let back = pending::Pending::decode(&owed.encode()).expect("the second format reads back");
+        assert_eq!(back, owed);
+        let replay = back.replayable_with(&vm, |a| *a == account);
+        assert!(matches!(replay[0], WatcherAction::Credit { asset: Some(OTHER), .. }), "{replay:?}");
+        assert!(matches!(plan(&vm, SEED, ZEC, &replay, &intakes)[0], Planned::Held { .. }), "held again, not funded as ZEC");
+        // Without a named coin, the first format, which older builds read.
+        let mut plain = pending::Pending::default();
+        plain.owe(ALICE, amount, [0xE0; 32], 100);
+        let bytes = plain.encode();
+        assert_eq!(&bytes[..8], b"ZYNPEND1");
+        assert_eq!(pending::Pending::decode(&bytes).unwrap().debts()[0].asset, None);
     }
 }
 
@@ -465,6 +646,8 @@ pub mod pending {
     /// prevents double-credits should never share a write with the set that
     /// records debts.
     const MAGIC: &[u8; 8] = b"ZYNPEND1";
+    /// The same, with the coin each debt arrived in.
+    const MAGIC_V2: &[u8; 8] = b"ZYNPEND2";
 
     /// One deposit in the vault with nowhere to go yet.
     #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -474,6 +657,9 @@ pub mod pending {
         pub txid: [u8; 32],
         /// The Zcash height it was mined at. The way back to the evidence.
         pub height: u64,
+        /// The coin that arrived when it is not the bridge's own; `None` for
+        /// the bridge's coin, and for every debt written before this was kept.
+        pub asset: Option<AssetId>,
     }
 
     /// Everything the vault owes and has not credited.
@@ -521,6 +707,7 @@ pub mod pending {
                     account,
                     amount,
                     txid,
+                    asset,
                 } = p
                 {
                     self.debts.entry(*txid).or_insert(Debt {
@@ -528,6 +715,7 @@ pub mod pending {
                         amount: *amount,
                         txid: *txid,
                         height,
+                        asset: *asset,
                     });
                 }
             }
@@ -540,12 +728,23 @@ pub mod pending {
         /// from the other side — same map, same "first height wins" rule, so
         /// a deposit recorded twice is still one debt.
         pub fn owe(&mut self, account: AccountId, amount: Fixed, txid: [u8; 32], height: u64) {
+            self.owe_in(account, amount, txid, height, None);
+        }
+
+        /// [`owe`], naming the coin that arrived when it is not the bridge's.
+        pub fn owe_in(&mut self, account: AccountId, amount: Fixed, txid: [u8; 32], height: u64, asset: Option<AssetId>) {
             self.debts.entry(txid).or_insert(Debt {
                 account,
                 amount,
                 txid,
                 height,
+                asset,
             });
+        }
+
+        /// Whether a debt for this deposit is already recorded.
+        pub fn owes(&self, txid: &[u8; 32]) -> bool {
+            self.debts.contains_key(txid)
         }
 
         /// Forget a debt, once the ledger has actually taken it.
@@ -564,27 +763,46 @@ pub mod pending {
         /// the live path are the same code — a retry that went down a
         /// different road would be a road nothing tests.
         pub fn replayable(&self, vm: &ObjectVm) -> Vec<WatcherAction> {
+            self.replayable_with(vm, |_| false)
+        }
+
+        /// [`replayable`], plus every debt whose account `is_intake` names:
+        /// a deposit to a payment intake the node did not know when it
+        /// arrived (its line was lost or unreadable) is funded through
+        /// `PayFund` once the intake is known again. An intake id has no
+        /// viewing key, so without this it would wait for good.
+        pub fn replayable_with(&self, vm: &ObjectVm, is_intake: impl Fn(&AccountId) -> bool) -> Vec<WatcherAction> {
             self.debts()
                 .into_iter()
-                .filter(|d| vm.viewing.contains_key(&d.account))
+                .filter(|d| vm.viewing.contains_key(&d.account) || is_intake(&d.account))
                 .map(|d| WatcherAction::Credit {
                     account: d.account,
                     amount: d.amount,
                     index: 0,
                     external_ref: d.txid,
-                    asset: None,
+                    asset: d.asset,
                 })
                 .collect()
         }
 
+        /// The first format while no debt names another coin, so a file an
+        /// older build may have to read stays one it understands; the second
+        /// (one flag and the asset per debt) only when one does.
         pub fn encode(&self) -> Vec<u8> {
+            let named = self.debts.values().any(|d| d.asset.is_some());
             let mut e = Encoder::new();
-            e.bytes(MAGIC).u32(self.debts.len() as u32);
+            e.bytes(if named { MAGIC_V2 } else { MAGIC }).u32(self.debts.len() as u32);
             for d in self.debts() {
                 e.bytes(&d.account)
                     .fixed(d.amount)
                     .bytes(&d.txid)
                     .u64(d.height);
+                if named {
+                    match d.asset {
+                        Some(a) => e.u8(1).bytes(&a),
+                        None => e.u8(0),
+                    };
+                }
             }
             e.finish().to_vec()
         }
@@ -597,9 +815,11 @@ pub mod pending {
         /// from the chain instead of trusting a number.
         pub fn decode(b: &[u8]) -> Option<Pending> {
             let mut d = Decoder::new(b);
-            if d.array::<8>().ok()? != *MAGIC {
-                return None;
-            }
+            let named = match d.array::<8>().ok()? {
+                m if m == *MAGIC => false,
+                m if m == *MAGIC_V2 => true,
+                _ => return None,
+            };
             let n = d.u32().ok()?;
             let mut debts = BTreeMap::new();
             for _ in 0..n {
@@ -607,6 +827,11 @@ pub mod pending {
                 let amount = d.fixed().ok()?;
                 let txid = d.hash().ok()?;
                 let height = d.u64().ok()?;
+                let asset = match (named, if named { d.u8().ok()? } else { 0 }) {
+                    (false, _) | (true, 0) => None,
+                    (true, 1) => Some(d.hash().ok()?),
+                    _ => return None,
+                };
                 debts.insert(
                     txid,
                     Debt {
@@ -614,6 +839,7 @@ pub mod pending {
                         amount,
                         txid,
                         height,
+                        asset,
                     },
                 );
             }

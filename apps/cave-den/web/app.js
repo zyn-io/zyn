@@ -4,6 +4,7 @@
 import { DenClient } from './den.js';
 import { mountDen } from './den-ui.js';
 import { enter as gate } from './gate.js';
+import { passFromPasskey, passkeys } from './passkey.js';
 
 const el = (id) => document.getElementById(id);
 const config = await fetch('./config.json', { credentials: 'omit' }).then((r) => r.json());
@@ -38,7 +39,7 @@ const open = (session) => {
   document.querySelector('.ledger').hidden = true;
   document.querySelector('.register h1').hidden = true;
   el('den').hidden = false;
-  mountDen(den, el, me);
+  mountDen(den, el, me, { cashboard: config.cashboard && typeof config.cashboard === 'object' ? config.cashboard : null });
   den.connect(session);
 
 };
@@ -64,6 +65,7 @@ function wait() {
 
 function door(asking) {
   if (config.issuer) show('enter');
+  if (passkeys()) show('passkey-enter');
   if (ways.invite) show('way-invite');
   if (ways.approval) show('way-ask');
   if (asking?.status === 'pending') return wait();
@@ -71,8 +73,17 @@ function door(asking) {
   else if (!config.issuer && !ways.invite && !ways.approval) say('This den has no way in set up yet.', true);
 }
 
+// The host's donation page, if it set one (DEN_DONATE): a link, nothing more.
+const donate = el('donate');
+if (donate && /^https:\/\//.test(config.donate || '')) {
+  donate.href = config.donate;
+  donate.textContent = config.donateLabel || 'Donate';
+  donate.hidden = false;
+}
+
 const enter = el('enter');
 if (enter) {
+  if (config.issuerLabel) enter.textContent = config.issuerLabel;
   enter.onclick = async () => {
     enter.disabled = true;
     try {
@@ -81,6 +92,22 @@ if (enter) {
     } catch (e) {
       say(e?.message || String(e), !e?.quiet);
     } finally { enter.disabled = false; }
+  };
+}
+// A passkey that holds a pass saved from inside: in with that pass, through
+// the door as always, on this device's own (perhaps new) key.
+const withPasskey = el('passkey-enter');
+if (withPasskey) {
+  withPasskey.onclick = async () => {
+    withPasskey.disabled = true;
+    try {
+      const code = await passFromPasskey();
+      say('The door is checking your pass…');
+      open(await den.fromPass(code));
+      say('');
+    } catch (e) {
+      say(e?.message || String(e), !e?.quiet);
+    } finally { withPasskey.disabled = false; }
   };
 }
 const askForm = el('way-ask');

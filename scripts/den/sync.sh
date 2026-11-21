@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Publishes Epeaky (the den) to github.com/zyn-io/epeaky: the MLS core (mls/), the server
-# (server/) and the page the server serves (web/).
+# (server/), the page the server serves (web/), the agent command line (agent/)
+# and what is built on it (agents/).
 # Taken from this repository's HEAD only, so nothing uncommitted (another
 # session's work in progress) is ever published, and never with this
 # repository's history: the den's paths carry the Cave store and the §183
@@ -28,8 +29,8 @@ cd "$OUT"
 
 # What the den is. The Cave's add-on (apps/cave-den/cave), README, art and
 # keys stay private.
-git -C "$ZYN" archive HEAD:apps/cave-den mls server web | tar -x -C "$OUT"
-cp -R "$HERE/root/." "$OUT/"
+git -C "$ZYN" archive HEAD:apps/cave-den mls server web agent agents push ios | tar -x -C "$OUT"
+git -C "$ZYN" archive HEAD:scripts/den/root | tar -x -C "$OUT"
 
 blocked=()
 
@@ -65,7 +66,13 @@ grep -rqE 'zyn-rpc\.cavebro\.win' server/config && blocked+=("dev config points 
 
 # It must build and pass on its own.
 (cd mls && ./build.sh >/dev/null 2>&1 && cargo test --quiet 2>&1 | grep -E '^test result' | awk '{p+=$4; f+=$6} END {print "mls: " p " passed, " f " failed"; exit f > 0}')
-(cd server && mix deps.get >/dev/null && (cd ../web && ./build.sh dist >/dev/null && node --test tests/*.test.js 2>&1 | grep -E '^ℹ (pass|fail)' | sed 's/^/web: /') && MIX_ENV=test mix test 2>&1 | grep -E '[0-9]+ tests?, [0-9]+ failures?' | sed 's/^/server: /' | tee /dev/stderr | grep -q ' 0 failures')
+# The server passes when mix test exits 0; its summary line is shown in either
+# ExUnit's older form ("140 tests, 0 failures") or 1.20's ("Result: 140 passed").
+(cd server && mix deps.get >/dev/null && (cd ../web && ./build.sh dist >/dev/null && node --test tests/*.test.js 2>&1 | grep -E '^ℹ (pass|fail)' | sed 's/^/web: /') && {
+  ok=0; MIX_ENV=test mix test >../server-test.log 2>&1 && ok=1
+  grep -E '^(Result|Failed):|[0-9]+ tests?, [0-9]+ failures?' ../server-test.log | sed 's/^/server: /' >&2 || true
+  rm -f ../server-test.log; [ "$ok" = 1 ]
+})
 rm -rf mls/target mls/pkg server/_build server/deps web/dist web/node_modules
 
 git add -A

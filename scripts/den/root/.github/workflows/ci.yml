@@ -73,3 +73,36 @@ jobs:
           node-version: 22
       - run: npm test
         working-directory: web
+      - run: ./build.sh && npm test
+        working-directory: agent
+  # The agent's own plumbing on Windows (a named pipe, the lock, the store);
+  # the den's client it runs is the page's, tested above.
+  agent-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: node --test tests/daemon.test.mjs tests/lines.test.mjs
+        working-directory: agent
+  # The agents built on epeaky-agent (agents/): no dependencies, no build.
+  # The librarian needs node:sqlite (Node 22.13 or later).
+  agents:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: (cd agents/mcp && node --test tests/*.test.mjs) && (cd agents/librarian && node --test tests/*.test.mjs) && (cd agents/host-mcp && node --test tests/*.test.mjs)
+  # The push relay for the iPhone app (push/): no dependencies, no build.
+  push:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: node --test tests/*.test.mjs
+        working-directory: push

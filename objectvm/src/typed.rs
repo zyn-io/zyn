@@ -130,7 +130,10 @@ pub fn signed_rendering(chain_id: u32, epoch: u64, op: &Op) -> TypedData {
     if epoch >= typed_from(chain_id) {
         typed_intent(op)
     } else {
-        opaque(op)
+        // Before activation: Zyn Pay's own rendering for the five ops a
+        // payer or payee signs (what testnet's EVM signatures cover), the
+        // opaque default for everything else.
+        pay_rendering(op).unwrap_or_else(|| opaque(op))
     }
 }
 
@@ -153,7 +156,82 @@ pub fn typed_intent(op: &Op) -> TypedData {
     readable(op).field("intentHash", Value::Bytes32(intent_hash(op)))
 }
 
+/// Zyn Pay's own EIP-712 rendering for the five ops a payer or payee signs.
+/// It shipped with Pay (Oct 2026), before S13's renderings, and EVM
+/// signatures on testnet cover it, so it is what those ops are signed as
+/// until [`typed_from`]; from then on they are signed as [`typed_intent`],
+/// like every other op. `None` for every other op.
+///
+/// An EVM wallet's signature covers only this typed data, so each pay
+/// struct also carries `intent`, the same digest of the whole encoded op
+/// the opaque form uses. That binds the notes spent and the change made:
+/// a relayer holding the signature cannot swap in other notes of the
+/// signer's or pay the change to itself, and an exact replay fails
+/// because its inputs are already spent.
+pub fn pay_rendering(intent: &Op) -> Option<TypedData> {
+    fn word(b: &[u8; 32]) -> Value {
+        Value::Bytes32(*b)
+    }
+    let uint = |n: u32| Value::uint(u64::from(n));
+    let digest: [u8; 32] = Sha256::digest(ObjectVm::encode_intent(intent)).into();
+    let bound = |t: TypedData| t.field("intent", Value::Bytes32(digest));
+    Some(match intent {
+        Op::PayCreate { payer, payee, asset, amount, every, first_due, periods, fund_periods, reference, nonce, .. } => {
+            let (unit, count) = match every {
+                crate::pay::Every::Days(n) => ("days", *n),
+                crate::pay::Every::Months(n) => ("months", *n),
+            };
+            bound(
+                TypedData::new("ZynPayCreate")
+                    .field("payer", word(payer))
+                    .field("payee", word(payee))
+                    .field("asset", word(asset))
+                    .field("amountPerPeriod", Value::int(amount.0))
+                    .field("everyUnit", Value::String(unit.to_string()))
+                    .field("everyCount", uint(count))
+                    .field("firstDue", Value::uint(*first_due))
+                    // 0 means until cancelled (`periods: None`).
+                    .field("periods", uint(periods.unwrap_or(0)))
+                    .field("fundPeriods", uint(*fund_periods))
+                    .field("reference", word(reference))
+                    .field("nonce", word(nonce)),
+            )
+        }
+        Op::PayTopUp { payer, schedule, periods, .. } => bound(
+            TypedData::new("ZynPayTopUp")
+                .field("payer", word(payer))
+                .field("schedule", word(schedule))
+                .field("addPeriods", uint(*periods)),
+        ),
+        Op::PayCancel { payer, schedule, .. } => bound(TypedData::new("ZynPayCancel").field("payer", word(payer)).field("schedule", word(schedule))),
+        Op::PayOnce { payer, payee, asset, amount, reference, nonce, .. } => bound(
+            TypedData::new("ZynPayOnce")
+                .field("payer", word(payer))
+                .field("payee", word(payee))
+                .field("asset", word(asset))
+                .field("amount", Value::int(amount.0))
+                .field("reference", word(reference))
+                .field("nonce", word(nonce)),
+        ),
+        Op::PayRefund { payee, payment, amount, .. } => bound(
+            TypedData::new("ZynPayRefund")
+                .field("payee", word(payee))
+                .field("payment", word(payment))
+                .field("amount", Value::int(amount.0)),
+        ),
+        _ => return None,
+    })
+}
+
+
 // ---- value shapes ---------------------------------------------------------
+
+fn every_parts(e: crate::pay::Every) -> (&'static str, u32) {
+    match e {
+        crate::pay::Every::Days(n) => ("days", n),
+        crate::pay::Every::Months(n) => ("months", n),
+    }
+}
 
 fn b32(h: &[u8; 32]) -> Value {
     Value::Bytes32(*h)
@@ -731,6 +809,77 @@ pub fn readable(op: &Op) -> TypedData {
         Op::LendTime { program, at } => t("LendTime")
             .field("program", p(program))
             .field("at", uint(*at)),
+        Op::PayCreate { payer, program, payee, asset, amount: v, every, first_due, periods, fund_periods, reference, nonce, inputs: i, change } => {
+            let (unit, count) = every_parts(*every);
+            t("PayCreate")
+                .field("payer", b32(payer))
+                .field("program", p(program))
+                .field("payee", b32(payee))
+                .field("amountPerPeriod", amount(asset, *v))
+                .field("everyUnit", Value::String(unit.to_string()))
+                .field("everyCount", uint(count as u64))
+                .field("firstDue", uint(*first_due))
+                // 0 with `periodsSet` false: until cancelled.
+                .field("periods", uint(periods.unwrap_or(0) as u64))
+                .field("periodsSet", Value::Bool(periods.is_some()))
+                .field("fundPeriods", uint(*fund_periods as u64))
+                .field("reference", b32(reference))
+                .field("nonce", b32(nonce))
+                .field("inputs", inputs(i))
+                .field("change", notes(change))
+        }
+        Op::PayTopUp { payer, program, schedule, periods, inputs: i, change } => t("PayTopUp")
+            .field("payer", b32(payer))
+            .field("program", p(program))
+            .field("schedule", b32(schedule))
+            .field("addPeriods", uint(*periods as u64))
+            .field("inputs", inputs(i))
+            .field("change", notes(change)),
+        Op::PayCancel { payer, program, schedule } => t("PayCancel")
+            .field("payer", b32(payer))
+            .field("program", p(program))
+            .field("schedule", b32(schedule)),
+        Op::PayOnce { payer, program, payee, asset, amount: v, reference, nonce, inputs: i, change } => t("PayOnce")
+            .field("payer", b32(payer))
+            .field("program", p(program))
+            .field("payee", b32(payee))
+            .field("amount", amount(asset, *v))
+            .field("reference", b32(reference))
+            .field("nonce", b32(nonce))
+            .field("inputs", inputs(i))
+            .field("change", notes(change)),
+        // The asset is the payment's, which the ledger looks up.
+        Op::PayRefund { payee, program, payment, amount: v, inputs: i, change } => t("PayRefund")
+            .field("payee", b32(payee))
+            .field("program", p(program))
+            .field("payment", b32(payment))
+            .field("amount", units(*v))
+            .field("inputs", inputs(i))
+            .field("change", notes(change)),
+        Op::PayClock { program, at } => t("PayClock")
+            .field("program", p(program))
+            .field("at", uint(*at)),
+        Op::PayFund { program, terms, gross, external_ref } => {
+            let (unit, count) = every_parts(terms.every);
+            t("PayFund")
+                .field("program", p(program))
+                .field("payer", b32(&terms.payer))
+                .field("amountPerPeriod", amount(&terms.asset, terms.amount))
+                .field("everyUnit", Value::String(unit.to_string()))
+                .field("everyCount", uint(count as u64))
+                .field("firstDue", uint(terms.first_due))
+                // 0 means until stopped (`periods: None`).
+                .field("periods", uint(terms.periods.unwrap_or(0) as u64))
+                .field("periodsSet", Value::Bool(terms.periods.is_some()))
+                .field("reference", b32(&terms.reference))
+                .field("nonce", b32(&terms.nonce))
+                .field("payout", b32(&terms.ext.payout))
+                .field("refund", b32(&terms.ext.refund))
+                .field("stoppableByPayer", Value::Bool(terms.ext.stop == crate::pay::Stop::Payer))
+                .field("public", Value::Bool(terms.ext.public))
+                .field("gross", amount(&terms.asset, *gross))
+                .field("externalRef", b32(external_ref))
+        }
         Op::LendInsure { donor, program, asset, amount: v, inputs: i, change } => t("LendInsure")
             .field("donor", b32(donor))
             .field("program", p(program))

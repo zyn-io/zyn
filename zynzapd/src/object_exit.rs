@@ -565,12 +565,20 @@ impl ExitSettler {
 
     /// An anchor transaction paid these exits: follow it as this settler's
     /// own payment, so the ledger records them once Zcash buries it.
-    pub fn carried(&mut self, txid: String, covers: Vec<u32>) {
-        eprintln!("zyn-object-node: exit payment {txid} rides on the anchor, {} exit(s)", covers.len());
-        self.inflight.push(InFlight { txid, covers, sent: None });
+    ///
+    /// Called before the anchor is broadcast (final review I-2), and an error
+    /// stops the broadcast: the entry is taken back out, so memory and disk
+    /// say the same. The anchor's own ledger rebroadcasts it and says when it
+    /// can no longer land ([`ExitSettler::dropped`]), so the expiry is not
+    /// kept here.
+    pub fn carried(&mut self, txid: &str, covers: &[u32], _expiry: u64) -> Result<(), String> {
+        self.inflight.push(InFlight { txid: txid.to_string(), covers: covers.to_vec(), sent: None });
         if let Err(e) = self.save() {
-            eprintln!("zyn-object-node: EXIT RECORD NOT WRITTEN: {e} — an anchor carries exits this node may pay again after a restart");
+            self.inflight.pop();
+            return Err(e);
         }
+        eprintln!("zyn-object-node: exit payment {txid} rides on the anchor, {} exit(s)", covers.len());
+        Ok(())
     }
 
     /// Anchor transactions that can no longer land: exits one carried are
@@ -595,10 +603,7 @@ impl ExitSettler {
     /// Written whole and renamed into place, and an error is an error: a
     /// record that silently failed to save is a payment made twice (BR-11).
     fn save(&self) -> Result<(), String> {
-        let tmp = self.path.with_extension("tmp");
-        std::fs::write(&tmp, encode_inflight(&self.inflight))
-            .and_then(|_| std::fs::rename(&tmp, &self.path))
-            .map_err(|e| format!("{}: {e}", self.path.display()))
+        save_inflight(&self.path, &self.inflight)
     }
 
     /// One pass. Returns the intents to apply.
@@ -865,6 +870,33 @@ impl ExitSettler {
         );
         Ok(())
     }
+}
+
+/// The temporary file `path` is written through before its rename: the
+/// whole name plus `.tmp`. `with_extension("tmp")` sent
+/// `chain-212.exits-inflight`, `chain-212.object-state` and
+/// `chain-212.published` all to `chain-212.tmp`, so two writers could rename
+/// one file's contents over the other.
+pub fn temp_beside(path: &Path) -> PathBuf {
+    PathBuf::from(format!("{}.tmp", path.display()))
+}
+
+/// Write the in-flight list to `path` atomically: a temporary file, synced,
+/// renamed over the old one, and the directory synced. `fs::write` truncated
+/// first, so a crash or a full disk could leave the file without the payment
+/// that was just broadcast, and the next start would pay it again.
+pub fn save_inflight(path: &Path, inflight: &[InFlight]) -> Result<(), String> {
+    use std::io::Write as _;
+    let fail = |e: std::io::Error| format!("could not save the exits in flight to {}: {e}", path.display());
+    let tmp = temp_beside(path);
+    let mut f = std::fs::File::create(&tmp).map_err(fail)?;
+    f.write_all(encode_inflight(inflight).as_bytes()).map_err(fail)?;
+    f.sync_all().map_err(fail)?;
+    std::fs::rename(&tmp, path).map_err(fail)?;
+    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+        std::fs::File::open(dir).and_then(|d| d.sync_all()).map_err(fail)?;
+    }
+    Ok(())
 }
 
 /// What one look at the payments in flight decided.

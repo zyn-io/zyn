@@ -45,6 +45,76 @@ if v = System.get_env("DEN_ISSUER_TOKEN") do
   config :den, issuer_token: v
 end
 
+# The issuer's page, for a den on the stock page (otherwise config.json's
+# `issuer`), and the text of the button that opens it.
+if v = System.get_env("DEN_ISSUER") do
+  String.starts_with?(v, "https://") || raise "DEN_ISSUER must be an https:// address"
+  config :den, issuer: String.trim(v)
+end
+
+if v = System.get_env("DEN_ISSUER_LABEL") do
+  String.length(v) in 1..40 || raise "DEN_ISSUER_LABEL must be 1 to 40 characters"
+  config :den, issuer_label: String.trim(v)
+end
+
+# A page where members can donate to the host, and the text of the button
+# that opens it (default "Donate"). The den only links to it.
+if v = System.get_env("DEN_DONATE") do
+  String.starts_with?(v, "https://") || raise "DEN_DONATE must be an https:// address"
+  config :den, donate: String.trim(v)
+end
+
+if v = System.get_env("DEN_DONATE_LABEL") do
+  String.length(v) in 1..40 || raise "DEN_DONATE_LABEL must be 1 to 40 characters"
+  config :den, donate_label: String.trim(v)
+end
+
+# Cashboard (https://cashboard.live) as an app inside the den, with the host's
+# own fee codes, as JSON: {"jupiter": {"referralAccount": ..., "feeBps": ...},
+# "lifi": {"integrator": ..., "fee": ...}, "base": {"builderCode": ...}}, any of
+# them, or {} for none. Cashboard applies them within its own caps, and only
+# for a den whose address is on its partner list.
+if v = System.get_env("DEN_CASHBOARD") do
+  codes = Jason.decode!(v)
+
+  (is_map(codes) and Enum.all?(codes, fn {k, c} -> k in ["jupiter", "lifi", "base"] and is_map(c) end)) ||
+    raise "DEN_CASHBOARD must be a JSON object with any of jupiter, lifi and base, each an object"
+
+  config :den, cashboard: codes
+end
+
+# Push relays this den sends to besides the browsers' push services, comma
+# separated (Den.Push.relays/0): Epeaky's own by default, for its iPhone app;
+# "" for none.
+if v = System.get_env("DEN_PUSH_RELAYS") do
+  hosts = v |> String.split(",", trim: true) |> Enum.map(&String.trim/1)
+  Enum.all?(hosts, &Regex.match?(~r/\A[a-z0-9.-]+\z/, &1)) || raise "DEN_PUSH_RELAYS must be host names, comma separated"
+  config :den, push_relays: hosts
+end
+
+# Epeaky's iPhone app, as "TEAMID.io.infinityteam.epeaky": the den serves
+# /.well-known/apple-app-site-association so its invite links open the app
+# and its passkeys work there (the app must list this den's host too).
+if v = System.get_env("DEN_APPLE_APP") do
+  Regex.match?(~r/\A[A-Z0-9]{10}\.[A-Za-z0-9.-]+\z/, v) || raise "DEN_APPLE_APP must be TEAMID.bundle.id"
+  config :den, apple_app: v
+end
+
+# Screen sharing in voice (Den.Voice.screen?/0, screen_bitrate/0).
+case System.get_env("DEN_SCREEN") do
+  nil -> :ok
+  v when v in ["on", "1", "true"] -> config :den, screen: true
+  v when v in ["off", "0", "false"] -> config :den, screen: false
+  v -> raise "DEN_SCREEN must be on or off, not #{inspect(v)}"
+end
+
+if v = System.get_env("DEN_SCREEN_BITRATE") do
+  case Integer.parse(v) do
+    {n, ""} when n in 300_000..8_000_000 -> config :den, screen_bitrate: n
+    _ -> raise "DEN_SCREEN_BITRATE must be bits a second, 300000 to 8000000"
+  end
+end
+
 # The public address of a den behind 1:1 NAT, for voice (Den.Voice.public_ip/0).
 if v = System.get_env("DEN_PUBLIC_IP") do
   case :inet.parse_address(String.to_charlist(String.trim(v))) do
@@ -66,10 +136,10 @@ if v = System.get_env("DEN_LIMITS") do
     for pair <- list.(v), into: %{} do
       with [k, n] <- String.split(pair, "=", parts: 2),
            {n, ""} <- Integer.parse(String.trim(n)),
-           key when is_atom(key) <- Enum.find([:message_bytes, :file_max, :file_bytes, :files, :room_members, :invites, :inbox, :history_bytes, :min_free_bytes], &(Atom.to_string(&1) == String.trim(k))) do
+           key when is_atom(key) <- Enum.find([:message_bytes, :file_max, :file_bytes, :files, :room_members, :invites, :inbox, :history_bytes, :min_free_bytes, :sockets, :connects_per_minute, :note_max, :note_bytes, :note_writes, :notes_bytes, :note_versions], &(Atom.to_string(&1) == String.trim(k))) do
         {key, n}
       else
-        _ -> raise "DEN_LIMITS: #{inspect(pair)} is not name=number (message_bytes, file_max, file_bytes, files, room_members, invites, inbox, history_bytes, min_free_bytes)"
+        _ -> raise "DEN_LIMITS: #{inspect(pair)} is not name=number (message_bytes, file_max, file_bytes, files, room_members, invites, inbox, history_bytes, min_free_bytes, sockets, connects_per_minute, note_max, note_bytes, note_writes, notes_bytes, note_versions)"
       end
     end
 

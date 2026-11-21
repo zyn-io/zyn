@@ -17,6 +17,9 @@ defmodule Den.Application do
     # those candidates), so that listener goes.
     with {:ok, sup} <- :application.get_supervisor(:ex_ice), do: Supervisor.terminate_child(sup, ExICE.Priv.MDNS.Resolver)
 
+    Den.Mod.init()
+    Den.Push.init()
+
     children = [
       DenWeb.Telemetry,
       Den.Repo,
@@ -29,9 +32,12 @@ defmodule Den.Application do
       {Registry, keys: :unique, name: Den.Voice.Registry},
       # Which devices are connected to which room now (Den.Rooms.report/4).
       {Registry, keys: :duplicate, name: Den.Online},
+      {Registry, keys: :duplicate, name: Den.Sockets},
       # Every voice connection, for the den-wide cap.
       {Registry, keys: :duplicate, name: Den.Voice.Peers},
-      {DynamicSupervisor, name: Den.Voice.Sup, strategy: :one_for_one}
+      {DynamicSupervisor, name: Den.Voice.Sup, strategy: :one_for_one},
+      # Pushes go out off the channel's process (Den.Push).
+      {Task.Supervisor, name: Den.Push.Tasks, max_children: 50}
     ] ++
       # A host's add-on processes (`DEN_EXTRA_CHILDREN`), compiled in from extra/.
       Application.get_env(:den, :extra_children, []) ++

@@ -841,6 +841,20 @@ impl<C: Chain, B: Builder> AnchorSettler<C, B> {
     /// One pass: follow up what is in flight, then propose and send the next.
     /// Returns the anchor the chain confirmed this pass, if any.
     pub fn poll_once<V: MicrochainVm>(&mut self, node: &SharedOf<V>, now: u64) -> Result<Option<Confirmed>, String> {
+        self.poll_once_recording(node, now, &mut |_, _, _| Ok(()))
+    }
+
+    /// [`poll_once`], with `record` writing down the exits a new anchor
+    /// carries — `(txid, exit indices, expiry height)` — in the exit
+    /// settler's own record before the anchor is broadcast (final review
+    /// I-2): an anchor that paid exits the settler never heard of would have
+    /// them paid again. If `record` fails, the anchor is not sent.
+    pub fn poll_once_recording<V: MicrochainVm>(
+        &mut self,
+        node: &SharedOf<V>,
+        now: u64,
+        record: &mut dyn FnMut(&str, &[u32], u64) -> Result<(), String>,
+    ) -> Result<Option<Confirmed>, String> {
         // Reported, not repaired automatically. `confirmations` answers "not
         // known to this node", which a resyncing Zebra says about everything —
         // re-broadcasting on that would be a stampede. An operator re-anchors
@@ -861,7 +875,7 @@ impl<C: Chain, B: Builder> AnchorSettler<C, B> {
         if self.ledger.in_flight().next().is_some() {
             return Ok(None);
         }
-        self.send_next(node, now)?;
+        self.send_next(node, now, record)?;
         Ok(None)
     }
 
@@ -1123,7 +1137,12 @@ impl<C: Chain, B: Builder> AnchorSettler<C, B> {
         Ok(confirmed)
     }
 
-    fn send_next<V: MicrochainVm>(&mut self, node: &SharedOf<V>, now: u64) -> Result<(), String> {
+    fn send_next<V: MicrochainVm>(
+        &mut self,
+        node: &SharedOf<V>,
+        now: u64,
+        record: &mut dyn FnMut(&str, &[u32], u64) -> Result<(), String>,
+    ) -> Result<(), String> {
         // Do not build on a link that is no longer there. Extending it costs
         // nothing now and produces a chain nobody can verify later, which is
         // far worse than stopping: a stalled chain is recoverable, an
@@ -1239,6 +1258,16 @@ impl<C: Chain, B: Builder> AnchorSettler<C, B> {
             }
         };
         self.warned_unfunded = false;
+        // The exits it carries go into the exit settler's record first, and
+        // the anchor goes nowhere if that fails. A crash after this leaves a
+        // record that follows the transaction: rebroadcast from the ledger
+        // below, or never sent and dropped once it is past its expiry.
+        if !built.carried.is_empty() {
+            if let Err(e) = record(&built.txid, &built.carried, built.expiry) {
+                eprintln!("zynzapd: anchor for epoch {} not sent: the exits it carries could not be recorded: {e}", anchor.checkpoint.epoch);
+                return Err(e);
+            }
+        }
         // Recorded before it is sent, so a crash between the two rebroadcasts
         // rather than rebuilds — and two builds can never both land.
         self.ledger.entries.push(Entry {
@@ -1252,7 +1281,16 @@ impl<C: Chain, B: Builder> AnchorSettler<C, B> {
             expiry: built.expiry,
             pool: built.pool,
         });
-        self.save()?;
+        if let Err(e) = self.save() {
+            // Not on disk, so not sent and not rebroadcast later; the exits
+            // it would have carried are released by the "can no longer land"
+            // path.
+            self.ledger.entries.pop();
+            if !built.carried.is_empty() {
+                self.dropped.push(built.txid.clone());
+            }
+            return Err(e);
+        }
         self.sent_here.push(anchor.id());
         if !built.carried.is_empty() {
             self.carried = Some((built.txid.clone(), built.carried.clone()));
@@ -1530,6 +1568,79 @@ mod tests {
         let (_, covers) = s.take_carried().expect("the next anchor carries the others");
         assert_eq!(covers, vec![3, 5]);
         assert!(chain.0.borrow().broadcasts.len() >= 2);
+    }
+
+    /// The exits an anchor carries are written down before it is broadcast
+    /// (final review I-2). A record that fails sends nothing; an anchor whose
+    /// own save fails sends nothing and releases its record; a crash between
+    /// the record and the broadcast rebroadcasts the same transaction, which
+    /// the record already names, so nothing is paid twice.
+    #[test]
+    fn carried_exits_are_recorded_before_the_anchor_is_broadcast() {
+        // The record comes before the broadcast.
+        let dir = tmp("record");
+        let chain = FakeChain::default();
+        let n = idle_node();
+        let mut s = AnchorSettler::new(chain.clone(), FakeBuilder::default(), 3, &dir, 1).unwrap().on_demand();
+        s.offer_riders(vec![rider(3), rider(5)]);
+        let mut records = Vec::new();
+        {
+            let probe = chain.clone();
+            s.poll_once_recording(&n, 20, &mut |txid, covers, expiry| {
+                assert!(probe.0.borrow().broadcasts.is_empty(), "recorded before the broadcast");
+                records.push((txid.to_string(), covers.to_vec(), expiry));
+                Ok(())
+            })
+            .unwrap();
+        }
+        assert_eq!(chain.0.borrow().broadcasts.len(), 1);
+        let txid = s.in_flight().unwrap().id.clone();
+        assert_eq!(records, vec![(txid.clone(), vec![3, 5], 40)]);
+
+        // The record fails: no broadcast, nothing in the anchor's ledger.
+        let dir = tmp("record-fails");
+        let chain = FakeChain::default();
+        let mut s = AnchorSettler::new(chain.clone(), FakeBuilder::default(), 3, &dir, 1).unwrap().on_demand();
+        s.offer_riders(vec![rider(4)]);
+        assert!(s.poll_once_recording(&idle_node(), 20, &mut |_, _, _| Err("disk full".into())).is_err());
+        assert!(chain.0.borrow().broadcasts.is_empty());
+        assert!(s.in_flight().is_none());
+
+        // The anchor's own save fails: no broadcast, never rebroadcast, and
+        // the settler is told to let the record go.
+        let dir = tmp("anchor-save-fails");
+        let chain = FakeChain::default();
+        let n = idle_node();
+        let mut s = AnchorSettler::new(chain.clone(), FakeBuilder::default(), 3, &dir, 1).unwrap().on_demand();
+        std::fs::remove_dir_all(&dir).unwrap();
+        s.offer_riders(vec![rider(4)]);
+        let mut recorded = None;
+        assert!(s.poll_once_recording(&n, 20, &mut |t, _, _| { recorded = Some(t.to_string()); Ok(()) }).is_err());
+        assert!(chain.0.borrow().broadcasts.is_empty());
+        assert!(s.in_flight().is_none(), "not kept for a rebroadcast");
+        assert_eq!(s.take_dropped(), vec![recorded.unwrap()]);
+
+        // A crash between the record and the broadcast (here: the broadcast
+        // fails as a dead link would). After a restart the same transaction
+        // is rebroadcast from the ledger, not rebuilt: the one the record
+        // names is the only one that can pay those exits.
+        let dir = tmp("record-crash");
+        let chain = FakeChain::default();
+        let n = idle_node();
+        let mut s = AnchorSettler::new(chain.clone(), FakeBuilder::default(), 3, &dir, 1).unwrap().on_demand();
+        s.offer_riders(vec![rider(6)]);
+        chain.0.borrow_mut().refuse = Some("connection reset".into());
+        let mut record = Vec::new();
+        s.poll_once_recording(&n, 20, &mut |t, c, e| { record.push((t.to_string(), c.to_vec(), e)); Ok(()) }).unwrap();
+        assert!(chain.0.borrow().broadcasts.is_empty());
+        drop(s);
+        chain.0.borrow_mut().refuse = None;
+        let mut again = AnchorSettler::new(chain.clone(), FakeBuilder::default(), 3, &dir, 1).unwrap().on_demand();
+        let mut more = 0;
+        again.poll_once_recording(&n, 30, &mut |_, _, _| { more += 1; Ok(()) }).unwrap();
+        assert_eq!(more, 0, "a rebroadcast needs no new record");
+        assert_eq!(chain.0.borrow().broadcasts.len(), 1, "the recorded transaction, rebroadcast");
+        assert_eq!(again.in_flight().map(|e| e.id.clone()), Some(record[0].0.clone()));
     }
 
     /// An anchor that can no longer land is reported, so exits it carried are

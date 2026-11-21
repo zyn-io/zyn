@@ -15,7 +15,15 @@ defmodule DenWeb.VoiceChannel do
     DenWeb.Heap.channel()
     case Den.Rooms.get(room) do
       nil -> {:error, %{reason: "no such room"}}
-      r -> if Den.Rooms.may_enter?(r, socket.assigns.key), do: {:ok, %{slots: Den.Voice.slots()}, assign(socket, :voice, room)}, else: {:error, %{reason: "no such room"}}
+      r ->
+        cond do
+          not Den.Rooms.may_enter?(r, socket.assigns.key) -> {:error, %{reason: "no such room"}}
+          Den.Mod.muted?(socket.assigns.key) -> {:error, %{reason: "You are timed out and cannot join voice for now."}}
+          true ->
+            # A timeout reaches a device already in voice: it is stopped here.
+            DenWeb.Endpoint.subscribe("voice-device:" <> socket.assigns.key)
+            {:ok, %{slots: Den.Voice.slots(), screen: Den.Voice.screen?(), screen_bitrate: Den.Voice.screen_bitrate()}, assign(socket, :voice, room)}
+        end
     end
   end
 
@@ -27,10 +35,12 @@ defmodule DenWeb.VoiceChannel do
     if socket.assigns.key in keys, do: {:noreply, socket}, else: {:stop, {:shutdown, :removed}, socket}
   end
 
-  # Every event, at a rate the den can answer (DenWeb.Throttle).
+  # Every event, at a rate the den can answer (DenWeb.Throttle); nothing from
+  # a device that is timed out.
   @impl true
   def handle_in(event, payload, socket) do
     cond do
+      event != "leave" and Den.Mod.muted?(socket.assigns.key) -> {:reply, {:error, %{reason: "You are timed out and cannot talk for now."}}, socket}
       DenWeb.Throttle.allow?(event) -> handle(event, payload, socket)
       event == "typing" -> {:noreply, socket}
       true -> {:reply, DenWeb.Throttle.refused(), socket}
@@ -82,9 +92,63 @@ defmodule DenWeb.VoiceChannel do
     {:reply, :ok, assign(socket, :room_pid, nil)}
   end
 
+  defp handle("present", _, socket) do
+    case socket.assigns[:room_pid] do
+      pid when is_pid(pid) ->
+        case Den.Voice.Room.present(pid, self()) do
+          :ok -> {:reply, :ok, socket}
+          {:error, :busy, key} -> {:reply, {:error, %{reason: "busy", key: key}}, socket}
+          {:error, :off} -> {:reply, {:error, %{reason: "Screen sharing is off on this den."}}, socket}
+          {:error, :unsupported} -> {:reply, {:error, %{reason: "Screen sharing needs a direct connection. This network only lets voice through."}}, socket}
+          {:error, :cooldown} -> {:reply, {:error, %{reason: "Your screen was sending too much and was stopped. Try again in half a minute, at a lower resolution."}}, socket}
+        end
+
+      _ ->
+        {:reply, {:error, %{reason: "Join voice first."}}, socket}
+    end
+  end
+
+  # This device has the presenter's key now: a keyframe, so its stage starts.
+  defp handle("screen_key", _, socket) do
+    if pid = socket.assigns[:room_pid], do: Den.Voice.Room.ask_key(pid)
+    {:noreply, socket}
+  end
+
+  defp handle("unpresent", _, socket) do
+    if pid = socket.assigns[:room_pid], do: Den.Voice.Room.unpresent(pid, self())
+    {:reply, :ok, socket}
+  end
+
+  # A moderator ends someone's screen share: a device that may kick, and
+  # ranks above the presenter (as for every other moderation).
+  defp handle("stop_screen", _, socket) do
+    pid = socket.assigns[:room_pid]
+    me = socket.assigns.key
+    target = pid && Den.Voice.Room.presenter(pid)
+
+    cond do
+      not Den.Mod.can?(me, "kick") -> {:reply, {:error, %{reason: "You may not stop screen sharing here."}}, socket}
+      is_nil(pid) -> {:reply, {:error, %{reason: "Join voice first."}}, socket}
+      is_nil(target) -> {:reply, {:error, %{reason: "Nobody is sharing their screen."}}, socket}
+      target != me and not Den.Mod.above?(me, target) -> {:reply, {:error, %{reason: "You may not stop that member's screen share."}}, socket}
+      true ->
+        case Den.Voice.Room.stop_screen(pid, me, target) do
+          {:ok, target} ->
+            Den.Mod.log(socket.assigns.key, "screen_stop", target, nil)
+            {:reply, :ok, socket}
+
+          {:error, :none} ->
+            {:reply, {:error, %{reason: "Nobody is sharing their screen."}}, socket}
+        end
+    end
+  end
+
   defp handle(_, _, socket), do: {:reply, {:error, %{reason: "unknown"}}, socket}
 
   @impl true
+  # A timeout reached this device while it was in voice.
+  def handle_info(%Phoenix.Socket.Broadcast{event: "stop"}, socket), do: {:stop, {:shutdown, :timed_out}, socket}
+
   def handle_info({:voice_frame, slot, frame}, socket) do
     push(socket, "f", {:binary, <<slot, frame::binary>>})
     {:noreply, socket}

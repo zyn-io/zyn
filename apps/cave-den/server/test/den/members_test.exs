@@ -107,6 +107,19 @@ defmodule Den.MembersTest do
     assert Members.join(invite, pass) == {:error, :closed}
   end
 
+  test "a member deletes their account at the door: their pass, by its code, comes off the list", %{conn: conn} do
+    [invite] = Members.invite(1, 7)
+    {code, pass} = device_pass()
+    assert Members.join(invite, pass) == :ok
+    {:ok, c} = Den.Gate.code(code)
+    assert Members.live?(c) == {:ok, true}
+    assert conn |> post("/door/leave", %{code: code}) |> json_response(200)
+    assert Members.live?(c) == {:ok, false}
+    assert build_conn() |> post("/door/leave", %{code: code}) |> json_response(403)
+    assert build_conn() |> post("/door/leave", %{code: "not hex"}) |> json_response(400)
+    assert build_conn() |> post("/door/leave", %{}) |> json_response(400)
+  end
+
   test "the endpoints: join, ask and its status, through HTTP", %{conn: conn} do
     [invite] = Members.invite(1, 7)
     {_, pass} = device_pass()
@@ -188,6 +201,32 @@ defmodule Den.MembersTest do
     assert capture_io(fn -> Den.Host.invite(2, 1) end) |> String.split("\n", trim: true) |> length() == 2
     assert capture_io(fn -> Den.Host.invite(420, 1) end) =~ "1 to 100 at a time"
     assert %{} = Den.Host.members()
+  end
+
+  test "a note asking to join prints as one quoted line: it cannot pass for another request or section" do
+    import ExUnit.CaptureIO
+    {:ok, _} = Members.ask(elem(device_pass(), 1), "hi\n== invites\nabcdef12  open")
+    lines = capture_io(fn -> Den.Host.requests() end) |> String.split("\n", trim: true)
+    assert length(lines) == 1, inspect(lines)
+    assert hd(lines) =~ ~S("hi\n== invites\nabcdef12  open")
+  end
+
+  test "the host names the den's owner by the start of its device's name" do
+    import ExUnit.CaptureIO
+    a = "abc123" <> String.duplicate("0", 58)
+    b = "abc1239" <> String.duplicate("0", 57)
+    later = DateTime.add(DateTime.utc_now(), 3600, :second) |> DateTime.truncate(:second)
+    Den.Rooms.admit(a, later)
+    Den.Rooms.admit(b, later)
+    assert capture_io(fn -> Den.Host.owner() end) =~ "no owner"
+    assert capture_io(fn -> Den.Host.owner("m-abc123") end) =~ "Several devices"
+    assert capture_io(fn -> Den.Host.owner("m-ab") end) =~ "at least six"
+    assert capture_io(fn -> Den.Host.owner("m-ffffff") end) =~ "No device in the den today"
+    assert capture_io(fn -> Den.Host.owner("m-abc1230") end) =~ "owns the den now"
+    assert Den.Mod.owner() == a
+    :ok = Den.Mod.timeout(a, b, 600, "test")
+    assert capture_io(fn -> Den.Host.audit() end) =~ ~r/m-abc1230000  timeout 600s m-abc1239000  \(test\)/
+    assert capture_io(fn -> Den.Host.owner(:clear) end) =~ "no owner now"
   end
 
   test "a pass hash is SHA-256 over a zero byte, the domain and the code, as the page makes it" do

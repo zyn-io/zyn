@@ -13,6 +13,7 @@
 //! code that runs in production (A116).
 
 use std::cell::Cell;
+use std::collections::BTreeMap;
 
 use objectvm::{Limits, ObjectVm, Op, Receipt};
 use zyn_custody::watcher::{ChainView, ObservedDeposit, Watcher};
@@ -84,7 +85,7 @@ fn registered_vm() -> ObjectVm {
 /// Apply everything the watcher produced, and report what the ledger did.
 fn drive(vm: &mut ObjectVm, seq: &mut u64, chain: &Blocks, watcher: &mut Watcher) -> Vec<Planned> {
     let actions = watcher.poll(chain).expect("the chain view answered");
-    let planned = plan(vm, SEED, ZEC, &actions);
+    let planned = plan(vm, SEED, ZEC, &actions, &BTreeMap::new());
     for p in &planned {
         match p {
             Planned::Submit(op) => {
@@ -257,7 +258,7 @@ fn a_deposit_for_an_unregistered_holder_stays_pending_across_polls() {
         external_ref: [0xD1; 32],
         asset: None,
     };
-    let planned = plan(&vm, SEED, ZEC, &[replay]);
+    let planned = plan(&vm, SEED, ZEC, &[replay], &BTreeMap::new());
     let Planned::Submit(op) = &planned[0] else {
         panic!("a registered holder's pending deposit must become creditable: {planned:?}")
     };
@@ -322,7 +323,7 @@ fn a_pending_deposit_survives_the_restart_that_used_to_lose_it() {
     let retry = owed.replayable(&vm);
     assert_eq!(retry.len(), 1, "it is now creditable");
 
-    let planned = plan(&vm, SEED, ZEC, &retry);
+    let planned = plan(&vm, SEED, ZEC, &retry, &BTreeMap::new());
     let Planned::Submit(op) = &planned[0] else { panic!("{planned:?}") };
     seq += 1;
     assert!(matches!(vm.apply(seq, op)[0], Receipt::Deposited { .. }));
@@ -341,6 +342,7 @@ fn an_unregistered_holders_debt_is_not_replayable_and_is_not_dropped() {
             account: ALICE,
             amount: Fixed::whole(3),
             txid: [0xD1; 32],
+            asset: None,
         }],
         100,
     );
@@ -359,6 +361,7 @@ fn replaying_a_range_does_not_double_the_debt() {
         account: ALICE,
         amount: Fixed::whole(3),
         txid: [0xD1; 32],
+        asset: None,
     }];
     owed.record(&p, 100);
     owed.record(&p, 100);
@@ -371,11 +374,11 @@ fn replaying_a_range_does_not_double_the_debt() {
 fn the_earliest_debt_says_how_far_to_rewind() {
     let mut owed = Pending::new();
     owed.record(
-        &[Planned::AwaitingViewingKey { account: ALICE, amount: Fixed::whole(1), txid: [0xD2; 32] }],
+        &[Planned::AwaitingViewingKey { account: ALICE, amount: Fixed::whole(1), txid: [0xD2; 32], asset: None }],
         140,
     );
     owed.record(
-        &[Planned::AwaitingViewingKey { account: ALICE, amount: Fixed::whole(1), txid: [0xD1; 32] }],
+        &[Planned::AwaitingViewingKey { account: ALICE, amount: Fixed::whole(1), txid: [0xD1; 32], asset: None }],
         100,
     );
     assert_eq!(owed.earliest_height(), Some(100));
@@ -388,7 +391,7 @@ fn the_earliest_debt_says_how_far_to_rewind() {
 fn a_truncated_or_padded_debts_file_is_refused_not_guessed() {
     let mut owed = Pending::new();
     owed.record(
-        &[Planned::AwaitingViewingKey { account: ALICE, amount: Fixed::whole(3), txid: [0xD1; 32] }],
+        &[Planned::AwaitingViewingKey { account: ALICE, amount: Fixed::whole(3), txid: [0xD1; 32], asset: None }],
         100,
     );
     let good = owed.encode();
@@ -429,13 +432,14 @@ fn every_field_survives_the_round_trip() {
             account: [0xAB; 32],
             amount: Fixed::whole(123_456),
             txid: [0xCD; 32],
+            asset: None,
         }],
         4_371_399,
     );
     let back = Pending::decode(&owed.encode()).unwrap();
     assert_eq!(
         back.debts()[0],
-        Debt { account: [0xAB; 32], amount: Fixed::whole(123_456), txid: [0xCD; 32], height: 4_371_399 }
+        Debt { account: [0xAB; 32], amount: Fixed::whole(123_456), txid: [0xCD; 32], height: 4_371_399, asset: None }
     );
 }
 
@@ -503,7 +507,7 @@ mod solvency {
         );
 
         // The vault really does hold only 1 here — it was drained.
-        match decide(&vm, SEED, ZEC, &actions, Fixed::whole(1)) {
+        match decide(&vm, SEED, ZEC, &actions, Fixed::whole(1), &BTreeMap::new()) {
             Pass::Insolvent { observed, issued, .. } => {
                 assert_eq!(observed, Fixed::whole(1));
                 assert_eq!(issued, Fixed::whole(5));

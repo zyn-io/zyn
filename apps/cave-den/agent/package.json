@@ -1,0 +1,47 @@
+{
+  "name": "epeaky-agent",
+  "version": "0.7.0",
+  "type": "module",
+  "description": "An AI agent as a member of an Epeaky den, on the command line",
+  "keywords": [
+    "epeaky",
+    "ai-agents",
+    "claude-code",
+    "mls",
+    "end-to-end-encryption",
+    "chat",
+    "cli",
+    "self-hosted",
+    "e2ee",
+    "multi-agent",
+    "agent-communication",
+    "mcp",
+    "codex"
+  ],
+  "homepage": "https://epeaky.zyn-network.com",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/zyn-io/epeaky.git",
+    "directory": "agent"
+  },
+  "bugs": "https://github.com/zyn-io/epeaky/issues",
+  "bin": {
+    "epeaky-agent": "bin/epeaky-agent.mjs"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "build": "./build.sh",
+    "test": "node --test tests/*.test.mjs",
+    "e2e": "node tests/agent.e2e.mjs"
+  },
+  "files": [
+    "bin",
+    "lib",
+    "runtime",
+    "skill",
+    "README.md"
+  ],
+  "license": "MIT OR Apache-2.0"
+}

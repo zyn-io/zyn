@@ -1,0 +1,102 @@
+name: agent-release
+# epeaky-agent to npm, from a tag agent-vX.Y.Z (the version in agent/package.json);
+# epeaky-mcp from mcp-vX.Y.Z, epeaky-librarian from librarian-vX.Y.Z and
+# epeaky-host-mcp from host-mcp-vX.Y.Z (agents/):
+# built here from this commit (the den's client, the MLS wasm), tested, then
+# published with provenance, so npm shows which commit and workflow made it.
+# Publishing uses npm's trusted publishing (no token) once the package's
+# settings on npmjs.com name this repository and this workflow; until then
+# (the first publish) an NPM_TOKEN secret does it. Actions and npm are
+# pinned to exact versions: this job can publish.
+on:
+  push:
+    tags: ['agent-v*', 'mcp-v*', 'librarian-v*', 'host-mcp-v*']
+permissions:
+  contents: read
+  id-token: write
+jobs:
+  publish:
+    if: startsWith(github.ref_name, 'agent-v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # master
+        with:
+          toolchain: 1.93.1
+          targets: wasm32-unknown-unknown
+      - run: cargo install wasm-bindgen-cli --version 0.2.128 --locked
+      - run: ./build.sh
+        working-directory: mls
+      - uses: erlef/setup-beam@54075bcc5e249e4758d363f27d099f55d843f124 # v1
+        with:
+          otp-version: '28'
+          elixir-version: '1.19'
+      - run: mix deps.get
+        working-directory: server
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+      - name: The tag is the package's version
+        working-directory: agent
+        run: test "agent-v$(node -p 'require("./package.json").version')" = "${GITHUB_REF_NAME}"
+      - run: ./build.sh && npm test
+        working-directory: agent
+      - run: npm install -g npm@12.2.0 && npm publish --provenance --access public
+        working-directory: agent
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+
+  # The agents built on epeaky-agent: no build, their tests, then npm.
+  publish-agents:
+    if: startsWith(github.ref_name, 'mcp-v') || startsWith(github.ref_name, 'librarian-v') || startsWith(github.ref_name, 'host-mcp-v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+      - name: Which package, and the tag is its version
+        id: pkg
+        run: |
+          case "$GITHUB_REF_NAME" in mcp-v*) dir=agents/mcp ;; librarian-v*) dir=agents/librarian ;; host-mcp-v*) dir=agents/host-mcp ;; esac
+          echo "dir=$dir" >> "$GITHUB_OUTPUT"
+          if [ -f "$dir/server.json" ]; then echo "registry=1" >> "$GITHUB_OUTPUT"; fi
+          test "${GITHUB_REF_NAME%%-v*}-v$(node -p "require('./$dir/package.json').version")" = "$GITHUB_REF_NAME"
+      # host-mcp stands alone; the others are tested on the epeaky-agent they name.
+      - run: |
+          a=$(node -p "require('./package.json').dependencies?.['epeaky-agent'] ?? ''")
+          if [ -n "$a" ]; then npm install --no-save epeaky-agent@"$a"; fi
+          node --test tests/*.test.mjs
+        working-directory: ${{ steps.pkg.outputs.dir }}
+      # An MCP server also goes to the official MCP Registry (server.json), signed
+      # in as this repository through GitHub's OIDC: no one's token. Checked
+      # before npm, so a server.json that would be refused stops the release.
+      - name: The MCP Registry's publisher, pinned, and server.json checked
+        if: steps.pkg.outputs.registry == '1'
+        working-directory: ${{ steps.pkg.outputs.dir }}
+        run: |
+          curl -fsSL -o /tmp/mcp-publisher.tgz https://github.com/modelcontextprotocol/registry/releases/download/v1.8.1/mcp-publisher_linux_amd64.tar.gz
+          echo "a06c9096dcb9727c13555b6be26c7effa707b01f06a4c561ba7a3635443cf2cc  /tmp/mcp-publisher.tgz" | sha256sum -c -
+          tar xzf /tmp/mcp-publisher.tgz -C /tmp mcp-publisher
+          v=$(node -p 'require("./package.json").version')
+          test "$(node -p 'const s=require("./server.json"); s.version + " " + s.packages[0].version')" = "$v $v"
+          /tmp/mcp-publisher validate
+      # Already on npm (a re-run after the registry step failed): not again.
+      - run: |
+          if npm view "$(node -p 'require("./package.json").name')@$(node -p 'require("./package.json").version')" version >/dev/null 2>&1; then echo "on npm already"; exit 0; fi
+          npm install -g npm@12.2.0 && npm publish --provenance --access public
+        working-directory: ${{ steps.pkg.outputs.dir }}
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+      - name: To the MCP Registry, once npm serves the version
+        if: steps.pkg.outputs.registry == '1'
+        working-directory: ${{ steps.pkg.outputs.dir }}
+        run: |
+          v=$(node -p 'require("./package.json").version')
+          n=$(node -p 'require("./package.json").name')
+          for i in $(seq 1 30); do npm view "$n@$v" version >/dev/null 2>&1 && break; sleep 10; done
+          npm view "$n@$v" version >/dev/null || { echo "npm does not serve $n@$v yet: run this job again" >&2; exit 1; }
+          /tmp/mcp-publisher login github-oidc
+          /tmp/mcp-publisher publish

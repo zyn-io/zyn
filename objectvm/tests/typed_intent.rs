@@ -173,6 +173,25 @@ fn sample(name: &str) -> Op {
         "FundProgram" => Op::FundProgram { funder: h(1), program: p, target: h(2), bytes: 8192, inputs: ins(3), change: vec![out(10)] },
         "Upgrade" => Op::Upgrade { admin: h(1), program: p, target: h(2), code_hash: h(3), code: vec![4, 5], new_admin: Some(h(6)), inputs: ins(7), change: vec![out(10)] },
         "UploadCode" => Op::UploadCode { uploader: h(1), program: p, code: vec![1, 2, 3, 4], inputs: ins(5), change: vec![out(10)] },
+        "PayCreate" => Op::PayCreate {
+            payer: h(1), program: p, payee: h(2), asset: h(3), amount: f(4), every: objectvm::pay::Every::Months(2),
+            first_due: 1_793_491_200, periods: Some(12), fund_periods: 3, reference: h(5), nonce: h(6), inputs: ins(7), change: vec![out(10)],
+        },
+        "PayTopUp" => Op::PayTopUp { payer: h(1), program: p, schedule: h(2), periods: 4, inputs: ins(5), change: vec![out(10)] },
+        "PayCancel" => Op::PayCancel { payer: h(1), program: p, schedule: h(2) },
+        "PayOnce" => Op::PayOnce { payer: h(1), program: p, payee: h(2), asset: h(3), amount: f(4), reference: h(5), nonce: h(6), inputs: ins(7), change: vec![out(10)] },
+        "PayRefund" => Op::PayRefund { payee: h(1), program: p, payment: h(2), amount: f(3), inputs: ins(5), change: vec![out(10)] },
+        "PayClock" => Op::PayClock { program: p, at: 1_793_491_200 },
+        "PayFund" => Op::PayFund {
+            program: p,
+            terms: objectvm::pay::PayTerms {
+                payer: h(1), asset: h(2), amount: f(3), every: objectvm::pay::Every::Days(30), first_due: 1_793_491_200, periods: Some(6),
+                reference: h(4), nonce: h(5),
+                ext: objectvm::pay::ScheduleExt { payout: h(6), refund: h(7), stop: objectvm::pay::Stop::Payer, public: true },
+            },
+            gross: f(8),
+            external_ref: h(9),
+        },
         "Seal" => Op::Seal,
         other => panic!("no sample for {other}: add one"),
     }
@@ -206,6 +225,10 @@ fn without_delivery(op: &Op) -> Op {
         | Op::LendInsure { change, .. }
         | Op::LendBid { change, .. }
         | Op::WitnessBond { change, .. }
+        | Op::PayCreate { change, .. }
+        | Op::PayTopUp { change, .. }
+        | Op::PayOnce { change, .. }
+        | Op::PayRefund { change, .. }
         | Op::Deploy { change, .. }
         | Op::Call { change, .. }
         | Op::FundProgram { change, .. }
@@ -310,7 +333,9 @@ per_op! {
     witness_bond => "WitnessBond", release_bond => "ReleaseBond", lock => "Lock", unlock => "Unlock",
     witnessed_spend => "WitnessedSpend", claim_equivocation => "ClaimEquivocation", close_bond => "CloseBond",
     set_program_terms => "SetProgramTerms", deploy => "Deploy", call => "Call", fund_program => "FundProgram",
-    upgrade => "Upgrade", upload_code => "UploadCode", seal => "Seal",
+    upgrade => "Upgrade", upload_code => "UploadCode", pay_create => "PayCreate", pay_top_up => "PayTopUp",
+    pay_cancel => "PayCancel", pay_once => "PayOnce", pay_refund => "PayRefund", pay_clock => "PayClock", pay_fund => "PayFund",
+    seal => "Seal",
 }
 
 /// The variants of `enum Op`, read from the source, so a new op without a
@@ -409,6 +434,12 @@ fn evm_signatures_on_the_live_chains_keep_the_opaque_rendering_until_activation(
             assert_eq!(typed::typed_from(chain), u64::MAX);
             for epoch in [0, 34_000, u64::MAX - 1] {
                 let r = ObjectVm::signed_typed_intent(chain, epoch, &op);
+                // The five Pay ops a payer or payee signs keep Pay's own
+                // rendering until then, which testnet's signatures cover.
+                if let Some(pay) = typed::pay_rendering(&op) {
+                    assert_eq!(r, pay, "{name} on {chain}");
+                    continue;
+                }
                 assert_eq!(r, typed::opaque(&op), "{name} on {chain}");
                 // Byte for byte the trait's default.
                 let digest: [u8; 32] = {

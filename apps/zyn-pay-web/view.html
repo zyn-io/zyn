@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Lock details</title><link rel="stylesheet" href="/styles.css"></head>
+<body>
+<header><a href="index.html">Zyn Pay</a><span class="pill">Testnet</span></header>
+<main>
+<h1 id="title">Lock details</h1>
+<p id="waiting" hidden>Waiting for payment. This page updates when the payment confirms.</p>
+<p id="returned" hidden>The payment did not set up this lock or grant and was sent back to the refund address.</p>
+<p id="kept" hidden>The payment was below 0.001 ZEC, too small to send back, and went to the team treasury.</p>
+<section id="found" class="card" hidden>
+<dl id="rows" class="rows"></dl>
+<p id="partial" hidden></p>
+<p>Zyn's threshold vault holds the ZEC until it is paid out.</p>
+<a id="scan" rel="noreferrer">View on ZynScan</a>
+<button type="button" class="primary" id="stop" hidden>Stop vesting</button>
+<div id="stop-panel" class="card" hidden>
+<p>Unreleased ZEC goes to the refund address you gave. This cannot be undone.</p>
+<button type="button" class="primary" id="stop-passkey">Use my passkey</button>
+<button type="button" class="quiet" id="use-words">Use my words</button>
+<div id="words-form" class="card" hidden>
+<label>Your 24 words<textarea id="words" rows="3" autocomplete="off" spellcheck="false"></textarea></label>
+<button type="button" class="primary" id="stop-words">Stop vesting</button>
+</div>
+<button type="button" class="quiet" id="stop-cancel">Cancel</button>
+</div>
+</section>
+<section id="find" class="card" hidden>
+<button type="button" class="primary" id="find-passkey">Use my passkey</button>
+<button type="button" class="quiet" id="find-use-words">Use my words</button>
+<div id="find-words-form" class="card" hidden>
+<label>Your 24 words<textarea id="find-words" rows="3" autocomplete="off" spellcheck="false"></textarea></label>
+<button type="button" class="primary" id="find-go">Find</button>
+</div>
+<p id="find-none" hidden>No funded grants for this stop key.</p>
+<ul id="find-list" class="list" hidden></ul>
+</section>
+<p class="err" id="err" role="alert"></p>
+</main>
+<script type="module" src="/src/view-page.js"></script>
+</body></html>

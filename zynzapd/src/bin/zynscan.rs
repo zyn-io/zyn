@@ -339,6 +339,16 @@ fn describe(op: &Op, receipts: &[Receipt]) -> (&'static str, bool, Value) {
         Op::FundProgram { target, bytes, .. } => ("Program funded", false, json!({ "program": hex(target), "bytes": bytes })),
         Op::Upgrade { target, code_hash, new_admin, .. } => ("Program changed", false, json!({ "program": hex(target), "code": hex(code_hash), "immutable": new_admin.is_none() })),
         Op::UploadCode { code, .. } => ("Code uploaded", false, json!({ "code": hex(&objectvm::programs::code_hash(code)) })),
+        // Zyn Pay, like a transfer: only that it happened. Never the payer,
+        // the payee, the asset, the amount or the schedule or payment id.
+        Op::PayCreate { .. } => ("Scheduled payment", false, Value::Null),
+        Op::PayTopUp { .. } => ("Top-up", false, Value::Null),
+        Op::PayCancel { .. } => ("Schedule cancelled", false, Value::Null),
+        Op::PayOnce { .. } => ("Payment", false, Value::Null),
+        Op::PayRefund { .. } => ("Refund", false, Value::Null),
+        // The operator's clock, public like the lending clock.
+        Op::PayClock { at, .. } => ("Pay clock", true, json!({ "at": at })),
+        Op::PayFund { .. } => ("Pay funded", true, Value::Null),
         Op::Seal => ("Seal", true, Value::Null),
     }
 }
@@ -656,6 +666,8 @@ fn query(path: &str) -> (String, BTreeMap<String, String>) {
     (p.trim_end_matches('/').to_string(), params)
 }
 
+use objectvm::pay::{Every, ScheduleState, Stop};
+
 fn route(ix: &Index, network: &str, path: &str) -> (u16, Value) {
     let (p, q) = query(path);
     let num = |k: &str| q.get(k).and_then(|v| v.parse::<u64>().ok());
@@ -758,6 +770,49 @@ fn route(ix: &Index, network: &str, path: &str) -> (u16, Value) {
                     "epoch": withdrawn_in.and_then(|s| ix.txs.get(s)).map(|t| t.epoch),
                     "paid_in": ix.exit_paid_in.get(&(i as u32)),
                     "payout": e.paid_by.map(|t| hex(&t)),
+                }));
+            }
+            // A lock or vesting grant by its id, when it is public: its terms
+            // and the releases it made, found by where they were paid. The
+            // destinations themselves are only compared, never shown.
+            if let Some(h) = p.strip_prefix("/api/lock/") {
+                let Some(id) = hash32(h) else { return (400, json!({ "error": "a lock is 32 bytes of hex" })) };
+                let Some((s, x)) = ix.vm.market.pay.schedules.get(&id).and_then(|s| s.ext.filter(|x| x.public).map(|x| (s, x))) else {
+                    return (404, json!({ "error": "no public lock on this ledger has that id" }));
+                };
+                // Comparing commitments is exact. Each is
+                // `zcash_commitment(address, salt)` and the node draws a fresh
+                // random salt for every destination, so a lock's payout and
+                // its refund differ even for one address, and no other lock or
+                // ordinary withdrawal shares either. A commitment is never the
+                // address, so serving `kind` and `paid_by` shows no address.
+                // The asset must match too, as defence in depth.
+                let exits: Vec<Value> = ix.vm.exits.iter().enumerate()
+                    .filter(|(_, e)| e.asset == s.asset && (e.destination == x.payout || e.destination == x.refund))
+                    .map(|(i, e)| json!({
+                        "index": i,
+                        "amount": e.amount.0.to_string(),
+                        "kind": if e.destination == x.payout { "release" } else { "refund" },
+                        "paid_by": e.paid_by.map(|t| hex(&t)),
+                    }))
+                    .collect();
+                return (200, json!({
+                    "id": hex(&id),
+                    "asset": hex(&s.asset),
+                    "amount": s.amount.0.to_string(),
+                    "every": match s.every { Every::Days(n) => json!({ "days": n }), Every::Months(n) => json!({ "months": n }) },
+                    "first_due": s.first_due,
+                    "periods": s.remaining,
+                    "released": (i128::from(s.index) * s.amount.0).to_string(),
+                    "index": s.index,
+                    "state": match s.state {
+                        ScheduleState::Active => "active",
+                        ScheduleState::Unfunded => "unfunded",
+                        ScheduleState::Ended => "ended",
+                        ScheduleState::Cancelled => "cancelled",
+                    },
+                    "stop": match x.stop { Stop::Payer => "payer", Stop::Nobody => "nobody" },
+                    "exits": exits,
                 }));
             }
             (404, json!({ "error": "not found" }))
@@ -908,6 +963,36 @@ mod tests {
         let (code, _) = route(&ix.lock().unwrap(), "testnet", "/api/summary");
         assert_eq!(code, 200);
         assert!(start.elapsed() < std::time::Duration::from_millis(200), "{:?}", start.elapsed());
+    }
+
+    /// Zyn Pay shows only what kind of intent it was, like a transfer; the
+    /// operator's pay clock shows its time, like the lending clock.
+    #[test]
+    fn pay_ops_show_only_their_kind_and_the_clock_its_time() {
+        use zyn_vm::program;
+        let (payer, payee, asset, id) = ([0xA1; 32], [0x5E; 32], [0xB1; 32], [0x77; 32]);
+        let amount = zyn_vm::Fixed::whole(3);
+        let ops = [
+            (
+                Op::PayCreate {
+                    payer, program: program::pay_create(), payee, asset, amount, every: objectvm::pay::Every::Months(1),
+                    first_due: 1_793_491_200, periods: Some(12), fund_periods: 2, reference: [1; 32], nonce: [2; 32], inputs: vec![], change: vec![],
+                },
+                "Scheduled payment",
+            ),
+            (Op::PayTopUp { payer, program: program::pay_manage(), schedule: id, periods: 2, inputs: vec![], change: vec![] }, "Top-up"),
+            (Op::PayCancel { payer, program: program::pay_manage(), schedule: id }, "Schedule cancelled"),
+            (
+                Op::PayOnce { payer, program: program::pay_once(), payee, asset, amount, reference: [1; 32], nonce: [2; 32], inputs: vec![], change: vec![] },
+                "Payment",
+            ),
+            (Op::PayRefund { payee, program: program::pay_refund(), payment: id, amount, inputs: vec![], change: vec![] }, "Refund"),
+        ];
+        for (op, label) in &ops {
+            assert_eq!(describe(op, &[]), (*label, false, Value::Null));
+        }
+        let clock = Op::PayClock { program: program::pay_clock(), at: 1_793_491_200 };
+        assert_eq!(describe(&clock, &[]), ("Pay clock", true, json!({ "at": 1_793_491_200u64 })));
     }
 
     #[test]
@@ -1078,5 +1163,122 @@ mod tests {
         assert_eq!(route(&ix, "testnet", &format!("/api/exit/{}", hex(&[0x01; 32]))).0, 404);
         assert_eq!(route(&ix, "testnet", "/api/exit/zz").0, 400);
         assert_eq!(route(&ix, "testnet", &format!("/api/ref/{}", hex(&[0x02; 32]))).0, 404);
+    }
+
+    fn lock_schedule(public: bool, payout: [u8; 32], refund: [u8; 32]) -> objectvm::pay::Schedule {
+        use objectvm::pay::{Every, Schedule, ScheduleExt, ScheduleState, Stop};
+        Schedule {
+            payer: [0xB1; 32],
+            payee: [0; 32],
+            asset: [0x2E; 32],
+            amount: zyn_vm::Fixed(30_000_000_000_000_000),
+            every: Every::Months(1),
+            first_due: 1_800_000_000,
+            index: 2,
+            remaining: Some(4),
+            pot: zyn_vm::Fixed::ZERO,
+            reference: [0; 32],
+            state: ScheduleState::Active,
+            ext: Some(ScheduleExt { payout, refund, stop: Stop::Payer, public }),
+        }
+    }
+
+    /// A lock's terms and its paid releases are public by id; where it pays,
+    /// who funded it and who may stop it by name never are.
+    #[test]
+    fn lock_route_shows_public_terms_and_never_destinations() {
+        let dir = std::env::temp_dir().join(format!("zynscan-lock-{}", std::process::id()));
+        let mut ix = Index::new(212, 16, dir);
+        let (payout, refund, id) = ([0xD1; 32], [0xD2; 32], [0x1D; 32]);
+        ix.vm.market.pay.schedules.insert(id, lock_schedule(true, payout, refund));
+        let exit = |destination, amount: i128, paid_by| objectvm::PendingExit { asset: [0x2E; 32], amount: zyn_vm::Fixed(amount), destination, since_epoch: 3, paid_by };
+        ix.vm.exits.push(exit([0xAA; 32], 5, None)); // someone else's
+        // The lock's commitment but another asset: never listed.
+        ix.vm.exits.push(objectvm::PendingExit { asset: [0x99; 32], amount: zyn_vm::Fixed(7), destination: payout, since_epoch: 3, paid_by: None });
+        ix.vm.exits.push(exit(payout, 30_000_000_000_000_000, Some([0xEE; 32])));
+        ix.vm.exits.push(exit(payout, 30_000_000_000_000_000, None));
+        ix.vm.exits.push(exit(refund, 60_000_000_000_000_000, None));
+
+        let (code, v) = route(&ix, "testnet", &format!("/api/lock/{}", hex(&id)));
+        assert_eq!(code, 200, "{v}");
+        assert_eq!(v["id"], hex(&id));
+        assert_eq!(v["amount"], "30000000000000000");
+        assert_eq!(v["every"], json!({ "months": 1 }));
+        assert_eq!((v["first_due"].clone(), v["periods"].clone(), v["index"].clone()), (json!(1_800_000_000u64), json!(4), json!(2)));
+        assert_eq!(v["released"], "60000000000000000");
+        assert_eq!((v["state"].clone(), v["stop"].clone()), (json!("active"), json!("payer")));
+        assert_eq!(v["exits"], json!([
+            { "index": 2, "amount": "30000000000000000", "kind": "release", "paid_by": hex(&[0xEE; 32]) },
+            { "index": 3, "amount": "30000000000000000", "kind": "release", "paid_by": null },
+            { "index": 4, "amount": "60000000000000000", "kind": "refund", "paid_by": null },
+        ]));
+        let text = v.to_string();
+        for secret in [hex(&payout), hex(&refund), hex(&[0xB1; 32])] {
+            assert!(!text.contains(&secret), "{text}");
+        }
+        for key in ["payout", "refund", "payer", "destination"] {
+            assert!(v.get(key).is_none(), "{key} must not be served: {text}");
+        }
+        assert_eq!(route(&ix, "testnet", &format!("/api/lock/{}", hex(&[0x01; 32]))).0, 404);
+        assert_eq!(route(&ix, "testnet", "/api/lock/zz").0, 400);
+    }
+
+    #[test]
+    fn lock_route_hides_non_public_schedules() {
+        let dir = std::env::temp_dir().join(format!("zynscan-lock-private-{}", std::process::id()));
+        let mut ix = Index::new(212, 16, dir);
+        let (hidden, plain) = ([0x1E; 32], [0x1F; 32]);
+        ix.vm.market.pay.schedules.insert(hidden, lock_schedule(false, [0xD1; 32], [0xD2; 32]));
+        let mut ordinary = lock_schedule(true, [0; 32], [0; 32]);
+        ordinary.ext = None; // a PayCreate schedule has no extension
+        ix.vm.market.pay.schedules.insert(plain, ordinary);
+        assert_eq!(route(&ix, "testnet", &format!("/api/lock/{}", hex(&hidden))).0, 404);
+        assert_eq!(route(&ix, "testnet", &format!("/api/lock/{}", hex(&plain))).0, 404);
+    }
+
+    #[test]
+    fn pay_fund_is_labelled_without_details() {
+        let op = Op::PayFund {
+            program: zyn_vm::program::pay_fund(),
+            terms: objectvm::pay::PayTerms {
+                payer: [0xB1; 32],
+                asset: [0x2E; 32],
+                amount: zyn_vm::Fixed(30_000_000_000_000_000),
+                every: objectvm::pay::Every::Days(1),
+                first_due: 0,
+                periods: Some(1),
+                reference: [0; 32],
+                nonce: [0; 32],
+                ext: objectvm::pay::ScheduleExt { payout: [0xD1; 32], refund: [0xD2; 32], stop: objectvm::pay::Stop::Nobody, public: true },
+            },
+            gross: zyn_vm::Fixed::ZERO,
+            external_ref: [0x55; 32],
+        };
+        assert_eq!(describe(&op, &[]), ("Pay funded", true, Value::Null));
+    }
+
+    /// The default lock pays and refunds to one address, but each destination
+    /// is committed with its own salt (as the node draws them), so the two
+    /// commitments differ and an exit is told apart by which one it names.
+    #[test]
+    fn lock_route_labels_refunds_when_payout_and_refund_share_an_address() {
+        use zynzapd::settle::{zcash_commitment, ZcashDestination};
+        let dir = std::env::temp_dir().join(format!("zynscan-lock-shared-{}", std::process::id()));
+        let mut ix = Index::new(212, 16, dir);
+        let address = ZcashDestination::Transparent(zcash_transparent::address::TransparentAddress::PublicKeyHash([7; 20]));
+        let payout = zcash_commitment(&address, &[0x01; 32]);
+        let refund = zcash_commitment(&address, &[0x02; 32]);
+        assert_ne!(payout, refund);
+        let id = [0x1D; 32];
+        ix.vm.market.pay.schedules.insert(id, lock_schedule(true, payout, refund));
+        let exit = |destination| objectvm::PendingExit { asset: [0x2E; 32], amount: zyn_vm::Fixed(30_000_000_000_000_000), destination, since_epoch: 3, paid_by: None };
+        ix.vm.exits.push(exit(payout));
+        ix.vm.exits.push(exit(refund));
+        // An ordinary withdrawal to the same address, with its own salt.
+        ix.vm.exits.push(exit(zcash_commitment(&address, &[0x03; 32])));
+        let (code, v) = route(&ix, "testnet", &format!("/api/lock/{}", hex(&id)));
+        assert_eq!(code, 200, "{v}");
+        let kinds: Vec<(Value, Value)> = v["exits"].as_array().unwrap().iter().map(|e| (e["index"].clone(), e["kind"].clone())).collect();
+        assert_eq!(kinds, vec![(json!(0), json!("release")), (json!(1), json!("refund"))]);
     }
 }

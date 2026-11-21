@@ -3307,6 +3307,73 @@ EOF
 `zyn_market` shows `fees`, `zyn_pot` and `collections`; check the pot against
 the fees after any credit, withdrawal or sale.
 
+## Zyn Pay (23 Oct 2026, DECISIONS §188)
+
+Built on branch `zyn-pay` (ledger ops 69–74 and the node); **not deployed**. Nap is built (branch `zyn-pay-nap`); the merchant package is not.
+
+- `ZYN_PAY=on` (node env, default off): switches Zyn Pay on. Without it the node never posts the pay clock, the chain keeps every root, and `PayCreate`/`PayOnce` are refused ("the pay clock has not started"). With it the node posts the clock at startup and then every tick, also while there is no pay state yet; the first post starts the clock. Once that first post lands the state carries the pay section (MARKET19), and a binary from before Zyn Pay can no longer load it. The log says `Zyn Pay on; the pay clock posts every N s` at start.
+- `ZYN_PAY_TICK_SECS` (node env, default `10`, minimum `5`): how often the node posts the pay clock when `ZYN_PAY=on`. Posts are skipped while halted. Each post is one journal record and one operator "Pay clock" row in ZynScan with its time in UTC. After downtime it catches up an hour per post.
+- Rules the ledger enforces: a period's amount or a one-off of at least `MIN_PAY_AMOUNT` (0.001 of an 18-decimal token, 1000000000000000 base units; refunds have no floor); no collection items as pay assets; no pay op before the clock has started. A payment record keeps the payee's reference (a one-off's own, a scheduled payment's schedule's).
+- Read methods, on the node's RPC: testnet 212 is `127.0.0.1:8499` on Hetzner, mainnet 26460 is `127.0.0.1:8599` on Contabo. `ids` is a comma-separated list of 32-byte hex ids. Unknown ids are left out; ids past the first 256 are dropped; one malformed id fails the whole call ("an id is not 32 hex bytes"). The payer is never in the answer:
+
+```sh
+RPC=127.0.0.1:8499   # testnet, on Hetzner; mainnet: RPC=127.0.0.1:8599, on Contabo
+curl -s -X POST $RPC -d '{"method":"zyn_paySchedules","ids":"<hex>"}'
+curl -s -X POST $RPC -d '{"method":"zyn_payPayments","ids":"<hex>"}'
+```
+
+  `zyn_paySchedules` takes schedule ids; `zyn_payPayments` takes payment ids (each row has `reference`).
+  Both are reads by unguessable id with no signature: holding the id is the access. Payer and payee keep schedule and payment ids private; a leaked schedule id shows its pot, state and next due date, and a leaked payment id its amount, fee and refunds.
+- Nap: Payments is in the full wallet view only (not the popup or phone view). Sites reach Zyn Pay through Nap Connect (`zyn_payCreate`, `zyn_payOnce`, `zyn_payTopUp`, `zyn_payCancel`, `zyn_paySchedules`); reading schedules needs the `payments` scope, and a site sees only the schedules it set up. The payee side is not in Nap.
+- Rollout order (verifier first, §51.8): replicas and ZynScan take the build first, then the signers, then the sequencer, and last `ZYN_PAY=on` on the sequencer (`ops/zyn-pay-rollout.sh`, which asks before each step). Testnet 212 first; mainnet 26460 after the NU7 switch. The binary rollbacks the script prints work only until the first pay op (ops 69–74, the first pay clock post included) has landed. The live check is `pay.e2e.mjs`, below.
+- Live check of Nap's Pay methods (testnet 212, after `ops/zyn-pay-rollout.sh testnet`): `apps/nap-connect/tests/pay.e2e.mjs` drives `pay-page.html` through Nap Connect: subscribe (2 BOLD a day, 3 times, 2 set aside), wait for the pay clock to pay period 0 (a few minutes), top up one period, cancel and collect the claim (matched by its id), pay once and find the reference on the chain. `PAYEE` is a registered Zyn account other than the wallet; the wallet needs about 7 BOLD.zy. `playwright-core` comes from `apps/nap-connect` (run `npm ci` there first). Optional: `CHROME` (browser binary), `PAY_WAIT_MS` (cap on waiting for period 0, default 600000), `RPC` (node URL). Without `ZYN_PAY=on` it prints SKIP and exits 0.
+
+  ```sh
+  PAYEE=<64 hex> PHRASE_FILE=~/.zyn/test-wallets/bidder.phrase NAP_LOCAL=apps/nap-web/dist node apps/nap-connect/tests/pay.e2e.mjs
+  ```
+
+## Scheduled ZEC: locks and vesting (26 Oct 2026, DECISIONS §189)
+
+Built on branch `zec-locks`; **not deployed**. Needs the Zyn Pay build (§188) on the node: the pay clock must have started (`ZYN_PAY=on`), because `PayFund` (op 75) and the intake both depend on it. Roll out with `ops/zyn-pay-rollout.sh testnet` (verifier first, §51.8).
+
+**Rollback:** once the first `PayFund` lands, a pre-§189 binary cannot load the state (an extended schedule sets bit `0x80` on its state byte), so a rollback means restoring a snapshot taken before the first `PayFund`, not just the old binary.
+
+- **`zyn_payIntake`** (node RPC, open, no signature): makes one lock or vesting grant's deposit address. Fields, all strings:
+  - `amount`: one release, in zatoshi, at least 1,000,000 (0.01 ZEC).
+  - `every`: `d:N` for days or `m:N` for months.
+  - `first_due`: Unix seconds of the first release; it must not be past.
+  - `periods`: number of releases (a lock is one).
+  - `stop`: `nobody` or `payer`.
+  - `payer`: 32 hex bytes, the stopping account, or empty for none.
+  - `nonce`: 32 random hex bytes.
+  - `payout_address`: a shielded (unified) address for the node's network; a transparent one is refused ("use a shielded address for the beneficiary").
+  - `refund_address`: a transparent or unified address for the node's network.
+
+  The answer is `{intake, address, payout}`: the intake id, the deposit address (ZEC sent to it funds the schedule) and the payout commitment. It is refused before the pay clock starts, while the pay clock is more than 120 s behind the node's wall clock ("scheduled payments are paused on this node"), for a first release already past, for terms the ledger would refuse, when the rate limit below is hit, unless both the deposit bridge and the exit settler run ("this node is not taking scheduled payments right now"), and above 1200 releases, `d:` above 3660, `m:` above 120 or a last release more than 100 years out ("the schedule is too long"). A Sapling address, or a unified address with no Orchard receiver, gets "use a unified address with an Orchard receiver".
+
+```sh
+RPC=127.0.0.1:8499   # testnet, on Hetzner
+curl -s -X POST $RPC -d '{"method":"zyn_payIntake","amount":"10000000","every":"d:30","first_due":"<unix>","periods":"1","stop":"nobody","payer":"","nonce":"<64 hex>","payout_address":"<address>","refund_address":"<address>"}'
+```
+
+- **`zyn_payIntakeStatus {intake}`** (node RPC, public): `{state: "waiting"}`, `{state: "scheduled"}`, `{state: "returned", paid}` when a deposit set up no schedule and went back to the refund address (`paid` once that exit is settled), or `{state: "kept"}` when the deposit was below 0.001 ZEC and went to the pot. Never an address, commitment or amount; an unknown id reads as waiting. The lock page asks it while no schedule is shown.
+- **`zyn_payByPayer {payer}`** (node RPC, open): `{ids}`, the public locks and vesting grants whose payer is that 64-hex account, latest first release first, at most 100. Private schedules are never listed.
+- **Stops wait for the pay clock:** a `PayCancel` on a lock or grant is refused while the pay clock is more than 120 s behind ("scheduled payments are catching up; try again in a few minutes"); after an outage, wait for the clock to catch up.
+- **`chain-{chain}.pay-intakes`** (in the node's data dir): one intake per line, `<terms hex> <payout addr> <salt> <refund addr> <salt> <created unix>` (older five-field lines are dated at load). It holds addresses and salts, so treat it as operator-private like the reveals file; do not copy it to a replica, ZynScan or a log. A line that does not decode keeps the deposit bridge off ("the deposit bridge stays OFF"); repair the line and restart. A final line without its newline is a write that never finished and is skipped with a warning.
+- **`chain-{chain}.pay-intakes.archive`**: unfunded intakes older than 14 days, same line format, appended hourly; the intakes file is rewritten without them at most once a day. A late deposit to an archived intake brings it back and funds it. It is never trimmed; keep it with the intakes file.
+- **`chain-{chain}.pay-kept`**: ids of intakes whose deposit went to the pot (the "kept" status).
+- **Durable writes:** the intakes, deposit-accounts, kept and reveals files get whole lines in one write, synced before the node answers; `chain-{chain}.exits-inflight` is replaced by an fsync'd rename, and an exit payment is written there before it is broadcast. A log line `could not save the exits in flight` means nothing was broadcast; fix the disk.
+- **Reveals.** The node lodges an intake's two reveals into the settler's reveals file (`ZYN_ZEBRA_REVEALS`) when a `PayFund` for it is credited, not when the intake is made. **At start it reconciles:** for every intake whose schedule exists, or whose payout or refund commitment names an unpaid exit, it lodges the reveals that are missing. A failure is logged as `could not lodge the reveals for intake <id>`; look for it after a restart.
+- **Rate limit:** 30 new intakes a minute for the whole node ("too many scheduled payments are being set up; try again in a minute"), and at most 1,000,000 live intakes.
+- **Exit payouts:** at most 50 exits a transaction, in index order; exits no larger than 5,000 zat (or too small for their fee share) wait; a pass makes at most 16 builds. Before mainnet, add per-client limits, proof of work or a fee (DECISIONS 189.13).
+- **ZynScan:** `/api/lock/<id>` and `#/lock/<id>` show a lock's public terms and its exits by id. No address.
+- **`apps/zyn-pay-web` deploy** (the user's): build with `npm ci && npm run build` in `apps/zyn-pay-web`, then `wrangler pages deploy dist --project-name zyn-pay --branch main`. The Pages project `zyn-pay` needs the secrets `ZYN_RPC_URL` and `ZYN_RELAY_KEY`, set as for nap-web (`npx wrangler pages secret put ZYN_RPC_URL --project-name zyn-pay`, and the same for `ZYN_RELAY_KEY`). Deploy at the domain root: the fonts are loaded from `/fonts/...`. The `pay.zyn-network.com` DNS and custom domain are the user's, in the Cloudflare dashboard. Passkeys use the relying party `pay.zyn-network.com` (DECISIONS 189.10): stop keys are saved and read only there, so the pages must stay on that host; a stop key saved there cannot be used from any other host, and a host rename needs the words. Run locally with `ZYN_RPC_URL=<gateway> npm run dev`; `npm test` and `npm run test:pages` are the checks. The build and the tests need only this app's own install: Nap's modules are imported by path, but the packages they use resolve from `apps/zyn-pay-web/node_modules`. `npm run test:pages` takes playwright-core from `apps/nap-connect` (`npm ci` there once).
+- **Live check (pending):** `apps/nap-connect/tests/zec-lock.e2e.mjs`, not yet written; it waits for the testnet rollout and the Pages deploy above. It will serve the built pages or use `PAY_WEB=https://pay.zyn-network.com`, pay a lock and a vesting grant through Nap Connect, and check the first release on Zcash, ZynScan and the stop with a virtual passkey. The wallet needs at least 0.3 shielded testnet ZEC.
+
+  ```sh
+  PHRASE_FILE=~/.zyn/test-wallets/<wallet>.phrase BENEFICIARY_PHRASE=<words file> NAP_LOCAL=apps/nap-web/dist node apps/nap-connect/tests/zec-lock.e2e.mjs
+  ```
+
 ## 5f-undecies. The bridge from the wallet (23 Sep 2026)
 
 **In:** Nap asks `zyn_depositAddress {account}`; if the answer says
@@ -3635,7 +3702,7 @@ certify anything and necessary for anything to be certified. Both moved off.
 
 | identity | host | init | port |
 |---|---|---|---|
-| `9ce67be6…` | Oracle `levu-paperd` 92.5.12.15 | systemd `zyn-signer1` | 8100 |
+| `9ce67be6…` | ~~Oracle `levu-paperd` 92.5.12.15~~ removed 20 Nov (below) | ~~systemd `zyn-signer1`~~ | 8100 |
 | `27048d32…` | Air 192.168.1.27 (user `zhang`) | launchd `dev.zyn.signer2` | 8101 |
 | `cc158dc4…` | Windows box | systemd `zyn-signer` | — |
 
@@ -3681,6 +3748,18 @@ testnet that replaced it (chain 212) settles through the FROST custodians
 instead, so the signer set they belong to has no live chain at all. Erase them
 when mainnet 26460 next anchors from this set, or when the keys are rotated —
 not on a condition that cannot occur.
+
+**20 Nov 2026: the Oracle box is wiped, Zyn and Levu both.** The user is deploying something else to `levu-paperd`
+(92.5.12.15). Zyn had three things there, all for retired chain 11 and all dead: `zyn-signer1` (halted, root
+unreproducible at epoch 9190), a `zyn-signer2` process left running since 22 Sep after its unit file was deleted
+(halted at epoch 258), and `zyn-tunnel` (every connection refused). Levu had `paperd` (the paper exchange behind
+levu.lol, settling to Robinhood Chain testnet), its market watcher and two watchdogs, the `levu` user, and the Caddy
+route `92-5-12-15.sslip.io`. All of it was stopped, archived, then deleted; the archive is on the Mac at
+`~/.zyn/retired/oracle-levu-paperd-2026-11-20.tar.gz` (0600, sha256 `68099b11…2a8c`, 85,448 entries, Levu's
+sequencer keystore included) with the watchdog's state beside it. Left on the box: Ubuntu, SSH, Caddy with no sites,
+its certificate for the sslip name, the Rust toolchain in `~ubuntu` (≈600 MB), and the hostname `levu-paperd`.
+**Still owed:** the tunnel key's line in Hetzner's `authorized_keys` (`oracle-signer-tunnel`,
+`SHA256:tYtb8lzqr49tjGyxdKDTsWPK3BwhWew6RlImbLt9ChE`), once Hetzner is back.
 
 ## 5f-ter. The tunnel watchdog (22 Sep 2026)
 

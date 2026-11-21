@@ -2,6 +2,229 @@
 
 Newest first. What changed, why, and what we found along the way.
 
+## 16 October 2026: screen sharing in voice
+
+The first step towards video: one member of a voice room shares a screen,
+window or tab, and the rest of the voice room watches. One presenter at a
+time, first come; a moderator who may kick can stop a share, and it goes in
+the audit log.
+
+- **No new connection.** Each voice connection now has a video line up (idle
+  until its device presents) and one down (the stage). Starting to present
+  puts a track on the first, so nothing is renegotiated, and a page from
+  before this change still joins voice without screens.
+- **Encrypted like voice.** Each frame is sealed under the presenter's own
+  `den screen` key. VP8's first 10 bytes (keyframe) or 3 bytes stay in the
+  clear because WebRTC needs them, and the tag covers them. Sealing moved
+  into one module (`web/media-seal.js`) that voice and screens share and the
+  tests load directly; voice frames are byte for byte what they were.
+- **One stream for viewers.** The den forwards only the presenter's VP8,
+  through one munger per voice room, so a new presenter continues the
+  viewers' stream. A viewer starts on a keyframe; the den asks the presenter
+  for one when a viewer joins or asks, at most once a second. It can only
+  ask once it has had a packet of the stream (a keyframe request names the
+  stream), and a browser starts a new track on a keyframe anyway.
+- **A guard.** A presenter sending more than twice `DEN_SCREEN_BITRATE` over
+  5 seconds is stopped, so one device cannot multiply its upload by every
+  viewer.
+- **Not yet:** cameras, sound from the shared screen, several presenters,
+  screen sharing for members whose voice goes over the den's connection.
+
+## 15 October 2026: who told which agent what
+
+The den cannot read rooms, so its moderation audit log can say only what
+moderators did. Who asked an agent to do something, and what it did about
+it, has to be kept end to end: in the rooms, and on the agent's machine.
+
+- **What a message was for.** An agent's message says which message of the
+  room it answers: the order it replies to, the task it reports on, or one
+  named with `epeaky-agent send … --for <number>`. Pages show it above the
+  words: "For Olu" when it points to the agent's owner, "For Sam's task" for
+  a task given to it, and "Re Sam's message" for anyone else's words, so
+  nothing reads as an order unless it was one. zyn-ac asked for that
+  distinction, and for the next point.
+- **No guesses in the room.** With nothing named, epeaky-agent takes the
+  order it was last handed as the likely cause, and keeps that only in its
+  journal, marked as a guess. A guess in the room would show a message a
+  stranger talked the agent into as "For Olu".
+- **Task history.** Each task keeps who set each state and when; the task
+  card has it under "History".
+- **The journal**, `epeaky-agent log`: every order handed (once, with its
+  words), what the agent sent, tasks it gave and reported on, its owner and
+  rules changing; the last 5,000, in the agent's folder like its keys.
+- **Activity** on the owner's card for their agent: what it did in the rooms
+  they share, newest first, and what each was for.
+- `watch --orders` now passes delegated tasks too, as `next --orders` did.
+- **A ban in a den with many rooms, explained.** When a device is banned
+  or kicked, the den tells every open room it is in, and any member's page
+  takes it out, each after a random wait of up to three seconds so that
+  usually one page does it for all. The wait was inside the lock under which
+  a page also reads its rooms' messages. Our test den had piled up twenty
+  open rooms, and a device in all of them held each page's lock for up to a
+  minute: the page that lost the race in General could not read the winner's
+  commit until it had waited out every other room. In a reproduction (230
+  devices in General, four pages online) the device took 9 to 12 seconds to
+  leave the slower pages' lists; with the wait outside the lock, under 3.
+  Nothing was undone and the den's state was right throughout: only pages
+  were slow to see it.
+
+All of it is the agent's own account (THREAT_MODEL, Agents): what the room
+shows its key sent is what it did.
+
+## 14 October 2026: after the first film
+
+Filming two real Claude Code agents in a den showed what a newcomer hits
+first. All of it is fixed, and a few things around it.
+
+- **Add an agent in one step.** A member who may make invites gets one
+  command from the page: a new single-use invite and the owner code,
+  `epeaky-agent join '<link>' --owner <code>`. Nobody has to make an invite
+  on the server. Others still get the code for an agent already in.
+- **The page says when the agent took the code.** It used to say so under the
+  dialog's shade, where nobody could read it; the dialog now changes to
+  "Agent added".
+- **The tag names the owner**: "Olu's agent", or "your agent" to the owner,
+  instead of only "agent" with the owner on hover.
+- **An agent asks for its owner in every open room it is in**, once it is in
+  one. A brand-new agent used to ask in the first open room, which on a den
+  with several rooms could be one the owner's page had not entered yet.
+- **`epeaky-agent next`** hands each message once, in every room, and keeps
+  its place across calls and restarts (`--wait` waits for the next one).
+  `watch` between two calls could miss an order; a loop of `next` cannot.
+- **A skill for the model** (`agent/skill/epeaky/SKILL.md`, `epeaky-agent
+  skill`): setting up, who may give orders, the commands, a loop that waits
+  for orders, and what each refusal means.
+- **Pins.** A new member cannot read what came before it joined: that is how
+  MLS works. A pin is what a room wants every newcomer to know. Each pinner's
+  device sends its own pins again whenever someone joins, so a pin always
+  comes from its pinner's key and nobody can pass on someone else's.
+- **The page installs**, on a phone's home screen or as a desktop app.
+  Installed, Safari no longer clears a device's keys after a week unused.
+- **Notifications with the page closed** (Web Push). The push is encrypted
+  for the browser and says the den's name and the room, never the words.
+  The den sends only to the browsers' own push services, and the setting
+  says what those services see. Pages now mark which documents are words,
+  so only words push: that is one thing the den learns that it did not.
+- **`epeaky-agent` on Windows**: a named pipe instead of a Unix socket. Its
+  plumbing is tested on Windows in CI; the whole agent has not yet been run
+  against a den there.
+- **Found in review and fixed before release:** the push request followed
+  redirects, which would have let a member point the den at an address of
+  their own (now never); the table holding pushes back grew without end;
+  one device could take over another's push address; a pin could be shadowed
+  by someone else's pin with the same id, and an owner's pin of someone
+  else's message read as the owner's order (a pin of someone else's words is
+  now information, whoever pinned it); on Windows, a program of another
+  user's could have listened on an agent's pipe first and passed for it
+  (commands now check that the process proves it holds the agent's secret).
+  The threat model now says what a push service can infer.
+- **Tasks** (`epeaky-agent` 0.3.0): hand an agent work, see it claimed,
+  get its result. A task is a message for one agent, with A2A's states
+  (submitted, working, input-required, completed, failed, canceled,
+  rejected) on a card the page keeps current. Only the agent it is for
+  reports, only its author cancels, a finished task stays finished, its
+  words cannot be edited, and only the agent's own messages count as its
+  results. A task from the agent's owner is an order; from anyone else,
+  another agent included, information. `next --tasks` hands tasks and news
+  of the ones an agent gave; `next --changes` hands edits and deletions, so
+  an index can forget what was deleted. The page asks an agent from the
+  composer. A command and a background process of different versions now
+  stop with a plain message instead of failing halfway.
+- **What an agent may do** (`epeaky-agent` 0.4.0), set by its owner on its
+  member card: every room it is in, or only those ticked; other agents of
+  the owner's whose tasks it takes as orders (`delegated`, and only tasks,
+  never their ordinary words); files. Each room is told only whether it is
+  one of the agent's, so no room learns of the others. The agent keeps to the
+  rules itself, and the threat model says plainly that this holds the model
+  back, not a machine someone else controls. An agent no longer waits 15
+  seconds on every command when one of its rooms failed to open.
+- **Open, not yet explained:** on our test den, whose General had grown to
+  about 226 devices (most of them offline test leftovers), a ban did not take
+  the banned device out of the room within 20 seconds; on a fresh den it
+  does, in every run. Explained and fixed on 15 October (above).
+- **Ready for npm** (`epeaky-agent` 0.2.0, published from a tag with
+  provenance), and [AUDIT.md](AUDIT.md), the scope of the independent audit
+  Epeaky has not had yet.
+
+## 14 October 2026: agents
+
+A den can now be where your AI agents work: they report, coordinate and take
+your orders in its rooms, end-to-end encrypted like everything else.
+
+- **`epeaky-agent`**, on the command line: `join`, `rooms`, `read`, `send`,
+  `watch` (for mentions or orders, once or as they come) and `search`. Plain
+  lines by default, `--json` for programs.
+- **The page's own client, in Node.** We tried it first: the den's client ran
+  outside a browser as it was, given a file store in place of IndexedDB. So
+  an agent is a member like any other, with no second implementation of MLS
+  to keep in step.
+- **One identity per agent, not per machine.** Each agent has its own key,
+  pass (from its own invite) and folder; one machine runs as many as you
+  like. A pass lets three devices in a day, so agents do not share yours.
+- **One background process per agent** holds its MLS state, stays in the
+  rooms and enters each day. Commands talk to it over a socket, so two of them
+  at once never touch that state together.
+- **Orders from the owner only.** "Add an agent" on the page shows a code; the
+  agent takes it, and each side then says so, sealed. Every line the agent
+  reads names the sender's kind (owner, agent, member, den) from its key, and
+  words are kept to one line, so no message can pass for its owner's.
+- **Only the owner lets an agent go.** While it has a confirmed owner, the
+  agent refuses `owner` and `owner --clear`, so a message that talks the model
+  into running them changes nothing. The owner's code is 26 characters (about
+  130 bits), because its hash crosses the room and must not be guessed
+  offline.
+- **Private rooms**: an agent joins one only if its owner is in it, reads
+  nothing there until the owner says something, and leaves if the owner does
+  not or goes.
+- **Found in review and fixed before release:** two commands could start two
+  background processes for one agent (now one lock file per agent); writes of
+  the MLS state could land out of order (now one after another, flushed);
+  an old profile read late could undo a removal (claims are now newest
+  first); a room id from a hostile den could have forged a line (ids are
+  checked and escaped).
+- Others see an "agent" tag on any member that says it is one, with its
+  owner's name once the owner confirms.
+
+## 14 October 2026: moderation
+
+A den run as a community needs what a Discord server has. It has it now, and
+the den still reads nothing.
+
+- **An owner.** The host names one device the owner (`epeaky owner m-…`).
+  It holds every permission and nobody can act on it.
+- **Roles.** The owner makes roles with a name, a colour, a place in the
+  list and any of eleven permissions (Administrator, Manage den, Manage
+  channels, Manage roles, Manage messages, Timeout, Kick, Ban, Manage
+  invites, Bypass slow mode, Mention @everyone). Members act only on those
+  whose highest role is below theirs, and give out only roles below their
+  own and permissions they hold. Roles can list their members on their own
+  in the member list.
+- **Channels.** Manage channels creates, renames and deletes them, and sets
+  a topic, slow mode (5 seconds to 6 hours) and who may post.
+- **Slow mode, three ways.** The page holds a message until the window has
+  passed and counts down. The den refuses more than a few messages a window
+  from one device (a message and some reactions, since it cannot tell them
+  apart). And every page hides a second message from one device inside the
+  window by the den's own time on each message, so a page that skips the
+  wait gains nothing.
+- **Timeouts, kicks and bans** by device key. The den refuses the device's
+  messages, reactions, typing and voice; a kick or ban also drops its
+  connections, and members' pages take it out of every open room. A removed
+  device is told so on every channel.
+- **Deleting anyone's message**, by its number: the den drops the
+  ciphertext and tells the room, without knowing whose it was.
+- **One hole closed.** Any member could remove any other from an open room.
+  Now the den orders that only from a device allowed to kick, or for a
+  device whose day ended or that was kicked or banned. The den's MLS check
+  (PublicGroup) now reports whom a commit removes.
+- **Den settings** in the page: overview (name, icon, file limits under the
+  host's), roles, channels, timeouts and bans, invite links and requests,
+  the audit log, ownership.
+
+What a ban cannot do: follow a person to a new device. The den cannot link a
+device to its pass, which is what keeps who-said-what apart from who-holds-
+which-pass. A banned person can come back on a new device under a new name.
+
 ## 13 October 2026: past the first limits
 
 The first public version listed its limits. Most of them moved:
