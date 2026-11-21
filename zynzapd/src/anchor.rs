@@ -395,6 +395,10 @@ impl Builder for ZcashBuilder {
             ix.dedup();
             zyn_custody::memo::encode_exits(chain, &ix)
         };
+        // The fee the riders' shares are taken from once a final build came
+        // out at another one, and how often that has happened.
+        let mut reshared: Option<u64> = None;
+        let mut rounds = 0;
         let mut payout = loop {
             let mut payments: Vec<Payment> = riders.iter().map(|r| Payment::new(r.to, r.zatoshi)).collect();
             payments.push(payment);
@@ -403,15 +407,22 @@ impl Builder for ZcashBuilder {
                 .of(pool)
                 .lock()
                 .map_err(|_| "note store poisoned".to_string())?;
+            let mut shared = 0;
             if !riders.is_empty() {
                 // Build once to learn the fee, then take each rider's share,
                 // so what leaves the vault is what the ledger burned. A rider
                 // that cannot cover its share stays behind, said; it no longer
                 // stops the anchor and every other exit with it (VM-2, BR-3).
-                let probe = payout::build_with_change_memo(&store, &self.fvk, ovk.clone(), &payments, to, version, memo_for(&riders), rand::rngs::OsRng)
-                    .map_err(|e| format!("cannot build the anchor with its exits: {e}"))?;
+                shared = match reshared {
+                    Some(fee) => fee,
+                    None => {
+                        payout::build_with_change_memo(&store, &self.fvk, ovk.clone(), &payments, to, version, memo_for(&riders), rand::rngs::OsRng)
+                            .map_err(|e| format!("cannot build the anchor with its exits: {e}"))?
+                            .fee
+                    }
+                };
                 let amounts: Vec<u64> = payments[..riders.len()].iter().map(|p| p.zatoshi).collect();
-                match crate::object_exit::share_fee(&amounts, probe.fee) {
+                match crate::object_exit::share_fee(&amounts, shared) {
                     Ok(net) => {
                         for (p, n) in payments.iter_mut().zip(net) {
                             p.zatoshi = n;
@@ -421,10 +432,13 @@ impl Builder for ZcashBuilder {
                         for &i in bad.iter().rev() {
                             eprintln!(
                                 "zynzapd: exit {} ({} zat) cannot cover its share of the {} zat network fee; the anchor goes without it",
-                                riders[i].index, riders[i].zatoshi, probe.fee
+                                riders[i].index, riders[i].zatoshi, shared
                             );
                             riders.remove(i);
                         }
+                        // Another set of riders: its fee is learned afresh.
+                        reshared = None;
+                        rounds = 0;
                         if riders.is_empty() {
                             // Alone, the anchor pays from the reserve — asked
                             // with the store released, since it reads it.
@@ -436,7 +450,26 @@ impl Builder for ZcashBuilder {
                 }
             }
             match payout::build_with_change_memo(&store, &self.fvk, ovk.clone(), &payments, to, version, memo_for(&riders), rand::rngs::OsRng) {
-                Ok(p) => break p,
+                Ok(p) if riders.is_empty() || p.fee == shared => break p,
+                // Built at the shared amounts, it can spend fewer notes or
+                // gain or lose a change output, and so come to another fee.
+                // The custodians take each share from the transaction's own
+                // fee (`exit_evidence::net_of_fee`) and refuse any other, and
+                // without them the vault would pay out other than the ledger
+                // burned: the riders are shared again at the fee it came to.
+                Ok(p) if rounds < crate::object_exit::FEE_ROUNDS => {
+                    reshared = Some(p.fee);
+                    rounds += 1;
+                    continue;
+                }
+                Ok(p) => {
+                    return Err(format!(
+                        "the fee for the anchor with {} exit(s) did not settle ({} zat shared, {} zat built)",
+                        riders.len(),
+                        shared,
+                        p.fee
+                    ))
+                }
                 Err(payout::PayoutError::Notes(_)) => {
                     return Err("waiting for a spendable Ironwood note (the last anchor's change is still confirming, or the vault needs a top-up)".into())
                 }

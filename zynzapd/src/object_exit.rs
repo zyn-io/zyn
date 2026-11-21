@@ -14,7 +14,7 @@
 //! half of that is true here, which is why this is a different module rather
 //! than a generic parameter on that one.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use objectvm::ObjectVm;
 use zyn_custody::payout::Destination;
@@ -243,19 +243,30 @@ pub const MAX_EXITS_PER_PAYMENT: usize = 8;
 /// An exit larger than the cap is passed over while others fit; alone, it
 /// goes by itself, and the custodians refuse it until it is approved.
 pub fn next_batch(exits: &[objectvm::PendingExit], asset: &Hash, reveals: &[Reveal], cap: u64) -> Vec<Payable> {
-    let ready = payable_from(exits, asset, reveals).0;
+    pick(&payable_from(exits, asset, reveals).0, &BTreeSet::new(), MAX_EXITS_PER_PAYMENT, cap)
+}
+
+/// [`next_batch`] over a list already found payable: the oldest at most
+/// `most` (and never more than [`MAX_EXITS_PER_PAYMENT`]) within `cap`,
+/// passing over `skip` and any exit no larger than [`ZIP317_MARGINAL_FEE`],
+/// which can never carry its share of a fee. Passing over them is what keeps
+/// exits too small to pay from holding the oldest places in every payment,
+/// and the exits behind them from ever being paid.
+pub fn pick(ready: &[Payable], skip: &BTreeSet<u32>, most: usize, cap: u64) -> Vec<Payable> {
+    let most = most.min(MAX_EXITS_PER_PAYMENT);
+    let ready: Vec<Payable> = ready.iter().filter(|r| r.zatoshi > ZIP317_MARGINAL_FEE && !skip.contains(&r.index)).copied().collect();
     let mut batch = Vec::new();
     let mut total: u64 = 0;
     for r in &ready {
-        if batch.len() == MAX_EXITS_PER_PAYMENT {
+        if batch.len() >= most {
             break;
         }
         if let Some(t) = total.checked_add(r.zatoshi).filter(|t| *t <= cap) {
             total = t;
-            batch.push(r.clone());
+            batch.push(*r);
         }
     }
-    if batch.is_empty() {
+    if batch.is_empty() && most > 0 {
         if let Some(first) = ready.into_iter().next() {
             eprintln!(
                 "zyn-object-node: exit {} ({} zat) is above the custodians' per-transaction cap of {} zat ({}); it is sent alone and waits for an approval",
@@ -300,6 +311,179 @@ pub fn share_fee(amounts: &[u64], fee: u64) -> Result<Vec<u64>, Vec<usize>> {
 /// `Fixed` for a whole number of zatoshi.
 pub fn from_zatoshi(z: u64) -> Fixed {
     Fixed(z as i128 * ZAT)
+}
+
+/// The exits offered to an anchor: [`pick`]ed, without those that cannot
+/// cover their share of even the least such a transaction can cost — the
+/// anchor's own output and the change, plus one output a rider — with the
+/// places they leave filled from behind. Offered anyway, they would be
+/// dropped by the anchor's build, the anchor would go alone, and while it
+/// confirms no exit is paid: the same oldest exits, every anchor, and
+/// nothing behind them ever paid (cold review, 21 Nov 2026).
+pub fn rider_batch(ready: &[Payable], cap: u64) -> Vec<Payable> {
+    let mut skip = BTreeSet::new();
+    loop {
+        let batch = pick(ready, &skip, MAX_EXITS_PER_PAYMENT, cap);
+        if batch.is_empty() {
+            return batch;
+        }
+        let transparent = batch.iter().filter(|r| matches!(r.to, Destination::Transparent(_))).count();
+        let shielded = batch.len() - transparent;
+        let least = zyn_custody::payout::zip317_fee(shielded + 2, transparent);
+        // The most any one of them carries ([`share_fee`]: the remainder on the first).
+        let share = least / batch.len() as u64 + least % batch.len() as u64;
+        let short: Vec<u32> = batch.iter().filter(|r| r.zatoshi <= share).map(|r| r.index).collect();
+        if short.is_empty() {
+            return batch;
+        }
+        skip.extend(short);
+    }
+}
+
+/// ZIP-317's marginal fee per action. Every exit a payment carries adds an
+/// output to it, and the payment pays at least this per output, so no
+/// exit's share is ever below it: an exit no larger can never be paid, and
+/// waits without costing a build.
+pub const ZIP317_MARGINAL_FEE: u64 = 5_000;
+
+/// The most transaction builds (fee probes and final builds) one pass of
+/// the exit settler makes in each pool, so a crowd of exits that cannot be
+/// paid never keeps the settler's thread building, and one pool's crowd
+/// never keeps the other from being tried.
+pub const MAX_BUILDS_PER_PASS: usize = 16;
+
+/// How many times a payment is priced again when its final build comes out
+/// at a fee other than the one its shares were taken from.
+pub const FEE_ROUNDS: usize = 3;
+
+/// What pricing one pool's payment came to ([`price_payment`]).
+#[derive(Debug)]
+pub enum Priced<B> {
+    /// Built at exactly the fee its shares were taken from: `net` is what
+    /// each exit of `batch` receives. Exactly, not at most — the custodians
+    /// take each share from the transaction's own fee
+    /// (`exit_evidence::net_of_fee`) and refuse a payment whose outputs
+    /// differ, and without them the vault would pay out other than what the
+    /// ledger burned.
+    ///
+    /// `refused`: exits the builder would not take alone, while this
+    /// payment built — so the refusal was theirs, and they go to the
+    /// parking. A refusal with nothing built beside it may be the pool's
+    /// (a note store briefly out of step) and parks no one.
+    Ready { built: B, batch: Vec<Payable>, net: Vec<u64>, refused: Vec<(Payable, String)> },
+    /// Nothing from this pool now: its notes cannot cover even the oldest
+    /// exit, every exit was too small for its share (`left_out`, this pass
+    /// only), the fee would not settle down to a single exit
+    /// (`unsettled`), or the builder refused every exit it was offered alone
+    /// (`builder`, its first reason).
+    Nothing { left_out: Vec<u32>, unsettled: bool, builder: Option<String> },
+    /// The pass's build budget ran out first. `refused`: as in `Ready`,
+    /// not yet shown to be the exits' own doing.
+    BudgetSpent { refused: Vec<(Payable, String)> },
+}
+
+/// Why one build did not come back.
+enum Failed {
+    Spent,
+    Notes,
+    Builder(String),
+}
+
+/// Choose, share and build one pool's payment from `queue` (payable exits,
+/// oldest first).
+///
+/// The batch is [`pick`]ed, built once at full amounts to learn the fee,
+/// shared ([`share_fee`]) and built again at the shared amounts. That build
+/// can come out at another fee — fewer notes spent, a change output gained
+/// or lost — and is then shared again at the fee it came to, up to
+/// [`FEE_ROUNDS`] times, and then a smaller batch is tried. An exit that
+/// cannot cover its share is left out for the pass and the batch is filled
+/// again from behind it. When the notes cannot cover the batch, or the
+/// builder refuses it, the first half is tried; a single exit the builder
+/// still refuses is left out too, and named in the answer. Every build
+/// counts against `budget`.
+pub fn price_payment<B>(
+    queue: &[Payable],
+    cap: u64,
+    budget: &mut usize,
+    mut build: impl FnMut(&[Payable], &[u64]) -> Result<B, zyn_custody::payout::PayoutError>,
+    fee_of: impl Fn(&B) -> u64,
+) -> Priced<B> {
+    let mut left_out = BTreeSet::new();
+    let mut refused: Vec<(Payable, String)> = Vec::new();
+    let mut most = MAX_EXITS_PER_PAYMENT;
+    let mut unsettled = false;
+    let mut try_build = |batch: &[Payable], amounts: &[u64]| -> Result<B, Failed> {
+        if *budget == 0 {
+            return Err(Failed::Spent);
+        }
+        *budget -= 1;
+        build(batch, amounts).map_err(|e| match e {
+            zyn_custody::payout::PayoutError::Notes(_) => Failed::Notes,
+            e => Failed::Builder(e.to_string()),
+        })
+    };
+    'size: loop {
+        let batch = pick(queue, &left_out, most, cap);
+        let nothing = |left_out: &BTreeSet<u32>, unsettled, refused: &[(Payable, String)]| Priced::Nothing {
+            left_out: left_out.iter().copied().filter(|i| !refused.iter().any(|(r, _)| r.index == *i)).collect(),
+            unsettled,
+            builder: refused.first().map(|(_, why)| why.clone()),
+        };
+        if batch.is_empty() {
+            return nothing(&left_out, unsettled, &refused);
+        }
+        // A build that failed: a smaller batch, or the end of this pool.
+        macro_rules! failed {
+            ($f:expr) => {
+                match $f {
+                    Failed::Spent => return Priced::BudgetSpent { refused },
+                    Failed::Notes | Failed::Builder(_) if batch.len() > 1 => {
+                        most = batch.len() / 2;
+                        continue 'size;
+                    }
+                    Failed::Notes => return nothing(&left_out, unsettled, &refused),
+                    // Alone and still refused: set aside for the pass, the
+                    // rest tried at full size. Whether it was this exit's
+                    // doing shows when another one builds.
+                    Failed::Builder(why) => {
+                        left_out.insert(batch[0].index);
+                        refused.push((batch[0], why));
+                        most = MAX_EXITS_PER_PAYMENT;
+                        continue 'size;
+                    }
+                }
+            };
+        }
+        let full: Vec<u64> = batch.iter().map(|p| p.zatoshi).collect();
+        let mut fee = match try_build(&batch, &full) {
+            Ok(b) => fee_of(&b),
+            Err(f) => failed!(f),
+        };
+        for _ in 0..=FEE_ROUNDS {
+            let net = match share_fee(&full, fee) {
+                Ok(net) => net,
+                Err(bad) => {
+                    left_out.extend(bad.iter().map(|i| batch[*i].index));
+                    continue 'size;
+                }
+            };
+            let built = match try_build(&batch, &net) {
+                Ok(b) => b,
+                Err(f) => failed!(f),
+            };
+            if fee_of(&built) == fee {
+                return Priced::Ready { built, batch, net, refused };
+            }
+            fee = fee_of(&built);
+        }
+        unsettled = true;
+        if batch.len() > 1 {
+            most = batch.len() / 2;
+            continue 'size;
+        }
+        return nothing(&left_out, unsettled, &refused);
+    }
 }
 
 
@@ -407,6 +591,18 @@ pub struct ExitSettler {
     chain: u32,
     /// Exits the custodians refused, waiting out their backoff (review H1).
     parking: Parking,
+    /// The exits last said to be too small for their fee share, so a set
+    /// that stays the same is said once, not every pass.
+    warned_small: Vec<u32>,
+    /// A pass ran out of builds, or a fee would not settle: said once until
+    /// a payment goes out.
+    warned_budget: bool,
+    warned_unsettled: bool,
+    /// Exits the builder refused alone in a pass that ran out of builds
+    /// before anything built: held back from the next pass, and parked if
+    /// that one builds without them (cold review: four of them at the head
+    /// could spend every build of every pass).
+    unproven: Vec<(Payable, String)>,
 }
 
 impl ExitSettler {
@@ -462,6 +658,10 @@ impl ExitSettler {
             attest: None,
             chain: chain_id,
             parking: Parking::default(),
+            warned_small: Vec::new(),
+            warned_budget: false,
+            warned_unsettled: false,
+            unproven: Vec::new(),
         }
     }
 
@@ -510,17 +710,17 @@ impl ExitSettler {
 
     /// With spend requests on (`ZYN_CUSTODY_SPEND_OPS=on`): the exits the
     /// replicas attest, and the attestations to carry. Off: every exit, none.
+    /// Every payable one, oldest first: a payment [`pick`]s from them.
     fn attested(&self, exits: &[objectvm::PendingExit]) -> (Vec<Payable>, Vec<Vec<u8>>, Option<zyn_custody::exit_evidence::Attested>) {
-        let ready = next_batch(exits, &self.asset, &self.reveals, self.tx_cap);
         if !zyn_custody::spend_policy::spend_ops_from_env().unwrap_or(false) {
-            return (ready, Vec::new(), None);
+            return (payable_from(exits, &self.asset, &self.reveals).0, Vec::new(), None);
         }
         let Some(src) = &self.attest else {
             return (Vec::new(), Vec::new(), None);
         };
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
         let (atts, attested) = src.now(now);
-        // Batch again over the attested ones only, so the cap still holds.
+        // The attested ones only, so the cap holds over what is paid.
         let ok: Vec<u32> = crate::exit_attest::attested_only(src.chain, payable_from(exits, &self.asset, &self.reveals).0, exits, &self.reveals, &attested)
             .iter()
             .map(|p| p.index)
@@ -537,7 +737,7 @@ impl ExitSettler {
                 e
             })
             .collect();
-        (next_batch(&only, &self.asset, &self.reveals, self.tx_cap), atts, Some(attested))
+        (payable_from(&only, &self.asset, &self.reveals).0, atts, Some(attested))
     }
 
     /// Exits ready to pay, offered to the next anchor so one transaction
@@ -548,8 +748,7 @@ impl ExitSettler {
             return Vec::new();
         }
         let exits = &self.offerable(exits, true, Self::now());
-        self.attested(exits)
-            .0
+        rider_batch(&self.attested(exits).0, self.tx_cap)
             .into_iter()
             .filter_map(|r| {
                 let c = crate::exit_attest::claim(&r, exits, &self.reveals)?;
@@ -690,93 +889,118 @@ impl ExitSettler {
         // Ironwood first: it is the only pool that can pay a shielded address
         // (§17), so a shielded exit waits for Ironwood funds rather than being
         // silently dropped from an Orchard attempt.
+        // Too small ever to carry a fee share: never built, said once.
+        let mut small: BTreeSet<u32> = ready.iter().filter(|r| r.zatoshi <= ZIP317_MARGINAL_FEE).map(|r| r.index).collect();
+        // Held back for this pass only; parked if this pass builds.
+        let mut unproven = std::mem::take(&mut self.unproven);
         let mut attempt = None;
+        let mut not_built: Option<String> = None;
+        let mut spent = false;
+        let chain = self.chain;
         for pool in [ValuePool::Ironwood, ValuePool::Orchard] {
+            let mut budget = MAX_BUILDS_PER_PASS;
             let Ok(version) = env.bundle_version_for(pool) else {
                 continue;
             };
-            let (mut pay, mut cov): (Vec<Payment>, Vec<u32>) =
-                if version.default_flags().cross_address_enabled() {
-                    (
-                        ready.iter().map(|r| Payment::new(r.to, r.zatoshi)).collect(),
-                        ready.iter().map(|r| r.index).collect(),
-                    )
-                } else {
-                    ready
-                        .iter()
-                        .filter(|r| matches!(r.to, Destination::Transparent(_)))
-                        .map(|r| (Payment::new(r.to, r.zatoshi), r.index))
-                        .unzip()
-                };
-            if pay.is_empty() {
+            let queue: Vec<Payable> = ready
+                .iter()
+                .filter(|r| version.default_flags().cross_address_enabled() || matches!(r.to, Destination::Transparent(_)))
+                .filter(|r| !unproven.iter().any(|(u, _)| u.index == r.index))
+                .copied()
+                .collect();
+            if queue.is_empty() {
                 continue;
             }
-            let store = self
-                .notes
-                .of(pool)
-                .lock()
-                .map_err(|_| "note store poisoned".to_string())?;
-            // Build once to learn the fee, then take it from the exits it
-            // pays for — each its own share — so what leaves the vault equals
-            // what the ledger burned. Charging it to the vault instead would
-            // drift the balance below issuance, and the next solvency check
-            // would refuse. An exit that cannot cover its share is left out
-            // of this payment and said, never allowed to stop the others
-            // (VM-2, BR-3): one dust exit used to block every exit and
-            // every anchor carrying them.
-            let chain = self.chain;
-            let memo = |cov: &[u32]| {
-                let mut c = cov.to_vec();
-                c.sort();
-                c.dedup();
-                zyn_custody::memo::encode_exits(chain, &c)
+            // The fee comes out of the exits it pays for — each its own
+            // share — so what leaves the vault equals what the ledger burned.
+            // Charging it to the vault instead would drift the balance below
+            // issuance, and the next solvency check would refuse. An exit
+            // that cannot cover its share is left out and the payment filled
+            // from behind it (VM-2, BR-3): one dust exit used to block every
+            // exit and every anchor carrying them.
+            let priced = {
+                let store = self
+                    .notes
+                    .of(pool)
+                    .lock()
+                    .map_err(|_| "note store poisoned".to_string())?;
+                let (fvk, ovk) = (&self.fvk, &ovk);
+                price_payment(
+                    &queue,
+                    self.tx_cap,
+                    &mut budget,
+                    |batch, amounts| {
+                        let pay: Vec<Payment> = batch.iter().zip(amounts).map(|(r, z)| Payment::new(r.to, *z)).collect();
+                        let mut c: Vec<u32> = batch.iter().map(|r| r.index).collect();
+                        c.sort();
+                        c.dedup();
+                        let memo = zyn_custody::memo::encode_exits(chain, &c);
+                        payout::build_with_change_memo(&store, fvk, ovk.clone(), &pay, change_to, version, memo, rand::rngs::OsRng)
+                    },
+                    |b| b.fee,
+                )
             };
-            let probe = loop {
-                let probe = match payout::build_with_change_memo(
-                    &store, &self.fvk, ovk.clone(), &pay, change_to, version, memo(&cov), rand::rngs::OsRng,
-                ) {
-                    Ok(p) => p,
-                    Err(payout::PayoutError::Notes(_)) => break None,
-                    Err(e) => return Err(format!("cannot build payout: {e}")),
-                };
-                let amounts: Vec<u64> = pay.iter().map(|p| p.zatoshi).collect();
-                match share_fee(&amounts, probe.fee) {
-                    Ok(net) => {
-                        for (p, n) in pay.iter_mut().zip(net) {
-                            p.zatoshi = n;
-                        }
-                        break Some(probe);
+            match priced {
+                Priced::Ready { built, batch, refused, .. } => {
+                    self.warned_budget = false;
+                    self.warned_unsettled = false;
+                    // Refused alone while this payment built: the refusal is
+                    // the exit's, and a backoff and an alert answer it as a
+                    // custodian's would.
+                    for (exit, why) in refused.into_iter().chain(std::mem::take(&mut unproven)) {
+                        self.refused(&[(exit.index, exit.to)], &format!("the transaction builder refused it: {why}"), Self::now());
                     }
-                    Err(bad) => {
-                        for &i in bad.iter().rev() {
-                            eprintln!(
-                                "zyn-object-node: exit {} ({} zat) cannot cover its share of the {} zat network fee; left out of this payment",
-                                cov[i], pay[i].zatoshi, probe.fee
-                            );
-                            pay.remove(i);
-                            cov.remove(i);
-                        }
-                        if pay.is_empty() {
-                            break None;
-                        }
-                    }
-                }
-            };
-            if probe.is_none() {
-                continue;
-            }
-            match payout::build_with_change_memo(
-                &store, &self.fvk, ovk.clone(), &pay, change_to, version, memo(&cov), rand::rngs::OsRng,
-            ) {
-                Ok(p) => {
-                    attempt = Some((p, cov, version));
+                    attempt = Some((built, batch.iter().map(|r| r.index).collect::<Vec<u32>>(), version));
                     break;
                 }
-                Err(payout::PayoutError::Notes(_)) => continue,
-                Err(e) => return Err(format!("cannot build payout: {e}")),
+                Priced::Nothing { left_out, unsettled, builder } => {
+                    small.extend(left_out);
+                    if unsettled && !self.warned_unsettled {
+                        eprintln!("zyn-object-node: an exit payment's fee would not settle down to a single exit in the {pool:?} pool; trying the next pool");
+                        self.warned_unsettled = true;
+                    }
+                    if let Some(why) = builder {
+                        not_built.get_or_insert(format!("the {pool:?} pool built no exit payment: {why}"));
+                    }
+                }
+                Priced::BudgetSpent { refused } => {
+                    spent = true;
+                    for r in refused {
+                        if !unproven.iter().any(|(u, _)| u.index == r.0.index) {
+                            unproven.push(r);
+                        }
+                    }
+                    if !self.warned_budget {
+                        eprintln!("zyn-object-node: the exit pass used its {MAX_BUILDS_PER_PASS} builds in the {pool:?} pool without a payment; trying the next pool");
+                        self.warned_budget = true;
+                    }
+                }
             }
         }
+        let small: Vec<u32> = small.into_iter().collect();
+        if !small.is_empty() && small != self.warned_small {
+            eprintln!("zyn-object-node: exit(s) {small:?} cannot cover their share of the network fee; they wait, and the others are paid");
+            self.warned_small = small;
+        }
+        // Out of builds with exits refused and nothing built: they wait out
+        // the next pass, which shows whose the refusal was.
+        if attempt.is_none() && spent {
+            self.unproven = unproven;
+        }
         let Some((mut built, covers, version)) = attempt else {
+            // A suspect tried alone that no pool pays (too small for its
+            // share alone, or the notes are short) is no longer singled out:
+            // left a suspect, it would be tried alone every pass, and
+            // nothing behind it would be paid.
+            if let [only] = ready.as_slice() {
+                self.parking.suspects.remove(&only.index);
+            }
+            // The builder refused everything, with nothing built beside it:
+            // the pool's fault as likely as any exit's, so an error, as
+            // before, and no exit is parked for it.
+            if let Some(why) = not_built {
+                return Err(why);
+            }
             eprintln!(
                 "zyn-object-node: no pool can cover {} exit(s) yet; waiting",
                 ready.len()
@@ -1133,10 +1357,196 @@ mod tests {
         assert_eq!(share_fee(&[], 10_000), Ok(vec![]));
     }
 
+    // ---- Pricing one pool's payment (ported from object-ledger's audit of
+    // 27 Oct 2026, on this branch's share rule, which the custodians check).
+
+    fn ex(i: u32, z: u64) -> Payable {
+        Payable { index: i, zatoshi: z, to: to(i as u8) }
+    }
+
+    /// A stand-in builder: ZIP-317 at 5,000 zat an output plus one for
+    /// change, and a pool holding `held` zat. Returns the fee it came to.
+    fn zip317(held: u64) -> impl FnMut(&[Payable], &[u64]) -> Result<u64, payout::PayoutError> {
+        move |_batch, amounts| {
+            let needed: u64 = amounts.iter().sum::<u64>() + 5_000 * (amounts.len() as u64 + 1);
+            if needed > held {
+                return Err(payout::PayoutError::Notes(zyn_custody::notes::NoteError::Insufficient { held, needed }));
+            }
+            Ok(5_000 * (amounts.len() as u64 + 1).max(2))
+        }
+    }
+
+    fn indices(b: &[Payable]) -> Vec<u32> {
+        b.iter().map(|p| p.index).collect()
+    }
+
+    #[test]
+    fn exits_too_small_for_their_share_do_not_hold_the_oldest_places() {
+        // Eight exits of 6,000 zat first: a fee of 63,000 zat over eight is
+        // 7,875 each, more than any of them holds. Before, they filled every
+        // payment of eight and the 1 ZEC exits behind them were never paid.
+        let mut queue: Vec<Payable> = (0..8).map(|i| ex(i, 6_000)).collect();
+        queue.extend((8..11).map(|i| ex(i, 100_000_000)));
+        let mut budget = MAX_BUILDS_PER_PASS;
+        let fee = |_: &[Payable], a: &[u64]| -> Result<u64, payout::PayoutError> { Ok(7_000 * (a.len() as u64 + 1)) };
+        match price_payment(&queue, u64::MAX, &mut budget, fee, |f| *f) {
+            Priced::Ready { batch, net, .. } => {
+                assert_eq!(indices(&batch), vec![8, 9, 10], "the 1 ZEC exits are paid");
+                assert_eq!(net, share_fee(&[100_000_000; 3], 28_000).unwrap());
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn an_exit_no_larger_than_the_marginal_fee_costs_no_build() {
+        let queue = vec![ex(0, ZIP317_MARGINAL_FEE), ex(1, 1_000)];
+        let mut budget = MAX_BUILDS_PER_PASS;
+        let r = price_payment(&queue, u64::MAX, &mut budget, zip317(u64::MAX), |f| *f);
+        assert!(matches!(r, Priced::Nothing { .. }));
+        assert_eq!(budget, MAX_BUILDS_PER_PASS, "nothing was built");
+        // Nor does one ride an anchor.
+        assert!(pick(&queue, &BTreeSet::new(), MAX_EXITS_PER_PAYMENT, u64::MAX).is_empty());
+    }
+
+    #[test]
+    fn a_final_build_at_another_fee_is_shared_again_at_it() {
+        // At full amounts the notes match exactly and there is no change; at
+        // the shared amounts there is, one action more. The custodians take
+        // each share from the fee the transaction pays, so that is the one.
+        let queue = vec![ex(0, 1_000_000), ex(1, 1_000_000)];
+        let full = [1_000_000u64, 1_000_000];
+        let mut budget = MAX_BUILDS_PER_PASS;
+        let build = |_: &[Payable], a: &[u64]| -> Result<u64, payout::PayoutError> { Ok(if a == full { 10_000 } else { 15_000 }) };
+        match price_payment(&queue, u64::MAX, &mut budget, build, |f| *f) {
+            Priced::Ready { built, net, .. } => {
+                assert_eq!(built, 15_000);
+                assert_eq!(net, share_fee(&full, 15_000).unwrap());
+                assert_eq!(zyn_custody::exit_evidence::net_of_fee(&full, built), Some(net), "what the custodians compute");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_fee_that_never_settles_pays_nothing_and_stays_in_budget() {
+        let queue: Vec<Payable> = (0..4).map(|i| ex(i, 1_000_000)).collect();
+        let mut budget = MAX_BUILDS_PER_PASS;
+        let mut flip = false;
+        let build = |_: &[Payable], _: &[u64]| -> Result<u64, payout::PayoutError> {
+            flip = !flip;
+            Ok(if flip { 20_000 } else { 25_000 })
+        };
+        let r = price_payment(&queue, u64::MAX, &mut budget, build, |f| *f);
+        assert!(matches!(r, Priced::Nothing { unsettled: true, .. } | Priced::BudgetSpent { .. }), "{r:?}");
+    }
+
+    #[test]
+    fn a_pool_short_of_notes_pays_a_smaller_batch() {
+        // 2.5 ZEC held, four exits of 1 ZEC: the first two are paid.
+        let queue: Vec<Payable> = (0..4).map(|i| ex(i, 100_000_000)).collect();
+        let mut budget = MAX_BUILDS_PER_PASS;
+        match price_payment(&queue, u64::MAX, &mut budget, zip317(250_000_000), |f| *f) {
+            Priced::Ready { batch, .. } => assert_eq!(indices(&batch), vec![0, 1]),
+            other => panic!("{other:?}"),
+        }
+        // Short of even one: nothing from this pool, and no error.
+        let mut budget = MAX_BUILDS_PER_PASS;
+        assert!(matches!(price_payment(&queue, u64::MAX, &mut budget, zip317(1_000), |f| *f), Priced::Nothing { .. }));
+    }
+
+    #[test]
+    fn an_exit_the_builder_refuses_is_handed_back_alone() {
+        // Exit 2 is one the builder will not take; it used to fail every
+        // pass for every exit ("cannot build payout").
+        let queue = vec![ex(2, 1_000_000), ex(3, 1_000_000), ex(4, 1_000_000)];
+        let refuse = |b: &[Payable], a: &[u64]| -> Result<u64, payout::PayoutError> {
+            if b.iter().any(|p| p.index == 2) {
+                return Err(payout::PayoutError::Build("no".into()));
+            }
+            zip317(u64::MAX)(b, a)
+        };
+        let mut budget = MAX_BUILDS_PER_PASS;
+        match price_payment(&queue, u64::MAX, &mut budget, refuse, |f| *f) {
+            Priced::Ready { batch, refused, .. } => {
+                assert_eq!(indices(&batch), vec![3, 4], "the others are paid in the same pass");
+                assert_eq!(refused.iter().map(|(p, _)| p.index).collect::<Vec<_>>(), vec![2], "and exit 2 goes to the parking");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn refused_exits_are_handed_on_when_the_budget_runs_out() {
+        // Refused exits at the head can cost every build of the pass (here
+        // ten builds find three of them: 4 + 3 + 3). They come back with
+        // BudgetSpent, so the next pass goes without them and builds.
+        let queue: Vec<Payable> = (0..8).map(|i| ex(i, 1_000_000)).collect();
+        let refuse = |b: &[Payable], a: &[u64]| -> Result<u64, payout::PayoutError> {
+            if b.iter().any(|p| p.index < 4) {
+                return Err(payout::PayoutError::Build("no".into()));
+            }
+            zip317(u64::MAX)(b, a)
+        };
+        let mut budget = 10;
+        match price_payment(&queue, u64::MAX, &mut budget, refuse, |f| *f) {
+            Priced::BudgetSpent { refused } => assert_eq!(refused.iter().map(|(p, _)| p.index).collect::<Vec<_>>(), vec![0, 1, 2]),
+            other => panic!("{other:?}"),
+        }
+        let mut budget = 10;
+        match price_payment(&queue[3..], u64::MAX, &mut budget, refuse, |f| *f) {
+            Priced::Ready { batch, refused, .. } => {
+                assert_eq!(indices(&batch), vec![4, 5, 6, 7]);
+                assert_eq!(refused.iter().map(|(p, _)| p.index).collect::<Vec<_>>(), vec![3]);
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_builder_that_refuses_every_exit_parks_none_of_them() {
+        // A note store out of step refuses everything: that is the pool, not
+        // the oldest exit, and parking exits for it would keep them back for
+        // hours after it recovers.
+        let queue = vec![ex(2, 1_000_000), ex(3, 1_000_000)];
+        let mut budget = MAX_BUILDS_PER_PASS;
+        let broken = |_: &[Payable], _: &[u64]| -> Result<u64, payout::PayoutError> { Err(payout::PayoutError::Build("anchor mismatch".into())) };
+        match price_payment(&queue, u64::MAX, &mut budget, broken, |f| *f) {
+            Priced::Nothing { builder: Some(why), left_out, .. } => {
+                assert!(why.contains("anchor mismatch"));
+                assert!(left_out.is_empty(), "refused exits are not reported as too small");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn riders_that_cannot_cover_the_least_fee_give_their_places_away() {
+        // Eight transparent riders of 6,000 zat: the least an anchor with
+        // them costs is 5,000 x (8 + 2) = 50,000 zat, 6,250 each, more than
+        // any of them holds. The exits of 1 ZEC behind them ride instead.
+        let mut ready: Vec<Payable> = (0..8).map(|i| ex(i, 6_000)).collect();
+        ready.extend((8..10).map(|i| ex(i, 100_000_000)));
+        assert_eq!(indices(&rider_batch(&ready, u64::MAX)), vec![8, 9]);
+        let only_small: Vec<Payable> = (0..3).map(|i| ex(i, 6_000)).collect();
+        assert!(rider_batch(&only_small, u64::MAX).is_empty());
+        let fine: Vec<Payable> = (0..8).map(|i| ex(i, 1_000_000)).collect();
+        assert_eq!(rider_batch(&fine, u64::MAX).len(), 8);
+    }
+
+    #[test]
+    fn the_build_budget_ends_the_pass() {
+        let queue: Vec<Payable> = (0..8).map(|i| ex(i, 1_000_000)).collect();
+        let mut budget = 1;
+        let r = price_payment(&queue, u64::MAX, &mut budget, zip317(u64::MAX), |f| *f);
+        assert!(matches!(r, Priced::BudgetSpent { .. }));
+        assert_eq!(budget, 0);
+    }
+
     /// The queue is unbounded; one payment is not.
     #[test]
     fn a_payment_carries_at_most_eight_exits() {
-        let exits: Vec<PendingExit> = (0..20).map(|i| pending(ZEC, 1, [i as u8; 32])).collect();
+        let exits: Vec<PendingExit> = (0..20).map(|i| pending(ZEC, 100_000, [i as u8; 32])).collect();
         let reveals: Vec<Reveal> = (0..20u8).map(|i| reveal(i, i)).collect();
         let exits: Vec<PendingExit> = exits
             .into_iter()
