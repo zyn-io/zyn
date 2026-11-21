@@ -857,7 +857,7 @@ phase1() {
       pub=$(rsh "$h" "$R_KEYGEN" "$STAGE/zyn-standby" "$key" "$(kv user "$info")" | sed -n 's/^PUB //p')
       grep -qE '^[0-9a-f]{64}$' <<<"$pub" || fail_phase "no attest public key from $h"
     fi
-    mut "$h" "make $dir for $u" "$R_MKDIR_OWNED" "$dir" "$(kv user "$info")" || fail_phase "cannot make $dir on $h"
+    mut "$h" "make $dir for $u, writable to it" "$R_MKDIR_OWNED" "$dir" "$(kv user "$info")" "$u" || fail_phase "cannot make $dir on $h"
     t=$(host_now "$h") || fail_phase "cannot read the clock of $h"
     apply_unit "$h" "$u" "$(bin_path "$h" zyn-object-replica)" "following sequencer handoffs && attesting chain $CHAIN's unpaid exits as replica $pub" \
       "DISAGREES|no ZYN_FENCE_KEYS|attestation not written|attestation not published" 120 \

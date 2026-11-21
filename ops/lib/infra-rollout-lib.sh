@@ -910,9 +910,18 @@ REMOTE
 IFS= read -r -d '' R_MKDIR_OWNED <<'REMOTE' || true
 # zyn-rollout:mkdir-owned
 set -eu
-dir=$1 user=${2:-root}
+dir=$1 user=${2:-root} unit=${3:-}
 [ -n "$user" ] || user=root
 install -d -m 700 -o "$user" "$dir"
+# A unit under ProtectSystem=strict (the testnet replica, 21 Nov 2026) sees
+# everything outside its ReadWritePaths read-only: name the new directory there.
+if [ -n "$unit" ]; then
+  d=/etc/systemd/system/$unit.service.d
+  install -d -m 755 "$d"
+  printf '[Service]\nReadWritePaths=%s\n' "$dir" > "$d/zyn-rollout-writable.conf"
+  systemctl daemon-reload
+  echo "OK $unit may write $dir"
+fi
 echo "OK $dir"
 REMOTE
 
