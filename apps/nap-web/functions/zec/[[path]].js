@@ -53,7 +53,8 @@ export async function onRequest({ request, env, params }) {
   if (!base) return text('no block server configured', 503);
 
   const rest = Array.isArray(params.path) ? params.path.join('/') : (params.path || '');
-  const upstream = ROUTES[rest];
+  // Own routes only: `constructor` or `__proto__` is not a network (NAP-8).
+  const upstream = Object.hasOwn(ROUTES, rest) ? ROUTES[rest] : undefined;
   if (upstream === undefined) return text('no such network', 404);
 
   if (request.method === 'OPTIONS') return new Response(null, { status: 204 });

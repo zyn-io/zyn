@@ -14,7 +14,7 @@
 // extensions from the command line). Build first: `npm run build` in
 // apps/extension.
 import { chromium } from 'playwright-core';
-import { unlockNap } from './unlock.mjs';
+import { unlockNap, signAll } from './unlock.mjs';
 import { createServer } from 'node:http';
 import { readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
@@ -120,6 +120,7 @@ try {
     ok(/Lend SOL\.zy/.test(approval) && approval.includes(`${process.env.LEND_AMOUNT || '0.002'} SOL.zy`), `the supply is approved in the extension's window: ${approval.slice(0, 110)}…`);
     await win.screenshot({ path: `${S}/ext-lend-approve.png` });
     await win.click('#yes');
+    ok((await signAll(win)).every((c) => /Sign: /.test(c)), 'Nap showed the signed fields before signing');
     const lent = await answer();
     ok(/^[0-9a-f]{64}$/.test(lent.source || ''), `signed in the extension and lent (${String(lent.source || lent.error).slice(0, 16)}…)`);
   }
@@ -131,6 +132,7 @@ try {
     ok((!process.env.IN || approval.includes(`Swap ${process.env.IN} for ${process.env.OUT}`)) && approval.toLowerCase().includes(new URL(SITE).host.toLowerCase()), `the swap is approved in Nap's window: ${approval.slice(0, 110)}…`);
     await win.screenshot({ path: `${S}/ext-approve.png` });
     await win.click('#yes');
+    ok((await signAll(win)).every((c) => /Sign: /.test(c)), 'Nap showed the signed fields before signing');
     const placed = await answer();
     ok(/^[0-9a-f]{64}$/.test(placed.order || ''), `signed in the extension and placed (${String(placed.order || placed.error).slice(0, 16)}…)`);
     let got = 0;

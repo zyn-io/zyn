@@ -31,7 +31,7 @@ test('a restore finds claims far past the old lookahead and keeps the count', as
   const { deriveIdentity } = await import('../src/core.js');
   const ledger = await import('../src/ledger.js');
   const id = deriveIdentity(`${'abandon '.repeat(23)}art`, '', 0);
-  const config = { rpcUrl: 'http://node.test/rpc', chain: 212 };
+  const config = { rpcUrl: 'https://node.test/rpc', chain: 212 };
   // The chain still owes this wallet one claim, from its 151st trade.
   const owed = ledger.claimSources(id, 151, 150)[0];
   const seen = [];

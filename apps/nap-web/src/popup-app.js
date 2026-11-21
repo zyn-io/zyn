@@ -17,7 +17,7 @@ import { deriveCollectionAccount, deriveIdentity, forgetIdentity, newMnemonic, o
 import { deriveZecKeys, stopZec, ZecAccount } from './zec/client.js';
 import { IN_APP } from './origin.js';
 import { parsePaymentRequest } from './zip321.js';
-import { activity, bridgesOf, chooseNetwork, claimDeposits, collectOwed, depositAddress, loadConfig, loadPocket, loadPrices, logActivity, payOnZyn, resolveRecipient, revealBridgeExits, revealExits, usdText, withdrawZec } from './pocket.js';
+import { activity, bridgesOf, chooseNetwork, claimDeposits, collectOwed, depositAddress, loadConfig, loadPocket, loadPrices, logActivity, payOnZyn, resolveRecipient, revealBridgeExits, revealExits, usdText, withdrawZec, zecWithdrawQuote } from './pocket.js';
 import { artOn, caveLink, fillArt, setArtOn } from './items.js';
 import { appsFor } from './apps.js';
 import { endSession, loadSession, saveSession } from './session.js';
@@ -828,7 +828,10 @@ function sendForm(opt, prefill = {}) {
         const amount = item ? WAD : parseAmount(amountText.replace(/,/g, ''));
         if (amount > opt.have) throw new Error('More than this wallet holds');
         const r = await resolveRecipient(config, identity, to, { isZec: opt.isZec, isItem: item });
-        review(opt, { to: r.to || r.external, amount, amountText: item ? '1 item' : wadText(amount, 18), route: r.external ? 'withdraw' : 'zyn', viaAddress: !!(r.to && !/^[0-9a-f]{64}$/i.test(to)), typed: to });
+        const amountShown = item ? '1 item' : wadText(amount, 18);
+        // A withdrawal's fee is read once, shown, and signed as shown (RED-WEB-2).
+        const quote = r.external ? await zecWithdrawQuote(config, amountShown) : null;
+        review(opt, { to: r.to || r.external, amount, amountText: amountShown, route: r.external ? 'withdraw' : 'zyn', viaAddress: !!(r.to && !/^[0-9a-f]{64}$/i.test(to)), typed: to, quote });
       }
     } catch (x) { err.textContent = x.message; err.classList.add('bad'); }
     button.disabled = false;
@@ -841,18 +844,33 @@ function review(opt, p) {
     ? 'Proving takes about half a minute. Keep this window open until it is sent — closing it cancels, and nothing leaves.'
     : p.route === 'withdraw'
       ? 'Leaves Zyn as a withdrawal: the bridge fee is added, the Zcash fee comes out of the amount, and the vault pays once two custodians sign.'
-      : `Paid privately on Zyn${p.viaAddress ? ' — that Zcash address belongs to a Zyn account' : ''}. Nothing on chain names either of you.`;
+      : `Paid privately on Zyn${p.viaAddress ? '. Zyn says that Zcash address is this account\'s; check it is who you mean' : ''}. Nothing on chain names either of you.`;
   const s = screen('Review', `
     <div class="big-amount"><b>${esc(p.amountText)}</b><span>${esc(opt.kind === 'item' ? opt.symbol : opt.symbol)}</span></div>
     <div class="review">
-      <span>To</span><b class="mono">${esc(short(p.to, 12, 10))}</b>
+      ${p.viaAddress
+    ? `<span>To</span><b class="mono">${esc(short(p.typed, 12, 10))}</b><span>Zyn account</span><b class="mono">${esc(short(p.to, 10, 6))}</b>`
+    : `<span>To</span><b class="mono">${esc(short(p.to, 12, 10))}</b>`}
       <span>Network</span><b>${esc(where)}</b>
+      ${p.quote ? `<span>Bridge fee</span><b>${esc(`${wadText(p.quote.fee, 18)} ZEC (${p.quote.text})`)}</b><span>Leaves this wallet</span><b>${esc(`${wadText(p.quote.total, 18)} ZEC in apps`)}</b>` : ''}
       ${p.memo ? `<span>Memo</span><b>${esc(p.memo.slice(0, 80))}</b>` : ''}
       <span>From</span><b>Account ${identity.accountIndex + 1}</b>
     </div>
     <p class="hint">${esc(note)} It cannot be undone.</p>
-    <p class="hint" id="v-state" role="status"></p>`, '<button class="btn" id="v-go">Confirm and send</button><button class="btn ghost" id="v-cancel">Cancel</button>');
+    <p class="hint" id="v-state" role="status"></p>`, `<button class="btn" id="v-go">Confirm and send</button>${p.viaAddress && opt.isZec ? '<button class="btn ghost" id="v-zcash">Pay on Zcash instead</button>' : ''}<button class="btn ghost" id="v-cancel">Cancel</button>`);
   $('#v-cancel', s).onclick = () => pop.querySelectorAll('.screen').forEach((x) => x.remove());
+  // The account behind a Zcash address is the node's word (NAP-2): the
+  // holder can always pay the address itself, as a withdrawal.
+  const onZcash = $('#v-zcash', s);
+  if (onZcash) {
+    onZcash.onclick = async () => {
+      onZcash.disabled = true;
+      try {
+        const quote = await zecWithdrawQuote(config, p.amountText.replace(/,/g, ''));
+        s.remove(); review(opt, { ...p, to: p.typed, route: 'withdraw', viaAddress: false, quote });
+      } catch (x) { $('#v-state', s).textContent = x.message; onZcash.disabled = false; }
+    };
+  }
   $('#v-go', s).onclick = async () => {
     const go = $('#v-go', s), state = $('#v-state', s);
     go.disabled = true; $('#v-cancel', s).disabled = true; $('#s-back', s).disabled = true;
@@ -867,7 +885,7 @@ function review(opt, p) {
         logActivity(config, identity, { kind: 'out', title: 'Sent ZEC', symbol: 'ZEC', amount: `−${p.amountText}`, to: p.to, tx: zecView.txid });
       } else if (p.route === 'withdraw') {
         go.textContent = 'Signing…';
-        await withdrawZec(config, identity, pocket.held, p.to, p.amountText.replace(/,/g, ''));
+        await withdrawZec(config, identity, pocket.held, p.to, p.amountText.replace(/,/g, ''), p.quote?.bps);
         logActivity(config, identity, { kind: 'out', title: 'Withdrew to Zcash', symbol: 'ZEC', amount: `−${p.amountText}`, to: p.to });
       } else {
         go.textContent = 'Signing…';
@@ -882,6 +900,8 @@ function review(opt, p) {
       if (g !== generation) return;
       state.textContent = x.message; state.classList.add('bad');
       go.disabled = false; go.textContent = 'Try again'; $('#v-cancel', s).disabled = false; $('#s-back', s).disabled = false;
+      // A fee that moved since this review is reviewed again, never retried.
+      if (x.code === 'FEE_CHANGED') { go.disabled = true; go.textContent = 'Go back to review'; }
     }
   };
 }

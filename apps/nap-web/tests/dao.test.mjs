@@ -12,7 +12,7 @@ const { deriveIdentity } = await import('../src/core.js');
 
 const CONFIG = JSON.parse(readFileSync(new URL('../public/config.json', import.meta.url), 'utf8'));
 const testnet = CONFIG.networks.find((n) => n.id === 'testnet');
-const ctx = { config: { ...testnet, rpcUrl: 'http://chain.test/' }, identity: deriveIdentity('abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon art') };
+const ctx = { config: { ...testnet, rpcUrl: 'https://chain.test/' }, identity: deriveIdentity('abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon art') };
 const CAVE_Z = '024277b607ce4edbf78fe2855aba562096d00264729168bd0ddea71bdf5b5f1e';
 
 let dao = null;
@@ -62,4 +62,28 @@ test('a vote on a Zyn proposal says what the team\'s vote weighs and whether it 
   assert.match(src, /can veto, not pass/);
   assert.match(src, /% of the tally/);
   assert.match(src, /\['Team vote', `\$\{teamRule\(dao\.zyn\)\}; so far/);
+});
+
+// NAP-6: the chain holds only a proposal's text hash. A card that showed the
+// hash let a site describe proposal #N as anything it liked; now the card
+// shows the words when the site hands them over and they hash to what the
+// chain holds, and says plainly that it cannot show them otherwise.
+test('a vote card shows the proposal\'s text only when it matches the chain\'s hash, and is marked danger when it cannot', async () => {
+  const { proposalText } = await import('../src/connect-ops.js');
+  const { sha256 } = await import('@noble/hashes/sha2.js');
+  const words = 'Fund a second replica in Singapore for six months.';
+  const h = Buffer.from(sha256(new TextEncoder().encode(words))).toString('hex');
+  assert.deepEqual(proposalText(h, words), { text: words, danger: false });
+  for (const wrong of [undefined, '', 'Pay the treasury to the team.', `${words} `, 42]) {
+    const shown = proposalText(h, wrong);
+    assert.match(shown.text, /Nap cannot show this proposal's text/);
+    assert.equal(shown.danger, true);
+  }
+  // The vote card is drawn from it, with the site's `text`, and marked to match.
+  const src = readFileSync(new URL('../src/connect-ops.js', import.meta.url), 'utf8');
+  const voteSrc = src.slice(src.indexOf('  zyn_daoVote: {'), src.indexOf('run: async', src.indexOf('  zyn_daoVote: {')));
+  assert.match(voteSrc, /const shown = proposalText\(prop\.text, p\.text\);/);
+  assert.match(voteSrc, /danger: shown\.danger,/);
+  assert.match(voteSrc, /\['Text', shown\.text\]/);
+  assert.doesNotMatch(voteSrc, /hash \$\{prop\.text/);
 });

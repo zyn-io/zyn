@@ -14,7 +14,8 @@ const ASSETS = '0xf8a80dc8';
 
 export async function onRequest({ request, params }) {
   const rest = Array.isArray(params.path) ? params.path.join('/') : (params.path || '');
-  const upstream = ROUTES[rest];
+  // Own routes only: `constructor` or `__proto__` is not a chain (NAP-8).
+  const upstream = Object.hasOwn(ROUTES, rest) ? ROUTES[rest] : undefined;
   if (!upstream) return json({ error: 'no such chain' }, 404);
   if (request.method === 'OPTIONS') return new Response(null, { status: 204 });
   if (request.method !== 'POST') return new Response('method not allowed', { status: 405, headers: { allow: 'POST' } });

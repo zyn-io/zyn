@@ -4,15 +4,16 @@ import { objectCall, registerIntent } from './object.js';
 import { call, loadPayments, loadSchedulesById, submitIntent } from './ledger.js';
 import { submitPayCancel, submitPayTopUp } from './connect-ops.js';
 import { cancelCard, cancelClaimId, cancelReturn, EMPTY_PAYMENTS, paymentRow, paymentsView, returnedRow, topUpReview } from './pay.js';
-import { activity, bridgesOf, claimDeposits, collectOwed, depositAddress, loadPocket, loadPrices, logActivity, payOnZyn, resolveRecipient, revealBridgeExits, revealExits, usdText, withdrawZec } from './pocket.js';
+import { activity, bridgesOf, claimDeposits, collectOwed, depositAddress, loadPocket, loadPrices, logActivity, payOnZyn, resolveRecipient, revealBridgeExits, revealExits, usdText, withdrawZec, zecWithdrawQuote } from './pocket.js';
 import { artOn, caveLink, fillArt, forgetArt, setArtOn } from './items.js';
 import { appsFor } from './apps.js';
-import { checkedEpoch, deriveCollectionAccount, deriveIdentity, forgetIdentity, hex, newMnemonic, openSealedWallet, parseAmount, rpc, sealWallet, unhex, WAD } from './core.js';
+import { checkedEpoch, clockedEpoch, deriveCollectionAccount, deriveIdentity, forgetIdentity, hex, newMnemonic, openSealedWallet, parseAmount, rpc, sealWallet, unhex, WAD } from './core.js';
 import { deriveZecKeys, stopZec, ZecAccount } from './zec/client.js';
 import { parsePaymentRequest } from './zip321.js';
 import { endpoint, IN_APP, IN_EXTENSION, IN_POPUP } from './origin.js';
 import { endSession, hasSession, loadSession, peekSession, saveSession, touchSession } from './session.js';
 import { installTips, tip } from './tip.js';
+import { bindOffline, offlineSection } from './offline-view.js';
 import './styles.css';
 import './moved-banner.js';
 
@@ -442,7 +443,9 @@ async function openKept(password) {
 
 /// The wallet's views. One shows at a time; the rail switches them (a wallet,
 /// not one long page of everything — 9 Oct 2026).
-const VIEWS = [['home', 'Home'], ['zec', 'Zcash'], ['apps', 'Apps'], ['payments', 'Payments'], ['activity', 'Activity'], ['settings', 'Settings']];
+const VIEWS = [['home', 'Home'], ['zec', 'Zcash'], ['apps', 'Apps'], ['payments', 'Payments'], ['offline', 'Offline payments'], ['activity', 'Activity'], ['settings', 'Settings']];
+/// The Offline payments view, once bound: which notes are locked to a witness.
+let offline = null;
 let currentView = 'home';
 
 function wallet(message = '') {
@@ -478,6 +481,7 @@ function wallet(message = '') {
         <section class="activity"><div class="section-title"><h2>Schedules</h2><span id="pay-count">—</span></div><ul class="pay-list" id="pay-list"><li class="zec-empty">Reading…</li></ul></section>
         <section class="activity" id="pay-returned" hidden><div class="section-title"><h2>Coming back</h2></div><ul class="log" id="pay-returned-list"></ul></section>
       </div>
+      <div data-view="offline" hidden>${offlineSection()}</div>
       <div data-view="activity" hidden>
         <section class="activity" id="activity"><div class="section-title"><h2>Activity</h2><span>this device</span></div><ul class="log" id="log"></ul></section>
       </div>
@@ -497,7 +501,9 @@ function wallet(message = '') {
   // Reviewed like every other send: the first press shows what goes where,
   // the second sends it; changing either field starts over.
   const withdrawGo = root.querySelector('#withdraw-go');
-  const disarmWithdraw = () => { delete withdrawGo.dataset.armed; withdrawGo.innerHTML = 'Withdraw <span>→</span>'; };
+  // The fee shown when the withdrawal is armed is the one signed (RED-WEB-2).
+  let withdrawQuote = null;
+  const disarmWithdraw = () => { delete withdrawGo.dataset.armed; withdrawQuote = null; withdrawGo.innerHTML = 'Withdraw <span>→</span>'; };
   root.querySelectorAll('#withdraw-to, #withdraw-amount').forEach((el) => el.addEventListener('input', disarmWithdraw));
   root.querySelector('#withdraw-form').addEventListener('submit', async (e) => {
     e.preventDefault();
@@ -511,12 +517,14 @@ function wallet(message = '') {
       parseAmount(amount);
       if (!pocket) throw new Error('Still reading your balances; try again in a moment.');
       if (!button.dataset.armed) {
+        const quote = await zecWithdrawQuote(config, amount);
+        withdrawQuote = quote;
         button.dataset.armed = '1';
         button.innerHTML = `Confirm: withdraw ${escapeHtml(amount)} ZEC <span>→</span>`;
-        note(`To ${short(to)}. The bridge fee is added on top and the Zcash network fee comes out of the amount.`);
+        note(`To ${short(to)}. Bridge fee ${wadText(quote.fee)} ZEC (${quote.text}), so ${wadText(quote.total)} ZEC in apps leaves this wallet. The Zcash network fee comes out of the amount.`);
         return;
       }
-      await withdrawZec(config, identity, await freshHeld(), to, amount);
+      await withdrawZec(config, identity, await freshHeld(), to, amount, withdrawQuote?.bps);
       pocketStale = true;
       logActivity(config, identity, { kind: 'out', title: 'Withdrew to Zcash', symbol: 'ZEC', amount: `−${amount}`, to });
       renderActivity();
@@ -570,6 +578,17 @@ function wallet(message = '') {
   renderActivity();
   renderPay();
   bindZec();
+  offline = bindOffline({
+    config, identity, root, storage: localStorage, note, freshHeld, parseAmount, wadText,
+    copy: copyText,
+    status: async () => ({ epoch: clockedEpoch(await rpc(config.rpcUrl, 'zyn_status'), config.chain, config.epochCheckpoint ? { checkpoint: config.epochCheckpoint } : {}) }),
+    submitIntent: (bytes) => submitIntent(config, identity, bytes),
+    // An exact note for Lock: that much ZEC to this wallet itself, as one note.
+    split: async (amount) => {
+      await payOnZyn(config, identity, await freshHeld(), config.zecAsset, amount, identity.accountHex);
+      pocketStale = true;
+    },
+  });
   root.querySelector('#claim')?.addEventListener('click', claimGift);
   root.querySelector('#attend')?.addEventListener('click', collectCertificate);
 }
@@ -1020,7 +1039,10 @@ async function freshHeld() {
     renderCoins(); renderItems(); renderWorth();
   }
   if (!pocket?.held) throw new Error('Still reading your balances; try again in a moment.');
-  return pocket.held;
+  // A note locked to a witness moves only through it: an ordinary send
+  // would be refused by the chain.
+  const locked = offline?.lockedCommitments() || new Set();
+  return pocket.held.filter((h) => !locked.has(h.commitment));
 }
 
 async function refresh(announce = true) {
@@ -1233,6 +1255,11 @@ const shownSymbol = (coin) => (coin.asset === config.zecAsset ? 'ZEC in apps' : 
 function openObjectSend(coin) {
   const current = generation;
   let reviewed = null;
+  // A withdrawal's fee as the review showed it, and as it is signed (RED-WEB-2).
+  let quote = null;
+  // The holder chose to pay a Zcash address on Zcash, not the account Zyn
+  // says it belongs to (NAP-2).
+  let onZcash = false;
   const dialog = root.querySelector('#send-dialog');
   const isItem = coin.item;
   const isZec = coin.asset === config.zecAsset;
@@ -1250,10 +1277,12 @@ function openObjectSend(coin) {
       if (amount > coin.amount) throw new Error('More than this wallet holds');
       // Who this is, decided before anything is signed: a Zyn account, a
       // Zcash address that belongs to one, or a Zcash address outside Zyn.
-      const { to, external } = await resolveRecipient(config, identity, raw, { isZec, isItem });
+      const { to, external, via } = await resolveRecipient(config, identity, raw, { isZec, isItem, onZcash });
       if (generation !== current) return;
       const key = `${to || external}:${amount}`;
       if (!reviewed) {
+        quote = external ? await zecWithdrawQuote(config, amountText) : null;
+        if (generation !== current) return;
         reviewed = key;
         dialog.querySelectorAll('input').forEach((el) => { el.readOnly = true; });
         button.textContent = external
@@ -1261,14 +1290,24 @@ function openObjectSend(coin) {
           : `Confirm: send ${isItem ? 'the item' : `${wadText(amount)} ${shownSymbol(coin)}`}`;
         button.disabled = false;
         error.textContent = external
-          ? 'An outside Zcash address: this leaves Zyn as a withdrawal. The bridge fee is added and the Zcash network fee comes out of it.'
-          : `Paying account ${to.slice(0, 10)}…${to.slice(-6)} privately. Close to edit.`;
+          ? `An outside Zcash address: this leaves Zyn as a withdrawal. Bridge fee ${wadText(quote.fee)} ZEC (${quote.text}), so ${wadText(quote.total)} ZEC in apps leaves this wallet; the Zcash network fee comes out of the amount.`
+          : via
+            ? `Zyn says ${via.slice(0, 12)}…${via.slice(-8)} is account ${to.slice(0, 10)}…${to.slice(-6)}'s address: paid privately on Zyn. Check it is who you mean. Close to edit.`
+            : `Paying account ${to.slice(0, 10)}…${to.slice(-6)} privately. Close to edit.`;
+        // The account behind an address is the node's word: ZEC can always
+        // go to the address itself instead, as a withdrawal.
+        if (via && isZec) {
+          const instead = document.createElement('button');
+          instead.type = 'button'; instead.className = 'quiet'; instead.textContent = 'Pay on Zcash instead';
+          instead.onclick = () => { onZcash = true; reviewed = null; instead.remove(); dialog.querySelector('form').requestSubmit(); };
+          button.after(instead);
+        }
         return;
       }
       if (key !== reviewed) throw new Error('Details changed; close and review again');
       const held = await freshHeld();
       if (external) {
-        await withdrawZec(config, identity, held, external, amountText);
+        await withdrawZec(config, identity, held, external, amountText, quote?.bps);
         pocketStale = true;
         logActivity(config, identity, { kind: 'out', title: 'Withdrew to Zcash', symbol: 'ZEC', amount: `−${wadText(amount)}`, to: external });
         renderActivity();
@@ -1288,6 +1327,8 @@ function openObjectSend(coin) {
       refresh(false);
     } catch (e) {
       if (generation !== current) return;
+      // A fee that moved since the review is reviewed again, never retried.
+      if (e.code === 'FEE_CHANGED') { reviewed = null; quote = null; button.textContent = 'Review again'; }
       error.textContent = e.message;
       button.disabled = false;
     }

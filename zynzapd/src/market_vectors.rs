@@ -490,6 +490,24 @@ fn sale_vectors(input: &[([u8; 32], [u8; 32])]) -> Vec<(&'static str, String)> {
     ]
 }
 
+use zcash_protocol::consensus::Network;
+
+// The addresses behind the `exit_zcash_*` vectors, repeated in the fixture.
+// t1/t3 are twenty bytes of 0x11/0x22 behind mainnet's prefixes; the u1 is
+// the mainnet vault's; the testnet pair are the custody tests' own.
+pub const ZCASH_T1: &str = "t1KRqwQhktLV4BjbNLiuH6pb3AMoszZKcQB";
+pub const ZCASH_T3: &str = "t3Mg6o2UpMFVtrzqGs7f2VTS6DaiPnFT5rL";
+pub const ZCASH_U1: &str = "u1kc38pww6c8ahz0z20g9kv9s7afrc2npmr8s6nngw00qufveq43q5m2vh8u7wxpaltl0vjs7etr7y7d0pcm5dtc24pqhu5qfe5cwtyc2u";
+pub const ZCASH_TM: &str = "tmAMWUnnjjpM7TDb81PykSxGJpThsw453ND";
+pub const ZCASH_UTEST: &str = "utest1h6sfz7alnztp0vst6u0s8sxj9zhzrv5s7qjy5897qcdse75epp43x4uus90naxaea973q22nshuggyywujdj5zulckj2vppz85x2t407";
+
+/// `address ‖ " " ‖ commitment`, salted with `NONCE`: what the vault checks a
+/// reveal against, from the custodians' own parser.
+fn zcash_exit(address: &str, network: Network) -> String {
+    let d = crate::settle::parse_destination(address, network).expect("a payable vector address");
+    format!("{} {}", address, hex(&crate::settle::zcash_commitment(&d, &NONCE)))
+}
+
 /// Bridged assets beside ZEC (§146): ids from public facts, the deposit
 /// commitment and its key, the claim, and an exit's destination commitment.
 fn bridge_vectors() -> Vec<(&'static str, String)> {
@@ -504,6 +522,13 @@ fn bridge_vectors() -> Vec<(&'static str, String)> {
         ("deposit_commitment", hex(&com)),
         ("deposit_key", hex(&deposit_key(&com, &sol))),
         ("exit_commitment_evm", hex(&zyn_vm::eip712::keccak(&[&[0x11; 20][..], &NONCE[..]]))),
+        // A ZEC exit's destination, which the browser now computes itself
+        // (NAP-1): one address of each kind the vault pays, on each network.
+        ("exit_zcash_t1", zcash_exit(ZCASH_T1, Network::MainNetwork)),
+        ("exit_zcash_t3", zcash_exit(ZCASH_T3, Network::MainNetwork)),
+        ("exit_zcash_u1", zcash_exit(ZCASH_U1, Network::MainNetwork)),
+        ("exit_zcash_tm", zcash_exit(ZCASH_TM, Network::TestNetwork)),
+        ("exit_zcash_utest", zcash_exit(ZCASH_UTEST, Network::TestNetwork)),
         (
             "claim_deposit",
             hex(&ObjectVm::encode_intent(&Op::ClaimDeposit { owner: OWNER, program: program::claim(), secret: NONCE, asset: sol, output: out })),

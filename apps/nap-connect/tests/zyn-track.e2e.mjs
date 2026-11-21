@@ -11,7 +11,7 @@
 //   MEMBER_PHRASE=<file> TEAM_KEY=<file> TEAM_VOTE=<zyn-team-vote binary> \
 //   SITE=http://localhost:8788 NAP=http://localhost:5173  node tests/zyn-track.e2e.mjs
 import { chromium } from 'playwright-core';
-import { unlockNap } from './unlock.mjs';
+import { unlockNap, signAll } from './unlock.mjs';
 import { readFileSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 
@@ -83,6 +83,7 @@ await page.click('#prop-send');
 const card = await approve(/Zyn proposal/);
 ok(/can veto, not pass/.test(card), 'Nap\'s card says the team can veto, not pass');
 await nap.click('#yes');
+ok((await signAll(nap)).every((c) => /Sign: /.test(c)), 'Nap showed the signed fields before signing');
 const mine = await until('the Zyn proposal on the chain', async () => {
   const d = await rpc('zyn_dao', { collection: CAVE_Z });
   return d.proposals.find((p) => !known.has(p.id)) || null;
@@ -97,6 +98,7 @@ ok(/Zyn · the team can veto, not pass · team has not voted/.test(await page.te
 await page.click(`[data-vote="yes"][data-p="${mine.id}"]`);
 await approve(new RegExp(`Vote yes on Zyn proposal #${mine.id}`));
 await nap.click('#yes');
+ok((await signAll(nap)).every((c) => /Sign: /.test(c)), 'Nap showed the signed fields before signing');
 await until('the yes vote to count', async () => ((await prop(mine.id)).yes > 0 ? true : null));
 ok(true, 'the member\'s yes counted');
 

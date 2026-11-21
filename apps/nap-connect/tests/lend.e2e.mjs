@@ -17,7 +17,7 @@
 import { chromium } from 'playwright-core';
 import { readFileSync, mkdirSync, existsSync, statSync } from 'node:fs';
 import { join, extname } from 'node:path';
-import { unlockNap } from './unlock.mjs';
+import { unlockNap, signAll } from './unlock.mjs';
 
 const APP = process.env.APP || 'https://lend.zyn-network.com';
 const WORDS = readFileSync(process.env.PHRASE_FILE, 'utf8').trim();
@@ -102,6 +102,7 @@ async function approve(label, check) {
   ok(check(shown), `${label}: Nap shows ${shown.slice(0, 140)}…`);
   await popup.screenshot({ path: `${S}/lend-approve-${label}.png` });
   await popup.click('#yes');
+  ok((await signAll(popup)).every((c) => /Sign: /.test(c)), 'Nap showed the signed fields before signing');
 }
 
 // BRIDGE_ONLY=1 skips lending, for a wallet with SOL.zy to withdraw but none to lend.

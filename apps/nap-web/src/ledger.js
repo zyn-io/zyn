@@ -5,10 +5,11 @@
 // derivation or the nonce counter would drift, and a drift here is money the
 // wallet can no longer find — so there is one.
 
-import { checkedEpoch } from './core.js';
+import { clockedEpoch } from './core.js';
 import { hex, rpcPost, scan, signedFrame, submitSigned, unhex } from './object.js';
 import * as mk from './market.js';
-import { b58decode } from './solana.js';
+import { officialSet, unverifiedBridged } from './official.js';
+import { lockedCommitmentsOf } from './offline.js';
 
 /// Epochs a signature stays valid. Long enough to survive a slow submit,
 /// short enough that a frame found later is useless.
@@ -49,11 +50,12 @@ export function claimSources(identity, limit, from = 0) {
   for (let n = from; n < limit; n++) {
     const nonce = mk.marketNonce(identity.secretKey, n);
     const lend = mk.lendSource(me, nonce);
-    for (const source of [mk.orderId(me, nonce), mk.liquidityId(me, nonce), mk.commitId(me, nonce), mk.launchSource(me, nonce), mk.listingSource(me, nonce), mk.curveOrderId(me, nonce), mk.curveSource(me, nonce), lend, mk.leftoverSource(lend), mk.routeId(me, nonce)]) {
+    for (const source of [mk.orderId(me, nonce), mk.liquidityId(me, nonce), mk.commitId(me, nonce), mk.launchSource(me, nonce), mk.listingSource(me, nonce), mk.curveOrderId(me, nonce), mk.curveSource(me, nonce), lend, mk.leftoverSource(lend), mk.routeId(me, nonce), mk.callSource(me, nonce)]) {
       out.push(...mk.claimIds(source).map(hex));
     }
     // What a cancelled or ended schedule returns to its payer.
     out.push(hex(mk.claimId(mk.cancelSource(mk.scheduleId(me, nonce)), 0)));
+    out.push(...mk.refundIds(me, nonce).map(hex));
   }
   return out;
 }
@@ -179,6 +181,7 @@ const CLAIM_KINDS = [
   ['lend', ['Lending: shares, coins or collateral', 'Lending refund', 'Lending']],
   ['lend-lot', ['Left over after liquidation', 'Collateral back after liquidation', 'Liquidation']],
   ['route', ['Route delivered', 'Route refunded whole — it would have delivered less than your floor', 'Route: change from its last step']],
+  ['program', ['Paid by a program', 'Paid by a program', 'Paid by a program']],
 ];
 const PAY_RETURNED = 'Payment returned';
 const PAY_REFUNDED = 'Payment refunded';
@@ -190,9 +193,11 @@ function claimKinds(identity, limit, from = 0) {
   for (let n = from; n < limit; n++) {
     const nonce = mk.marketNonce(identity.secretKey, n);
     const lend = mk.lendSource(me, nonce);
-    const sources = [mk.orderId(me, nonce), mk.liquidityId(me, nonce), mk.commitId(me, nonce), mk.launchSource(me, nonce), mk.listingSource(me, nonce), mk.curveOrderId(me, nonce), mk.curveSource(me, nonce), lend, mk.leftoverSource(lend), mk.routeId(me, nonce)];
+    const sources = [mk.orderId(me, nonce), mk.liquidityId(me, nonce), mk.commitId(me, nonce), mk.launchSource(me, nonce), mk.listingSource(me, nonce), mk.curveOrderId(me, nonce), mk.curveSource(me, nonce), lend, mk.leftoverSource(lend), mk.routeId(me, nonce), mk.callSource(me, nonce)];
     sources.forEach((source, i) => mk.claimIds(source).forEach((id, k) => kinds.set(hex(id), CLAIM_KINDS[i][1][k])));
     kinds.set(hex(mk.claimId(mk.cancelSource(mk.scheduleId(me, nonce)), 0)), PAY_RETURNED);
+    // What a program call paid and did not use comes back here.
+    mk.refundIds(me, nonce).forEach((id) => kinds.set(hex(id), 'Unused from a program call'));
   }
   return kinds;
 }
@@ -256,31 +261,26 @@ export async function waitSpent(config, identity, commitments, timeoutMs = 90_00
 // commitment to this account and one of its nonces — never the account — and
 // waits on the ledger until this wallet claims it.
 
-/// The assets bridged here beside ZEC, as the chain describes them.
+/// The assets bridged here beside ZEC, as the chain describes them. A row
+/// whose address is not `bridged_address(network, origin)` is dropped: a
+/// node cannot name its own token after another chain's coin (WAL-6). Even
+/// a row that holds is never "official": that set ships with Nap
+/// (official.js).
 export async function loadBridged(config) {
   const rows = await call(config, 'zyn_bridged').catch(() => []);
-  return (Array.isArray(rows) ? rows : []).filter((r) => isHex(r.asset) && typeof r.network === 'string' && isSmall(r.decimals));
+  return (Array.isArray(rows) ? rows : []).filter((r) => isHex(r.asset) && typeof r.network === 'string' && isSmall(r.decimals)
+    && typeof (r.origin ?? '') === 'string' && /^([0-9a-f]{2}){0,32}$/.test(r.origin ?? '') && derivesTo(r));
 }
+const derivesTo = (r) => {
+  try { return hex(mk.bridgedAsset(r.network, unhex(r.origin || ''))) === r.asset; } catch { return false; }
+};
 
-/// A bridged asset's name from its origin (§146): the network's own coin is
-/// SOL.zy, ETH.zy, BTC.zy or mzBTC.zy; a token bridged from it takes the symbol the deployment
-/// gives its mint or contract (BOLD.zy), else its short address.
+/// A bridged asset's name (§146, WAL-6): the name the shipped official set
+/// gives it, else its short address marked unverified. Never a name read from
+/// the node's row: a node could list any token under any network.
 export function bridgedName(config, b) {
-  const short = (h) => `${h.slice(0, 8)}…`;
-  if (b.origin) {
-    const token = b.network.startsWith('solana') && (config.bridges?.sol?.tokens || []).find((t) => {
-      try { return hex(b58decode(String(t.mint))) === b.origin; } catch { return false; }
-    });
-    // An ERC-20 into the EVM vault (BOLD, §68), by the symbol the deployment gives it.
-    const erc20 = b.network === `eip155:${config.bridges?.eth?.chainId}` && (config.bridges?.eth?.tokens || []).find((t) => String(t.address || '').slice(2).toLowerCase() === b.origin);
-    return `${token ? String(token.symbol) : erc20 ? String(erc20.symbol) : short(b.origin)}.zy`;
-  }
-  if (b.network.startsWith('solana')) return 'SOL.zy';
-  // BTC through Mezo (testnet 31611, mainnet 31612) is its own asset (§158).
-  if (b.network === 'eip155:31611' || b.network === 'eip155:31612') return 'mzBTC.zy';
-  if (b.network.startsWith('eip155:')) return 'ETH.zy';
-  if (b.network.startsWith('bitcoin')) return 'BTC.zy';
-  return short(b.asset);
+  if (b.asset === config.zecAsset) return 'ZEC.zy';
+  return officialSet(config.chain).get(b.asset) ?? unverifiedBridged(b.asset);
 }
 
 const bridgeKey = (config, identity) => `nap.bridge.${config.chain}.${identity.accountHex}`;
@@ -551,7 +551,14 @@ export async function loadOffers(config) {
 /// items (asked by asset, which says nothing a listing does not).
 export async function loadHoldings(config, identity, offers) {
   const published = await call(config, 'zyn_published');
-  const { held, balances, gone } = scan(published, { secret: identity.viewing, nkey: identity.nullifier, owner: identity.account });
+  const scanned = scan(published, { secret: identity.viewing, nkey: identity.nullifier, owner: identity.account });
+  const { gone } = scanned;
+  // A note locked to a witness for offline payments moves only through the
+  // witness: never an input here, nor counted as spendable (WAL-10).
+  const locked = lockedCommitmentsOf(globalThis.localStorage, config.chain, identity.accountHex);
+  const held = scanned.held.filter((h) => !locked.has(h.commitment));
+  const balances = new Map();
+  for (const h of held) balances.set(h.asset, (balances.get(h.asset) || 0n) + h.amount);
   const items = new Map();
   for (const o of offers) if (o.serial >= 0) items.set(o.asset, { collection: o.collection, serial: o.serial });
   const unknown = [...new Set(held.map((h) => h.asset))].filter((a) => a !== config.zecAsset && !items.has(a));
@@ -575,11 +582,16 @@ export async function loadHoldings(config, identity, offers) {
 export const NONCE_TAKEN = /that nonce was already used|that nonce is in use|that token exists/;
 
 export async function submitFresh(config, identity, build, tries = 64) {
+  return (await submitFreshResult(config, identity, build, tries)).nonce;
+}
+
+/// `submitFresh`, keeping the node's answer: a program call's output is in it.
+export async function submitFreshResult(config, identity, build, tries = 64) {
   for (let i = 0; i < tries; i++) {
     const nonce = nextNonce(config, identity);
     try {
-      await submitIntent(config, identity, build(nonce));
-      return nonce;
+      const result = await submitIntent(config, identity, build(nonce));
+      return { nonce, result };
     } catch (e) {
       if (!NONCE_TAKEN.test(String(e.message))) throw e;
     }
@@ -587,11 +599,48 @@ export async function submitFresh(config, identity, build, tries = 64) {
   throw new Error('Every nonce tried was already used; this wallet has traded from somewhere else a lot. Try again.');
 }
 
+/// Who approves each intent's typed fields before Nap signs it (S13), while
+/// `withReviewer` runs. A site's request runs under one: the holder sees
+/// every field of the exact bytes, and nothing is signed until they approve.
+let reviewer = null;
+
+/// Requests under a reviewer run one at a time (WAL-9): a second request's
+/// reviewer never replaces the first's while it is still signing, and the
+/// first's `finally` never leaves the second signing with none.
+let reviewed = Promise.resolve();
+
+/// Run `fn` with `review(intentBytes, validUntilEpoch)` asked before every
+/// intent signed inside it. `review` throws to stop the signature. Waits for
+/// any other request under a reviewer to finish first.
+export function withReviewer(review, fn) {
+  const run = reviewed.then(async () => {
+    reviewer = review;
+    try { return await fn(); } finally { reviewer = null; }
+  });
+  reviewed = run.catch(() => {});
+  return run;
+}
+
+/// What the chain refused, if it did: `receipts_json` (version 1) when the
+/// node sends it, the older `Debug` text otherwise.
+export function refusalOf(result) {
+  const items = result?.receipts_json?.version === 1 && Array.isArray(result.receipts_json.items) ? result.receipts_json.items : null;
+  if (items) {
+    const r = items.find((x) => x?.type === 'Refused');
+    return r ? String(r.reason ?? '') : null;
+  }
+  const m = /Refused\("([^"]*)"\)/.exec(String(result?.receipts || ''));
+  return m ? m[1] : null;
+}
+
 /// Sign an intent and hand it to the holders' door. A refusal inside the
 /// receipts is an error too — the frame was accepted, the intent was not.
 export async function submitIntent(config, identity, intent) {
   const status = await call(config, 'zyn_status');
-  const epoch = checkedEpoch(status, config.chain);
+  // Bounded by this device's clock: a node cannot push a frame's expiry far
+  // ahead (WAL-8).
+  const epoch = clockedEpoch(status, config.chain, config.epochCheckpoint ? { checkpoint: config.epochCheckpoint } : {});
+  if (reviewer) await reviewer(intent, epoch + VALIDITY);
   const frame = await signedFrame(identity.secretKey, config.chain, epoch + VALIDITY, intent);
   let result;
   try {
@@ -604,8 +653,8 @@ export async function submitIntent(config, identity, intent) {
     }
     throw e;
   }
-  const refused = /Refused\("([^"]*)"\)/.exec(String(result?.receipts || ''));
-  if (refused) throw new Error(`The chain refused: ${refused[1]}`);
+  const refused = refusalOf(result);
+  if (refused !== null) throw new Error(`The chain refused: ${refused}`);
   return result;
 }
 

@@ -55,6 +55,11 @@
 //     periods left out to pay until cancelled, reference 64 hex — the site's
 //     own id. Approval sets aside fundPeriods payments; a cancel returns what
 //     has not been paid as a claim. Ledger refusals carry the ledger's words.)
+//   zyn_programInfo {program}, zyn_programView {program, input?} (public)
+//   zyn_programCall {program, input?, attach?: [{asset, amount}], code?,
+//     maxCycles?, title?} → {output, cycles, events, collected}
+//     (programs, §197: input and output hex; what is attached is the most a
+//     call can take; code refuses if the program's code is not that)
 //
 // Call `request` from a click. Opening Nap's window is a popup, and browsers
 // only allow a popup that a click asked for.

@@ -21,7 +21,7 @@
 export const SCOPES = Object.freeze({
   notes: Object.freeze({
     what: 'your private-channel notes',
-    shows: "Each note's channel, size and state, and the commitment of each note not yet spent",
+    shows: "Each note's channel, size and state, the commitment of each note not yet spent, and the receipt of each deposit you made",
     risk: 'A commitment is public on the chain the note was deposited on: with it the site can match the note to the deposit that made it, and so to the wallet that sent it.',
   }),
   positions: Object.freeze({

@@ -73,7 +73,8 @@ export async function onRequest({ request, env, params }) {
   if (!base) return json({ error: 'no chain endpoint configured' }, 503);
 
   const rest = Array.isArray(params.path) ? params.path.join('/') : (params.path || '');
-  const upstream = ROUTES[rest];
+  // Own routes only: `constructor` or `__proto__` is not a chain (NAP-8).
+  const upstream = Object.hasOwn(ROUTES, rest) ? ROUTES[rest] : undefined;
   if (upstream === undefined) return json({ error: 'no such chain' }, 404);
 
   // JSON-RPC is POST. A GET here would be a browser following a link into the

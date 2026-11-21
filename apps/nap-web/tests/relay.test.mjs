@@ -96,3 +96,27 @@ for (const [name, mod] of [['rpc', rpc], ['zec', zec]]) {
     assert.equal(await key('1:2:3:4:5:6:7:8::9'), '1:2:3:4:5:6:7:8::9', 'too many groups: as it came, not a thrown error');
   });
 }
+
+// NAP-8: a relay's routes are a plain object, so a path that names one of its
+// inherited properties (constructor, toString, __proto__) was a route too,
+// forwarding the body to a junk upstream path. Only a route the relay lists
+// is one.
+const eth = await import(new URL('../functions/eth/[[path]].js', import.meta.url));
+const attend = await import(new URL('../functions/attend/[[path]].js', import.meta.url));
+test('a path naming an inherited property is no route on any relay', async () => {
+  const env = { ZYN_RPC_URL: 'https://gw.example', ZYN_ATTEND_URL: 'https://attend.example', ZYN_ATTEND_TESTNET_URL: 'https://attend.example' };
+  for (const name of ['constructor', '__proto__', 'toString', 'hasOwnProperty', 'valueOf']) {
+    for (const [label, mod, path, method] of [['rpc', rpc, [name], 'POST'], ['zec', zec, [name], 'POST'], ['eth', eth, [name], 'POST'], ['attend', attend, [name], 'GET'], ['attend', attend, [name, 'events'], 'GET'], ['attend', attend, ['testnet', name], 'POST']]) {
+      let called = false;
+      const real = globalThis.fetch;
+      globalThis.fetch = async () => { called = true; return new Response('{}'); };
+      let response;
+      try {
+        const request = new Request('https://nap.example/x', method === 'POST' ? { method, body: '{"jsonrpc":"2.0","id":1,"method":"zyn_status"}' } : { method });
+        response = await mod.onRequest({ request, env, params: { path } });
+      } finally { globalThis.fetch = real; }
+      assert.equal(response.status, 404, `${label} /${path.join('/')}`);
+      assert.equal(called, false, `${label} /${path.join('/')} reached nothing`);
+    }
+  }
+});

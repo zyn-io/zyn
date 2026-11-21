@@ -10,7 +10,7 @@
 //
 //   MEMBER_PHRASE=<file>  node tests/dao.e2e.mjs
 import { chromium } from 'playwright-core';
-import { unlockNap } from './unlock.mjs';
+import { unlockNap, signAll } from './unlock.mjs';
 import { readFileSync } from 'node:fs';
 import { daoPass } from '../../nap-web/src/market.js';
 import { hex, unhex } from '../../nap-web/src/object.js';
@@ -47,6 +47,7 @@ async function approve(expect) {
   const text = await nap.textContent('main');
   ok(expect.test(text), `Nap shows ${expect}`);
   await nap.click('#yes');
+  ok((await signAll(nap)).every((c) => /Sign: /.test(c)), 'Nap showed the signed fields before signing');
 }
 
 await page.goto(`${SITE}/dao/?network=testnet`);

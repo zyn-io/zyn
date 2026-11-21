@@ -6,7 +6,7 @@
 //   SITE=https://cavebro.win STORE=https://cave-market.pages.dev NAP=https://nap.zyn-network.com
 //   SELLER_PHRASE=<file> BUYER_PHRASE=<file>  node tests/store-trade.e2e.mjs
 import { chromium } from 'playwright-core';
-import { unlockNap } from './unlock.mjs';
+import { unlockNap, signAll } from './unlock.mjs';
 import { readFileSync } from 'node:fs';
 
 const SITE = process.env.SITE || 'https://cavebro.win';
@@ -56,6 +56,7 @@ async function approve(p, expect) {
   const text = await p.popup.textContent('main');
   ok(expect.test(text), `Nap shows ${expect}`);
   await p.popup.click('#yes');
+  ok((await signAll(p.popup)).every((c) => /Sign: /.test(c)), 'Nap showed the signed fields before signing');
 }
 
 const seller = await person(process.env.SELLER_PHRASE);
@@ -128,6 +129,7 @@ await store.locator('.trade-card', { hasText: listed[1].name }).locator('button'
 await sp.waitForSelector('#yes', { timeout: 60000 });
 ok(new RegExp(`Buy ${listed[1].name}`).test(await sp.textContent('main')), `the Cave store's buy is shown in Nap as ${listed[1].name}`);
 await sp.click('#yes');
+ok((await signAll(sp)).every((c) => /Sign: /.test(c)), 'Nap showed the signed fields before signing');
 await store.waitForFunction(() => /Bought/.test(document.querySelector('#trade-note-market')?.textContent || ''), null, { timeout: 60000 });
 ok(true, `bought ${listed[1].name} on the Cave store`);
 

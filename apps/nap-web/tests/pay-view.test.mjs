@@ -24,7 +24,7 @@ const JAN1 = Date.UTC(2027, 0, 1) / 1000;
 const names = { [ZEC]: 'ZEC.zy', [BOLD]: 'BOLD.zy' };
 const nameOf = (a) => names[a] || `${a.slice(0, 6)}…`;
 
-const config = { id: 'testnet', chain: 212, rpcUrl: 'http://chain.test/', zecAsset: ZEC, collections: [], bridges: {} };
+const config = { id: 'testnet', chain: 212, rpcUrl: 'https://chain.test/', zecAsset: ZEC, collections: [], bridges: {} };
 const identity = deriveIdentity('abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon art');
 const sid = (n) => hex(mk.scheduleId(identity.account, mk.marketNonce(identity.secretKey, n)));
 

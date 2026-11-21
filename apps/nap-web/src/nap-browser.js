@@ -8,7 +8,8 @@
 // connected first, and every write is shown as the chain prices it in a
 // native sheet over the site before it is signed here.
 
-import { ERR, METHODS, ProviderError, session } from './connect-ops.js';
+import { ERR, METHODS, ProviderError, session, signReviewer } from './connect-ops.js';
+import { withReviewer } from './ledger.js';
 import { allowed, connectedTo, paySchedulesOf, SCOPES, withConnection, withPaySchedule, withScope, without } from './connect-grants.js';
 
 const CONNECTED_KEY = 'nap.connected.v1';
@@ -136,5 +137,15 @@ async function handle(origin, method, params) {
     danger: !!plan.danger,
   });
   if (!approved) throw new ProviderError(ERR.REJECTED, 'The holder rejected the request');
-  return plan.run(() => {});
+  // Each intent's own fields on a sheet before it is signed (S13). The
+  // native sheet takes text: the id and badge come first, a name last and
+  // quoted, and only after `safeName`.
+  const review = await signReviewer(ctx, async (card) => (await invoke('approve', {
+    kicker: `Sign for ${host}`,
+    title: card.title,
+    rows: card.text,
+    note: card.note,
+    danger: card.danger,
+  })).approved === true);
+  return withReviewer(review, () => plan.run(() => {}));
 }

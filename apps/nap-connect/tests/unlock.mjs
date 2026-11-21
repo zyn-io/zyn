@@ -22,3 +22,19 @@ export async function unlockNap(win, words, { password } = {}) {
   await win.click('#unlock button[type=submit]');
   return 'phrase';
 }
+
+// After a write is approved, Nap shows each intent it is about to sign, field
+// by field, on its own "Sign" card (S13). Sign every one that comes, until
+// none comes for `quiet` ms; returns what each card showed.
+//
+//   await signAll(win)
+export async function signAll(win, { quiet = 20000 } = {}) {
+  const shown = [];
+  for (;;) {
+    const card = await win.waitForSelector('main:has(.kicker:text-matches("^SIGN FOR", "i")) #yes', { timeout: quiet }).catch(() => null);
+    if (!card) return shown;
+    shown.push((await win.textContent('main')).replace(/\s+/g, ' '));
+    await win.click('#yes');
+    await win.waitForSelector('main:has(.kicker:text-matches("^SIGN FOR", "i")) #yes', { state: 'detached', timeout: 10000 }).catch(() => {});
+  }
+}

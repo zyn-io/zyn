@@ -5,7 +5,7 @@
 //   TOKEN=<64-hex curve token on testnet>   PHRASE_FILE=<a funded testnet wallet's phrase>
 //   node tests/jade.e2e.mjs
 import { chromium } from 'playwright-core';
-import { unlockNap } from './unlock.mjs';
+import { unlockNap, signAll } from './unlock.mjs';
 import { readFileSync } from 'node:fs';
 const JADE = process.env.JADE || 'http://localhost:4180';
 const NAP = process.env.NAP || 'http://localhost:4179';
@@ -56,6 +56,7 @@ async function trade(label, check) {
   ok(check(approval) && /At least/.test(approval) && approval.includes(new URL(JADE).host), `${label}: Nap shows it as the chain prices it, with its floor, and names the site`);
   await popup.screenshot({ path: `${S}/jade-approve-${label}.png` });
   await popup.click('#yes');
+  ok((await signAll(popup)).every((c) => /Sign: /.test(c)), 'Nap showed the signed fields before signing');
   await page.waitForFunction(() => /Placed|refused|Not enough|error|not answering/i.test(document.querySelector('#trade-status').textContent), null, { timeout: 90000 }).catch(() => {});
   ok(/Placed/.test(await page.textContent('#trade-status')), `${label}: ${await page.textContent('#trade-status')}`);
   await page.waitForFunction(() => /Filled|Settled/.test(document.querySelector('#trade-status').textContent), null, { timeout: 180000 }).catch(() => {});

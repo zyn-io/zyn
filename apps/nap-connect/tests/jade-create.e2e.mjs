@@ -5,7 +5,7 @@
 //   JADE=https://jade.zyn-network.com NAP=https://nap.zyn-network.com
 //   PHRASE_FILE=<a testnet wallet's phrase>  IMAGE=<a png>  node tests/jade-create.e2e.mjs
 import { chromium } from 'playwright-core';
-import { unlockNap } from './unlock.mjs';
+import { unlockNap, signAll } from './unlock.mjs';
 import { readFileSync } from 'node:fs';
 
 const JADE = process.env.JADE || 'https://jade.zyn-network.com';
@@ -58,6 +58,7 @@ ok(approval.includes(`Priced in${QUOTE}.zy`) || approval.includes(`Priced in ${Q
 ok(await popup.locator('main img').count() >= 1, 'Nap shows the picture it is about to attach');
 await popup.screenshot({ path: `${S}/jade-create-approve.png` });
 await popup.click('#yes');
+ok((await signAll(popup)).every((c) => /Sign: /.test(c)), 'Nap showed the signed fields before signing');
 // "Created." starts the success line; the idle hint also contains the word, lower case.
 await page.waitForFunction(() => { const t = document.querySelector('#create-status').textContent; return t.startsWith('Created') || /refused|rejected|not enough|failed|did not/i.test(t); }, null, { timeout: 120000 }).catch(() => {});
 const status = await page.textContent('#create-status');

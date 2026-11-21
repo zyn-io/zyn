@@ -27,6 +27,17 @@ test('notes and positions wait for the holder\'s leave', () => {
   for (const s of Object.values(SCOPES)) assert.ok(s.what && s.shows && s.risk);
 });
 
+test('a read that mixes this wallet\'s key with a commitment the site names waits for the notes leave', () => {
+  // zyn_receiptHash answers, for any deposit commitment, the hash only this
+  // wallet can make: a site that compares it with published receipts learns
+  // which deposits are this wallet's (NAP-5) — the link `notes` guards.
+  assert.equal(METHODS.zyn_receiptHash.scope, 'notes');
+  for (const [name, m] of Object.entries(METHODS)) {
+    const body = String(m.run || '') + String(m.prepare || '');
+    if (m.kind === 'read' && /p\??\.commitment/.test(body) && /secretKey/.test(body)) assert.ok(m.scope, `${name} needs a scope`);
+  }
+});
+
 test('a connection allows no scope until the holder does, and only for that site, network and wallet', () => {
   let list = withConnection({}, SITE, 'testnet', ME, 1);
   assert.ok(connectedTo(list, SITE, 'testnet', ME));
@@ -138,4 +149,20 @@ test('payments: a scope of its own, and each site sees only the schedules it ask
 test('every place a site is served keeps its schedules with its connection', () => {
   assert.match(src('connect-app.js'), /paySite:[\s\S]*?paySchedulesOf\(connections\(\), origin, net, account\)[\s\S]*?withPaySchedule\(connections\(\), origin, net, account, id\)/);
   assert.match(src('nap-browser.js'), /paySite:[\s\S]*?paySchedulesOf\(read\(\), origin, config\.id, identity\.accountHex\)[\s\S]*?withPaySchedule\(read\(\), origin, config\.id, identity\.accountHex, id\)/);
+});
+
+// NAP-9: the phone app kept a connection as origin → network only, so a site
+// connected under one wallet was connected to the next wallet opened in the
+// app. It now keeps and checks the account, as the connect window does.
+test('the phone app\'s browser binds a connection to the wallet that made it', () => {
+  const b = src('nap-browser.js');
+  assert.match(b, /const isConnected = \(origin, net, account\) => connectedTo\(read\(\), origin, net, account\);/);
+  assert.match(b, /function remember\(origin, net, account\) \{ keep\(withConnection\(read\(\), origin, net, account\)\); \}/);
+  assert.equal((b.match(/isConnected\(origin, config\.id\)/g) || []).length, 0, 'every check names the wallet');
+  assert.match(b, /isConnected\(origin, config\.id, identity\.accountHex\)/);
+  assert.match(b, /remember\(origin, config\.id, identity\.accountHex\)/);
+  // A record that names another wallet is not this one's connection.
+  const list = withConnection({}, SITE, 'testnet', OTHER);
+  assert.equal(connectedTo(list, SITE, 'testnet', ME), false);
+  assert.equal(connectedTo({ [SITE]: { network: 'testnet', at: 1, scopes: [] } }, SITE, 'testnet', ME), false, 'nor one kept before the account was');
 });

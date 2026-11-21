@@ -84,7 +84,7 @@ function reach(open) {
 /// window (audit, 9 Oct 2026); with the window closed they are refused, and
 /// the site reads the chain itself. nap-web's tests keep this list equal to
 /// the methods'.
-const PUBLIC = new Set(['zyn_nftOffers', 'zyn_curves', 'zyn_lendMarkets', 'zyn_bridges', 'zyn_poolInfo', 'zyn_saleInfo']);
+const PUBLIC = new Set(['zyn_nftOffers', 'zyn_curves', 'zyn_lendMarkets', 'zyn_bridges', 'zyn_poolInfo', 'zyn_saleInfo', 'zyn_programInfo', 'zyn_programView']);
 
 window.addEventListener('message', async (ev) => {
   if (ev.source !== window || !ev.data || ev.data.target !== 'nap-content') return;

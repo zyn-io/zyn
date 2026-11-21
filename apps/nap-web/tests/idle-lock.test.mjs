@@ -72,7 +72,8 @@ test('the connect window answers public questions without the session, and looks
   assert.ok(pub > 0, 'public questions get no wallet');
   assert.ok(pub < handle.indexOf('peekSession()'), 'and are answered before the session is read');
   // The holder's clicks are what keep it open.
-  assert.match(app, /yes\.onclick = \(\) => \{ void touchSession\(\);/);
+  // Approve's click counts only once the guard says it is the holder's (NAP-4).
+  assert.match(app, /yes\.onclick = \(event\) => \{\n\s*if \(!guard\.click\([^\n]*\) \{ syncYes\(\); return; \}\n\s*void touchSession\(\);/);
   assert.match(app, /no\.onclick = \(\) => \{ void touchSession\(\);/);
 });
 
