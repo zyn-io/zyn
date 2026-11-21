@@ -287,7 +287,7 @@
 
       <div class="ledger">
         <div class="ledger-index">
-          <span>cave-sale-terms/v5</span>
+          <span>cave-sale-terms/v6</span>
           <span>4,444 · <b>committed</b></span>
         </div>
         <div class="ledger-body">
@@ -301,19 +301,27 @@
             <div><span>Whitelist price</span><b>1,000,000 zatoshi (0.01 ZEC) per item, for every whitelist applicant who links a Zyn account</b></div>
             <div><span>Per account</span><b>20 items at most, listed or not</b></div>
             <div><span>Order</span><b>Fixed once: the policy's concealed shuffle over no tickets, under the announced close's reveal</b></div>
-            <div><span>Close</span><b>Announced, with at least 1,152 blocks' notice</b></div>
-            <div><span>Reveal</span><b>Close + 100 blocks; announced drand round + 2,400</b></div>
+            <div><span>Close</span><b>Announced, with at least 3,456 blocks' notice (about a day)</b></div>
+            <div><span>Reveal</span><b>Close + 300 blocks (about 2 hours); announced drand round + 2,400</b></div>
             <div><span>Confirmations</span><b>6, for ZEC brought into Nap</b></div>
             <div><span>Split</span><b>Of every payment, 90% to the collection's pool, 10% to the ZCaveDAO treasury</b></div>
             <div><span>Treasury</span><b>ZCaveDAO's: no key can spend it; it pays only on a passed proposal</b></div>
-            <div><span>DAO rules</span><b>10 items back a proposal · votes run 8,064 Zcash blocks (7 days) · passes with more yes than no and at least 10% of items voting · fixed at the first proposal</b></div>
+            <div><span>DAO rules</span><b>10 items back a proposal · votes run 24,192 Zcash blocks (7 days) · passes with more yes than no and at least 10% of items voting · fixed at the first proposal</b></div>
             <div><span>Sale credit</span><b>Burning ZCAVE (Solana, GQep…pump) or REGI (Arc, 0x93D5…60ae) gives credit worth what was burned at its USD price, at the lower median of the last hour (at least 10 readings) · credit pays for mints before ZEC.zy · nothing is behind it: the team funds none, and a mint it pays adds no ZEC to the floor</b></div>
-            <div><span>Policy digest</span><b class="hash">a572a74778052829a768adb56f84404353ee5ad188b274b36b5fa58c68500b13</b></div>
-            <div><span>Terms digest</span><b class="hash">25163fef565e4c47cce207bd3b8b0e854acb4df24dab07caa0c142aa38d0dd27</b></div>
-            <div><span>Replaces</span><b class="hash">ec3b0c2ffc7ae98423479d71d788ed47f975549e66626dc6f9df1b221d5004e8</b></div>
+            <div><span>Policy digest</span><b class="hash">c68f80d4527ffa75a8b1b18af8ecffa89cc14d272ce6a967f7ccd4c60d8eb6dd</b></div>
+            <div><span>Terms digest</span><b class="hash">685b5971258fb3ee704dad6286aa05bbcbadb7286945c71f44d87e284e12b842</b></div>
+            <div><span>Replaces</span><b class="hash">25163fef565e4c47cce207bd3b8b0e854acb4df24dab07caa0c142aa38d0dd27</b></div>
           </div>
 
           <p class="smallprint" style="margin-top:18px;max-width:66ch">
+            <strong>Re-issued 14 Nov 2026, before anything was sold.</strong> Zcash's NU7 upgrade (5 Nov) made
+            blocks come every 25 seconds instead of 75, so the fifth terms
+            (<span class="hash">25163fef…dd27</span>, <a href="/cave-sale-terms-v5.hex">bytes</a>) would have given a third of
+            the time they promised. These count three times as many blocks for the same time: a day's notice
+            (3,456 blocks), the reveal two hours after the close (300 blocks), and 7-day DAO windows (24,192 blocks).
+            That changes the policy digest. Everything else is the fifth terms'.
+          </p>
+          <p class="smallprint" style="max-width:66ch">
             <strong>Re-issued 13 Oct 2026, again before anything was sold.</strong> The fourth terms
             (<span class="hash">ec3b0c2f…04e8</span>, <a href="/cave-sale-terms-v4.hex">bytes</a>) had the team pay ZEC into the
             sale behind burn credit. These do not: a burn of ZCAVE or REGI is credited what it was worth, with
@@ -375,16 +383,16 @@
         <h2 style="font-family:var(--serif);font-size:26px;margin:0">Check it yourself</h2>
         <p class="smallprint" style="margin-top:12px;max-width:66ch">
           These are the canonical bytes — <strong>382 of them</strong>, the exact input the digest is
-          taken over (also at <a href="/cave-sale-terms-v5.hex">/cave-sale-terms-v5.hex</a>).
+          taken over (also at <a href="/cave-sale-terms-v6.hex">/cave-sale-terms-v6.hex</a>).
         </p>
-        <div class="bytes" id="bytes">00000012636176652d73616c652d7465726d732f7635ec3b0c2ffc7ae9842347
-9d71d788ed47f975549e66626dc6f9df1b221d5004e800000143000000126361
+        <div class="bytes" id="bytes">00000012636176652d73616c652d7465726d732f763625163fef565e4c47cce2
+07bd3b8b0e854acb4df24dab07caa0c142aa38d0dd2700000143000000126361
 76652d73616c652d7465726d732f7634cd4cdc6ab086ed51aa318093d34972f9
-567bcd8d3b855d19bfdbfc857b44e315a572a74778052829a768adb56f844043
-53ee5ad188b274b36b5fa58c68500b13024277b607ce4edbf78fe2855aba5620
+567bcd8d3b855d19bfdbfc857b44e315c68f80d4527ffa75a8b1b18af8ecffa8
+9cc14d272ce6a967f7ccd4c60d8eb6dd024277b607ce4edbf78fe2855aba5620
 96d00264729168bd0ddea71bdf5b5f1e0c56593e1b16bd513a4c88baf31d4260
 2acd89db85aef2b0dcbc4e4bce108426010000000000004c4b4000000000000f
-4240000000140101000003e80000000a00001f80000003e8040100000e100000
+4240000000140101000003e80000000a00005e80000003e8040100000e100000
 000a0000000200000006736f6c616e610000002c47516570654b474e704e6174
 44524d506976465956734a6d665755734a68747a466842746843744c70756d70
 0000000b6569703135353a353034320000002a30783933643562386335336565
@@ -398,12 +406,12 @@
         <pre class="recipe">from hashlib import sha256
 
 payload = bytes.fromhex(open("terms.hex").read().strip())
-domain  = b"cave.sale.terms.v5"
+domain  = b"cave.sale.terms.v6"
 h = sha256()
 h.update(len(domain).to_bytes(4, "big"));  h.update(domain)
 h.update(len(payload).to_bytes(4, "big")); h.update(payload)
 print(h.hexdigest())
-# 25163fef565e4c47cce207bd3b8b0e854acb4df24dab07caa0c142aa38d0dd27</pre>
+# 685b5971258fb3ee704dad6286aa05bbcbadb7286945c71f44d87e284e12b842</pre>
       </section>
 
       <div class="not-yet">
