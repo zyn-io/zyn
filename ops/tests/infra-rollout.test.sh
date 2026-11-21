@@ -465,6 +465,21 @@ fresh r9; cp "$work/state-tn1/"* "$ZYN_ROLLOUT_STATE/"
 SOL_TESTNET=1 run 2 testnet --execute --yes
 expect "R-9 a testnet custodian with a Solana share too passes phase 2 and is pinned by its Zcash share" "[ \"\$(rc)\" = 0 ] && journal hetzner zyn-custodian | grep -q 'share zcash a1a1[0-9a-f]*, solana ' && envf hetzner zyn-object-node | grep -q \"127.0.0.1:8210@$pin\"" "$(out | tail -8)"
 
+section "custodians whose env is only Environment= lines in the unit (21 Nov 2026)"
+fresh inl; cp "$work/state-tn1/"* "$ZYN_ROLLOUT_STATE/"
+INLINE_ENV=1 run 2 testnet
+expect "the dry run of phase 2 says it would move each custodian's Environment= lines into an env file, and goes on" "[ \"\$(rc)\" = 0 ] && [ \"\$(grep -c 'move the Environment= lines of zyn-custodian' \"\$FAKE_DIR/out\")\" = 3 ] && ! grep -q 'has no EnvironmentFile' \"\$FAKE_DIR/out\"" "$(out | grep -E 'FAIL|Environment' | head -8)"
+fresh inl2; cp "$work/state-tn1/"* "$ZYN_ROLLOUT_STATE/"
+INLINE_ENV=1 run 2 testnet --execute --yes
+expect "phase 2 passes on custodians that had only Environment= lines" "[ \"\$(rc)\" = 0 ] && grep -q 'testnet 2 passed' \"\$ZYN_ROLLOUT_STATE/state.log\"" "$(out | tail -10)"
+expect "each moved env file holds the share, the listen address and the staged policy, and the drop-in clears the inline lines" "for hu in hetzner:zyn-custodian contabo:zyn-custodian-testnet wsl:zyn-custodian; do h=\${hu%%:*} u=\${hu#*:}; envf \$h \$u | grep -q '^ZYN_CUSTODY_SHARE=' && envf \$h \$u | grep -q '^ZYN_CUSTODY_LISTEN=127.0.0.1:' && envf \$h \$u | grep -qx 'ZYN_CUSTODY_POLICY=observe' && grep -qx 'Environment=' \"\$(H \$h)/etc/systemd/system/\$u.service.d/zyn-rollout-envfile.conf\" || exit 1; done" "$(envf contabo zyn-custodian-testnet 2>&1 | sed 's/=.*//')"
+expect "the moved custodians run under the policy and LEDGER_INIT is out of their env files" "journal contabo zyn-custodian-testnet | grep -q 'spend policy observe' && ! envf contabo zyn-custodian-testnet | grep -q LEDGER_INIT"
+expect "the mainnet custodian beside one keeps its own env file, untouched by the move" "[ ! -e \"\$(H hetzner)/etc/systemd/system/zyn-custodian-main.service.d/zyn-rollout-envfile.conf\" ] && ! envf hetzner zyn-custodian-main | grep -q POLICY"
+fresh inl3; cp "$work/state-tn1/"* "$ZYN_ROLLOUT_STATE/"
+INLINE_ENV=1 FAIL_UNIT=zyn-custodian-testnet run 2 testnet --execute --yes
+expect "a failed phase 2 after the move restores the custodian to the env it had (from the moved file)" "[ \"\$(rc)\" != 0 ] && ! envf contabo zyn-custodian-testnet | grep -q POLICY && envf contabo zyn-custodian-testnet | grep -q '^ZYN_CUSTODY_SHARE=' && journal contabo zyn-custodian-testnet | tail -1 | grep -q 'serving on 127.0.0.1:8311'" "$(out | tail -6)
+$(journal contabo zyn-custodian-testnet | tail -2)"
+
 section "mainnet phase 2 after testnet: the Air by hand, two shares by script"
 fresh mn tn3; fence mainnet
 sed 's/ testnet / mainnet /' "$work/state-tn3/state.log" | grep ' mainnet [01] ' >> "$ZYN_ROLLOUT_STATE/state.log"

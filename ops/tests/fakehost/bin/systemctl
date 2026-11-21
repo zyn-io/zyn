@@ -32,8 +32,8 @@ show() {
     FragmentPath) v="$H/etc/systemd/system/$u.service" ;;
     ExecStart) v="{ path=$(uexec "$h" "$u") ; argv[]=$(uexec "$h" "$u") $(udef "$h" "$u" args) ; ignore_errors=no ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }" ;;
     User) v=$(udef "$h" "$u" user) ;;
-    EnvironmentFiles) v=$(udef "$h" "$u" envfile); [ -z "$v" ] || v="$v (ignore_errors=no)" ;;
-    Environment) v=$(udef "$h" "$u" environment) ;;
+    EnvironmentFiles) v=$(uenvfiles "$h" "$u" | sed 's/$/ (ignore_errors=no)/' | tr '\n' ' '); v=${v% } ;;
+    Environment) v=$(uenvironment "$h" "$u") ;;
     MainPID) if is_active "$h" "$u"; then v=$(ust "$h" "$u" pid); else v=0; fi ;;
     InvocationID) if is_active "$h" "$u"; then v=$(ust "$h" "$u" inv); fi ;;
     ActiveState) if is_active "$h" "$u"; then v=active; else v=inactive; fi ;;

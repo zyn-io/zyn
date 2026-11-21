@@ -339,6 +339,7 @@ APPLIED=()       # host|unit|stamp|mode|bin|envfile, in the order applied
 GATE_LINES=""    # GATE lines of the last apply_unit
 APPLY_UNKNOWN="" # set when a host's apply never reported: that unit is left to it
 APPLY_NOOP=0     # set when the last apply_unit found the unit already as wanted
+DRY_ADOPTED=""   # host|unit pairs a dry run would have given an env file (env-adopt)
 
 # apply_unit <host> <unit> <local bin or -> <gate> <bad> <secs> [change ...]
 apply_unit() {
@@ -352,6 +353,8 @@ apply_unit() {
   [ "$src" = - ] || want=$(local_sha "$src")
   if [ $# -gt 0 ]; then
     envfile=$(kv envfiles "$info")
+    # A dry run moved nothing: the env file a run would have made.
+    if [ -z "$envfile" ] && [ "$DRY" = 1 ]; then case " $DRY_ADOPTED " in *" $host|$unit "*) envfile=/etc/zyn/$unit.env ;; esac; fi
     case $envfile in ""|*,*) say "  FAIL  $host: $unit has ${envfile:-no} EnvironmentFile; one is needed to change its env"; return 1 ;; esac
     ispath "$envfile" || { say "  FAIL  $host: $unit's EnvironmentFile is not a plain absolute path"; return 1; }
     if [ "$DRY" = 1 ]; then
@@ -951,6 +954,21 @@ phase2() {
     h=$(host_of "$e") u=$(unit_of "$e")
     # shellcheck disable=SC2086
     info=$(ro "$h" "$R_PROBE_UNIT" "$u" $CUSTODIAN_VARS) || fail_phase "cannot read $e"
+    if [ -z "$(kv envfiles "$info")" ]; then
+      # Its env is in Environment= lines only: into an env file first (the same env).
+      if [ "$DRY" = 1 ]; then
+        mut "$h" "move the Environment= lines of $u into /etc/zyn/$u.env (a drop-in reads it; the same env)" "$R_ENV_ADOPT" "$u"
+        DRY_ADOPTED="$DRY_ADOPTED $h|$u"
+        info=$(sed "s#^envfiles=\$#envfiles=/etc/zyn/$u.env#" <<<"$info")
+      else
+        say "  -- $h: move the Environment= lines of $u into /etc/zyn/$u.env (a drop-in reads it; the same env)"
+        out=$(rsh "$h" "$R_ENV_ADOPT" "$u") || { printf '%s\n' "$out" | sed 's/^/   /'; fail_phase "could not give $u on $h an env file"; }
+        printf '%s\n' "$out" | sed 's/^/   /'
+        # shellcheck disable=SC2086
+        info=$(ro "$h" "$R_PROBE_UNIT" "$u" $CUSTODIAN_VARS) || fail_phase "cannot read $e"
+        case $(kv envfiles "$info") in *,*|"") fail_phase "$u on $h does not read one env file after the move" ;; */etc/zyn/$u.env) ;; *) fail_phase "$u on $h does not read /etc/zyn/$u.env after the move" ;; esac
+      fi
+    fi
     dir=$(kv env.ZYN_CUSTODY_SHARE "$info")
     ispath "$dir" || fail_phase "$e has no ZYN_CUSTODY_SHARE that is a plain absolute path"
     custodian_ready "$e" "$info" || fail_phase "$READY_WHY"

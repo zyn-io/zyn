@@ -6,6 +6,8 @@
 # Knobs read at seed time:
 #   SOL_SHARE=1        the mainnet custodians also hold a Solana share
 #   SOL_TESTNET=1      Hetzner's testnet custodian also holds a Solana share
+#   INLINE_ENV=1       the testnet custodians set their env with Environment=
+#                      lines in the unit and have no env file (as on 21 Nov 2026)
 #   NO_ATTEST_MIRRORS=1  the replicas' env files lack ZYN_REPLICA_ATTEST_MIRRORS
 #   NO_MIRROR_ATTEST_TOKEN=1  the mirror's env file lacks ZYN_MIRROR_ATTEST_TOKEN
 #   HOSTILE_DATA, HOSTILE_ADDR  values a hostile host prints
@@ -50,6 +52,8 @@ custodian() { # <unit> <chain> <listen port> <id byte>
   if { [ -n "${SOL_SHARE:-}" ] && [ "$2" = 26460 ]; } || { [ -n "${SOL_TESTNET:-}" ] && [ "$2" = 212 ] && [ "$H" = "$(hroot hetzner)" ]; }; then
     share "$H/var/zyn/$u-sol" 99
     envfile "$u" "ZYN_CUSTODY_SHARE=$d" "ZYN_CUSTODY_LISTEN=127.0.0.1:$3" "ZYN_CUSTODY_SOLANA_SHARE=$H/var/zyn/$u-sol"
+  elif [ -n "${INLINE_ENV:-}" ] && [ "$2" = 212 ]; then
+    unit "$u" kind=custodian "exec=$H/usr/local/bin/zyn-custodian" user=root "chain=$2" "environment=ZYN_CUSTODY_SHARE=$d ZYN_CUSTODY_LISTEN=127.0.0.1:$3"
   else
     envfile "$u" "ZYN_CUSTODY_SHARE=$d" "ZYN_CUSTODY_LISTEN=127.0.0.1:$3"
   fi

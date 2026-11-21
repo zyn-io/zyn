@@ -925,6 +925,41 @@ fi
 echo "OK $dir"
 REMOTE
 
+# env-adopt <unit>: a unit that sets its env only with Environment= lines (the
+# testnet custodians, 21 Nov 2026) gets them moved into /etc/zyn/<unit>.env,
+# read through a drop-in that clears the inline lines. The unit starts with the
+# same env as before, now from a file the rollout can stage, back up and restore.
+IFS= read -r -d '' R_ENV_ADOPT <<'REMOTE' || true
+# zyn-rollout:env-adopt
+set -euf
+unit=$1
+f=/etc/zyn/$unit.env
+ef=$(systemctl show -p EnvironmentFiles --value "$unit" | tr " " "\n" | grep "^/" | grep -v "/etc/zyn/alerts.env" || true)
+[ -z "$ef" ] || { echo "UNCHANGED $unit already reads $ef"; exit 0; }
+[ ! -e "$f" ] || { echo "FAIL $f exists but $unit does not read it; look at it by hand"; exit 1; }
+before=$(systemctl show -p Environment --value "$unit")
+# systemctl prints Environment= as space-separated KEY=VALUE words and quotes a
+# value with a space in it: those are left to a person.
+case "$before" in *\"*|*\'*|*\\*) echo "FAIL $unit has a quoted Environment= value; move it into $f by hand"; exit 1 ;; esac
+install -d -m 755 /etc/zyn
+umask 077
+: > "$f.t"
+for kv in $before; do
+  printf "%s" "$kv" | grep -qE "^[A-Za-z_][A-Za-z0-9_]*=" || { rm -f "$f.t"; echo "FAIL $unit: '$(printf "%s" "$kv" | cut -c1-40)' is not KEY=VALUE"; exit 1; }
+  printf "%s\n" "$kv" >> "$f.t"
+done
+chmod 600 "$f.t" && mv -f "$f.t" "$f"
+d=/etc/systemd/system/$unit.service.d
+install -d -m 755 "$d"
+printf '[Service]\n# ops/infra-rollout.sh: the Environment= lines of this unit now live in %s\nEnvironment=\nEnvironmentFile=%s\n' "$f" "$f" > "$d/zyn-rollout-envfile.conf"
+systemctl daemon-reload
+now=$(systemctl show -p EnvironmentFiles --value "$unit" | tr " " "\n" | grep "^/" | grep -v "/etc/zyn/alerts.env" || true)
+[ "$now" = "$f" ] || { echo "FAIL $unit reads '$now' after the drop-in, not $f"; exit 1; }
+[ -z "$(systemctl show -p Environment --value "$unit")" ] || { echo "FAIL $unit still has Environment= lines after the drop-in"; exit 1; }
+[ "$(printf "%s\n" $before)" = "$(cat "$f")" ] || { echo "FAIL $f does not hold the Environment= lines of $unit"; exit 1; }
+echo "OK $unit reads $f ($(wc -l < "$f" | tr -d " ") line(s), the same env)"
+REMOTE
+
 IFS= read -r -d '' R_CLEAN_STAGE <<'REMOTE' || true
 # zyn-rollout:clean-stage
 rm -rf "$1"

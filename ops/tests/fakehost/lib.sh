@@ -70,6 +70,21 @@ uexec() { # the binary the unit's ExecStart names; our drop-in wins
   d="$(hroot "$1")/etc/systemd/system/$2.service.d/zz-zyn-rollout.conf"
   if [ -f "$d" ]; then sed -n 's/^ExecStart=\(..*\)$/\1/p' "$d" | tail -1 | awk '{print $1}'; else udef "$1" "$2" exec; fi
 }
+# The env-adopt drop-in (ops/lib/infra-rollout-lib.sh): it clears the unit's
+# Environment= lines and adds an EnvironmentFile=, as systemd reads drop-ins.
+uenvdrop() { echo "$(hroot "$1")/etc/systemd/system/$2.service.d/zyn-rollout-envfile.conf"; }
+uenvfiles() { # <host> <unit>: the env files, in order, one per line
+  local d
+  d=$(uenvdrop "$1" "$2")
+  udef "$1" "$2" envfile | grep . || true
+  [ ! -f "$d" ] || sed -n 's/^EnvironmentFile=\(..*\)$/\1/p' "$d"
+}
+uenvironment() { # <host> <unit>: the Environment= words still in force
+  local d
+  d=$(uenvdrop "$1" "$2")
+  if [ -f "$d" ] && grep -qx 'Environment=' "$d"; then return 0; fi
+  udef "$1" "$2" environment
+}
 uenv() { # <host> <unit> <VAR>: from the running process's environment
   local pid
   pid=$(ust "$1" "$2" pid)
@@ -84,13 +99,13 @@ matches() { case ",$1," in *",$2,"*) return 0 ;; esac; return 1; }   # <list> <i
 fh_start() { # <host> <unit>
   local h=$1 u=$2 H exe ef pid
   H=$(hroot "$h")
-  exe=$(uexec "$h" "$u") ef=$(udef "$h" "$u" envfile)
+  exe=$(uexec "$h" "$u")
   pid=$(( $(cat "$FAKE_DIR/world/pid" 2>/dev/null || echo 4000) + 1 ))
   echo "$pid" > "$FAKE_DIR/world/pid"
   mkdir -p "$H/proc/$pid"
   # Environment= first, then the env file: a later setting wins (systemd's order).
-  { udef "$h" "$u" environment | tr ' ' '\n' | grep '='
-    if [ -n "$ef" ] && [ -f "$ef" ]; then grep -E '^[A-Za-z_][A-Za-z0-9_]*=' "$ef"; fi
+  { uenvironment "$h" "$u" | tr ' ' '\n' | grep '='
+    uenvfiles "$h" "$u" | while IFS= read -r ef; do [ ! -f "$ef" ] || grep -E '^[A-Za-z_][A-Za-z0-9_]*=' "$ef"; done
   } | awk -F= '{ k = $1; if (!(k in v)) o[++n] = k; v[k] = $0 } END { for (i = 1; i <= n; i++) print v[o[i]] }' | tr '\n' '\0' > "$H/proc/$pid/environ"
   ust_set "$h" "$u" pid "$pid"
   ust_set "$h" "$u" inv "$(printf 'inv%029d' "$pid")"
