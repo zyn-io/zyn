@@ -202,7 +202,7 @@ export const RECEIPT_VARIANTS = [
   'DepositWaiting', 'Lent', 'WitnessBonded', 'BondReleased', 'Locked', 'Unlocked', 'WitnessSpent',
   'EquivocationClaimed', 'EquivocationPaid', 'BondBurned',
   'ProgramTermsSet', 'Deployed', 'Called', 'ProgramEvent', 'ProgramFailed', 'CallFailed', 'ProgramCharged', 'ProgramFunded',
-  'ProgramUpgraded', 'CodeUploaded',
+  'ProgramUpgraded', 'CodeUploaded', 'Paid',
   'Refused', 'Sealed',
 ] as const;
 
@@ -238,7 +238,7 @@ export const RECEIPT_V1: Readonly<Record<(typeof RECEIPT_VARIANTS)[number], Reco
   Called: { program: H, cycles: N, output: 'bytes', claims: HS }, ProgramEvent: { program: H, topic: H, data: 'bytes' },
   ProgramFailed: { program: H, code: N, message: 'bytes' }, CallFailed: { program: H, code: N, message: 'bytes' },
   ProgramCharged: { cycles: N, fee: A, refunds: HS }, ProgramFunded: { program: H, allowance: N },
-  ProgramUpgraded: { program: H, code: H, admin: 'optHash' }, CodeUploaded: { code: H },
+  ProgramUpgraded: { program: H, code: H, admin: 'optHash' }, CodeUploaded: { code: H }, Paid: { id: H },
   Refused: { reason: 'string' }, Sealed: { checkpoint: 'checkpoint' },
 };
 

@@ -7730,8 +7730,11 @@ mod market_door {
         let r = rig("pay");
         let alice = SigningKey::from_bytes(&[23u8; 32]);
         let a = account(&alice);
-        let shop = [0x5E; 32];
-        r.operator(Op::Register { account: shop, program: zyn_vm::program::register_viewing_key(), viewing: [0x42; 32] });
+        // A registration is the account's own act (LF-3): the shop signs it.
+        let shop_key = SigningKey::from_bytes(&[24u8; 32]);
+        let shop = account(&shop_key);
+        let v = r.signed(&shop_key, Op::Register { account: shop, program: zyn_vm::program::register_viewing_key(), viewing: [0x42; 32] });
+        assert!(v["error"].is_null(), "{v}");
         r.operator(Op::Mint { asset: ZEC, amount: Fixed::whole(100), owner: a, nonce: [1; 32] });
         // Pay ops wait for the operator's first pay clock post.
         r.operator(Op::PayClock { program: zyn_vm::program::pay_clock(), at: 1_793_491_200 - 86_400 });
@@ -7935,7 +7938,10 @@ mod market_door {
         let r = rig("moneypath");
         let keys = test_keys();
         let net = consensus_network(keys.1);
-        let first_due: u64 = 1_793_491_200;
+        // Relative to now: a cancel waits while the pay clock is more than
+        // PAY_CLOCK_STALE_SECS behind the wall clock, so a fixed date here
+        // stopped passing once it was in the past.
+        let first_due: u64 = now_secs() + 3_600;
         r.operator(Op::PayClock { program: zyn_vm::program::pay_clock(), at: first_due - 600 });
         let dir = std::path::PathBuf::from(&r.dir);
         let reveals_file = dir.join("reveals");
@@ -8494,7 +8500,9 @@ mod market_door {
         let net = consensus_network(keys.1);
         let t0: u64 = 1_793_491_200;
         r.operator(Op::PayClock { program: zyn_vm::program::pay_clock(), at: t0 - 600 });
-        let plain = keys.0.address(95, keys.1);
+        // A holder's own wallet: an exit to the vault's own address is refused.
+        let user = zyn_custody::shielded::VaultKeys::from_spending_key([0x31; 32]).unwrap();
+        let plain = user.address(95, keys.1);
         let salt = [0x5C; 32];
         let i = intake_terms(&intake_body(&keys.0.address(94, keys.1), &plain, "nobody", "", 0x4A, t0, 2, 2_000_000), zec_asset(), net, [[0x5B; 32], salt]).unwrap();
         // Under one release: everything goes back to the refund, as an exit.

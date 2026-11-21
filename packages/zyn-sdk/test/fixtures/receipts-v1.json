@@ -580,6 +580,14 @@
       "type": "CodeUploaded"
     },
     {
+      "debug": "[Paid { id: [31, 31, 31, 31, 31, 31, 31, 31, 31, 31, 31, 31, 31, 31, 31, 31, 31, 31, 31, 31, 31, 31, 31, 31, 31, 31, 31, 31, 31, 31, 31, 255] }]",
+      "json": {
+        "id": "1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1fff",
+        "type": "Paid"
+      },
+      "type": "Paid"
+    },
+    {
       "debug": "[Refused(\"a note may be spent once, and \\\"this\\\" one was\")]",
       "json": {
         "reason": "a note may be spent once, and \"this\" one was",

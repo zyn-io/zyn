@@ -87,6 +87,7 @@ fn every() -> Vec<Receipt> {
         ProgramFunded { program: h(29), allowance: 65_536 },
         ProgramUpgraded { program: h(29), code: h(33), admin: Some(h(34)) },
         CodeUploaded { code: h(30) },
+        Paid { id: h(31) },
         Refused("a note may be spent once, and \"this\" one was"),
         Sealed(Checkpoint {
             chain_id: 212,
