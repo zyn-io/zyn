@@ -161,9 +161,19 @@ impl Journal {
                 ),
             ));
         }
-        w.write_all(&seq.to_be_bytes())?;
-        w.write_all(&(encoded.len() as u32).to_be_bytes())?;
-        w.write_all(encoded)?;
+        let wrote = w
+            .write_all(&seq.to_be_bytes())
+            .and_then(|_| w.write_all(&(encoded.len() as u32).to_be_bytes()))
+            .and_then(|_| w.write_all(encoded));
+        if let Err(e) = wrote {
+            // Part of the record may sit in the buffer. Drop it rather than
+            // let a later flush (or this writer's `Drop`) put half a record
+            // on disk: the caller treats this record as not written.
+            if let Some((_, w, _)) = self.open.take() {
+                let _ = w.into_parts();
+            }
+            return Err(e);
+        }
         have.insert(seq, encoded.to_vec());
         Ok(())
     }

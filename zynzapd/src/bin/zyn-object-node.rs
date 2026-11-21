@@ -4994,11 +4994,15 @@ fn apply_authorized(
             // `Authorized::operator` is the honest envelope — it says who
             // vouched for the intent rather than implying a signature
             // nobody made.
+            // Applied in memory, maybe not on disk. Whichever write fails,
+            // nothing after it is written (no seal, no published outputs, no
+            // saved state: `save` does nothing while halted), and the caller
+            // is not told it was kept. Whatever did reach the journal is
+            // applied at the restart (`replay_journal_tail`).
+            const UNRECORDED: &str = "the node stopped before this was safely recorded; whether it applied shows once the node is back";
             if let Err(err) = j.record(epoch_for_record, step.seq, &encoded) {
                 halt(format!("could not journal seq {}: {err}", step.seq));
-                // Applied in memory, not on disk: nothing after this may be
-                // written, or the state would claim what the journal lacks.
-                return vec![objectvm::Receipt::Refused("the node could not record this intent and has stopped; nothing was kept")];
+                return vec![objectvm::Receipt::Refused(UNRECORDED)];
             }
             if step.sealed.is_some() {
                 let seal = zyn_vm::verify::encode_authorized::<ObjectVm>(
@@ -5006,6 +5010,7 @@ fn apply_authorized(
                 );
                 if let Err(err) = j.record(epoch_for_record, step.seq.saturating_add(1), &seal) {
                     halt(format!("could not journal the seal of epoch {epoch_for_record}: {err}"));
+                    return vec![objectvm::Receipt::Refused(UNRECORDED)];
                 }
             }
             // Always. The writer buffers, so an intent recorded and not
@@ -5014,6 +5019,7 @@ fn apply_authorized(
             // nothing but its header.
             if let Err(err) = j.sync() {
                 halt(format!("could not flush the journal at seq {}: {err}", step.seq));
+                return vec![objectvm::Receipt::Refused(UNRECORDED)];
             }
         }
         // `submit` seals itself when the policy is due, so most seals
