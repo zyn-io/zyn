@@ -5122,3 +5122,42 @@ it logs "not delivered", `ZYN_WATCH_TG_TOKEN` is unset.
 
 A watcher that says its **peer watcher** is down while the node and scan checks are fine means the watcher or its tunnel
 died, not the chain: restart `zyn-watchdog` and `zyn-watch-tunnel` on that host.
+
+## The journal and the saved state (21 Nov 2026, DECISIONS §198)
+
+The object node writes each intent to the journal, then saves its state.
+The journal is the history; the state file is a cache of it.
+
+**A write fails** (a full disk, an I/O error): the node halts (`HALTED — could
+not journal …` or `could not save state …`), answers every intent with a
+refusal, and from then on saves nothing. Fix the cause, then restart.
+
+**At start** the node compares the two:
+
+- The journal holds records past the saved state (the state save failed
+  after the journal took the record): it applies them, as a replica would,
+  saves, and logs `applied N journal record(s) the saved state did not hold`.
+  Nothing to do.
+- It refuses to start, naming the reason, when:
+  - **the tail holds a seal** the state never took (its checkpoint is not in
+    the anchoring store). Restore the anchoring files and state from the same
+    moment, or replay the journal into a fresh state with the epoch's seal,
+    and have the replay checked before it runs as the sequencer;
+  - **the journal ends before the state** (the state holds intents the
+    journal lacks). The state is not to be trusted: rebuild it from the
+    journal (a full replay from genesis, as a replica does) and compare roots
+    with the last anchor;
+  - **a journalled epoch is later than the state's**, or a record **does not
+    decode** (a torn last record): look at the epoch file
+    (`zyn::journal::read_epoch`); a torn final record was never acknowledged
+    and may be cut off, anything else needs the replay above.
+
+Before any repair, copy the journal and the state somewhere else, and check
+the result by replaying the whole journal from genesis to a state equal to the
+one the node will load (§198.2 did this for testnet).
+
+**Keep the disk from filling.** On Hetzner, Zebra's container log grew to
+26.9 GB with no rotation (§198.1): Docker's `json-file` logs need a size cap
+(`max-size`/`max-file` in `/etc/docker/daemon.json` for new containers, or a
+`logrotate` rule with `copytruncate` for a running one), and journald needs
+`SystemMaxUse`.
