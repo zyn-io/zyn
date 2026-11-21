@@ -454,7 +454,14 @@ paths=""
 for p in "$@"; do [ -e "$p" ] && paths="$paths $p"; done
 [ -n "$paths" ] || { echo "FAIL nothing to back up for $name"; exit 1; }
 # The journal is on every mirror and is large: the state beside it is what matters.
-tar czf "$out" --exclude="*/journal/*" --exclude="*/mainnet-da/*" --exclude="share-*.bin" $paths
+# A live sequencer writes its files while they are read. Each is written whole
+# and renamed into place, so what is read is one whole version of it: tar's
+# status 1 ("file changed as we read it") is that, and is no failure. Any
+# other status is, and leaves no partial archive behind.
+rc=0 quiet=""
+tar --version 2>/dev/null | grep -q "GNU tar" && quiet=--warning=no-file-changed
+tar czf "$out" $quiet --exclude="*/journal/*" --exclude="*/mainnet-da/*" --exclude="share-*.bin" $paths || rc=$?
+if [ "$rc" -gt 1 ]; then rm -f "$out"; echo "FAIL tar status $rc for $name"; exit 1; fi
 if tar tzf "$out" | grep -qE "(^|/)share-[^/]*\.bin$"; then rm -f "$out"; echo "FAIL a key share got into $out; removed"; exit 1; fi
 echo "BACKUP $out $(sha256sum "$out" | cut -d" " -f1)"
 REMOTE
