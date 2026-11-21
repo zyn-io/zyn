@@ -32,6 +32,7 @@ export const PROGRAM_NAMES = [
   'sale-claim', 'sale-open-mint', 'sale-mint', 'sale-vouchers', 'bridge-register', 'lend-list',
   'lend-prices', 'lend-supply', 'lend-withdraw', 'lend-open', 'lend-repay', 'lend-collateral',
   'lend-bid', 'lend-insure', 'curve-create', 'curve-trade', 'configure-curves', 'route',
+  'pay-create', 'pay-manage', 'pay-once', 'pay-refund', 'pay-clock', 'pay-fund',
 ] as const;
 export type ProgramName = (typeof PROGRAM_NAMES)[number];
 

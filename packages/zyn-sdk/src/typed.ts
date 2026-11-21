@@ -47,6 +47,8 @@ export const FOLD: Partial<Record<OpName, Record<string, string>>> = {
   LendSupply: { amount: 'asset' },
   LendOpen: { collateral: 'collateralAsset', amount: 'borrowAsset' },
   LendInsure: { amount: 'asset' },
+  PayCreate: { amount: 'asset' },
+  PayOnce: { amount: 'asset' },
 };
 
 const b32 = (v: Bytes32Like): TypedValue => ({ type: 'bytes32', value: hex(h32(v)) });
@@ -89,6 +91,12 @@ function render(kind: string, v: unknown, asset: Bytes32Like | undefined): Typed
     case 'code': case 'data': return { type: 'bytes', value: hex(v as Uint8Array) };
     case 'optAcct': return list('bytes32', v === null ? [] : [b32(v as Bytes32Like)]);
     case 'attach': return list('Amount', (v as { asset: Bytes32Like; amount: bigint }[]).map((a) => amount(a.asset, a.amount)));
+    case 'every': {
+      const e = v as { days?: number; months?: number };
+      const [unit, count] = e.days !== undefined ? ['days', e.days] : ['months', e.months as number];
+      return struct('Every', [field('unit', { type: 'string', value: unit }), field('count', uint(count))]);
+    }
+    case 'optU32': return list('uint256', v === null ? [] : [uint(v as number)]);
     default: throw new Error(`no rendering for ${kind}`);
   }
 }
@@ -118,9 +126,36 @@ export function opaqueIntent(op: Op | Uint8Array): TypedStruct {
   return { type: 'OpaqueIntent', fields: [{ name: 'intent', type: 'bytes32', value: hex(sha256(bytes)) }] };
 }
 
-/// The rendering `chain` checks EVM signatures against at `epoch`.
+/// Zyn Pay's own EIP-712 struct for the five ops a payer or payee signs:
+/// `objectvm::typed::pay_rendering`. What EVM frames sign for them before
+/// `typed_from` (testnet's signatures cover it); `null` for any other op.
+export function payRendering(op: Op | Uint8Array): TypedStruct | null {
+  const bytes = op instanceof Uint8Array ? op : encodeOp(op);
+  const o = decodeOp(bytes) as unknown as Record<string, unknown>;
+  const w = (k: string): TypedField => field(k, b32(o[k] as Bytes32Like));
+  const int = (k: string, v: unknown): TypedField => field(k, { type: 'int256', value: String(v) });
+  const n = (k: string, v: unknown): TypedField => field(k, uint(v as number | bigint));
+  const intent = field('intent', { type: 'bytes32', value: hex(sha256(bytes)) });
+  switch (o.op) {
+    case 'PayCreate': {
+      const e = o.every as { days?: number; months?: number };
+      const [unit, count] = e.days !== undefined ? ['days', e.days] : ['months', e.months];
+      return { type: 'ZynPayCreate', fields: [w('payer'), w('payee'), w('asset'), int('amountPerPeriod', o.amount), field('everyUnit', { type: 'string', value: unit as string }), n('everyCount', count), n('firstDue', o.firstDue), n('periods', o.periods ?? 0), n('fundPeriods', o.fundPeriods), w('reference'), w('nonce'), intent] };
+    }
+    case 'PayTopUp': return { type: 'ZynPayTopUp', fields: [w('payer'), w('schedule'), n('addPeriods', o.periods), intent] };
+    case 'PayCancel': return { type: 'ZynPayCancel', fields: [w('payer'), w('schedule'), intent] };
+    case 'PayOnce': return { type: 'ZynPayOnce', fields: [w('payer'), w('payee'), w('asset'), int('amount', o.amount), w('reference'), w('nonce'), intent] };
+    case 'PayRefund': return { type: 'ZynPayRefund', fields: [w('payee'), w('payment'), int('amount', o.amount), intent] };
+    default: return null;
+  }
+}
+
+/// The rendering `chain` checks EVM signatures against at `epoch`: the typed
+/// one from `typed_from`; before it, Pay's own struct for a Pay op and the
+/// opaque default for everything else.
 export function signedRendering(chain: number, epoch: bigint | number, op: Op | Uint8Array): TypedStruct {
-  return BigInt(epoch) >= typedFrom(chain) ? typedIntent(op) : opaqueIntent(op);
+  if (BigInt(epoch) >= typedFrom(chain)) return typedIntent(op);
+  return payRendering(op) ?? opaqueIntent(op);
 }
 
 /// The digest an EVM wallet signs for `op` on `chain`, applied at `epoch`,
@@ -222,6 +257,7 @@ export function describe(rendering: TypedStruct, opts: DescribeOptions = {}): De
       case 'Note': return [...money(get(fs, 'value') as TypedField[]), t(' to '), id(get(fs, 'owner') as string)];
       case 'Input': return [t(`note ${get(fs, 'commitment')}`)];
       case 'Hop': return [t(`${get(fs, 'venue')} `), id(get(fs, 'id') as string), t(get(fs, 'venue') === 'pool' ? (get(fs, 'sellA') ? ', selling A' : ', selling B') : '')];
+      case 'Every': { const n = Number(get(fs, 'count')), u = String(get(fs, 'unit')); return [t(`${n} ${n === 1 ? u.replace(/s$/, '') : u}`)]; }
       case 'Payment': return [...money(get(fs, 'value') as TypedField[]), t(' to '), id(get(fs, 'to') as string)];
       case 'ProofStep': return [t(`${get(fs, 'sibling')} (${get(fs, 'nodeIsRight') ? 'right' : 'left'})`)];
       case 'bool': return [t(v.value ? 'yes' : 'no')];

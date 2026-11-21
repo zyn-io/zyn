@@ -28,6 +28,8 @@ export type Hop =
   | { kind: 'curveSell'; token: Bytes32Like }
   | { kind: 'curveBuy'; token: Bytes32Like };
 export interface Payment { asset: Bytes32Like; amount: bigint; to: Bytes32Like }
+/// How often a Zyn Pay schedule pays: every `n` days or every `n` calendar months.
+export type Every = { days: number } | { months: number };
 /// Value a `Call` brings to a program: one asset, once, above nothing.
 export interface Attachment { asset: Bytes32Like; amount: bigint }
 
@@ -42,6 +44,7 @@ interface KindTypes {
   u64: bigint | number; bool: boolean; inputs: Input[]; outputs: Output[]; output: Output;
   hashes: Bytes32Like[]; serials: number[]; proof: ProofStep[]; hops: Hop[]; pay: Payment | null;
   code: Uint8Array; data: Uint8Array; optAcct: Bytes32Like | null; attach: Attachment[];
+  every: Every; optU32: number | null;
 }
 type Kind = keyof KindTypes;
 
@@ -104,6 +107,12 @@ export const OP_DEFS = {
   FundProgram: { tag: 93, program: 'program-fund', actor: 'funder', fields: { target: H, bytes: 'u64', inputs: IN, change: OUT } },
   Upgrade: { tag: 94, program: 'program-admin', actor: 'admin', fields: { target: H, codeHash: H, code: 'code', newAdmin: 'optAcct', inputs: IN, change: OUT } },
   UploadCode: { tag: 95, program: 'program-deploy', actor: 'uploader', fields: { code: 'code', inputs: IN, change: OUT } },
+  // Zyn Pay (`objectvm::pay`): `periods` null pays until cancelled.
+  PayCreate: { tag: 69, program: 'pay-create', actor: 'payer', fields: { payee: A, asset: H, amount: F, every: 'every', firstDue: 'u64', periods: 'optU32', fundPeriods: 'u32', reference: H, nonce: H, inputs: IN, change: OUT } },
+  PayTopUp: { tag: 70, program: 'pay-manage', actor: 'payer', fields: { schedule: H, periods: 'u32', inputs: IN, change: OUT } },
+  PayCancel: { tag: 71, program: 'pay-manage', actor: 'payer', fields: { schedule: H } },
+  PayOnce: { tag: 72, program: 'pay-once', actor: 'payer', fields: { payee: A, asset: H, amount: F, reference: H, nonce: H, inputs: IN, change: OUT } },
+  PayRefund: { tag: 73, program: 'pay-refund', actor: 'payee', fields: { payment: H, amount: F, inputs: IN, change: OUT } },
 } as const satisfies Record<string, OpDef>;
 
 export type OpName = keyof typeof OP_DEFS;
@@ -197,6 +206,13 @@ const encoders: { [K in Kind]: (v: KindTypes[K], name: string) => Uint8Array } =
   code: (v, n) => blob(v, n, MAX_CODE),
   data: (v, n) => blob(v, n, MAX_INPUT),
   optAcct: (v, n) => (v === null || v === undefined ? concat(u8(0), new Uint8Array(32)) : concat(u8(1), h32(v, n))),
+  every: (v) => {
+    const days = (v as { days?: number })?.days, months = (v as { months?: number })?.months;
+    if (Number.isInteger(days) && months === undefined) return concat(u8(0), u32be(days as number));
+    if (Number.isInteger(months) && days === undefined) return concat(u8(1), u32be(months as number));
+    throw new ZynInputError('every is {days} or {months}, a whole number');
+  },
+  optU32: (v) => (v === null || v === undefined ? u8(0) : concat(u8(1), u32be(v))),
   attach: (v, n) => {
     const l = list<Attachment>(v, n);
     if (l.length > MAX_ATTACH) throw new ZynInputError(`at most ${MAX_ATTACH} attachments`);
@@ -339,6 +355,8 @@ export function decodeOp(bytes: Uint8Array): Op {
     code: () => { const c = n('code', 1); if (c > MAX_CODE) throw new ZynInputError('code too long'); return Uint8Array.from(take(c)); },
     data: () => { const c = n('data', 1); if (c > MAX_INPUT) throw new ZynInputError('input too long'); return Uint8Array.from(take(c)); },
     optAcct: () => { const t = u8n(); const v = h(); if (t > 1) throw new ZynInputError('a presence byte is 0 or 1'); return t === 1 ? v : null; },
+    every: () => { const t = u8n(); const c = u32n(); if (t === 0) return { days: c }; if (t === 1) return { months: c }; throw new ZynInputError('every is days (0) or months (1)'); },
+    optU32: () => { const t = u8n(); if (t === 0) return null; if (t !== 1) throw new ZynInputError('a presence byte is 0 or 1'); return u32n(); },
     attach: () => { const c = n('attach', 48); if (c > MAX_ATTACH) throw new ZynInputError('too many attachments'); return times(c, () => ({ asset: h(), amount: fixed() })); },
   };
   const tag = u8n();

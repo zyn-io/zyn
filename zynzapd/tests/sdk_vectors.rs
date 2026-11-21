@@ -179,6 +179,28 @@ fn extra() -> Value {
         "deploy": enc(&deploy), "call": enc(&call), "fund": enc(&fund), "upgrade": enc(&upgrade), "upload": enc(&upload),
     });
 
+    // Zyn Pay: one of each op a payer or payee signs.
+    let ins = vec![([0xC1; 32], [0xD1; 32])];
+    let pay_ops = json!({
+        "create": enc(&Op::PayCreate {
+            payer: OWNER, program: program::pay_create(), payee: [0x5E; 32], asset: ZEC, amount: Fixed::whole(2),
+            every: objectvm::pay::Every::Months(1), first_due: 1_793_491_200, periods: Some(12), fund_periods: 3,
+            reference: [0xEF; 32], nonce: [0x6e; 32], inputs: ins.clone(), change: vec![zynzapd::market_vectors::change()],
+        }),
+        "create_open": enc(&Op::PayCreate {
+            payer: OWNER, program: program::pay_create(), payee: [0x5E; 32], asset: ZEC, amount: Fixed::whole(2),
+            every: objectvm::pay::Every::Days(30), first_due: 1_793_491_200, periods: None, fund_periods: 1,
+            reference: [0xEF; 32], nonce: [0x6e; 32], inputs: vec![], change: vec![],
+        }),
+        "top_up": enc(&Op::PayTopUp { payer: OWNER, program: program::pay_manage(), schedule: [0x5C; 32], periods: 4, inputs: ins.clone(), change: vec![] }),
+        "cancel": enc(&Op::PayCancel { payer: OWNER, program: program::pay_manage(), schedule: [0x5C; 32] }),
+        "once": enc(&Op::PayOnce {
+            payer: OWNER, program: program::pay_once(), payee: [0x5E; 32], asset: ZEC, amount: Fixed::whole(5),
+            reference: [0xEE; 32], nonce: [0x6f; 32], inputs: ins.clone(), change: vec![zynzapd::market_vectors::change()],
+        }),
+        "refund": enc(&Op::PayRefund { payee: OWNER, program: program::pay_refund(), payment: [0x77; 32], amount: Fixed::whole(1), inputs: ins, change: vec![] }),
+    });
+
     // A signed swap, exactly as `zyn_submitSigned` takes it.
     let key = SigningKey::from_bytes(&[9u8; 32]);
     let account = zyn_vm::auth::account_of(zyn_vm::auth::Scheme::Ed25519, key.verifying_key().as_bytes());
@@ -233,6 +255,9 @@ fn extra() -> Value {
         ("lend-insure", program::lend_insure().0), ("curve-create", program::curve_create().0),
         ("curve-trade", program::curve_trade().0), ("configure-curves", program::configure_curves().0),
         ("route", program::route().0),
+        ("pay-create", program::pay_create().0), ("pay-manage", program::pay_manage().0),
+        ("pay-once", program::pay_once().0), ("pay-refund", program::pay_refund().0),
+        ("pay-clock", program::pay_clock().0), ("pay-fund", program::pay_fund().0),
     ];
     let programs: serde_json::Map<String, Value> = programs.into_iter().map(|(n, h)| (n.to_string(), json!(hex(&h)))).collect();
 
@@ -241,6 +266,7 @@ fn extra() -> Value {
         "team_vote": enc(&team_vote),
         "lend_insure": enc(&lend_insure),
         "program_ops": program_ops,
+        "pay_ops": pay_ops,
         "programs": programs,
         "swap_signed": {
             "seed": hex(&[9u8; 32]),

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import {
-  decodeOp, describeOp, encodeOp, encodeType, evmDigest, hashStruct, hex, OP_NAMES, opaqueIntent, signedRendering, typedIntent, unhex,
+  decodeOp, describeOp, encodeOp, encodeType, evmDigest, hashStruct, hex, OP_NAMES, opaqueIntent, payRendering, signedRendering, typedIntent, unhex,
   ZynInputError, build, PROGRAM, describeText, safeName, type Row,
 } from '../src/index.ts';
 import { here, fill } from './helpers.ts';
@@ -28,12 +28,13 @@ test('typedIntent equals ObjectVm::typed_intent field for field, from the bytes 
   }
 });
 
-test('the EIP-712 digest an EVM wallet signs equals Rust\'s, typed on 7 and opaque on 212', () => {
+test('the EIP-712 digest an EVM wallet signs equals Rust\'s, typed on 7, and on 212 opaque or Pay\'s own', () => {
   for (const v of ours) {
     const bytes = unhex(v.hex);
     assert.equal(hex(evmDigest(7, v.eip712.epoch, v.eip712.validUntilEpoch, bytes)), v.eip712.chain7, `${v.op} on 7`);
     assert.equal(hex(evmDigest(212, v.eip712.epoch, v.eip712.validUntilEpoch, bytes)), v.eip712.chain212, `${v.op} on 212`);
-    assert.deepEqual(signedRendering(212, 10n ** 9n, bytes), opaqueIntent(bytes));
+    assert.deepEqual(signedRendering(212, 10n ** 9n, bytes), payRendering(bytes) ?? opaqueIntent(bytes));
+    assert.equal(payRendering(bytes) !== null, v.op.startsWith('Pay'), v.op);
   }
 });
 

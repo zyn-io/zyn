@@ -35,6 +35,8 @@ export const NAP_METHODS = [
   'zyn_burnMemo', 'zyn_saleCredit', 'zyn_buyTickets', 'zyn_claimItems', 'zyn_collect', 'zyn_mintOpen',
   'zyn_takeUpCredit', 'zyn_receiptHash',
   'zyn_poolInfo', 'zyn_poolNotes', 'zyn_poolDeposit', 'zyn_poolToZyn', 'zyn_poolWithdraw', 'zyn_poolSend',
+  'zyn_paySchedules', 'zyn_payCreate', 'zyn_payOnce', 'zyn_payTopUp', 'zyn_payCancel',
+  'zyn_programInfo', 'zyn_programView', 'zyn_programCall',
 ] as const;
 
 /// A thin, typed wrapper over a Nap provider. It adds no authority: every call

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import {
-  build, encodeOp, hex, unhex, PROGRAM, PROGRAM_NAMES, signFrame, signingPayload, RawKeySigner, typedIntent, opaqueIntent, hashStruct, describeOp, describeText, itemAsset,
+  build, encodeOp, decodeOp, hex, unhex, PROGRAM, PROGRAM_NAMES, signFrame, signingPayload, RawKeySigner, typedIntent, opaqueIntent, hashStruct, describeOp, describeText, itemAsset,
   type Output,
 } from '../src/index.ts';
 import { here, fill, rustVectors as V } from './helpers.ts';
@@ -48,6 +48,19 @@ test('program ops and ids equal Rust\'s', async () => {
   assert.equal(hex(encodeOp(build.UploadCode({ uploader: OWNER, code, inputs: [], change: [] }))), P.upload);
   assert.throws(() => build.Call({ caller: OWNER, target, input: new Uint8Array(), attach: [], nonce: N, maxCycles: 1n, inputs: [], change: [] } as never), /names its program/);
   assert.throws(() => callOp({ caller: OWNER, target, code: codeHash(code), nonce: N, attach: [{ asset: ZEC, amount: 0n }] }), /above nothing/);
+});
+
+test('Zyn Pay ops equal Rust\'s', () => {
+  const P = R.pay_ops;
+  const OWNER = fill(0xa1), ZEC = fill(0x0e), ins = [{ commitment: fill(0xc1), nullifier: fill(0xd1) }];
+  assert.equal(hex(encodeOp(build.PayCreate({ payer: OWNER, payee: fill(0x5e), asset: ZEC, amount: 2n * W, every: { months: 1 }, firstDue: 1_793_491_200n, periods: 12, fundPeriods: 3, reference: fill(0xef), nonce: fill(0x6e), inputs: ins, change: [change] }))), P.create);
+  assert.equal(hex(encodeOp(build.PayCreate({ payer: OWNER, payee: fill(0x5e), asset: ZEC, amount: 2n * W, every: { days: 30 }, firstDue: 1_793_491_200n, periods: null, fundPeriods: 1, reference: fill(0xef), nonce: fill(0x6e), inputs: [], change: [] }))), P.create_open);
+  assert.equal(hex(encodeOp(build.PayTopUp({ payer: OWNER, schedule: fill(0x5c), periods: 4, inputs: ins, change: [] }))), P.top_up);
+  assert.equal(hex(encodeOp(build.PayCancel({ payer: OWNER, schedule: fill(0x5c) }))), P.cancel);
+  assert.equal(hex(encodeOp(build.PayOnce({ payer: OWNER, payee: fill(0x5e), asset: ZEC, amount: 5n * W, reference: fill(0xee), nonce: fill(0x6f), inputs: ins, change: [change] }))), P.once);
+  assert.equal(hex(encodeOp(build.PayRefund({ payee: OWNER, payment: fill(0x77), amount: W, inputs: ins, change: [] }))), P.refund);
+  for (const k of Object.keys(P)) assert.equal(hex(encodeOp(decodeOp(unhex(P[k])))), P[k], `${k}: decode, re-encode`);
+  assert.throws(() => build.PayCreate({ payer: OWNER, payee: fill(0x5e), asset: ZEC, amount: W, every: { weeks: 1 } as never, firstDue: 1n, periods: null, fundPeriods: 1, reference: fill(1), nonce: fill(2), inputs: [], change: [] }), /days\} or \{months/);
 });
 
 test('a signed swap: payload, frame, typed rendering and opaque digest equal Rust bit for bit', async () => {

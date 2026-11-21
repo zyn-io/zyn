@@ -95,6 +95,11 @@ These are inclusion rules, not consensus. `doorProblem` and the client check the
 | [`zyn_programTerms`](#zyn_programterms) | public | `new Programs(client).terms()` |
 | [`zyn_view`](#zyn_view) | public | `new Programs(client).view(address, input)` |
 | [`zyn_programEvents`](#zyn_programevents) | public | `new Programs(client).events(address)` |
+| [`zyn_paySchedules`](#zyn_payschedules) | public |  |
+| [`zyn_payPayments`](#zyn_paypayments) | public |  |
+| [`zyn_payByPayer`](#zyn_paybypayer) | public |  |
+| [`zyn_payIntake`](#zyn_payintake) | public |  |
+| [`zyn_payIntakeStatus`](#zyn_payintakestatus) | public |  |
 | [`zyn_submitSigned`](#zyn_submitsigned) | holder (signed frame) | `client.submit(signer, op)` |
 
 ### zyn_status
@@ -632,6 +637,64 @@ Door: public.
 | `limit` | At most this many (default 100, most 500). |
 
 Result: `{ events: [{ seq, epoch, program, topic, data }] }` (hex).
+
+### zyn_paySchedules
+
+Zyn Pay schedules by id. A schedule id derives from the payer and a nonce only the payer holds, so only the payer and whoever they gave it to can ask. The payer is never in the answer.
+
+Door: public.
+
+| Field | Meaning |
+|---|---|
+| `ids` | Schedule ids, comma-separated 32-byte hex (at most 256). |
+
+Result: `[{ id, payee, asset, amount, every: { unit, count }, index, remaining, pot, reference, state }]` for the ids that exist (amounts raw WAD integers).
+
+### zyn_payPayments
+
+Zyn Pay payments by id, as for `zyn_paySchedules`.
+
+Door: public.
+
+| Field | Meaning |
+|---|---|
+| `ids` | Payment ids, comma-separated 32-byte hex (at most 256). |
+
+Result: `[{ id, payee, asset, amount, at, fee, reference, refunded, refunds }]` for the ids that exist.
+
+### zyn_payByPayer
+
+The public locks and vesting grants a payer made, newest first: how the holder of a stop key finds their grants again. A private schedule is never listed.
+
+Door: public.
+
+| Field | Meaning |
+|---|---|
+| `payer` | The payer account, 32-byte hex. |
+
+Result: `{ ids }`, schedule ids as hex.
+
+### zyn_payIntake
+
+A lock or vesting grant funded from any Zcash wallet (scheduled ZEC). The request names `amount` (zatoshi per release), `every` (`days:N` or `months:N`), `first_due` (unix seconds), `periods`, `payout` and `refund` (Zcash addresses), `stop` (`payer` or `nobody`) and, with `stop` `payer`, `payer` (32-byte hex); the node commits to both destinations with fresh salts and answers the intake's own deposit address. ZEC sent there funds the schedule. Only where the node custodies a vault and runs its deposit bridge and exit settler.
+
+Door: public.
+
+No request fields.
+
+Result: `{ intake, address, payout }`: the intake id, the Zcash address to pay, and the payout destination as committed.
+
+### zyn_payIntakeStatus
+
+Where an intake stands, for its page: waiting for the payment, scheduled, or sent back to the refund address. It never says an address, a commitment or an amount, and an unknown id reads as waiting.
+
+Door: public.
+
+| Field | Meaning |
+|---|---|
+| `intake` | The intake id, 32-byte hex. |
+
+Result: `{ state: "waiting" | "kept" | "scheduled" | "returned", paid? }` (`kept`: a deposit the ledger kept whole; `paid` with `returned`).
 
 ### zyn_submitSigned
 

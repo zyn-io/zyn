@@ -226,11 +226,18 @@ pub fn pay_rendering(intent: &Op) -> Option<TypedData> {
 
 // ---- value shapes ---------------------------------------------------------
 
-fn every_parts(e: crate::pay::Every) -> (&'static str, u32) {
-    match e {
+/// How often a schedule pays: `Every { unit: "days" | "months", count }`.
+fn every(e: crate::pay::Every) -> Value {
+    let (unit, count) = match e {
         crate::pay::Every::Days(n) => ("days", n),
         crate::pay::Every::Months(n) => ("months", n),
-    }
+    };
+    Value::Struct(TypedData::new("Every").field("unit", Value::String(unit.to_string())).field("count", uint(count as u64)))
+}
+
+/// An optional count, as an optional account is shown: a list of none or one.
+fn opt_uint(v: Option<u32>) -> Value {
+    Value::uints(v.map(u64::from))
 }
 
 fn b32(h: &[u8; 32]) -> Value {
@@ -809,30 +816,27 @@ pub fn readable(op: &Op) -> TypedData {
         Op::LendTime { program, at } => t("LendTime")
             .field("program", p(program))
             .field("at", uint(*at)),
-        Op::PayCreate { payer, program, payee, asset, amount: v, every, first_due, periods, fund_periods, reference, nonce, inputs: i, change } => {
-            let (unit, count) = every_parts(*every);
-            t("PayCreate")
-                .field("payer", b32(payer))
-                .field("program", p(program))
-                .field("payee", b32(payee))
-                .field("amountPerPeriod", amount(asset, *v))
-                .field("everyUnit", Value::String(unit.to_string()))
-                .field("everyCount", uint(count as u64))
-                .field("firstDue", uint(*first_due))
-                // 0 with `periodsSet` false: until cancelled.
-                .field("periods", uint(periods.unwrap_or(0) as u64))
-                .field("periodsSet", Value::Bool(periods.is_some()))
-                .field("fundPeriods", uint(*fund_periods as u64))
-                .field("reference", b32(reference))
-                .field("nonce", b32(nonce))
-                .field("inputs", inputs(i))
-                .field("change", notes(change))
-        }
+        Op::PayCreate { payer, program, payee, asset, amount: v, every: e, first_due, periods, fund_periods, reference, nonce, inputs: i, change } => t("PayCreate")
+            .field("payer", b32(payer))
+            .field("program", p(program))
+            .field("payee", b32(payee))
+            // Per period.
+            .field("amount", amount(asset, *v))
+            .field("every", every(*e))
+            .field("firstDue", uint(*first_due))
+            // Empty: until cancelled.
+            .field("periods", opt_uint(*periods))
+            .field("fundPeriods", uint(*fund_periods as u64))
+            .field("reference", b32(reference))
+            .field("nonce", b32(nonce))
+            .field("inputs", inputs(i))
+            .field("change", notes(change)),
         Op::PayTopUp { payer, program, schedule, periods, inputs: i, change } => t("PayTopUp")
             .field("payer", b32(payer))
             .field("program", p(program))
             .field("schedule", b32(schedule))
-            .field("addPeriods", uint(*periods as u64))
+            // Added to the pot, not the schedule's total.
+            .field("periods", uint(*periods as u64))
             .field("inputs", inputs(i))
             .field("change", notes(change)),
         Op::PayCancel { payer, program, schedule } => t("PayCancel")
@@ -859,18 +863,13 @@ pub fn readable(op: &Op) -> TypedData {
         Op::PayClock { program, at } => t("PayClock")
             .field("program", p(program))
             .field("at", uint(*at)),
-        Op::PayFund { program, terms, gross, external_ref } => {
-            let (unit, count) = every_parts(terms.every);
-            t("PayFund")
+        Op::PayFund { program, terms, gross, external_ref } => t("PayFund")
                 .field("program", p(program))
                 .field("payer", b32(&terms.payer))
-                .field("amountPerPeriod", amount(&terms.asset, terms.amount))
-                .field("everyUnit", Value::String(unit.to_string()))
-                .field("everyCount", uint(count as u64))
+                .field("amount", amount(&terms.asset, terms.amount))
+                .field("every", every(terms.every))
                 .field("firstDue", uint(terms.first_due))
-                // 0 means until stopped (`periods: None`).
-                .field("periods", uint(terms.periods.unwrap_or(0) as u64))
-                .field("periodsSet", Value::Bool(terms.periods.is_some()))
+                .field("periods", opt_uint(terms.periods))
                 .field("reference", b32(&terms.reference))
                 .field("nonce", b32(&terms.nonce))
                 .field("payout", b32(&terms.ext.payout))
@@ -878,8 +877,7 @@ pub fn readable(op: &Op) -> TypedData {
                 .field("stoppableByPayer", Value::Bool(terms.ext.stop == crate::pay::Stop::Payer))
                 .field("public", Value::Bool(terms.ext.public))
                 .field("gross", amount(&terms.asset, *gross))
-                .field("externalRef", b32(external_ref))
-        }
+                .field("externalRef", b32(external_ref)),
         Op::LendInsure { donor, program, asset, amount: v, inputs: i, change } => t("LendInsure")
             .field("donor", b32(donor))
             .field("program", p(program))

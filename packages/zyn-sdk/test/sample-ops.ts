@@ -56,6 +56,8 @@ export function samples(): Sample[] {
         case 'code': case 'data': o[field] = Uint8Array.of(k, k + 1); scalars[rustName(field)] = `[${k}, ${k + 1}]`; break;
         case 'optAcct': o[field] = fill(k); break;
         case 'attach': o[field] = [{ asset: fill(k), amount: W }, { asset: fill(k + 1), amount: 2n * W }]; n += 1; break;
+        case 'every': o[field] = { months: 1 + (k % 11) }; scalars[rustName(field)] = `Months(${1 + (k % 11)})`; break;
+        case 'optU32': o[field] = 2000 + k; scalars[rustName(field)] = `Some(${2000 + k})`; break;
         default: throw new Error(`no sample for ${kind}`);
       }
     };

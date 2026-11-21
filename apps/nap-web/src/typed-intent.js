@@ -41,6 +41,7 @@ const PROGRAM_NAMES = [
   'sale-claim', 'sale-open-mint', 'sale-mint', 'sale-vouchers', 'bridge-register', 'lend-list',
   'lend-prices', 'lend-supply', 'lend-withdraw', 'lend-open', 'lend-repay', 'lend-collateral',
   'lend-bid', 'lend-insure', 'curve-create', 'curve-trade', 'configure-curves', 'route',
+  'pay-create', 'pay-manage', 'pay-once', 'pay-refund', 'pay-clock', 'pay-fund',
 ];
 const PROGRAM_BY_ID = Object.fromEntries([...PROGRAM_NAMES, 'program-deploy', 'program-fund', 'program-admin'].map((n) => [hex(leaf(te.encode('zyn.program.named.v1'), u32(n.length), te.encode(n))), n]));
 
@@ -104,6 +105,13 @@ export const OPS = {
   93: ['FundProgram', 'funder', { target: H, bytes: 'u64', inputs: IN, change: OUT }],
   94: ['Upgrade', 'admin', { target: H, codeHash: H, code: 'code', newAdmin: 'optAcct', inputs: IN, change: OUT }],
   95: ['UploadCode', 'uploader', { code: 'code', inputs: IN, change: OUT }],
+  // Zyn Pay: the five ops a payer or payee signs. `periods` empty pays until
+  // cancelled; a top-up's `periods` adds to the pot.
+  69: ['PayCreate', 'payer', { payee: H, asset: H, amount: F, every: 'every', firstDue: 'u64', periods: 'optU32', fundPeriods: 'u32', reference: H, nonce: H, inputs: IN, change: OUT }],
+  70: ['PayTopUp', 'payer', { schedule: H, periods: 'u32', inputs: IN, change: OUT }],
+  71: ['PayCancel', 'payer', { schedule: H }],
+  72: ['PayOnce', 'payer', { payee: H, asset: H, amount: F, reference: H, nonce: H, inputs: IN, change: OUT }],
+  73: ['PayRefund', 'payee', { payment: H, amount: F, inputs: IN, change: OUT }],
 };
 
 /// Amount fields and the asset field each is denominated in.
@@ -112,6 +120,7 @@ const FOLD = {
   CreatePool: { amountA: 'assetA', amountB: 'assetB' }, CreateLaunch: { softCap: 'quote', hardCap: 'quote' },
   LendSupply: { amount: 'asset' }, LendOpen: { collateral: 'collateralAsset', amount: 'borrowAsset' },
   LendInsure: { amount: 'asset' }, WitnessBond: { amount: 'asset' },
+  PayCreate: { amount: 'asset' }, PayOnce: { amount: 'asset' },
 };
 
 function reader(bytes) {
@@ -179,6 +188,8 @@ function read(r, kind) {
     case 'data': { const c = r.count(1); if (c > 16 * 1024) r.fail('input too long'); return r.bytes(c); }
     case 'optAcct': { const t = r.u8(); const v = r.h(); if (t > 1 || (t === 0 && v !== '00'.repeat(32))) r.fail('a presence byte is 0 or 1'); return t === 1 ? v : null; }
     case 'attach': { const c = r.count(48); if (c > 8) r.fail('too many attachments'); return r.times(c, () => ({ asset: r.h(), amount: r.fixed() })); }
+    case 'every': { const t = r.u8(); const c = r.u32(); if (t > 1) r.fail('every is days or months'); return t === 0 ? { unit: 'days', count: c } : { unit: 'months', count: c }; }
+    case 'optU32': { const t = r.u8(); if (t > 1) r.fail('a presence byte is 0 or 1'); return t === 1 ? r.u32() : null; }
     default: return r.fail(`no reader for ${kind}`);
   }
 }
@@ -238,6 +249,8 @@ function render(kind, v, asset) {
     case 'code': case 'data': return { type: 'bytes', value: hex(v) };
     case 'optAcct': return list('bytes32', v === null ? [] : [b32(v)]);
     case 'attach': return list('Amount', v.map((a) => amount(a.asset, a.amount)));
+    case 'every': return struct('Every', [fld('unit', { type: 'string', value: v.unit }), fld('count', uint(v.count))]);
+    case 'optU32': return list('uint256', v === null ? [] : [uint(v)]);
     default: throw new Error(`no rendering for ${kind}`);
   }
 }
@@ -275,6 +288,7 @@ const STRUCTS = {
   LockedNote: [['owner', 'bytes32'], ['value', 'Amount'], ['nullifier', 'bytes32']],
   ProofStep: [['sibling', 'bytes32'], ['nodeIsRight', 'bool']],
   Hop: [['venue', 'string'], ['id', 'bytes32'], ['sellA', 'bool']],
+  Every: [['unit', 'string'], ['count', 'uint256']],
   Payment: [['to', 'bytes32'], ['value', 'Amount']],
   Price: [['asset', 'bytes32'], ['usd', 'int256'], ['decimals', 'uint256']],
   Cosig: [['index', 'uint256'], ['signature', 'bytes']],
@@ -332,6 +346,9 @@ export function safeName(name) {
 export const partText = (p) => ('text' in p ? p.text : p.you ? 'you' : [p.id, p.official ? '[official]' : '', p.name ? `"${p.name}"` : ''].filter(Boolean).join(' '));
 export const rowText = (r) => r.parts.map(partText).join('');
 
+/// A schedule's period, under the label `every`: "1 month", "3 months", "30 days".
+const everyText = (unit, count) => `${count} ${count === 1 ? unit.replace(/s$/, '') : unit}`;
+
 const words = (s) => s.replace(/([A-Z])/g, ' $1').toLowerCase().trim();
 const wadText = (v) => { const neg = v < 0n; const a = neg ? -v : v; const f = (a % WAD).toString().padStart(18, '0').replace(/0+$/, ''); return `${neg ? '-' : ''}${a / WAD}${f ? `.${f}` : ''}`; };
 
@@ -357,6 +374,7 @@ export function describe(rendering, { me = null, name = () => undefined, officia
       case 'Payment': return [...money(get(fs, 'value')), t(' to '), id(get(fs, 'to'))];
       case 'ProofStep': return [t(`${get(fs, 'sibling')} (${get(fs, 'nodeIsRight') ? 'right' : 'left'})`)];
       case 'Cosig': return [t(`key ${get(fs, 'index')}`)];
+      case 'Every': return [t(everyText(get(fs, 'unit'), Number(get(fs, 'count'))))];
       case 'bool': return [t(v.value ? 'yes' : 'no')];
       default: return [t(String(v.value))];
     }

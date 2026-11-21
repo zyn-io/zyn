@@ -30,6 +30,7 @@ export const STRUCT_TYPES: Record<string, [string, string][]> = {
   LockedNote: [['owner', 'bytes32'], ['value', 'Amount'], ['nullifier', 'bytes32']],
   ProofStep: [['sibling', 'bytes32'], ['nodeIsRight', 'bool']],
   Hop: [['venue', 'string'], ['id', 'bytes32'], ['sellA', 'bool']],
+  Every: [['unit', 'string'], ['count', 'uint256']],
   Payment: [['to', 'bytes32'], ['value', 'Amount']],
   Price: [['asset', 'bytes32'], ['usd', 'int256'], ['decimals', 'uint256']],
   Cosig: [['index', 'uint256'], ['signature', 'bytes']],
