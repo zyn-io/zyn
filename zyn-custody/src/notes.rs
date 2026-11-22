@@ -108,10 +108,19 @@ pub struct NoteStore {
     nullifiers: std::cell::RefCell<Option<NullifierIndex>>,
 }
 
-/// Which held or in-flight position each nullifier belongs to.
+/// Which note each nullifier belongs to: the map it is in, and its position.
+/// The map is part of the key because a position can be in both — a rewind
+/// drops held notes above the tree's end but keeps in-flight ones, and the
+/// next block can hold a new note at the same position.
 struct NullifierIndex {
     fvk: [u8; 96],
-    position: std::collections::HashMap<[u8; 32], u64>,
+    note: std::collections::HashMap<[u8; 32], (InMap, u64)>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum InMap {
+    Held,
+    InFlight,
 }
 
 impl Default for NoteStore {
@@ -333,9 +342,10 @@ impl NoteStore {
         nf: &orchard::note::Nullifier,
         fvk: &orchard::keys::FullViewingKey,
     ) -> Option<HeldNote> {
-        let pos = self.position_of(nf, fvk)?;
-        // A position is in one map or the other; in flight first, as before.
-        let gone = self.in_flight.remove(&pos).or_else(|| self.held.remove(&pos));
+        let gone = match self.note_of(nf, fvk)? {
+            (InMap::InFlight, pos) => self.in_flight.remove(&pos),
+            (InMap::Held, pos) => self.held.remove(&pos),
+        };
         if gone.is_some() {
             self.nullifiers.get_mut().take();
             self.spent.insert(nf.to_bytes());
@@ -351,27 +361,28 @@ impl NoteStore {
         nf: &orchard::note::Nullifier,
         fvk: &orchard::keys::FullViewingKey,
     ) -> bool {
-        self.spent.contains(&nf.to_bytes()) || self.position_of(nf, fvk).is_some()
+        self.spent.contains(&nf.to_bytes()) || self.note_of(nf, fvk).is_some()
     }
 
-    /// The held or in-flight position whose note has this nullifier.
-    fn position_of(
+    /// The held or in-flight note with this nullifier: which map, and where.
+    /// In flight first, as the search it replaces did.
+    fn note_of(
         &self,
         nf: &orchard::note::Nullifier,
         fvk: &orchard::keys::FullViewingKey,
-    ) -> Option<u64> {
+    ) -> Option<(InMap, u64)> {
         let key = fvk.to_bytes();
         let mut cache = self.nullifiers.borrow_mut();
         if cache.as_ref().map_or(true, |c| c.fvk != key) {
-            let position = self
-                .held
-                .values()
-                .chain(self.in_flight.values())
-                .map(|h| (h.note.nullifier(fvk).to_bytes(), u64::from(h.position)))
-                .collect();
-            *cache = Some(NullifierIndex { fvk: key, position });
+            let mut note = std::collections::HashMap::new();
+            for (map, notes) in [(InMap::Held, &self.held), (InMap::InFlight, &self.in_flight)] {
+                for (pos, h) in notes {
+                    note.insert(h.note.nullifier(fvk).to_bytes(), (map, *pos));
+                }
+            }
+            *cache = Some(NullifierIndex { fvk: key, note });
         }
-        cache.as_ref().and_then(|c| c.position.get(&nf.to_bytes()).copied())
+        cache.as_ref().and_then(|c| c.note.get(&nf.to_bytes()).copied())
     }
 
     /// Forget a note we have just spent. It stays known as *in flight*
@@ -379,7 +390,7 @@ impl NoteStore {
     /// it is still recognised as ours when it is scanned.
     pub fn spend(&mut self, position: Position) -> Option<HeldNote> {
         let h = self.held.remove(&u64::from(position))?;
-        // Same note, same nullifier, same position: the index still holds.
+        self.nullifiers.get_mut().take();
         self.in_flight.insert(u64::from(position), h.clone());
         Some(h)
     }
@@ -979,6 +990,41 @@ mod disk_tests {
         assert_eq!(s.balance(), 0);
         assert!(!s.holds_nullifier(&nfb, &fvk), "a note from an undone block is not ours");
         assert!(s.spend_nullifier(&nfb, &fvk).is_none());
+    }
+
+    /// A rewind keeps in-flight notes above the tree's end, so the next
+    /// block can hold a new note at a position one of them still has. The
+    /// chain spending either must forget that one note, not the other.
+    #[test]
+    fn a_position_in_flight_and_held_again_after_a_rewind_stays_two_notes() {
+        let fvk = FullViewingKey::from(&SpendingKey::from_bytes([3u8; 32]).unwrap());
+        let addr = fvk.address_at(0u32, Scope::External);
+        let make = |seed: u8, value: u64| -> Note {
+            let mut b = [0u8; 32];
+            b[0] = seed;
+            let rho = Rho::from_bytes(&b).unwrap();
+            let rseed = RandomSeed::from_bytes([seed ^ 0x55; 32], &rho).unwrap();
+            Option::<Note>::from(Note::from_parts(addr, NoteValue::from_raw(value), rho, rseed, NoteVersion::V3)).unwrap()
+        };
+        let (a, b) = (make(1, 5_000), make(2, 7_000));
+        let (nfa, nfb) = (a.nullifier(&fvk), b.nullifier(&fvk));
+        let mut s = NoteStore::new();
+        s.begin_block(10);
+        let p = s.append(&a.commitment().into(), true).unwrap();
+        s.hold(a, p, 10, [1u8; 32]);
+        s.finish_block(10);
+        assert!(s.spend(p).is_some(), "a is broadcast: in flight");
+        assert!(s.rewind(), "block 10 is reorganised away");
+        s.begin_block(10);
+        let q = s.append(&b.commitment().into(), true).unwrap();
+        assert_eq!(p, q, "the new block's note takes the same position");
+        s.hold(b, q, 10, [2u8; 32]);
+        s.finish_block(10);
+        assert_eq!((s.in_flight(), s.balance()), (1, 7_000));
+        assert_eq!(s.spend_nullifier(&nfb, &fvk).map(|h| h.value()), Some(7_000), "b's nullifier forgets b");
+        assert_eq!((s.in_flight(), s.balance()), (1, 0), "and leaves a in flight");
+        assert_eq!(s.spend_nullifier(&nfa, &fvk).map(|h| h.value()), Some(5_000));
+        assert_eq!(s.in_flight(), 0);
     }
 
     fn note(seed: u8, to: orchard::Address, version: NoteVersion) -> Note {
