@@ -19,6 +19,10 @@
 #                  round-one-only check on mainnet (spends nothing). The Air: printed.
 #   2air           mainnet, after the Air was done by hand: all three answer round one,
 #                  and a real anchor signs with none of them failing round one
+#   2a   anchor    testnet, when phase 2 saw no anchor in its window (nothing to
+#                  anchor yet): a real anchor past phase 2's, signed since its
+#                  restart with no upgraded custodian failing a round. 2e, 3 and
+#                  later need it. Rerun until it passes
 #   2e  enforce    the spend policy to enforce, after ENFORCE_AFTER_DAYS of clean observe
 #                  (every custodian's own log, read back to its observe start: no
 #                  would-refuse, refusal or blind signing). One custodian at a time,
@@ -194,6 +198,10 @@ MAX_SKEW_SECS=30                   # custodians refuse requests 300 s off their 
 PREFLIGHT_MAX_AGE=$((12 * 3600))   # a phase needs a preflight of this commit, this recent
 MIN_LEAD_HOURS=12                  # phase 5 refuses an activation nearer than this
 ANCHOR_WAIT_TESTNET=1800 ANCHOR_WAIT_MAINNET=3600
+# Testnet anchors only on demand (§164) unless the node has an idle interval:
+# phase 2 gives a testnet node with none this one, so a quiet testnet still
+# anchors, and 2a has an anchor to see.
+TESTNET_ANCHOR_IDLE_SECS=21600
 
 phase=${1:-}
 case $phase in status) ;; *) net=${2:-} ;; esac
@@ -219,7 +227,7 @@ if [ "$phase" = status ]; then
   [ -f "$(state_file)" ] && cat "$(state_file)" || say "nothing recorded in $(state_file)"
   exit 0
 fi
-case $phase in 0|1|2|2air|2e|3|3b|4|5|5c) ;; *) sed -n '2,/^set -euo pipefail/p' "$0" | sed '$d'; exit 2 ;; esac
+case $phase in 0|1|2|2a|2air|2e|3|3b|4|5|5c) ;; *) sed -n '2,/^set -euo pipefail/p' "$0" | sed '$d'; exit 2 ;; esac
 topology "${net:-}"
 STAGE=/root/zyn-rollout-$STAMP
 if [ "$DRY" = 1 ]; then
@@ -285,6 +293,14 @@ need_prior() { # need_prior <phase>
         if ! air_done; then prereq_fail "the Air is not done on mainnet: do its steps (phase 2 printed them), then ops/infra-rollout.sh 2air mainnet --execute"; fi ;;
     esac
   fi
+  # Testnet: a phase 2 that saw no anchor in its window is proven by 2a before
+  # anything builds on it.
+  if [ "$NET" = testnet ]; then
+    case $p in
+      2e|3|3b|5|5c)
+        if ! anchor_proven; then prereq_fail "phase 2 on testnet has not seen a real anchor yet: run ops/infra-rollout.sh 2a testnet --execute once the chain can anchor"; fi ;;
+    esac
+  fi
   # Mainnet custody (phase 2 runs the custodians blind-capable for the observe
   # week) only once alerts reach you: phase 4 passed on both relays' nets
   # (Hetzner's relay is testnet's phase 4, Contabo's mainnet's), each with a
@@ -302,7 +318,7 @@ need_prior() { # need_prior <phase>
       *) state_passed testnet "$p" "$commit" || prereq_fail "testnet has not passed phase $p with commit $commit: testnet first, with this build" ;;
     esac
   fi
-  case $p in 1) prev=0 ;; 2) prev=1 ;; 2air|2e) prev=2 ;; 3) prev=2 ;; 3b) prev=3 ;; 4) prev=1 ;; 5) prev=3 ;; 5c) prev=5 ;; *) prev="" ;; esac
+  case $p in 1) prev=0 ;; 2) prev=1 ;; 2a|2air|2e) prev=2 ;; 3) prev=2 ;; 3b) prev=3 ;; 4) prev=1 ;; 5) prev=3 ;; 5c) prev=5 ;; *) prev="" ;; esac
   if [ -n "$prev" ]; then
     if [ "$prev" = 5 ]; then
       l=$(state_last "$NET" 5)
@@ -323,6 +339,18 @@ need_prior() { # need_prior <phase>
 # alerts_delivered <net>: phase 4 passed there and its test alert's code was
 # confirmed as received.
 alerts_delivered() { state_passed "$1" 4 && [ "$(state_field "$(state_last "$1" 4)" delivered)" = yes ]; }
+# anchor_proven: the last phase 2 on this net saw a real anchor, or 2a passed
+# after it, for the same coordinator key.
+anchor_proven() {
+  local l2 la
+  l2=$(state_last "$NET" 2)
+  [ -n "$l2" ] || return 1
+  [ "$(state_field "$l2" anchor)" != pending ] && return 0
+  state_passed "$NET" 2a || return 1
+  la=$(state_last "$NET" 2a)
+  [[ $(awk '{print $1}' <<<"$la") > $(awk '{print $1}' <<<"$l2") ]] || [ "$(awk '{print $1}' <<<"$la")" = "$(awk '{print $1}' <<<"$l2")" ] || return 1
+  [ -n "$(state_field "$l2" pub)" ] && [ "$(state_field "$la" pub)" = "$(state_field "$l2" pub)" ]
+}
 # air_done: 2air passed after the last phase 2 that passed on this net, with
 # the coordinator key that phase 2 made.
 air_done() {
@@ -546,7 +574,7 @@ fail_phase() { # fail_phase <why>: restore, record, stop
 
 seq_health() { ro "$(host_of "$SEQ")" "$R_SEQ_HEALTH" "$(unit_of "$SEQ")" "$SEQ_RPC" "$SEQ_DATA" "$CHAIN" "${1:--}"; }  # [since]
 seq_facts() { # sets SEQ_INFO, SEQ_DATA
-  SEQ_INFO=$(ro "$(host_of "$SEQ")" "$R_PROBE_UNIT" "$(unit_of "$SEQ")" ZYN_DATA_DIR ZYN_EPOCH_SECS ZYN_MAX_IO ZYN_CUSTODIANS ZYN_CUSTODY_THRESHOLD ZYN_VAULT_PUBLIC ZYN_CUSTODY_CLIENT_KEY ZYN_CUSTODY_CHAIN ZYN_FENCE_KEYS ZYN_CUSTODY_SPEND_OPS ZYN_CUSTODY_EXIT_SIGNERS ZYN_FENCE_TERM ZYN_EXIT_REVEALS ZYN_ZEBRA_REVEALS "?ZYN_DA_MIRRORS") || die "cannot read $SEQ"
+  SEQ_INFO=$(ro "$(host_of "$SEQ")" "$R_PROBE_UNIT" "$(unit_of "$SEQ")" ZYN_DATA_DIR ZYN_EPOCH_SECS ZYN_MAX_IO ZYN_CUSTODIANS ZYN_CUSTODY_THRESHOLD ZYN_VAULT_PUBLIC ZYN_CUSTODY_CLIENT_KEY ZYN_CUSTODY_CHAIN ZYN_FENCE_KEYS ZYN_CUSTODY_SPEND_OPS ZYN_CUSTODY_EXIT_SIGNERS ZYN_FENCE_TERM ZYN_EXIT_REVEALS ZYN_ZEBRA_REVEALS ZYN_ANCHOR_IDLE_SECS "?ZYN_DA_MIRRORS") || die "cannot read $SEQ"
   SEQ_DATA=$(kv env.ZYN_DATA_DIR "$SEQ_INFO")
   ispath "$SEQ_DATA" || SEQ_DATA=""
   SEQ_USER=$(kv user "$SEQ_INFO")
@@ -1030,6 +1058,7 @@ phase2() {
   say "  pinned: ZYN_CUSTODIANS=$pinned"
   changes=("ZYN_CUSTODY_CLIENT_KEY=$KEY_FILE" "ZYN_CUSTODY_CHAIN=$CHAIN" "ZYN_CUSTODIANS=$pinned")
   while IFS= read -r c; do changes+=("$c"); done < <(policy_node_env "$REPLICA_KEYS" "$REPLICA_QUORUM")
+  if [ "$NET" = testnet ] && [ -z "$(kv env.ZYN_ANCHOR_IDLE_SECS "$SEQ_INFO")" ]; then changes+=("ZYN_ANCHOR_IDLE_SECS=$TESTNET_ANCHOR_IDLE_SECS"); fi
   # The anchor gate reads only what the coordinator logs after its restart.
   t_c=$(host_now "$sh") || fail_phase "cannot read the clock of $sh"
   a0=$(numor "$(anchored_epoch)" 0)
@@ -1054,14 +1083,17 @@ phase2() {
     out=$(ro "$sh" "$R_ANCHOR_WAIT" "$su" "$t_c" "$a0" "$wait" "$bad") && rc=0 || rc=$?
     case $rc in
       0) anchor=$(sed -n 's/^OK epoch=\([0-9]*\).*/\1/p' <<<"$out"); say "  ok    anchor $anchor signed after the restart" ;;
-      3) if [ "$NET" = testnet ]; then fail_phase "no anchor signed on $NET within $wait s of the restart"; fi
-         warn "no anchor on mainnet within $wait s of the restart (nothing to anchor?). Two shares answered round one; 2air waits for a real anchor before anything relies on the vault." ;;
+      3) if [ "$NET" = testnet ]; then
+           warn "no anchor on testnet within $wait s of the restart (nothing it can anchor yet). The custodians answered round one; run ops/infra-rollout.sh 2a testnet --execute once the chain can anchor: 2e, 3 and later wait for it."
+         else
+         warn "no anchor on mainnet within $wait s of the restart (nothing to anchor?). Two shares answered round one; 2air waits for a real anchor before anything relies on the vault."
+         fi ;;
       *) fail_phase "an upgraded custodian failed a real round on $NET: ${out#FAIL }" ;;
     esac
   fi
   ro "$(host_of "$SCAN")" "$R_SCAN_AGREES" "$(unit_of "$SCAN")" "$SCAN_PORT" 600 >/dev/null || [ "$DRY" = 1 ] || fail_phase "ZynScan stopped agreeing"
   rollback_plan
-  state_record "$NET" 2 passed "pub=$COORD_PUB" "air=$([ -n "$AIR_ADDR" ] && echo pending || echo none)" "node_up=$t_c" "anchor=$anchor" \
+  state_record "$NET" 2 passed "pub=$COORD_PUB" "air=$([ -n "$AIR_ADDR" ] && echo pending || echo none)" "node_up=$t_c" "anchor=$anchor" "a0=$a0" \
     "node_sha=$(local_sha "$(bin_path "$sh" zyn-object-node)" | cut -c1-16)" "single_replica=$([ "$SINGLE_REPLICA" = 1 ] && echo yes || echo no)"
   [ "$CHAIN" != 26460 ] || warn "the mainnet custodians run with ZYN_CUSTODY_UNSAFE_BLIND_MAINNET for the observe week (an hourly alert says so); phase 2e takes it out"
   [ -z "$AIR_ADDR" ] || air_steps
@@ -1089,6 +1121,35 @@ $( (echo "ZYN_CUSTODY_COORDINATORS=$COORD_PUB${EXTRA_COORDINATORS:+,$EXTRA_COORD
    6. Then, here: ops/infra-rollout.sh 2air $NET --execute
       (round one from all three, then a real anchor in which none fails a round)
 EOF
+}
+
+phase2a() {
+  need_prior 2a
+  local sh su l2 out rc since a0 bad pins ep=""
+  [ "$NET" = testnet ] || die "2a is testnet's; on mainnet 2air proves the anchor"
+  sh=$(host_of "$SEQ") su=$(unit_of "$SEQ")
+  l2=$(state_last "$NET" 2)
+  COORD_PUB=$(state_field "$l2" pub)
+  ishex64 "$COORD_PUB" || prereq_fail "no coordinator key recorded by phase 2 on $NET"
+  if [ "$(state_field "$l2" anchor)" != pending ]; then say "  ok    phase 2 already saw anchor $(state_field "$l2" anchor); nothing to prove"; return 0; fi
+  since=$(numor "$(state_field "$l2" node_up)" 0) a0=$(numor "$(state_field "$l2" a0)" 0)
+  seq_facts
+  if [ "$DRY" = 1 ]; then
+    say "  [dry-run] $sh: gate: an anchor past epoch $a0 signed since phase 2's restart (@$since), within $ANCHOR_WAIT_TESTNET s, with no upgraded custodian failing a round since then"
+    return 0
+  fi
+  pins=$(kv env.ZYN_CUSTODIANS "$SEQ_INFO")
+  # shellcheck disable=SC2046
+  bad=$(round1_bad $(pinned_addrs "$pins"))
+  bad="$bad|unsigned request refused"
+  out=$(ro "$sh" "$R_ANCHOR_WAIT" "$su" "$since" "$a0" "$ANCHOR_WAIT_TESTNET" "$bad") && rc=0 || rc=$?
+  case $rc in
+    0) ep=$(sed -n 's/^OK epoch=\([0-9]*\).*/\1/p' <<<"$out"); say "  ok    anchor $ep signed since phase 2" ;;
+    3) die "no anchor past epoch $a0 yet: run 2a again once the chain can anchor (nothing was changed)" ;;
+    *) die "an upgraded custodian failed a real round since phase 2: ${out#FAIL } (nothing was changed)" ;;
+  esac
+  state_record "$NET" 2a passed "pub=$COORD_PUB" "anchor=$ep"
+  say "== testnet's phase 2 is proven by anchor $ep"
 }
 
 phase2air() {
@@ -1724,7 +1785,7 @@ fail_confirm() {
 }
 
 case $phase in
-  0) phase0 ;; 1) phase1 ;; 2) phase2 ;; 2air) phase2air ;; 2e) phase2e ;;
+  0) phase0 ;; 1) phase1 ;; 2) phase2 ;; 2a) phase2a ;; 2air) phase2air ;; 2e) phase2e ;;
   3) phase3 ;; 3b) phase3b ;; 4) phase4 ;; 5) phase5 ;; 5c) phase5c ;;
 esac
 if [ "$DRY" = 0 ]; then

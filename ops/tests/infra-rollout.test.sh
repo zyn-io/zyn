@@ -465,6 +465,25 @@ fresh r9; cp "$work/state-tn1/"* "$ZYN_ROLLOUT_STATE/"
 SOL_TESTNET=1 run 2 testnet --execute --yes
 expect "R-9 a testnet custodian with a Solana share too passes phase 2 and is pinned by its Zcash share" "[ \"\$(rc)\" = 0 ] && journal hetzner zyn-custodian | grep -q 'share zcash a1a1[0-9a-f]*, solana ' && envf hetzner zyn-object-node | grep -q \"127.0.0.1:8210@$pin\"" "$(out | tail -8)"
 
+section "testnet phase 2 with nothing to anchor yet, then 2a (22 Nov 2026)"
+fresh noanc tn1
+: > "$FAKE_DIR/log"
+NO_ANCHORS=212 run 2 testnet --execute --yes
+l2=$(grep ' testnet 2 ' "$ZYN_ROLLOUT_STATE/state.log" | tail -1)
+expect "testnet phase 2 with no anchor in its window passes, says so, and records the anchor as pending" "[ \"\$(rc)\" = 0 ] && grep -q 'no anchor on testnet within' \"\$FAKE_DIR/out\" && grep -q 'anchor=pending .*a0=[0-9]' <<<\"\$l2\" && ! tags | grep -q restore-unit" "$(out | tail -8)"
+expect "testnet phase 2 gives the node a standalone anchor interval when it has none" "envf hetzner zyn-object-node | grep -qx 'ZYN_ANCHOR_IDLE_SECS=21600'"
+run 3 testnet
+expect "phase 3 on testnet waits for 2a after a phase 2 with no anchor" "grep -q 'has not seen a real anchor yet' \"\$FAKE_DIR/out\"" "$(out | grep -i refuse | head -3)"
+NO_ANCHORS=212 run 2a testnet --execute --yes
+expect "2a with still nothing anchored stops, changes nothing, records no pass" "[ \"\$(rc)\" != 0 ] && grep -q 'no anchor past epoch' \"\$FAKE_DIR/out\" && ! grep -q ' testnet 2a passed' \"\$ZYN_ROLLOUT_STATE/state.log\"" "$(out | tail -4)"
+run 2a testnet --execute --yes
+pub2=$(tr ' ' '\n' <<<"$l2" | grep '^pub=')
+expect "2a passes on a real anchor signed since phase 2, for phase 2's coordinator key" "[ \"\$(rc)\" = 0 ] && grep ' testnet 2a passed ' \"\$ZYN_ROLLOUT_STATE/state.log\" | tr ' ' '\\n' | grep -qx \"\$pub2\"" "$(out | tail -4)"
+run 3 testnet
+expect "after 2a, phase 3 no longer waits for an anchor" "! grep -q 'has not seen a real anchor yet' \"\$FAKE_DIR/out\""
+run 2a mainnet
+expect "2a is testnet's only" "[ \"\$(rc)\" != 0 ] && grep -q '2a is testnet' \"\$FAKE_DIR/out\""
+
 section "phase 1 again on hosts it already changed (a new commit, 21 Nov 2026)"
 fresh again1 tn1
 statedrop ' testnet 1 '
