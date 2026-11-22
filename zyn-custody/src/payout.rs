@@ -183,9 +183,19 @@ pub struct Payout {
     spent: Vec<HeldNote>,
     pub fee: u64,
     pub pool: ValuePool,
+    /// Each action's padding key, kept from before [`Self::finalize_io`]:
+    /// finalizing signs the padding and takes the keys out of the bundle,
+    /// and a custodian's policy needs them to see that padding is padding
+    /// (`spend_request`). Empty until then.
+    dummy_keys: Vec<Option<[u8; 32]>>,
 }
 
 impl Payout {
+    /// The padding keys kept by [`Self::finalize_io`], by action.
+    pub(crate) fn dummy_keys(&self) -> &[Option<[u8; 32]>] {
+        &self.dummy_keys
+    }
+
     /// What the signer set has to authorise.
     ///
     /// **Only the vault's own actions.** A bundle is padded with dummy actions
@@ -421,6 +431,7 @@ fn assemble(
         spent,
         fee,
         pool: version.value_pool(),
+        dummy_keys: Vec::new(),
     })
 }
 
@@ -611,6 +622,14 @@ impl Payout {
         sighash: [u8; 32],
         rng: impl rand::RngCore + rand::CryptoRng,
     ) -> Result<(), PayoutError> {
+        if self.dummy_keys.is_empty() {
+            self.dummy_keys = self
+                .bundle
+                .actions()
+                .iter()
+                .map(|a| a.spend().dummy_sk().as_ref().map(|sk| *sk.to_bytes()))
+                .collect();
+        }
         self.bundle
             .finalize_io(sighash, rng)
             .map_err(|e| PayoutError::Envelope(format!("{:?}", e)))

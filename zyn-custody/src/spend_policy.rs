@@ -1750,6 +1750,23 @@ mod tests {
 
     // ---- what an honest coordinator sends is admitted ----
 
+    /// The coordinator finalizes before it asks (the proof needs it), and
+    /// finalizing takes the padding keys out of the bundle. The request must
+    /// be the same either way, and admitted: on testnet every custodian read
+    /// the padding of every anchor as a stranger's spend (22 Nov 2026).
+    #[test]
+    fn a_request_made_after_finalizing_still_carries_its_padding() {
+        let v = Vault::new();
+        for (mut p, req) in [orchard_exit(&v, 400_000), ironwood_exit(&v, 400_000), anchor(&v)] {
+            let r = crate::spend_request::decode(&req).unwrap();
+            p.finalize_io(p.sighash(&r.env).unwrap(), rand::rngs::OsRng).unwrap();
+            assert!(p.bundle().actions().iter().all(|a| a.spend().dummy_sk().is_none()), "finalizing took the keys out");
+            let after = p.to_spend_request(&r.env, r.kind, r.network, &r.evidence).unwrap();
+            assert_eq!(after, req, "the request after finalizing is the request before it");
+            checked(&v, &after).expect("and the custodian admits it");
+        }
+    }
+
     #[test]
     fn the_custodian_computes_the_coordinators_sighash() {
         let v = Vault::new();

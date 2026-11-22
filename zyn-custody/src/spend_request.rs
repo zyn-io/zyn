@@ -674,8 +674,17 @@ impl crate::payout::Payout {
         network: Network,
         evidence: &crate::exit_evidence::Evidence,
     ) -> Result<Vec<u8>, crate::payout::PayoutError> {
-        encode(self.bundle(), self.transparent(), self.pool, env, kind, network, evidence)
-            .map_err(crate::payout::PayoutError::Envelope)
+        let mut w = Wire::of(self.bundle(), self.transparent(), self.pool, env, kind, network, evidence)
+            .map_err(crate::payout::PayoutError::Envelope)?;
+        // After finalize_io the bundle no longer holds its padding keys; the
+        // payout kept them. Without them every custodian reads the padding
+        // as a spend of a note that is not the vault's (22 Nov 2026).
+        for (a, k) in w.actions.iter_mut().zip(self.dummy_keys()) {
+            if a.dummy_sk.is_none() {
+                a.dummy_sk = *k;
+            }
+        }
+        Ok(w.write())
     }
 }
 
