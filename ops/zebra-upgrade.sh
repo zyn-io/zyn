@@ -35,6 +35,8 @@ info() {
 }
 
 old_version=$(docker exec "$name" zebrad --version 2>/dev/null | awk '{print $2}')
+# Docker names allow [a-zA-Z0-9_.-] only; 7.0.0 calls itself 7.0.0+git.e8db87e.
+old_version=${old_version%%+*}
 echo "== $name: zebrad $old_version -> $tag"
 [ "$old_version" = "$tag" ] && { echo "already on $tag"; exit 0; }
 before=$(info); echo "   before: $before"
