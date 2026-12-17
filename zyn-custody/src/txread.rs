@@ -18,8 +18,9 @@
 //! auth          the same framing as effects
 //! ```
 //!
-//! Every bundle is length-prefixed, so one this code does not know is passed
-//! over by its length. An Orchard (type 3) or Ironwood (type 4) effecting
+//! Every bundle is length-prefixed; those known to hold no Orchard-protocol
+//! notes (transparent, coinbase, Sapling, fee, burn) are passed over by their
+//! length, and a type this code does not know is an error. An Orchard (type 3) or Ironwood (type 4) effecting
 //! bundle is `compactSize n (≥ 1) · n × action · flags`, an action
 //! being `cv · nf · rk · cmx · epk` (32 bytes each) `· enc (580) · out (80)` —
 //! the same 820 bytes, field for field, as in v5 and v6.
@@ -66,8 +67,8 @@ pub struct V7Actions {
     /// In transaction order — the order their commitments enter the tree.
     pub orchard: Vec<Action<()>>,
     pub ironwood: Vec<Action<()>>,
-    /// Bundle types present besides Orchard and Ironwood (transparent,
-    /// coinbase, Sapling, fee, …) — read past, not interpreted.
+    /// Bundle types present besides Orchard and Ironwood — only those known
+    /// to hold no Orchard-protocol notes (0, 1, 2, 5, 6) — read past.
     pub other_bundles: Vec<u64>,
     /// Bytes the transaction took: a block's next transaction starts here.
     pub len: usize,
@@ -131,6 +132,13 @@ impl<'a> Cursor<'a> {
     }
 }
 
+/// A compactSize at the start of `raw`: its value and how many bytes it took.
+pub fn compact_size(raw: &[u8]) -> Result<(u64, usize), V7Error> {
+    let mut c = Cursor { raw, at: 0 };
+    let v = c.compact()?;
+    Ok((v, c.at))
+}
+
 /// Reads one v7 transaction from the start of `raw` (which may go on past
 /// it, as inside a block).
 pub fn read_v7(raw: &[u8]) -> Result<V7Actions, V7Error> {
@@ -176,7 +184,12 @@ pub fn read_v7(raw: &[u8]) -> Result<V7Actions, V7Error> {
                     ironwood = actions;
                 }
             }
-            other => other_bundles.push(other),
+            // Transparent, coinbase, Sapling, fee, ZIP 233 burn: none can
+            // carry an Orchard-protocol note.
+            0 | 1 | 2 | 5 | 6 => other_bundles.push(kind),
+            // Anything newer arrives with a network upgrade this build
+            // predates, and could be a new way into the trees: stop.
+            _ => return Err(V7Error("a bundle type this build does not know")),
         }
     }
 
@@ -348,7 +361,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn unknown_bundle_types_are_passed_over_by_their_length() {
+    fn bundle_types_without_notes_are_passed_over_and_unknown_ones_refused() {
         let mut raw = Vec::new();
         raw.extend_from_slice(&V7_HEADER.to_le_bytes());
         raw.extend_from_slice(&V7_VERSION_GROUP_ID.to_le_bytes());
@@ -356,11 +369,15 @@ pub(crate) mod tests {
         raw.extend_from_slice(&9u32.to_le_bytes());
         raw.extend_from_slice(&[1, 5, 0]); // one delta: fee
         raw.extend_from_slice(&1000i64.to_le_bytes());
-        raw.extend_from_slice(&[1, 9, 0, 3, 0xaa, 0xbb, 0xcc]); // effect type 9, 3 bytes
-        raw.extend_from_slice(&[1, 9, 0, 2, 0xdd, 0xee]); // auth type 9, 2 bytes
+        let head = raw.clone();
+        raw.extend_from_slice(&[1, 6, 0, 3, 0xaa, 0xbb, 0xcc]); // effect type 6 (burn), 3 bytes
+        raw.extend_from_slice(&[1, 6, 0, 2, 0xdd, 0xee]); // auth type 6, 2 bytes
         let t = read_v7(&raw).unwrap();
-        assert_eq!((t.len, t.expiry, t.other_bundles), (raw.len(), 9, vec![9]));
+        assert_eq!((t.len, t.expiry, t.other_bundles), (raw.len(), 9, vec![6]));
         assert!(t.orchard.is_empty() && t.ironwood.is_empty());
+        let mut unknown = head;
+        unknown.extend_from_slice(&[1, 9, 0, 3, 0xaa, 0xbb, 0xcc, 0]);
+        assert!(read_v7(&unknown).err().unwrap().0.contains("does not know"));
     }
 
     #[test]

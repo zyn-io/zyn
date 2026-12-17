@@ -522,9 +522,32 @@ fn store(data: &Path, height: u64, bytes: &[u8]) {
 /// The compact form of one block, read whole from Zebra.
 fn fetch_compact(s: &Server, height: u64) -> Result<Vec<u8>, String> {
     let raw = s.zebra.raw_block(height).map_err(|e| e.to_string())?;
-    let block = Block::read(&raw[..], &s.network)
-        .map_err(|e| format!("block {} does not parse: {}", height, e))?;
-    Ok(CompactBlock::from_block(height, &block).encode())
+    match Block::read(&raw[..], &s.network) {
+        Ok(block) => Ok(CompactBlock::from_block(height, &block).encode()),
+        // NU8's v7 transactions (ZIP 248), which Block::read cannot parse:
+        // read them ourselves, with the node's txids.
+        Err(first) => {
+            let txids = s
+                .zebra
+                .block_txids(height)
+                .map_err(|e| e.to_string())?
+                .iter()
+                .map(|h| {
+                    let b: Vec<u8> = (0..h.len())
+                        .step_by(2)
+                        .map(|i| u8::from_str_radix(h.get(i..i + 2).unwrap_or("zz"), 16))
+                        .collect::<Result<_, _>>()
+                        .map_err(|_| format!("block {height}: txid {h} is not hex"))?;
+                    let mut id: [u8; 32] = b.try_into().map_err(|_| format!("block {height}: txid {h} is not 32 bytes"))?;
+                    id.reverse();
+                    Ok(id)
+                })
+                .collect::<Result<Vec<_>, String>>()?;
+            CompactBlock::from_raw(height, &raw, &s.network, &txids)
+                .map(|b| b.encode())
+                .map_err(|e| format!("block {height} does not parse ({first}); read as v7: {e}"))
+        }
+    }
 }
 
 #[cfg(test)]
