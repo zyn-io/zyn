@@ -36,3 +36,4 @@ overflow-checks = true
 # testnet height, until 0.11 is final.
 [patch.crates-io]
 zcash_protocol = { path = "vendor/zcash_protocol" }
+zcash_primitives = { path = "vendor/zcash_primitives" }
