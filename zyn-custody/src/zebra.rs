@@ -869,6 +869,19 @@ mod tests {
         assert!(e.contains("did not say"), "{}", e);
     }
 
+    /// What `getblockchaininfo` says on mainnet past NU8, 17 Dec 2026.
+    #[test]
+    fn past_nu8_the_envelope_signs_under_nu8() {
+        let main = zcash_protocol::consensus::Network::MainNetwork;
+        let v = serde_json::json!({
+            "chain": "main", "blocks": 3_685_914u64, "estimatedheight": 3_685_914u64,
+            "consensus": {"chaintip": "42e13092", "nextblock": "42e13092"},
+        });
+        let (tip, env) = node_answering(v, 1).envelope(main).unwrap();
+        assert_eq!(tip, 3_685_914);
+        assert_eq!(env.branch, zcash_protocol::consensus::BranchId::Nu8);
+    }
+
     fn dep(h: u64, n: u8, zat: i64) -> ObservedDeposit {
         ObservedDeposit {
             txid: [n; 32],

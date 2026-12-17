@@ -502,6 +502,8 @@ impl Parameters for MainNetwork {
             NetworkUpgrade::Nu6_3 => Some(BlockHeight(3_428_143)),
             #[cfg(zcash_unstable = "nu7")]
             NetworkUpgrade::Nu7 => Some(BlockHeight(3_543_405)),
+            #[cfg(zcash_unstable = "nu7")]
+            NetworkUpgrade::Nu8 => Some(BlockHeight(3_685_000)),
         }
     }
 }
@@ -539,6 +541,8 @@ impl Parameters for TestNetwork {
             NetworkUpgrade::Nu6_3 => Some(BlockHeight(4_134_000)),
             #[cfg(zcash_unstable = "nu7")]
             NetworkUpgrade::Nu7 => Some(BlockHeight(4_465_026)),
+            #[cfg(zcash_unstable = "nu7")]
+            NetworkUpgrade::Nu8 => Some(BlockHeight(4_726_000)),
         }
     }
 }
@@ -620,6 +624,10 @@ pub enum NetworkUpgrade {
     /// [Nu7 (proposed)]: https://z.cash/upgrade/nu7/
     #[cfg(zcash_unstable = "nu7")]
     Nu7,
+    /// The NU8 network upgrade (ZIP 280): v7 transactions, post-quantum
+    /// transparent payments, Sapling closed to new value.
+    #[cfg(zcash_unstable = "nu7")]
+    Nu8,
 }
 
 #[cfg(feature = "std")]
@@ -640,6 +648,8 @@ impl fmt::Display for NetworkUpgrade {
             NetworkUpgrade::Nu6_3 => write!(f, "Nu6.3"),
             #[cfg(zcash_unstable = "nu7")]
             NetworkUpgrade::Nu7 => write!(f, "Nu7"),
+            #[cfg(zcash_unstable = "nu7")]
+            NetworkUpgrade::Nu8 => write!(f, "Nu8"),
         }
     }
 }
@@ -662,6 +672,8 @@ impl NetworkUpgrade {
             NetworkUpgrade::Nu6_3 => BranchId::Nu6_3,
             #[cfg(zcash_unstable = "nu7")]
             NetworkUpgrade::Nu7 => BranchId::Nu7,
+            #[cfg(zcash_unstable = "nu7")]
+            NetworkUpgrade::Nu8 => BranchId::Nu8,
         }
     }
 }
@@ -683,6 +695,8 @@ const UPGRADES_IN_ORDER: &[NetworkUpgrade] = &[
     NetworkUpgrade::Nu6_3,
     #[cfg(zcash_unstable = "nu7")]
     NetworkUpgrade::Nu7,
+    #[cfg(zcash_unstable = "nu7")]
+    NetworkUpgrade::Nu8,
 ];
 
 /// The "grace period" defined in [ZIP 212].
@@ -739,6 +753,9 @@ pub enum BranchId {
     /// The consensus rules to be deployed by [`NetworkUpgrade::Nu7`].
     #[cfg(zcash_unstable = "nu7")]
     Nu7,
+    /// The consensus rules deployed by [`NetworkUpgrade::Nu8`].
+    #[cfg(zcash_unstable = "nu7")]
+    Nu8,
 }
 
 #[cfg(feature = "std")]
@@ -762,6 +779,8 @@ impl TryFrom<u32> for BranchId {
             0x37a5_165b => Ok(BranchId::Nu6_3),
             #[cfg(zcash_unstable = "nu7")]
             0x7719_0ad9 => Ok(BranchId::Nu7),
+            #[cfg(zcash_unstable = "nu7")]
+            0x42e1_3092 => Ok(BranchId::Nu8),
             _ => Err("Unknown consensus branch ID"),
         }
     }
@@ -783,6 +802,8 @@ impl From<BranchId> for u32 {
             BranchId::Nu6_3 => 0x37a5_165b,
             #[cfg(zcash_unstable = "nu7")]
             BranchId::Nu7 => 0x7719_0ad9,
+            #[cfg(zcash_unstable = "nu7")]
+            BranchId::Nu8 => 0x42e1_3092,
         }
     }
 }
@@ -822,6 +843,8 @@ impl BranchId {
             BranchId::Nu6_3 => NetworkUpgrade::Nu6_3,
             #[cfg(zcash_unstable = "nu7")]
             BranchId::Nu7 => NetworkUpgrade::Nu7,
+            #[cfg(zcash_unstable = "nu7")]
+            BranchId::Nu8 => NetworkUpgrade::Nu8,
         })
     }
 
@@ -892,6 +915,10 @@ impl BranchId {
             #[cfg(zcash_unstable = "nu7")]
             BranchId::Nu7 => params
                 .activation_height(NetworkUpgrade::Nu7)
+                .map(|lower| (lower, params.activation_height(NetworkUpgrade::Nu8))),
+            #[cfg(zcash_unstable = "nu7")]
+            BranchId::Nu8 => params
+                .activation_height(NetworkUpgrade::Nu8)
                 .map(|lower| (lower, None)),
         }
     }
@@ -909,6 +936,8 @@ impl BranchId {
             BranchId::Nu6_3 => true,
             #[cfg(zcash_unstable = "nu7")]
             BranchId::Nu7 => false,
+            #[cfg(zcash_unstable = "nu7")]
+            BranchId::Nu8 => false,
         }
     }
 
@@ -921,6 +950,8 @@ impl BranchId {
             BranchId::Nu6_3 => true,
             #[cfg(zcash_unstable = "nu7")]
             BranchId::Nu7 => true,
+            #[cfg(zcash_unstable = "nu7")]
+            BranchId::Nu8 => true,
         }
     }
 
@@ -933,6 +964,8 @@ impl BranchId {
             BranchId::Nu6_3 => true,
             #[cfg(zcash_unstable = "nu7")]
             BranchId::Nu7 => true,
+            #[cfg(zcash_unstable = "nu7")]
+            BranchId::Nu8 => true,
         }
     }
 
@@ -948,6 +981,8 @@ impl BranchId {
             Nu6_3 => Some(OrchardProtocolRevision::V3),
             #[cfg(zcash_unstable = "nu7")]
             Nu7 => Some(OrchardProtocolRevision::V3),
+            #[cfg(zcash_unstable = "nu7")]
+            Nu8 => Some(OrchardProtocolRevision::V3),
         }
     }
 }
@@ -997,6 +1032,8 @@ pub mod testing {
             BranchId::Nu6_3,
             #[cfg(zcash_unstable = "nu7")]
             BranchId::Nu7,
+            #[cfg(zcash_unstable = "nu7")]
+            BranchId::Nu8,
         ])
     }
 

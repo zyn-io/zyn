@@ -463,16 +463,31 @@ pub const EXPIRY_DELTA_NU7: u32 = 120;
 /// it and everything keyed on it below takes effect.
 pub const NU7_BRANCH_ID: u32 = 0x7719_0AD9;
 
+/// NU8's consensus branch id (ZIP 280; mainnet 3,685,000, testnet 4,726,000).
+/// NU8 keeps NU7's 25-second blocks and accepts v5 and v6 transactions under
+/// its own id, so everything keyed on NU7's spacing holds for it too.
+pub const NU8_BRANCH_ID: u32 = 0x42E1_3092;
+
+/// Whether a consensus branch has NU7's 25-second blocks: NU7 and every
+/// upgrade after it.
+pub fn short_blocks(branch: u32) -> bool {
+    branch == NU7_BRANCH_ID || branch == NU8_BRANCH_ID
+}
+
 /// This build must know NU7 (DECISIONS §165: the vendored zcash_protocol and
 /// `--cfg zcash_unstable="nu7"` in .cargo/config.toml). A build that lost the
 /// flag stops here instead of skipping NU7 transactions.
 const _: fn() -> BranchId = || BranchId::Nu7;
 
+/// And NU8: a build without it would sign under NU7's id on a chain past
+/// 3,685,000, and [`Envelope::next`] refuses that, so every ZEC payout stops.
+const _: fn() -> BranchId = || BranchId::Nu8;
+
 /// How many blocks now make the time one block made before NU7: 1, or 3 once
-/// the next block is under NU7's 25-second spacing. For the waits counted in
-/// blocks — confirmations, expiry — that mean a length of time.
+/// the next block is under NU7's 25-second spacing (NU7 and NU8). For the
+/// waits counted in blocks — confirmations, expiry — that mean a length of time.
 pub fn blocks_per_old_block(branch: u32) -> u64 {
-    if branch == NU7_BRANCH_ID {
+    if short_blocks(branch) {
         3
     } else {
         1
@@ -519,7 +534,9 @@ impl Envelope {
                 chain_branch,
                 u32::from(branch),
                 branch,
-                if chain_branch == NU7_BRANCH_ID {
+                if chain_branch == NU8_BRANCH_ID {
+                    "That is NU8: this build predates it and needs the NU8 update."
+                } else if chain_branch == NU7_BRANCH_ID {
                     "That is NU7: this build predates it and needs the NU7 update."
                 } else {
                     "Either this build or the node is on the other side of a network upgrade; update whichever is behind."
@@ -561,7 +578,7 @@ impl Envelope {
 /// Blocks a transaction stays valid: the same length of time before and
 /// after NU7 shortens the blocks.
 fn expiry_delta(branch: BranchId) -> u32 {
-    if u32::from(branch) == NU7_BRANCH_ID {
+    if short_blocks(u32::from(branch)) {
         EXPIRY_DELTA_NU7
     } else {
         EXPIRY_DELTA
@@ -1085,6 +1102,58 @@ mod envelope_tests {
         assert_eq!(blocks_per_old_block(NU7_BRANCH_ID), 3);
         assert_eq!(EXPIRY_DELTA_NU7, EXPIRY_DELTA * 3);
     }
+
+    #[test]
+    fn nu8_keeps_nu7s_spacing() {
+        assert_eq!(blocks_per_old_block(NU8_BRANCH_ID), 3);
+        assert_eq!(expiry_delta(BranchId::Nu8), EXPIRY_DELTA_NU7);
+        assert_eq!(u32::from(BranchId::Nu8), NU8_BRANCH_ID);
+        assert_eq!(BranchId::try_from(NU8_BRANCH_ID).unwrap(), BranchId::Nu8);
+    }
+
+    #[test]
+    fn nu8_on_mainnet_from_its_activation_height() {
+        let at = Network::MainNetwork.activation_height(NetworkUpgrade::Nu8).unwrap();
+        assert_eq!(u32::from(at), 3_685_000);
+        assert_eq!(BranchId::for_height(&Network::MainNetwork, at - 1), BranchId::Nu7);
+        assert_eq!(BranchId::for_height(&Network::MainNetwork, at), BranchId::Nu8);
+        // The tip just before: the next block is NU8's first.
+        let env = Envelope::next(Network::MainNetwork, 3_684_999, NU8_BRANCH_ID).unwrap();
+        assert_eq!(env.branch, BranchId::Nu8);
+        assert_eq!(u32::from(env.expiry), 3_685_000 + EXPIRY_DELTA_NU7);
+        // Well past it, as now.
+        assert!(Envelope::next(Network::MainNetwork, 3_685_914, NU8_BRANCH_ID).is_ok());
+        assert!(Envelope::next(Network::MainNetwork, 3_684_998, NU7_BRANCH_ID).is_ok());
+        assert!(Envelope::next(Network::MainNetwork, 3_684_999, NU7_BRANCH_ID).is_err());
+        // Same Orchard and Ironwood bundles as NU7 (Orchard revision V3).
+        let nu7 = Envelope::next(Network::MainNetwork, 3_684_998, NU7_BRANCH_ID).unwrap();
+        assert_eq!(env.bundle_version().ok(), nu7.bundle_version().ok());
+        assert_eq!(
+            env.bundle_version_for(ValuePool::Ironwood).ok(),
+            nu7.bundle_version_for(ValuePool::Ironwood).ok()
+        );
+    }
+
+    #[test]
+    fn nu8_on_testnet_from_its_activation_height() {
+        let at = Network::TestNetwork.activation_height(NetworkUpgrade::Nu8).unwrap();
+        assert_eq!(u32::from(at), 4_726_000);
+        assert_eq!(BranchId::for_height(&Network::TestNetwork, at - 1), BranchId::Nu7);
+        assert_eq!(BranchId::for_height(&Network::TestNetwork, at), BranchId::Nu8);
+        let env = Envelope::next(Network::TestNetwork, 4_753_731, NU8_BRANCH_ID).unwrap();
+        assert_eq!(env.branch, BranchId::Nu8);
+        assert_eq!(u32::from(env.expiry), 4_753_732 + EXPIRY_DELTA_NU7);
+        assert!(env.bundle_version_for(ValuePool::Ironwood).is_ok());
+    }
+
+    #[test]
+    fn nu8_is_named_when_this_build_would_sign_nu7() {
+        // A node that says NU8 a block early: this build would sign NU7.
+        let e = Envelope::next(Network::MainNetwork, 3_684_998, NU8_BRANCH_ID)
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("42e13092") && e.contains("NU8 update"), "{}", e);
+    }
 }
 
 #[cfg(test)]
@@ -1520,13 +1589,39 @@ mod tests {
     /// their own key — the payment is checked from the receiving side.
     #[test]
     fn an_ironwood_payout_pays_a_shielded_address_in_a_v6_transaction() {
+        ironwood_payout_in_v6_under(Envelope::testnet_at(4_326_900));
+    }
+
+    /// Mainnet's first NU8 block: still a v6 transaction (NU8 accepts v5 and
+    /// v6), signed under NU8's branch id, which its header carries.
+    #[test]
+    fn under_nu8_an_ironwood_payout_is_a_v6_transaction_under_nu8s_branch() {
+        let env = Envelope::at(Network::MainNetwork, 3_685_000);
+        assert_eq!(env.branch, BranchId::Nu8);
+        let bytes = ironwood_payout_in_v6_under(env);
+        assert_eq!(bytes[8..12], NU8_BRANCH_ID.to_le_bytes());
+    }
+
+    #[test]
+    fn under_nu8_a_mainnet_payout_is_still_a_valid_transaction() {
+        let env = Envelope::at(Network::MainNetwork, 3_685_000);
+        assert_eq!(env.branch, BranchId::Nu8);
+        payout_round_trip_under(env);
+    }
+
+    #[test]
+    fn under_nu8_a_payout_is_still_a_valid_transaction() {
+        // NU8's first testnet block.
+        payout_round_trip(4_726_000);
+    }
+
+    fn ironwood_payout_in_v6_under(env: Envelope) -> Vec<u8> {
         let keys: Vec<(Identifier, crate::ceremony::VaultKeys)> = Ceremony::new(2, 3)
             .unwrap()
             .run(&mut rand::rngs::OsRng)
             .unwrap()
             .into_iter()
             .collect();
-        let env = Envelope::testnet_at(4_326_900);
         let version = env.bundle_version_for(ValuePool::Ironwood).unwrap();
         assert!(
             version.default_flags().cross_address_enabled(),
@@ -1588,6 +1683,7 @@ mod tests {
             .map(|(n, _, _)| n.value().inner())
             .collect();
         assert_eq!(received, vec![40_000]);
+        sealed.bytes
     }
 
     /// The bug the first real exit found: the vault's own change came back

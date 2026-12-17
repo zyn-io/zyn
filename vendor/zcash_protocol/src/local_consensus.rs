@@ -72,6 +72,10 @@ impl Parameters for LocalNetwork {
             NetworkUpgrade::Nu6_3 => self.nu6_3,
             #[cfg(zcash_unstable = "nu7")]
             NetworkUpgrade::Nu7 => self.nu7,
+            // Zyn: no NU8 on a local network (a field here would break every
+            // struct literal of LocalNetwork in the crates that build one).
+            #[cfg(zcash_unstable = "nu7")]
+            NetworkUpgrade::Nu8 => None,
         }
     }
 }
