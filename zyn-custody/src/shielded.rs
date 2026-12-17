@@ -307,9 +307,20 @@ impl VaultKeys {
                     why: "a transaction version newer than this build reads",
                 })
             }
-            _ => {
-                // The branch only matters for pre-v5 parsing; v5 and v6 carry their own.
-                let tx = Transaction::read(raw, BranchId::Nu6_3).map_err(|_| ScanError::Undecodable)?;
+            version => {
+                // The branch only matters for pre-v5 parsing; v5 and v6 carry
+                // their own — and one this build does not know (a network
+                // upgrade it predates, as NU8 was) makes the read fail. A v5
+                // or v6 that will not parse is therefore unreadable, not
+                // "not ours": every transaction a walk sees came out of a
+                // block the node validated.
+                let tx = Transaction::read(raw, BranchId::Nu6_3).map_err(|_| match version {
+                    Some(v @ (5 | 6)) => ScanError::Unreadable {
+                        version: v,
+                        why: "it does not parse, most likely under a consensus branch this build does not know",
+                    },
+                    _ => ScanError::Undecodable,
+                })?;
                 if let Some(bundle) = tx.orchard_bundle() {
                     self.scan_pool(&mut out, ValuePool::Orchard, bundle.actions().iter(), &mut output_index, &walk)?;
                 }
@@ -1685,6 +1696,26 @@ mod tests {
                 assert!(a.ours.is_none(), "a stranger's note");
             }
         }
+    }
+
+    /// NU8 also re-labels v5 and v6: same format, its own branch id in the
+    /// header. A build without NU8 skipped every one of them.
+    #[test]
+    fn a_v6_under_nu8_is_read() {
+        let line = include_str!("testdata/v6-nu8-mainnet.txt").lines().find(|l| !l.starts_with('#')).unwrap();
+        let f: Vec<&str> = line.split(' ').collect();
+        let unhex = |s: &str| (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect::<Vec<u8>>();
+        let raw = unhex(f[4]);
+        assert_eq!(&raw[8..12], &0x42e1_3092u32.to_le_bytes());
+        let s = keys().scan_actions_lenient(&raw, [1u8; 32], f[0].parse().unwrap()).unwrap();
+        let want: Vec<Vec<u8>> = f[3].split(',').map(|p| unhex(p.split_once(':').unwrap().1)).collect();
+        let got: Vec<Vec<u8>> = s.actions.iter().map(|a| a.cmx.to_bytes().to_vec()).collect();
+        assert_eq!(got, want);
+        assert!(s.actions.iter().all(|a| a.pool == ValuePool::Ironwood));
+        // The same transaction under a branch nobody knows stops the walk.
+        let mut alien = raw.clone();
+        alien[8..12].copy_from_slice(&0x1234_5678u32.to_le_bytes());
+        assert!(matches!(keys().scan_actions_lenient(&alien, [1u8; 32], 1), Err(ScanError::Unreadable { version: 6, .. })));
     }
 
     #[test]
