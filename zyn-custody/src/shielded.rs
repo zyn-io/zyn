@@ -68,6 +68,20 @@ pub enum ScanError {
     /// without saying who they are for, which is a real deposit that cannot be
     /// credited and needs a human.
     UnaddressedDeposit(Fixed),
+    /// An overwintered transaction this build cannot read for certain: a
+    /// version newer than v7, or a v7 transaction that does not parse as
+    /// [`crate::txread`] expects. Never skipped by a walk — its commitments
+    /// would be missing from the trees (see [`ScanRangeError::Unreadable`]).
+    Unreadable { version: u32, why: &'static str },
+}
+
+/// What one transaction's scan carries into each pool's actions.
+struct Walk<'a> {
+    txid: [u8; 32],
+    height: u64,
+    attributions: &'a BTreeMap<[u8; 32], AccountId>,
+    lenient: bool,
+    quarantine: bool,
 }
 
 /// What the watcher needs in order to see, and nothing it needs in order to
@@ -272,67 +286,88 @@ impl VaultKeys {
         lenient: bool,
         quarantine: bool,
     ) -> Result<Scanned, ScanError> {
-        // The branch only matters for pre-v5 parsing; v5 and v6 carry their own.
-        let tx = Transaction::read(raw, BranchId::Nu6_3).map_err(|_| ScanError::Undecodable)?;
         let mut out = Scanned::default();
+        let walk = Walk { txid, height, attributions, lenient, quarantine };
 
         // Two pools since NU6.3, one viewing key. Ironwood is where wallets
         // now send; Orchard is where older ones and older deposits are. Each
         // has its own note-encryption domain and its own commitment tree.
+        // Output indices run across both, Orchard first.
         let mut output_index = 0u32;
-        if let Some(bundle) = tx.orchard_bundle() {
-            for action in bundle.actions() {
-                let domain = OrchardDomain::for_action(action);
-                let decrypted = try_note_decryption(&domain, &self.ivk, action);
-                let by_vault = decrypted.is_some()
-                    && try_output_recovery_with_ovk(&domain, &self.ovk, action, action.cv_net(), &action.encrypted_note().out_ciphertext).is_some();
-                if quarantine {
-                    Self::take_quarantined(&mut out, ValuePool::Orchard, *action.cmx(), *action.nullifier(), decrypted, by_vault);
-                } else {
-                self.take(
-                    &mut out,
-                    ValuePool::Orchard,
-                    *action.cmx(),
-                    *action.nullifier(),
-                    decrypted,
-                    by_vault,
-                    txid,
-                    height,
-                    output_index,
-                    attributions,
-                    lenient,
-                )?;
-                }
-                output_index = output_index.checked_add(1).ok_or(ScanError::Undecodable)?;
+        match crate::txread::overwintered_version(raw) {
+            // NU8's v7 (ZIP 248), which zcash_primitives 0.30 cannot parse.
+            Some(7) => {
+                let v7 = crate::txread::read_v7(raw).map_err(|e| ScanError::Unreadable { version: 7, why: e.0 })?;
+                self.scan_pool(&mut out, ValuePool::Orchard, v7.orchard.iter(), &mut output_index, &walk)?;
+                self.scan_pool(&mut out, ValuePool::Ironwood, v7.ironwood.iter(), &mut output_index, &walk)?;
             }
-        }
-        if let Some(bundle) = tx.ironwood_bundle() {
-            for action in bundle.actions() {
-                let domain = IronwoodDomain::for_action(action);
-                let decrypted = try_note_decryption(&domain, &self.ivk, action);
-                let by_vault = decrypted.is_some()
-                    && try_output_recovery_with_ovk(&domain, &self.ovk, action, action.cv_net(), &action.encrypted_note().out_ciphertext).is_some();
-                if quarantine {
-                    Self::take_quarantined(&mut out, ValuePool::Ironwood, *action.cmx(), *action.nullifier(), decrypted, by_vault);
-                } else {
-                self.take(
-                    &mut out,
-                    ValuePool::Ironwood,
-                    *action.cmx(),
-                    *action.nullifier(),
-                    decrypted,
-                    by_vault,
-                    txid,
-                    height,
-                    output_index,
-                    attributions,
-                    lenient,
-                )?;
+            Some(v) if v > 7 => {
+                return Err(ScanError::Unreadable {
+                    version: v,
+                    why: "a transaction version newer than this build reads",
+                })
+            }
+            _ => {
+                // The branch only matters for pre-v5 parsing; v5 and v6 carry their own.
+                let tx = Transaction::read(raw, BranchId::Nu6_3).map_err(|_| ScanError::Undecodable)?;
+                if let Some(bundle) = tx.orchard_bundle() {
+                    self.scan_pool(&mut out, ValuePool::Orchard, bundle.actions().iter(), &mut output_index, &walk)?;
                 }
-                output_index = output_index.checked_add(1).ok_or(ScanError::Undecodable)?;
+                if let Some(bundle) = tx.ironwood_bundle() {
+                    self.scan_pool(&mut out, ValuePool::Ironwood, bundle.actions().iter(), &mut output_index, &walk)?;
+                }
             }
         }
         Ok(out)
+    }
+
+    /// One pool's actions, in order, whatever transaction format carried them.
+    fn scan_pool<'a, T: 'a>(
+        &self,
+        out: &mut Scanned,
+        pool: ValuePool,
+        actions: impl Iterator<Item = &'a orchard::Action<T>>,
+        output_index: &mut u32,
+        w: &Walk<'_>,
+    ) -> Result<(), ScanError> {
+        for action in actions {
+            let out_ct = &action.encrypted_note().out_ciphertext;
+            let (decrypted, by_vault) = match pool {
+                ValuePool::Orchard => {
+                    let domain = OrchardDomain::for_action(action);
+                    let d = try_note_decryption(&domain, &self.ivk, action);
+                    let ours = d.is_some()
+                        && try_output_recovery_with_ovk(&domain, &self.ovk, action, action.cv_net(), out_ct).is_some();
+                    (d, ours)
+                }
+                ValuePool::Ironwood => {
+                    let domain = IronwoodDomain::for_action(action);
+                    let d = try_note_decryption(&domain, &self.ivk, action);
+                    let ours = d.is_some()
+                        && try_output_recovery_with_ovk(&domain, &self.ovk, action, action.cv_net(), out_ct).is_some();
+                    (d, ours)
+                }
+            };
+            if w.quarantine {
+                Self::take_quarantined(out, pool, *action.cmx(), *action.nullifier(), decrypted, by_vault);
+            } else {
+                self.take(
+                    out,
+                    pool,
+                    *action.cmx(),
+                    *action.nullifier(),
+                    decrypted,
+                    by_vault,
+                    w.txid,
+                    w.height,
+                    *output_index,
+                    w.attributions,
+                    w.lenient,
+                )?;
+            }
+            *output_index = output_index.checked_add(1).ok_or(ScanError::Undecodable)?;
+        }
+        Ok(())
     }
 
     /// One action of a quarantined transaction: kept, never read.
@@ -943,15 +978,16 @@ pub struct Scanner {
 
 /// Run `scan`; if it panics, say so and run `quarantined` instead. See
 /// [`Scanner::scan_guarded`].
-fn contained<T, E>(
-    scan: impl FnOnce() -> Result<T, E>,
-    quarantined: impl FnOnce() -> Result<T, E>,
+fn contained<T>(
+    scan: impl FnOnce() -> Result<T, ScanError>,
+    quarantined: impl FnOnce() -> Result<T, ScanError>,
     txid: [u8; 32],
     height: u64,
 ) -> Result<Option<T>, ScanRangeError> {
     use std::panic::{catch_unwind, AssertUnwindSafe};
     match catch_unwind(AssertUnwindSafe(scan)) {
         Ok(Ok(s)) => Ok(Some(s)),
+        Ok(Err(ScanError::Unreadable { version, why })) => Err(ScanRangeError::Unreadable { txid, height, version, why }),
         Ok(Err(_)) => Ok(None),
         Err(_) => {
             let hex: String = txid.iter().rev().map(|b| format!("{b:02x}")).collect();
@@ -994,6 +1030,11 @@ impl PoolStores {
 #[derive(Debug)]
 pub enum ScanRangeError {
     Rpc(crate::zebra::RpcError),
+    /// A transaction the walk cannot read for certain (see
+    /// [`ScanError::Unreadable`]). The walk stops before its block: a tree
+    /// that skipped its commitments would name roots the chain never had,
+    /// and deposits in it would go unseen. A build that reads it resumes.
+    Unreadable { txid: [u8; 32], height: u64, version: u32, why: &'static str },
     // There is no "unattributable" error any more: such a note is held and
     // returned beside the result ([`Observed`](crate::zebra::Observed)'s
     // pass in [`Scanner::observe`], [`Synced::held`]), so a caller cannot
@@ -1014,6 +1055,21 @@ pub struct Synced {
 pub struct Seen {
     pub observed: crate::zebra::Observed,
     pub held: Vec<Unattributed>,
+}
+
+impl core::fmt::Display for ScanRangeError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            ScanRangeError::Rpc(e) => write!(f, "{e}"),
+            ScanRangeError::Unreadable { txid, height, version, why } => {
+                let hex: String = txid.iter().rev().map(|b| format!("{b:02x}")).collect();
+                write!(
+                    f,
+                    "transaction {hex} at height {height} (v{version}) cannot be read: {why}; the note walk waits before that block for a build that reads it (ZEC deposits and anchors wait with it)"
+                )
+            }
+        }
+    }
 }
 
 impl From<crate::zebra::RpcError> for ScanRangeError {
@@ -1090,6 +1146,17 @@ impl Scanner {
             txid,
             height,
         )
+    }
+
+    /// A lenient scan for the walks that only look (forced intents, Cave
+    /// payments, anchors): a transaction that is not one is passed over, one
+    /// that cannot be read for certain stops the walk.
+    fn lenient_or_stop(&self, raw: &[u8], txid: [u8; 32], height: u64) -> Result<Option<Scanned>, ScanRangeError> {
+        match self.keys.scan_actions_lenient(raw, txid, height) {
+            Ok(s) => Ok(Some(s)),
+            Err(ScanError::Unreadable { version, why }) => Err(ScanRangeError::Unreadable { txid, height, version, why }),
+            Err(_) => Ok(None),
+        }
     }
 
     /// Feed the note trees only with blocks at least this deep. A block at
@@ -1228,7 +1295,7 @@ impl Scanner {
             // separately cost a round-trip and a JSON parse apiece, which
             // is what made a rescan take hours (A115).
             for (txid, raw) in zebra.block_transactions(height)? {
-                let Ok(scanned) = self.keys.scan_actions_lenient(&raw, txid, height) else {
+                let Some(scanned) = self.lenient_or_stop(&raw, txid, height)? else {
                     continue;
                 };
                 found.extend(scanned.forced);
@@ -1258,7 +1325,7 @@ impl Scanner {
                 let Some(txid) = txid_bytes(&txid_hex) else {
                     continue;
                 };
-                let Ok(scanned) = self.keys.scan_actions_lenient(&raw, txid, height) else {
+                let Some(scanned) = self.lenient_or_stop(&raw, txid, height)? else {
                     continue;
                 };
                 let tx_index = u32::try_from(tx_index).map_err(|_| {
@@ -1307,7 +1374,7 @@ impl Scanner {
             // separately cost a round-trip and a JSON parse apiece, which
             // is what made a rescan take hours (A115).
             for (txid, raw) in zebra.block_transactions(height)? {
-                let Ok(scanned) = self.keys.scan_actions_lenient(&raw, txid, height) else {
+                let Some(scanned) = self.lenient_or_stop(&raw, txid, height)? else {
                     continue;
                 };
                 found.extend(anchor_sightings(&scanned, height, txid));
@@ -1590,14 +1657,50 @@ mod tests {
             k.scan_transaction(&[], [0u8; 32], 1),
             Err(ScanError::Undecodable)
         );
-        assert_eq!(
+        // 0xFFFFFFFF claims an overwintered version far past v7: never
+        // skipped (a real one would be a network upgrade this build
+        // predates), and never a panic.
+        assert!(matches!(
             k.scan_transaction(&[0xFF; 9], [0u8; 32], 1),
-            Err(ScanError::Undecodable)
-        );
+            Err(ScanError::Unreadable { version: 0x7FFF_FFFF, .. })
+        ));
         for n in 0..64 {
             let junk = vec![0xABu8; n];
             let _ = k.scan_transaction(&junk, [0u8; 32], 1);
         }
+    }
+
+    /// NU8: a v7 transaction's Ironwood actions reach the scan, every
+    /// commitment in order, as zcash_primitives 0.30 could never give them.
+    #[test]
+    fn v7_actions_reach_the_trees() {
+        let k = keys();
+        for (height, raw) in crate::txread::tests::mainnet() {
+            let s = k.scan_actions_lenient(&raw, [1u8; 32], height).unwrap();
+            let want = crate::txread::read_v7(&raw).unwrap().ironwood;
+            assert_eq!(s.actions.len(), want.len(), "block {height}");
+            for (a, w) in s.actions.iter().zip(&want) {
+                assert_eq!(a.pool, ValuePool::Ironwood);
+                assert_eq!(a.cmx, *w.cmx());
+                assert!(a.ours.is_none(), "a stranger's note");
+            }
+        }
+    }
+
+    #[test]
+    fn an_unreadable_v7_or_a_v8_stops_a_walk_rather_than_being_skipped() {
+        let k = keys();
+        let (height, mut raw) = crate::txread::tests::mainnet().remove(1);
+        raw.truncate(raw.len() - 1);
+        assert!(matches!(
+            k.scan_actions_lenient(&raw, [2u8; 32], height),
+            Err(ScanError::Unreadable { version: 7, .. })
+        ));
+        let v8 = [0x08, 0, 0, 0x80, 0, 0, 0, 0];
+        assert!(matches!(k.scan_actions_lenient(&v8, [2u8; 32], 9), Err(ScanError::Unreadable { version: 8, .. })));
+        let stopped = contained::<u32>(|| Err(ScanError::Unreadable { version: 8, why: "x" }), || Ok(1), [3u8; 32], 9);
+        assert!(matches!(stopped, Err(ScanRangeError::Unreadable { height: 9, version: 8, .. })));
+        assert!(stopped.unwrap_err().to_string().contains("waits before that block"));
     }
 
     #[test]
@@ -1916,11 +2019,11 @@ mod roundtrip {
     /// into the caller (which held the note stores and died with them).
     #[test]
     fn a_panicking_scan_is_contained_and_falls_back_to_quarantine() {
-        let got = contained::<u32, ()>(|| panic!("a hostile memo"), || Ok(7), [6u8; 32], 9);
+        let got = contained::<u32>(|| panic!("a hostile memo"), || Ok(7), [6u8; 32], 9);
         assert_eq!(got.unwrap(), Some(7));
-        let unreadable = contained::<u32, ()>(|| panic!("a"), || panic!("b"), [6u8; 32], 9);
+        let unreadable = contained::<u32>(|| panic!("a"), || panic!("b"), [6u8; 32], 9);
         assert!(unreadable.is_err(), "commitments that cannot be read stop the walk rather than skip");
-        assert_eq!(contained::<u32, ()>(|| Err(()), || Ok(1), [6u8; 32], 9).unwrap(), None, "not a transaction: not ours");
+        assert_eq!(contained::<u32>(|| Err(ScanError::Undecodable), || Ok(1), [6u8; 32], 9).unwrap(), None, "not a transaction: not ours");
     }
 
     /// The quarantine scan keeps the vault's notes and reads no memo.

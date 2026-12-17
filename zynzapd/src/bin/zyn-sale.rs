@@ -778,7 +778,7 @@ impl zynzapd::draw::Chain for ZebraChain {
             // `Unattributable` is fatal by design: shielded funds arrived that
             // nobody can be credited for, and drawing past it would allocate a
             // sale while somebody's money sat unaccounted.
-            .map_err(|e| format!("scan {from}..={to}: {e:?}"))?;
+            .map_err(|e| format!("scan {from}..={to}: {e}"))?;
         let mut out = Vec::with_capacity(found.len());
         for s in found {
             let zatoshi = u64::try_from(s.amount.0 / ZAT)

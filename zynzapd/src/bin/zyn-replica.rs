@@ -402,14 +402,14 @@ fn run() -> Result<(), String> {
             // held to them.
             let (_, forced) = scanner
                 .forced(&zebra, scanned_to + 1, safe)
-                .map_err(|e| format!("scan: {:?}", e))?;
+                .map_err(|e| format!("scan: {}", e))?;
             let noted = replica.note_forced(&forced);
             if noted > 0 {
                 eprintln!("zyn-replica: {} forced intent(s) seen on Zcash; the sequencer has {} blocks to apply each", noted, zynzapd::replica::FORCED_GRACE);
             }
             let (to, sightings) = scanner
                 .anchors(&zebra, scanned_to + 1, safe)
-                .map_err(|e| format!("scan: {:?}", e))?;
+                .map_err(|e| format!("scan: {}", e))?;
             let parsed: Vec<_> = sightings.iter().filter_map(sighting_from).collect();
             if !parsed.is_empty() {
                 // `to` is how far this pass actually read; the scanner works in

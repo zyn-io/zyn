@@ -59,6 +59,7 @@ pub mod solana;
 pub mod spend_policy;
 pub mod spend_request;
 pub mod treasury;
+pub mod txread;
 pub mod transparent;
 pub mod watcher;
 pub mod zebra;

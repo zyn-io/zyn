@@ -378,7 +378,7 @@ pub fn anchor_on_zcash(
         Ok(v) => v,
         Err(e) => {
             return OnChain::Missing {
-                why: format!("cannot read Zcash {from}..={to}: {e:?}"),
+                why: format!("cannot read Zcash {from}..={to}: {e}"),
             }
         }
     };

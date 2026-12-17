@@ -34,7 +34,7 @@ use swapvm::tx::Intent;
 use swapvm::types::AssetId;
 use zyn::verify::Authorized;
 use zyn_custody::evm::Observed as EvmObserved;
-use zyn_custody::shielded::{ScanRangeError, Scanner};
+use zyn_custody::shielded::Scanner;
 use zyn_custody::solana::Observed as SolanaObserved;
 use zyn_custody::watcher::{ChainView, Watcher, WatcherAction};
 use zyn_custody::zebra::{Network, Zebra};
@@ -772,9 +772,7 @@ impl Bridge {
                     Box::new(zebra.observe(addresses, from).map_err(|e| e.to_string())?)
                 }
                 Source::Shielded(scanner) => {
-                    let seen = scanner.observe(zebra, from).map_err(|e| match e {
-                        ScanRangeError::Rpc(e) => e.to_string(),
-                    })?;
+                    let seen = scanner.observe(zebra, from).map_err(|e| e.to_string())?;
                     // Held, written down and announced; the rest is credited
                     // and the pass goes on. This file serves only the retired
                     // account chain (`zynzapd`, main.rs) — nothing live on

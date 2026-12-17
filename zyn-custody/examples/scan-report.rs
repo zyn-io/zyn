@@ -41,6 +41,10 @@ fn main() {
                 }
                 Err(ScanError::Undecodable) => undecodable += 1,
                 Err(ScanError::UnaddressedDeposit(_)) => parsed += 1,
+                Err(ScanError::Unreadable { version, why }) => {
+                    undecodable += 1;
+                    eprintln!("{id} at {h}: v{version} unreadable: {why}");
+                }
             }
         }
     }

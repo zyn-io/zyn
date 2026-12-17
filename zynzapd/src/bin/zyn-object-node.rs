@@ -6302,10 +6302,10 @@ fn main() {
                             eprintln!("zyn-object-node: note trees synced to {synced} of {target}");
                         }
                         Err(e) => {
-                            eprintln!("zyn-object-node: note tree catch-up stopped: {e:?}");
-                            scan_err = Some(format!("note tree catch-up stopped: {e:?}"));
+                            eprintln!("zyn-object-node: note tree catch-up stopped: {e}");
+                            scan_err = Some(format!("note tree catch-up stopped: {e}"));
                             if let Ok(mut g) = sync_writer.lock() {
-                                g.error = format!("catch-up stopped: {e:?}");
+                                g.error = format!("catch-up stopped: {e}");
                             }
                             break;
                         }
