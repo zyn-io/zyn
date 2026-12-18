@@ -58,6 +58,16 @@ frost-core = "3"
 # broadcast. Pinned to 2.x with the rest of the Zcash-era digest stack.
 ed25519-dalek = "2"
 bridgetree = "0.7.1"
+# v7 transaction digests (ZIP 248) and post-quantum transparent outputs
+# (ZIP 273): personalized BLAKE2b, already in the tree via zcash_primitives.
+blake2b_simd = "1"
+# Bonsai (ZIP 274), the post-quantum signature that spends a PQ output: the
+# reference implementation, which zcash_transparent 0.13 uses too.
+zpq-blake2-160 = "0.4"
+# Unified Addresses with a post-quantum receiver (ZIP 273 typecode 0x04) need
+# zcash_address 0.15; it depends on nothing that collides with the 0.30 stack.
+zcash_address_pq = { package = "zcash_address", version = "0.15.1" }
+zcash_protocol_pq = { package = "zcash_protocol", version = "0.12.1" }
 incrementalmerkletree = "0.8"
 rand = "0.8"
 # EVM RPC endpoints are HTTPS, unlike the Zcash node on loopback that
@@ -72,6 +82,8 @@ multicore = ["orchard/multicore", "zcash_primitives/multicore"]
 
 [dev-dependencies]
 rand = "0.8"
+# To rebuild a built Ironwood bundle and verify its proof, as orchard takes it.
+nonempty = "0.11"
 # EVM RPC endpoints are HTTPS, unlike the Zcash node on loopback that
 # `zebra.rs` hand-rolls a POST for. Blocking rather than async for the same
 # reason as everything else here: the request is one call in a poll loop, and

@@ -30,7 +30,14 @@
 //!   op 5 TREESTATE height:u64 pool:u8  -> root:32 len:u32 frontier
 //!   op 6 UTXOS len:u16 t-address       -> n:u32 (txid:32 index:u32 value:u64
 //!                                                height:u64 len:u16 script)*
+//!   op 7 BLOCKS_PQ from:u64 count:u32  -> as BLOCKS, each block `ZYNCB2`
 //! ```
+//!
+//! `BLOCKS_PQ` is `BLOCKS` with each block's post-quantum transparent
+//! outputs and spends (ZIP 273) as well. It is how a wallet finds payments
+//! to its Bonsai address without naming it: every PQ output is in the
+//! block, the wallet matches its own commitment. `BLOCKS` keeps the
+//! original encoding, for wallets that predate it.
 //!
 //! A TREESTATE below the pool's activation height answers with an all-zero
 //! root and an empty frontier: the tree does not exist yet, and a wallet
@@ -50,6 +57,7 @@ pub const OP_TX: u8 = 3;
 pub const OP_SEND: u8 = 4;
 pub const OP_TREESTATE: u8 = 5;
 pub const OP_UTXOS: u8 = 6;
+pub const OP_BLOCKS_PQ: u8 = 7;
 
 pub const NET_MAINNET: u8 = 1;
 pub const NET_TESTNET: u8 = 2;
@@ -205,6 +213,8 @@ pub enum Request {
     Blocks {
         from: u64,
         count: u32,
+        /// `BLOCKS_PQ`: each block with its PQ side (`ZYNCB2`).
+        pq: bool,
     },
     Transaction([u8; 32]),
     Send(Vec<u8>),
@@ -225,9 +235,10 @@ impl Request {
         let mut d = Rd(req, 1);
         match op {
             OP_INFO => Ok(Request::Info),
-            OP_BLOCKS => Ok(Request::Blocks {
+            OP_BLOCKS | OP_BLOCKS_PQ => Ok(Request::Blocks {
                 from: d.u64().ok_or("malformed range")?,
                 count: d.u32().ok_or("malformed range")?.min(MAX_BLOCKS),
+                pq: op == OP_BLOCKS_PQ,
             }),
             OP_TX => Ok(Request::Transaction(
                 d.take(32).ok_or("malformed txid")?.try_into().unwrap(),
@@ -333,6 +344,13 @@ pub mod request {
         let mut b = vec![OP_BLOCKS];
         b.extend_from_slice(&from.to_le_bytes());
         b.extend_from_slice(&count.min(MAX_BLOCKS).to_le_bytes());
+        b
+    }
+
+    /// `BLOCKS` with each block's PQ side.
+    pub fn blocks_pq(from: u64, count: u32) -> Vec<u8> {
+        let mut b = blocks(from, count);
+        b[0] = OP_BLOCKS_PQ;
         b
     }
 
@@ -504,9 +522,15 @@ mod tests {
             Request::decode(&b),
             Ok(Request::Blocks {
                 from: 4_326_863,
-                count: MAX_BLOCKS
+                count: MAX_BLOCKS,
+                pq: false
             })
         );
+        let mut b = request::blocks_pq(5, 7);
+        assert_eq!(b[0], OP_BLOCKS_PQ);
+        assert_eq!(Request::decode(&b), Ok(Request::Blocks { from: 5, count: 7, pq: true }));
+        b.truncate(5);
+        assert!(Request::decode(&b).is_err());
         let mut t = vec![OP_TREESTATE];
         t.extend_from_slice(&7u64.to_le_bytes());
         t.push(1);
@@ -560,6 +584,7 @@ mod tests {
             height: 1,
             hash: [9; 32],
             txs: vec![],
+            pq: vec![],
         }
         .encode();
         let r = unwrap_reply(&reply::blocks(&[block.clone(), block.clone()])).unwrap();

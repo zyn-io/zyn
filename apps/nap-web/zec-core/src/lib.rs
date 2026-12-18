@@ -849,7 +849,7 @@ mod tests {
         let mut empty = vec![0u8; 32];
         empty.extend_from_slice(&0u32.to_le_bytes());
         w.seed(100, &empty, &empty).unwrap();
-        let block = |h: u64| CompactBlock { height: h, hash: [0u8; 32], txs: Vec::new() }.encode();
+        let block = |h: u64| CompactBlock { height: h, hash: [0u8; 32], txs: Vec::new(), pq: Vec::new() }.encode();
         let reply = |hs: &[u64]| {
             let mut b = (hs.len() as u32).to_le_bytes().to_vec();
             for h in hs {

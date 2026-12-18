@@ -390,7 +390,7 @@ fn dispatch_request(s: &Server, request: Request) -> Vec<u8> {
                 estimated: ci.estimated,
             })
         }
-        Request::Blocks { from, count } => {
+        Request::Blocks { from, count, pq } => {
             let Some(_slot) = Slot::take(&s.blocks_busy, MAX_BLOCKS_IN_FLIGHT) else {
                 return reply::err(BUSY);
             };
@@ -398,8 +398,9 @@ fn dispatch_request(s: &Server, request: Request) -> Vec<u8> {
                 Ok(t) => t,
                 Err(e) => return reply::err(&e.to_string()),
             };
-            match blocks_in(&s.data, &s.fetching, from, count, tip, &|h| fetch_compact(s, h)) {
-                Ok(blocks) => reply::blocks(&blocks),
+            let pq_from = s.network.activation_height(NetworkUpgrade::Nu8).map(u64::from).unwrap_or(u64::MAX);
+            match blocks_in(&s.data, &s.fetching, from, count, tip, pq_from, &|h| fetch_compact(s, h)) {
+                Ok(blocks) => reply::blocks(&blocks.iter().map(|b| as_asked(b, pq)).collect::<Vec<_>>()),
                 Err(e) => reply::err(&e),
             }
         }
@@ -446,6 +447,19 @@ fn dispatch_request(s: &Server, request: Request) -> Vec<u8> {
     }
 }
 
+/// A cached block in the encoding the request asked for: `ZYNCB2` with the
+/// PQ side for `BLOCKS_PQ`, the original `ZYNCB1` for `BLOCKS`.
+fn as_asked(cached: &[u8], pq: bool) -> Vec<u8> {
+    if CompactBlock::carries_pq(cached) == pq {
+        return cached.to_vec();
+    }
+    match CompactBlock::decode(cached) {
+        Some(b) if pq => b.encode_pq(),
+        Some(b) => b.encode(),
+        None => cached.to_vec(),
+    }
+}
+
 /// The heights `from` to `from + count - 1` that exist, as compact blocks:
 /// from the cache where they are there, else fetched — at most
 /// `MAX_UNCACHED` fetches a request. A short reply is fine; a wrong one is
@@ -456,6 +470,7 @@ fn blocks_in(
     from: u64,
     count: u32,
     tip: u64,
+    pq_from: u64,
     fetch: &dyn Fn(u64) -> Result<Vec<u8>, String>,
 ) -> Result<Vec<Vec<u8>>, String> {
     let mut blocks = Vec::new();
@@ -467,7 +482,7 @@ fn blocks_in(
     let to = from.saturating_add(count as u64 - 1).min(tip);
     let mut fetched = 0usize;
     for h in from..=to {
-        if let Some(b) = cached(data, h) {
+        if let Some(b) = cached(data, h, pq_from) {
             blocks.push(b);
             continue;
         }
@@ -478,7 +493,7 @@ fn blocks_in(
         let _turn = stripes[(h % stripes.len() as u64) as usize]
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        if let Some(b) = cached(data, h) {
+        if let Some(b) = cached(data, h, pq_from) {
             blocks.push(b);
             continue;
         }
@@ -496,12 +511,19 @@ fn blocks_in(
 }
 
 /// Files are grouped a thousand to a directory so the data dir stays listable.
+///
+/// A block cached before the PQ side existed (`ZYNCB1`) at or past NU8
+/// (`pq_from`) may be missing PQ outputs, so it counts as not cached and is
+/// fetched again, once; below NU8 there are none to miss.
 fn cache_path(data: &Path, height: u64) -> PathBuf {
     data.join(format!("{}", height / 1000)).join(format!("{}.cb", height))
 }
 
-fn cached(data: &Path, height: u64) -> Option<Vec<u8>> {
+fn cached(data: &Path, height: u64, pq_from: u64) -> Option<Vec<u8>> {
     let bytes = std::fs::read(cache_path(data, height)).ok()?;
+    if height >= pq_from && !CompactBlock::carries_pq(&bytes) {
+        return None;
+    }
     CompactBlock::decode(&bytes).is_some().then_some(bytes)
 }
 
@@ -523,7 +545,7 @@ fn store(data: &Path, height: u64, bytes: &[u8]) {
 fn fetch_compact(s: &Server, height: u64) -> Result<Vec<u8>, String> {
     let raw = s.zebra.raw_block(height).map_err(|e| e.to_string())?;
     match Block::read(&raw[..], &s.network) {
-        Ok(block) => Ok(CompactBlock::from_block(height, &block).encode()),
+        Ok(block) => Ok(CompactBlock::from_block(height, &block).encode_pq()),
         // NU8's v7 transactions (ZIP 248), which Block::read cannot parse:
         // read them ourselves, with the node's txids.
         Err(first) => {
@@ -544,7 +566,7 @@ fn fetch_compact(s: &Server, height: u64) -> Result<Vec<u8>, String> {
                 })
                 .collect::<Result<Vec<_>, String>>()?;
             CompactBlock::from_raw(height, &raw, &s.network, &txids)
-                .map(|b| b.encode())
+                .map(|b| b.encode_pq())
                 .map_err(|e| format!("block {height} does not parse ({first}); read as v7: {e}"))
         }
     }
@@ -583,7 +605,7 @@ mod tests {
     }
 
     fn compact(h: u64) -> Vec<u8> {
-        CompactBlock { height: h, hash: [h as u8; 32], txs: vec![] }.encode()
+        CompactBlock { height: h, hash: [h as u8; 32], txs: vec![], pq: vec![] }.encode()
     }
 
     /// One request for a thousand blocks nobody has asked for used to be a
@@ -597,16 +619,16 @@ mod tests {
             calls.fetch_add(1, Ordering::SeqCst);
             Ok(compact(h))
         };
-        let got = blocks_in(&data, &stripes(), 5_000, MAX_BLOCKS, 1_000_000, &fetch).unwrap();
+        let got = blocks_in(&data, &stripes(), 5_000, MAX_BLOCKS, 1_000_000, u64::MAX, &fetch).unwrap();
         assert_eq!(calls.load(Ordering::SeqCst), MAX_UNCACHED);
         assert_eq!(got.len(), MAX_UNCACHED, "a short reply, from the start of the range");
         assert_eq!(CompactBlock::decode(&got[0]).unwrap().height, 5_000);
         // What was fetched is cached, so the same range now goes further.
-        let again = blocks_in(&data, &stripes(), 5_000, MAX_BLOCKS, 1_000_000, &fetch).unwrap();
+        let again = blocks_in(&data, &stripes(), 5_000, MAX_BLOCKS, 1_000_000, u64::MAX, &fetch).unwrap();
         assert_eq!(again.len(), 2 * MAX_UNCACHED);
         assert_eq!(calls.load(Ordering::SeqCst), 2 * MAX_UNCACHED);
         // A warm range is not limited.
-        let warm = blocks_in(&data, &stripes(), 5_000, 2 * MAX_UNCACHED as u32, 1_000_000, &|_| Err("no".into())).unwrap();
+        let warm = blocks_in(&data, &stripes(), 5_000, 2 * MAX_UNCACHED as u32, 1_000_000, u64::MAX, &|_| Err("no".into())).unwrap();
         assert_eq!(warm.len(), 2 * MAX_UNCACHED);
     }
 
@@ -624,7 +646,7 @@ mod tests {
                         std::thread::sleep(Duration::from_millis(50));
                         Ok(compact(h))
                     };
-                    assert_eq!(blocks_in(&data, &st, 77, 1, 100, &fetch).unwrap().len(), 1);
+                    assert_eq!(blocks_in(&data, &st, 77, 1, 100, u64::MAX, &fetch).unwrap().len(), 1);
                 });
             }
         });
@@ -636,9 +658,9 @@ mod tests {
     fn an_empty_or_impossible_range_is_answered_empty() {
         let data = tmp("empty");
         let never = |_: u64| -> Result<Vec<u8>, String> { panic!("nothing to fetch") };
-        assert!(blocks_in(&data, &stripes(), 0, 0, 100, &never).unwrap().is_empty());
-        assert!(blocks_in(&data, &stripes(), u64::MAX, MAX_BLOCKS, 100, &never).unwrap().is_empty());
-        assert!(blocks_in(&data, &stripes(), 101, 5, 100, &never).unwrap().is_empty());
+        assert!(blocks_in(&data, &stripes(), 0, 0, 100, u64::MAX, &never).unwrap().is_empty());
+        assert!(blocks_in(&data, &stripes(), u64::MAX, MAX_BLOCKS, 100, u64::MAX, &never).unwrap().is_empty());
+        assert!(blocks_in(&data, &stripes(), 101, 5, 100, u64::MAX, &never).unwrap().is_empty());
     }
 
     /// The BLOCKS budget gives back its place however a request ends.
@@ -821,5 +843,31 @@ mod tests {
         assert_eq!(parse_head(b"\x02\x00\x00"), None);
         assert_eq!(parse_head(b"POST / SMTP\r\n"), None);
         assert_eq!(parse_head(b"POST / HTTP/1.1\r\nContent-Length: lots"), None);
+    }
+
+    /// A block cached before the PQ side existed is fetched again past NU8,
+    /// and each request gets the encoding it asked for.
+    #[test]
+    fn old_cache_past_nu8_is_refetched_and_both_encodings_are_served() {
+        let data = tmp("pq");
+        let old = |h: u64| CompactBlock { height: h, hash: [1; 32], txs: vec![], pq: vec![] };
+        for h in [10, 20] {
+            store(&data, h, &old(h).encode());
+        }
+        let calls = AtomicUsize::new(0);
+        let fetch = |h: u64| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Ok(old(h).encode_pq())
+        };
+        // NU8 at 15: 10 stays cached, 20 is fetched again.
+        let got = blocks_in(&data, &stripes(), 10, 11, 30, 15, &fetch).unwrap();
+        assert_eq!(got.len(), 11);
+        assert_eq!(calls.load(Ordering::SeqCst), 10, "11..=20 fetched, 10 cached");
+        assert!(CompactBlock::carries_pq(&cached(&data, 20, 15).unwrap()));
+        for b in &got {
+            assert!(CompactBlock::carries_pq(&as_asked(b, true)));
+            assert!(!CompactBlock::carries_pq(&as_asked(b, false)));
+            assert_eq!(CompactBlock::decode(&as_asked(b, false)), CompactBlock::decode(&as_asked(b, true)));
+        }
     }
 }

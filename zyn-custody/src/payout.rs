@@ -1796,6 +1796,7 @@ mod tests {
             height: 9,
             hash: [0u8; 32],
             txs: vec![ctx],
+            pq: vec![],
         };
         let back = crate::compact::CompactBlock::decode(&block.encode()).unwrap();
         assert_eq!(back, block, "the compact form round-trips");

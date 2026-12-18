@@ -62,6 +62,56 @@ pub struct CompactBlock {
     pub height: u64,
     pub hash: [u8; 32],
     pub txs: Vec<CompactTx>,
+    /// The block's post-quantum transparent outputs and spends (ZIP 273),
+    /// per transaction that has any. Empty in the original encoding
+    /// ([`Self::encode`]), which has no place for them; carried by
+    /// [`Self::encode_pq`].
+    pub pq: Vec<PqTx>,
+}
+
+/// One PQ output, as much of it as a wallet needs to recognise and spend it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct PqOut {
+    /// Its outpoint index: legacy outputs come first (ZIP 248).
+    pub index: u32,
+    pub value: u64,
+    pub format: u8,
+    pub scheme: u8,
+    pub commitment: [u8; 32],
+}
+
+/// A transaction's PQ side: the coins it spends and the ones it makes.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct PqTx {
+    pub index: u32,
+    pub txid: [u8; 32],
+    /// Outpoints (txid · index) its PQ inputs spend.
+    pub spends: Vec<[u8; 36]>,
+    pub outputs: Vec<PqOut>,
+}
+
+impl PqTx {
+    fn of(index: u32, txid: [u8; 32], t: &crate::v7::Transparent) -> Option<PqTx> {
+        let base = t.vout.len() as u32;
+        let p = PqTx {
+            index,
+            txid,
+            spends: t.pq_in.iter().map(|i| i.prevout()).collect(),
+            outputs: t
+                .pq_out
+                .iter()
+                .enumerate()
+                .map(|(j, o)| PqOut {
+                    index: base + j as u32,
+                    value: o.value as u64,
+                    format: o.format,
+                    scheme: o.scheme,
+                    commitment: o.commitment,
+                })
+                .collect(),
+        };
+        (!p.spends.is_empty() || !p.outputs.is_empty()).then_some(p)
+    }
 }
 
 fn outputs<A: orchard::bundle::Authorization>(
@@ -137,9 +187,15 @@ impl CompactBlock {
             zcash_protocol::consensus::BlockHeight::from_u32(height as u32),
         );
         let mut txs = Vec::new();
+        let mut pq = Vec::new();
         for (i, txid) in txids.iter().enumerate() {
             let (orchard, ironwood) = if crate::txread::is_v7(r) {
                 let t = crate::txread::read_v7(r).map_err(|e| format!("block {height} tx {i} (v7): {e}"))?;
+                // The transparent bundle's PQ lists: v7 only.
+                let (whole, _) = crate::v7::Tx::read(r).map_err(|e| format!("block {height} tx {i} (v7): {e}"))?;
+                if let Some(p) = whole.transparent.as_ref().and_then(|tb| PqTx::of(i as u32, *txid, tb)) {
+                    pq.push(p);
+                }
                 r = &r[t.len..];
                 (outputs_v7(&t.orchard), outputs_v7(&t.ironwood))
             } else {
@@ -158,7 +214,7 @@ impl CompactBlock {
         if !r.is_empty() {
             return Err(format!("block {height}: {} bytes after its last transaction", r.len()));
         }
-        Ok(CompactBlock { height, hash: header.hash().0, txs })
+        Ok(CompactBlock { height, hash: header.hash().0, txs, pq })
     }
 
     /// Every shielded transaction in the block; the rest are left out — a
@@ -175,14 +231,52 @@ impl CompactBlock {
             height,
             hash: block.header().hash().0,
             txs,
+            // Before v7 there are no PQ outputs.
+            pq: Vec::new(),
         }
     }
 
     // --- a fixed binary form, so a cache file and a wire frame are the same bytes ---
 
+    /// The original encoding (`ZYNCB1`): shielded outputs only, the PQ side
+    /// left out. What `BLOCKS` answers, so wallets that predate NU8's PQ
+    /// outputs read every block as before.
     pub fn encode(&self) -> Vec<u8> {
+        self.encode_as(b"ZYNCB1")
+    }
+
+    /// `ZYNCB2`: the original encoding, then the PQ side —
+    /// `n:u32 (index:u32 txid:32 s:u32 (outpoint:36)* o:u32 (index:u32
+    /// value:u64 format:u8 scheme:u8 commitment:32)*)*`. What `BLOCKS_PQ`
+    /// answers, and what the server caches.
+    pub fn encode_pq(&self) -> Vec<u8> {
+        let mut o = self.encode_as(b"ZYNCB2");
+        o.extend_from_slice(&(self.pq.len() as u32).to_le_bytes());
+        for t in &self.pq {
+            o.extend_from_slice(&t.index.to_le_bytes());
+            o.extend_from_slice(&t.txid);
+            o.extend_from_slice(&(t.spends.len() as u32).to_le_bytes());
+            t.spends.iter().for_each(|p| o.extend_from_slice(p));
+            o.extend_from_slice(&(t.outputs.len() as u32).to_le_bytes());
+            for out in &t.outputs {
+                o.extend_from_slice(&out.index.to_le_bytes());
+                o.extend_from_slice(&out.value.to_le_bytes());
+                o.push(out.format);
+                o.push(out.scheme);
+                o.extend_from_slice(&out.commitment);
+            }
+        }
+        o
+    }
+
+    /// Whether `bytes` are the `ZYNCB2` encoding, which carries the PQ side.
+    pub fn carries_pq(bytes: &[u8]) -> bool {
+        bytes.starts_with(b"ZYNCB2")
+    }
+
+    fn encode_as(&self, magic: &[u8; 6]) -> Vec<u8> {
         let mut o = Vec::new();
-        o.extend_from_slice(b"ZYNCB1");
+        o.extend_from_slice(magic);
         o.extend_from_slice(&self.height.to_le_bytes());
         o.extend_from_slice(&self.hash);
         o.extend_from_slice(&(self.txs.len() as u32).to_le_bytes());
@@ -209,9 +303,11 @@ impl CompactBlock {
             p += n;
             Some(s)
         };
-        if take(6)? != b"ZYNCB1" {
-            return None;
-        }
+        let pq_side = match take(6)? {
+            b"ZYNCB1" => false,
+            b"ZYNCB2" => true,
+            _ => return None,
+        };
         let height = u64::from_le_bytes(take(8)?.try_into().ok()?);
         let hash: [u8; 32] = take(32)?.try_into().ok()?;
         let n = u32::from_le_bytes(take(4)?.try_into().ok()?) as usize;
@@ -239,10 +335,35 @@ impl CompactBlock {
                 ironwood,
             });
         }
+        let mut pq = Vec::new();
+        if pq_side {
+            let n = u32::from_le_bytes(take(4)?.try_into().ok()?) as usize;
+            for _ in 0..n {
+                let index = u32::from_le_bytes(take(4)?.try_into().ok()?);
+                let txid: [u8; 32] = take(32)?.try_into().ok()?;
+                let s = u32::from_le_bytes(take(4)?.try_into().ok()?) as usize;
+                let mut spends = Vec::new();
+                for _ in 0..s {
+                    spends.push(take(36)?.try_into().ok()?);
+                }
+                let m = u32::from_le_bytes(take(4)?.try_into().ok()?) as usize;
+                let mut outputs = Vec::new();
+                for _ in 0..m {
+                    outputs.push(PqOut {
+                        index: u32::from_le_bytes(take(4)?.try_into().ok()?),
+                        value: u64::from_le_bytes(take(8)?.try_into().ok()?),
+                        format: take(1)?[0],
+                        scheme: take(1)?[0],
+                        commitment: take(32)?.try_into().ok()?,
+                    });
+                }
+                pq.push(PqTx { index, txid, spends, outputs });
+            }
+        }
         if p != b.len() {
             return None;
         }
-        Some(CompactBlock { height, hash, txs })
+        Some(CompactBlock { height, hash, txs, pq })
     }
 }
 
@@ -342,10 +463,45 @@ mod tests {
                 assert_eq!(cmxs(&t.orchard), wanted(&w[2]));
                 assert_eq!(cmxs(&t.ironwood), wanted(&w[3]));
             }
-            assert_eq!(CompactBlock::decode(&b.encode()), Some(b.clone()));
+            assert_eq!(CompactBlock::decode(&b.encode_pq()), Some(b.clone()));
+            let plain = CompactBlock { pq: Vec::new(), ..b.clone() };
+            assert_eq!(CompactBlock::decode(&b.encode()), Some(plain));
             // A txid list that does not match the block is refused.
             assert!(CompactBlock::from_raw(height, &raw, &network, &txids[1..]).is_err());
             assert!(CompactBlock::from_raw(height, &raw[..raw.len() - 1], &network, &txids).is_err());
         }
+    }
+
+    /// The PQ side of real mainnet v7 transactions: every PQ output, with its
+    /// outpoint index after the legacy outputs, and every PQ spend; through
+    /// `ZYNCB2` and back, and left out of `ZYNCB1`.
+    #[test]
+    fn pq_outputs_and_spends_ride_the_second_encoding() {
+        let (mut outs, mut spends) = (0, 0);
+        let mut pq = Vec::new();
+        for (i, line) in include_str!("testdata/v7-mainnet.jsonl").lines().enumerate() {
+            let d: serde_json::Value = serde_json::from_str(line).unwrap();
+            let raw = unhex(d["hex"].as_str().unwrap());
+            let (tx, _) = crate::v7::Tx::read(&raw).unwrap();
+            let Some(t) = tx.transparent.as_ref() else { continue };
+            let Some(p) = PqTx::of(i as u32, [i as u8; 32], t) else { continue };
+            for (j, o) in p.outputs.iter().enumerate() {
+                assert_eq!(o.index as usize, t.vout.len() + j);
+                assert_eq!(o.commitment, t.pq_out[j].commitment);
+            }
+            outs += p.outputs.len();
+            spends += p.spends.len();
+            pq.push(p);
+        }
+        assert!(outs > 0 && spends > 0, "{outs} outputs, {spends} spends");
+        let b = CompactBlock { height: 3_685_005, hash: [3; 32], txs: vec![], pq };
+        assert_eq!(CompactBlock::decode(&b.encode_pq()), Some(b.clone()));
+        assert!(CompactBlock::carries_pq(&b.encode_pq()));
+        let plain = CompactBlock::decode(&b.encode()).unwrap();
+        assert!(plain.pq.is_empty() && !CompactBlock::carries_pq(&b.encode()));
+        // One byte short, or one over, is not a block.
+        let e = b.encode_pq();
+        assert!(CompactBlock::decode(&e[..e.len() - 1]).is_none());
+        assert!(CompactBlock::decode(&[e.as_slice(), &[0]].concat()).is_none());
     }
 }
