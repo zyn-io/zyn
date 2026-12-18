@@ -405,15 +405,23 @@ pub mod decode {
     }
 
     pub fn blocks(r: &[u8]) -> Result<Vec<CompactBlock>, LightError> {
+        blocks_with_pq(r).map(|(b, _)| b)
+    }
+
+    /// [`blocks`], and whether every block came with its PQ side
+    /// (`ZYNCB2`): a wallet advances its PQ scan only over blocks that did.
+    pub fn blocks_with_pq(r: &[u8]) -> Result<(Vec<CompactBlock>, bool), LightError> {
+        let mut all_pq = true;
         let mut d = Rd(r, 0);
         let n = d.u32().ok_or(LightError::Malformed("blocks"))?;
         let mut out = Vec::with_capacity((n as usize).min(MAX_BLOCKS as usize));
         for _ in 0..n {
             let len = d.u32().ok_or(LightError::Malformed("block len"))? as usize;
             let bytes = d.take(len).ok_or(LightError::Malformed("block"))?;
+            all_pq &= CompactBlock::carries_pq(bytes);
             out.push(CompactBlock::decode(bytes).ok_or(LightError::Malformed("compact block"))?);
         }
-        Ok(out)
+        Ok((out, all_pq))
     }
 
     pub fn transaction(r: &[u8]) -> Result<Vec<u8>, LightError> {

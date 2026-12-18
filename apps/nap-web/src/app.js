@@ -650,10 +650,11 @@ function zecSection() {
   return `<section class="zec" id="zec"><div class="section-title"><h2>Zcash</h2><span id="zec-sync">Opening…</span></div>
     <div class="zec-balance"><div><b id="zec-total">—</b><span>ZEC</span><i id="zec-usd" class="zec-usd"></i></div><p id="zec-detail" class="zec-detail">Shielded. Only this phrase can see it.</p></div>
     <div class="zec-transparent" id="zec-t" hidden><div><span class="zec-t-label">Transparent · public</span><b id="zec-t-amount">—</b></div><button class="primary" type="button" id="zec-shield">Shield <span>→</span></button></div>
-    <div class="zec-seg" role="group" aria-label="Receive"><button type="button" data-addr="shielded" aria-pressed="true">Shielded address</button><button type="button" data-addr="transparent" aria-pressed="false">Transparent address</button></div>
+    <div class="zec-transparent" id="zec-pq" hidden><div><span class="zec-t-label">Post-quantum · public</span><b id="zec-pq-amount">—</b></div><button class="primary" type="button" id="zec-pq-shield">Shield <span>→</span></button></div>
+    <div class="zec-seg" role="group" aria-label="Receive"><button type="button" data-addr="shielded" aria-pressed="true">Shielded address</button><button type="button" data-addr="transparent" aria-pressed="false">Transparent address</button><button type="button" data-addr="bonsai" aria-pressed="false">Post-quantum address</button></div>
     <div class="account-card" id="zec-receive"><div><span id="zec-address-label">Your Zcash address</span><code id="zec-address">Opening…</code><p class="muted" id="zec-address-note">Shielded${tip('Pay it from any Zcash wallet or exchange that sends shielded. What arrives is visible only to this phrase.')}</p><button class="quiet" id="zec-copy" hidden>Copy address</button></div><canvas id="zec-qr" width="164" height="164"></canvas></div>
     <form class="account-card" id="zec-send"><div><span>Send ZEC</span>
-      <label class="visually-hidden" for="zec-to">Zcash address</label><input id="zec-to" class="withdraw-input" autocomplete="off" autocapitalize="none" spellcheck="false" placeholder="${escapeHtml(config.zcashPrefix)}… or t…">
+      <label class="visually-hidden" for="zec-to">Zcash address</label><input id="zec-to" class="withdraw-input" autocomplete="off" autocapitalize="none" spellcheck="false" placeholder="${escapeHtml(config.zcashPrefix)}…, t… or ${zecNetwork() === 'mainnet' ? 'tu1' : 'tutest1'}…">
       <label class="visually-hidden" for="zec-amount">Amount</label><input id="zec-amount" class="withdraw-input" inputmode="decimal" autocomplete="off" placeholder="0.0 ZEC">
       <label class="visually-hidden" for="zec-memo">Memo</label><input id="zec-memo" class="withdraw-input" maxlength="512" autocomplete="off" placeholder="Memo (optional, shielded addresses only)">
       <p class="muted" id="zec-send-note">Network fee added on top.${tip('Proving takes about half a minute on this device; keep the tab open.')}</p></div>
@@ -701,12 +702,13 @@ function renderZec(v) {
   if (v.balance.orchard && v.balance.ironwood) parts.push(`Ironwood ${zecText(v.balance.ironwood)} · Orchard ${zecText(v.balance.orchard)}`);
   root.querySelector('#zec-detail').textContent = parts.join(' · ') || 'Shielded. Only this phrase can see it.';
   renderZecAddress(v);
+  renderZecPq(v);
   root.querySelector('#zec-go').disabled = held === 0 || zecSending;
   // "up to date" is said by a sync that finished, never by opening the
   // wallet at the block it last stood at.
   const notes = root.querySelector('#zec-notes');
   const shieldLog = activity(config, identity).filter((a) => a.kind === 'shield').slice(0, 6);
-  const shields = shieldLog.map((a) => `<li><b>${escapeHtml(a.amount)} ZEC</b><span>shielded from transparent</span><code>${escapeHtml(short(a.tx || ''))}</code></li>`);
+  const shields = shieldLog.map((a) => `<li><b>${escapeHtml(a.amount)} ZEC</b><span>shielded from ${a.from === 'bonsai' ? 'post-quantum' : 'transparent'}</span><code>${escapeHtml(short(a.tx || ''))}</code></li>`);
   // A shield's note is listed once, as the shield.
   const shieldTx = new Set(shieldLog.map((a) => a.tx));
   const received = v.notes.filter((n) => !shieldTx.has(n.txid)).slice(0, 12).map((n) => `<li><b>${escapeHtml(zecText(n.zatoshi))} ZEC</b><span>received</span><code>${escapeHtml(short(n.txid))}</code></li>`);
@@ -717,24 +719,30 @@ function renderZec(v) {
 }
 
 // Receive: the shielded address by default; the transparent one for
-// exchanges that pay only transparent, said to be public where it shows.
+// exchanges that pay only transparent, and the post-quantum (Bonsai) one —
+// both said to be public where they show.
 let zecAddressMode = 'shielded';
 function renderZecAddress(v = zecAccount?.view) {
   if (!v || !root.querySelector('#zec-receive')) return;
-  const t = zecAddressMode === 'transparent';
-  root.querySelectorAll('.zec-seg [data-addr]').forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.addr === zecAddressMode)));
-  const text = t ? v.transparent : v.address;
+  const mode = zecAddressMode;
+  const pub = mode !== 'shielded';
+  root.querySelectorAll('.zec-seg [data-addr]').forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.addr === mode)));
+  const text = mode === 'transparent' ? v.transparent : mode === 'bonsai' ? v.bonsai : v.address;
   const card = root.querySelector('#zec-receive');
-  card.classList.toggle('public', t);
-  root.querySelector('#zec-address-label').textContent = t ? 'Your transparent address' : 'Your Zcash address';
-  root.querySelector('#zec-address-note').innerHTML = t
+  card.classList.toggle('public', pub);
+  root.querySelector('#zec-address-label').textContent = mode === 'transparent' ? 'Your transparent address' : mode === 'bonsai' ? 'Your post-quantum address' : 'Your Zcash address';
+  const unserved = mode === 'bonsai' && v.pq && !v.pq.served ? ' <span class="muted">This block server does not report post-quantum payments yet.</span>' : '';
+  root.querySelector('#zec-address-note').innerHTML = mode === 'transparent'
     ? `<b class="public-line">Payments to this address are public.</b>${tip('Use it for exchanges that only pay transparent addresses. When the ZEC arrives, press Shield to move it into your shielded balance.')}`
-    : `Shielded${tip('Pay it from any Zcash wallet or exchange that sends shielded. What arrives is visible only to this phrase.')}`;
+    : mode === 'bonsai'
+      ? `<b class="public-line">Payments to this address are public.</b>${tip('A Bonsai address (ZIP 273). What arrives here can be spent only with a hash-based signature, so a quantum computer that breaks ordinary keys cannot take it. Amounts are public, like a transparent address. Press Shield to move it into your shielded balance.')}${unserved}`
+      : `Shielded${tip('Pay it from any Zcash wallet or exchange that sends shielded. What arrives is visible only to this phrase.')}`;
   const address = root.querySelector('#zec-address');
   const qr = root.querySelector('#zec-qr');
-  if (t && !text) {
-    address.innerHTML = 'Needs your recovery phrase once. <button type="button" class="quiet" id="zec-t-add">Add transparent address…</button>';
-    root.querySelector('#zec-t-add').onclick = addTransparent;
+  if (pub && !text) {
+    const label = mode === 'bonsai' ? 'Add post-quantum address…' : 'Add transparent address…';
+    address.innerHTML = `Needs your recovery phrase once. <button type="button" class="quiet" id="zec-t-add">${label}</button>`;
+    root.querySelector('#zec-t-add').onclick = () => addTransparent(mode);
     root.querySelector('#zec-copy').hidden = true;
     qr.hidden = true;
     return;
@@ -747,6 +755,58 @@ function renderZecAddress(v = zecAccount?.view) {
     QRCode.toCanvas(qr, text, { width: 164, margin: 1, color: { dark: '#1f2428', light: '#f8f2e4' } });
     qr.dataset.drawn = '1';
   }
+}
+
+/// The post-quantum balance, from the wallet's own scan: no question to
+/// the server names the address.
+function renderZecPq(v = zecAccount?.view) {
+  const row = root.querySelector('#zec-pq');
+  if (!row || !v) return;
+  const p = v.pq;
+  row.hidden = !(p && (p.total > 0 || p.pending > 0));
+  if (row.hidden) return;
+  root.querySelector('#zec-pq-amount').textContent = p.pending
+    ? `${zecText(p.total)} ZEC · ${zecText(p.pending)} shielding`
+    : `${zecText(p.total)} ZEC`;
+  const go = root.querySelector('#zec-pq-shield');
+  go.disabled = !(p.net > 0);
+  go.title = p.total > 0 && !p.net ? `Less than the ${zecText(p.fee)} ZEC fee` : '';
+}
+
+function pqShieldDialog() {
+  const plan = zecAccount?.view?.pq;
+  const dialog = root.querySelector('#shield-dialog');
+  if (!plan?.net || !zecAccount) return;
+  dialog.innerHTML = `<button class="x">×</button><p class="kicker">SHIELD</p><h2>Shield</h2>
+    <div class="review"><span>Post-quantum</span><b>${escapeHtml(zecText(plan.total))} ZEC</b><span>Network fee</span><b>${escapeHtml(zecText(plan.fee))} ZEC</b><span>You receive</span><b>${escapeHtml(zecText(plan.net))} ZEC</b><span>Arrives as</span><b>shielded ZEC</b></div>
+    <p class="muted" id="shield-state" role="status">Moves everything on your post-quantum address into your shielded balance.${tip('Proving takes about half a minute on this device; keep the tab open. The fee is ZIP-317: each post-quantum coin counts as 10 actions (its signature is 7.8 KB), plus two shielded actions.')}</p>
+    <button class="primary" id="shield-go">Shield ${escapeHtml(zecText(plan.net))} ZEC <span>→</span></button>`;
+  dialog.querySelector('.x').onclick = () => dialog.close();
+  dialog.querySelector('#shield-go').onclick = async () => {
+    const go = dialog.querySelector('#shield-go'), state = dialog.querySelector('#shield-state');
+    const account = zecAccount, current = generation;
+    go.disabled = true; dialog.querySelector('.x').disabled = true;
+    go.innerHTML = 'Shielding… <span></span>';
+    state.classList.remove('bad');
+    try {
+      const view = await account.pqShield((s) => {
+        if (s.proving) state.textContent = 'Proving… about half a minute. Keep this tab open.';
+        else if (s.to) state.textContent = `Catching up: ${Number(s.at).toLocaleString('en-US')} of ${Number(s.to).toLocaleString('en-US')}`;
+      });
+      if (current !== generation) return;
+      logActivity(config, identity, { kind: 'shield', from: 'bonsai', title: 'Shielded ZEC', symbol: 'ZEC', amount: zecText(view.shielded.net), tx: view.txid });
+      renderActivity();
+      dialog.querySelector('.review').innerHTML = `<span>Shielded</span><b>${escapeHtml(zecText(view.shielded.net))} ZEC</b><span>Transaction</span><b><code class="txid">${escapeHtml(view.txid)}</code></b>`;
+      state.textContent = 'Sent. It shows in your shielded balance in a few blocks (about 5 minutes).';
+      go.innerHTML = 'Done <span>→</span>'; go.disabled = false; dialog.querySelector('.x').disabled = false;
+      go.onclick = () => dialog.close();
+      renderZec(view);
+    } catch (e) {
+      state.textContent = e.message; state.classList.add('bad');
+      go.innerHTML = 'Try again <span>→</span>'; go.disabled = false; dialog.querySelector('.x').disabled = false;
+    }
+  };
+  dialog.showModal();
 }
 
 // The transparent balance: one UTXOS question to the block server, which
@@ -808,11 +868,14 @@ function shieldDialog() {
   dialog.showModal();
 }
 
-/// A wallet kept before Nap had transparent keys: the phrase, once, to add them.
-function addTransparent() {
+/// A wallet kept before Nap had transparent (or post-quantum) keys: the
+/// phrase, once, to add them. Both come from the same words, so both are
+/// added whichever was asked for.
+function addTransparent(mode = 'transparent') {
   const dialog = root.querySelector('#shield-dialog');
   const kept = !!keptWallet();
-  dialog.innerHTML = `<button class="x">×</button><p class="kicker">TRANSPARENT ADDRESS</p><h2>Add it</h2><p class="muted">Enter your recovery phrase once.${tip(`This device was set up before Nap had a transparent address, so it does not hold that key${kept ? '. Your device password seals it with the rest' : ''}.`)}</p>
+  const what = mode === 'bonsai' ? 'post-quantum' : 'transparent';
+  dialog.innerHTML = `<button class="x">×</button><p class="kicker">${what.toUpperCase()} ADDRESS</p><h2>Add it</h2><p class="muted">Enter your recovery phrase once.${tip(`This device was set up before Nap had a ${what} address, so it does not hold that key${kept ? '. Your device password seals it with the rest' : ''}.`)}</p>
     <form id="t-add"><label>Recovery phrase<textarea id="t-add-words" rows="3" autocomplete="off" autocapitalize="none" spellcheck="false"></textarea></label>
     <label>Passphrase<input id="t-add-pass" type="password" autocomplete="off" placeholder="Blank if unused"></label>
     ${kept ? '<label>This device\'s password<input id="t-add-device" type="password" autocomplete="current-password"></label>' : ''}
@@ -833,11 +896,12 @@ function addTransparent() {
       const device = dialog.querySelector('#t-add-device');
       if (device) await openSealedWallet(keptWallet(), device.value);
       identity.zec.transparent = keys.transparent;
+      identity.zec.bonsai = keys.bonsai;
       if (device && !keepWallet(await sealWallet(identity, receiving, device.value, identity.accountIndex))) throw new Error('Could not save to this device; the address works until you lock.');
       if (hasSession) await saveSession(identity, receiving);
       dialog.close();
-      zecAddressMode = 'transparent';
-      wallet('Transparent address added.');
+      zecAddressMode = mode;
+      wallet(mode === 'bonsai' ? 'Post-quantum address added.' : 'Transparent address added.');
       refresh(false);
     } catch (err) { error.textContent = err.message; button.disabled = false; }
   };
@@ -849,7 +913,7 @@ async function zecStart() {
   if (!identity.zec) return;
   if (!config.lightdUrl) { zecStatus('no block server for this network', true); return; }
   const net = zecNetwork(), current = generation;
-  const account = new ZecAccount({ sk: identity.zec[net], tsk: identity.zec.transparent?.[net] || null, network: net, url: config.lightdUrl, birthday: config.zecBirthday });
+  const account = new ZecAccount({ sk: identity.zec[net], tsk: identity.zec.transparent?.[net] || null, bsk: identity.zec.bonsai?.[net] || null, network: net, url: config.lightdUrl, birthday: config.zecBirthday });
   zecAccount = account;
   try {
     zecStatus('opening…');
@@ -876,7 +940,7 @@ async function zecSync() {
       if (current !== generation) return;
       if (s.to) zecStatus(syncText(s));
       for (const e of s.events || []) {
-        if (e.kind === 'received') note(`Received ${zecText(e.zatoshi)} ZEC${e.memo ? ` — “${e.memo}”` : ''}.`);
+        if (e.kind === 'received') note(`Received ${zecText(e.zatoshi)} ZEC${e.pool === 'bonsai' ? ' at your post-quantum address' : ''}${e.memo ? ` — “${e.memo}”` : ''}.`);
       }
     });
     if (current === generation && zecAccount === account) { renderZec(view); zecStatus('up to date'); void zecTransparent(); }
@@ -936,21 +1000,24 @@ function bindZec() {
   const form = root.querySelector('#zec-send');
   if (!form) return;
   root.querySelector('#zec-copy').onclick = async () => {
-    await copyText(root.querySelector('#zec-address').textContent, zecAddressMode === 'transparent' ? 'Transparent address copied.' : 'Zcash address copied.');
+    await copyText(root.querySelector('#zec-address').textContent, zecAddressMode === 'transparent' ? 'Transparent address copied.' : zecAddressMode === 'bonsai' ? 'Post-quantum address copied.' : 'Zcash address copied.');
   };
   root.querySelectorAll('.zec-seg [data-addr]').forEach((b) => { b.onclick = () => { zecAddressMode = b.dataset.addr; renderZecAddress(); }; });
   root.querySelector('#zec-shield').onclick = shieldDialog;
+  root.querySelector('#zec-pq-shield').onclick = pqShieldDialog;
   const go = root.querySelector('#zec-go');
   const disarm = () => { delete go.dataset.armed; go.innerHTML = 'Review <span>→</span>'; };
   form.querySelectorAll('input').forEach((el) => { el.oninput = disarm; });
-  // A transparent recipient takes no memo: the field says so rather than
-  // refusing at Review.
+  // A transparent or post-quantum recipient takes no memo: the field says
+  // so rather than refusing at Review.
   const memoField = root.querySelector('#zec-memo');
   root.querySelector('#zec-to').addEventListener('input', (e) => {
-    const t = /^t[a-z0-9]{3,}$/i.test(e.target.value.trim());
+    const v = e.target.value.trim();
+    const t = /^t[a-z0-9]{3,}$/i.test(v);
     memoField.disabled = t;
     if (t) memoField.value = '';
-    memoField.placeholder = t ? 'No memo: transparent address' : 'Memo (optional, shielded addresses only)';
+    memoField.placeholder = !t ? 'Memo (optional, shielded addresses only)'
+      : /^tu(test)?1/i.test(v) ? 'No memo: post-quantum address' : 'No memo: transparent address';
   });
   // A ZIP-321 request (a shop's QR, a "zcash:" link) pasted as the recipient
   // fills in the whole payment, which the holder still reviews.

@@ -14,6 +14,7 @@ ed.hashes.sha512 = sha512;
 const te = new TextEncoder();
 export const WAD = 1_000_000_000_000_000_000n;
 export const DERIVATION = Object.freeze({ version: 1, salt: 'nap.zyn.ed25519.v1', info: 'account', networkScoped: false });
+export const ZYN_BONSAI_DERIVATION = Object.freeze({ version: 1, salt: 'nap.zyn.bonsai.v1', info: 'account' });
 
 export const concat = (...parts) => {
   const out = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
@@ -70,6 +71,11 @@ export function deriveIdentity(words, passphrase = '', accountIndex = 0) {
   // different salt so holding either of these does not yield it.
   const viewing = objectViewingSecret(bip39Seed, index);
   const nullifier = objectNullifierKey(bip39Seed, index);
+  // The post-quantum Zyn account key (Bonsai, 60 bytes), opt-in: an account of
+  // its own, apart from the Ed25519 one. Its own salt, so it is unrelated to
+  // the ZIP 333 key the same words give the Zcash post-quantum address, and
+  // the two cannot be linked on chain.
+  const zynBonsai = hkdf(sha256, bip39Seed, te.encode(ZYN_BONSAI_DERIVATION.salt), concat(te.encode(ZYN_BONSAI_DERIVATION.info), u32(index)), 60);
   bip39Seed.fill(0);
   return {
     secretKey,
@@ -79,6 +85,7 @@ export function deriveIdentity(words, passphrase = '', accountIndex = 0) {
     accountIndex: index,
     viewing,
     nullifier,
+    zynBonsai,
   };
 }
 
@@ -133,6 +140,13 @@ export function exportKeys(identity, receiving) {
     // had them; the wallet then asks for the phrase once to add them.
     tm: identity.zec?.transparent?.mainnet ? hex(identity.zec.transparent.mainnet) : undefined,
     tt: identity.zec?.transparent?.testnet ? hex(identity.zec.transparent.testnet) : undefined,
+    // The post-quantum (Bonsai) key secrets, ZIP 333's path, 60 bytes each.
+    // Absent from records sealed before Nap had them; added the same way.
+    bm: identity.zec?.bonsai?.mainnet ? hex(identity.zec.bonsai.mainnet) : undefined,
+    bt: identity.zec?.bonsai?.testnet ? hex(identity.zec.bonsai.testnet) : undefined,
+    // The post-quantum Zyn account key (60 bytes): from the seed by its own
+    // salt, so also underivable from `i`.
+    zb: identity.zynBonsai ? hex(identity.zynBonsai) : undefined,
   };
 }
 
@@ -190,10 +204,12 @@ export function importKeys(bundle, accountIndex = 0) {
   // control still works.
   if (bundle.ov) identity.viewing = unhex(bundle.ov, 32);
   if (bundle.on) identity.nullifier = unhex(bundle.on, 32);
+  if (bundle.zb) identity.zynBonsai = unhex(bundle.zb, 60);
   // Likewise the Zcash keys: a record sealed before the browser held ZEC
   // opens without them, and the wallet asks for the phrase once to add them.
   if (bundle.zm && bundle.zt) identity.zec = { mainnet: unhex(bundle.zm, 32), testnet: unhex(bundle.zt, 32) };
   if (identity.zec && bundle.tm && bundle.tt) identity.zec.transparent = { mainnet: unhex(bundle.tm, 32), testnet: unhex(bundle.tt, 32) };
+  if (identity.zec && bundle.bm && bundle.bt) identity.zec.bonsai = { mainnet: unhex(bundle.bm, 60), testnet: unhex(bundle.bt, 60) };
   const receiving = (bundle.r || []).map((r) => ({
     ...identityFromSecretKey(unhex(r.k, 32), accountIndex),
     collection: unhex(r.c, 32),

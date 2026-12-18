@@ -47,6 +47,33 @@ pub fn transparent_key_from_phrase(
         .map_err(err)
 }
 
+/// The 40-byte public key of a post-quantum Zyn account key (60-byte secret).
+#[wasm_bindgen(js_name = zynBonsaiPublicKey)]
+pub fn zyn_bonsai_public_key(secret: &[u8]) -> Result<Vec<u8>, JsError> {
+    crate::zyn_bonsai_public_key(secret).map(|k| k.to_vec()).map_err(err)
+}
+
+/// Sign a Zyn signing payload with a post-quantum Zyn account key: 7,812 bytes.
+#[wasm_bindgen(js_name = zynBonsaiSign)]
+pub fn zyn_bonsai_sign(secret: &[u8], payload: &[u8]) -> Result<Vec<u8>, JsError> {
+    crate::zyn_bonsai_sign(secret, payload).map_err(err)
+}
+
+/// The post-quantum (Bonsai) key secret for a recovery phrase, 60 bytes, to
+/// seal. See [`crate::bonsai_key_from_phrase`].
+#[wasm_bindgen(js_name = bonsaiKeyFromPhrase)]
+pub fn bonsai_key_from_phrase(
+    phrase: &str,
+    passphrase: &str,
+    network: &str,
+    account: u32,
+) -> Result<Vec<u8>, JsError> {
+    let net = crate::network_named(network).map_err(err)?;
+    crate::bonsai_key_from_phrase(phrase, passphrase, net, account)
+        .map(|k| k.to_vec())
+        .map_err(err)
+}
+
 /// A reply frame's body, or the server's refusal as an error.
 #[wasm_bindgen(js_name = replyBody)]
 pub fn reply_body(reply: &[u8]) -> Result<Vec<u8>, JsError> {
@@ -138,6 +165,54 @@ impl ZecWallet {
     #[wasm_bindgen(js_name = transparentAddress)]
     pub fn transparent_address(&self) -> Option<String> {
         self.0.transparent_address()
+    }
+
+    /// Give the wallet its Bonsai key, 60 bytes.
+    #[wasm_bindgen(js_name = setBonsai)]
+    pub fn set_bonsai(&mut self, secret: &[u8]) -> Result<(), JsError> {
+        let key: [u8; 60] = secret
+            .try_into()
+            .map_err(|_| JsError::new("a post-quantum key is 60 bytes"))?;
+        self.0.set_bonsai(key);
+        Ok(())
+    }
+
+    /// The post-quantum address, or undefined without a key.
+    #[wasm_bindgen(js_name = bonsaiAddress)]
+    pub fn bonsai_address(&self) -> Option<String> {
+        self.0.bonsai_address()
+    }
+
+    /// A BLOCKS request for the sync, with the PQ side when the PQ scan is
+    /// in step at `from` and `pq` (the server serves it).
+    #[wasm_bindgen(js_name = blocksRequest)]
+    pub fn blocks_request(&mut self, from: f64, count: u32, pq: bool) -> Result<Vec<u8>, JsError> {
+        Ok(self.0.blocks_request(whole(from, "height")?, count, pq))
+    }
+
+    /// A BLOCKS_PQ request for the PQ scan to catch up, or undefined.
+    #[wasm_bindgen(js_name = pqCatchUpRequest)]
+    pub fn pq_catch_up_request(&self, count: u32) -> Option<Vec<u8>> {
+        self.0.pq_catch_up_request(count)
+    }
+
+    /// Read a catch-up reply; returns what happened, as a JSON array.
+    #[wasm_bindgen(js_name = takePqBlocks)]
+    pub fn take_pq_blocks(&mut self, body: &[u8]) -> Result<String, JsError> {
+        let events = self.0.take_pq_blocks(body).map_err(err)?;
+        Ok(serde_json::Value::Array(events.iter().map(crate::Event::json).collect()).to_string())
+    }
+
+    /// `{address, total, count, pending, fee, net, scannedTo, coins}` as JSON.
+    #[wasm_bindgen(js_name = pqView)]
+    pub fn pq_view(&self) -> String {
+        self.0.pq_view().to_string()
+    }
+
+    /// Build, prove and sign the shield of the post-quantum coins. Slow.
+    #[wasm_bindgen(js_name = buildPqShield)]
+    pub fn build_pq_shield(&mut self, tip: f64, branch: u32) -> Result<Vec<u8>, JsError> {
+        self.0.build_pq_shield(whole(tip, "height")?, branch).map_err(err)
     }
 
     #[wasm_bindgen(js_name = utxosRequest)]

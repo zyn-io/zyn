@@ -400,7 +400,10 @@ fn dispatch_request(s: &Server, request: Request) -> Vec<u8> {
             };
             let pq_from = s.network.activation_height(NetworkUpgrade::Nu8).map(u64::from).unwrap_or(u64::MAX);
             match blocks_in(&s.data, &s.fetching, from, count, tip, pq_from, &|h| fetch_compact(s, h)) {
-                Ok(blocks) => reply::blocks(&blocks.iter().map(|b| as_asked(b, pq)).collect::<Vec<_>>()),
+                Ok(blocks) => match pq_whole(&blocks, from, pq, pq_from) {
+                    Ok(()) => reply::blocks(&blocks.iter().map(|b| as_asked(b, pq)).collect::<Vec<_>>()),
+                    Err(e) => reply::err(&e),
+                },
                 Err(e) => reply::err(&e),
             }
         }
@@ -445,6 +448,23 @@ fn dispatch_request(s: &Server, request: Request) -> Vec<u8> {
             }
         }
     }
+}
+
+/// A `BLOCKS_PQ` reply must not pass off a block whose PQ side could not
+/// be read (cached as `ZYNCB1` past NU8) as one with no PQ outputs: a
+/// wallet would miss its coins without knowing. Refused instead, as the
+/// walks stop at what they cannot read.
+fn pq_whole(blocks: &[Vec<u8>], from: u64, pq: bool, pq_from: u64) -> Result<(), String> {
+    if !pq {
+        return Ok(());
+    }
+    for (i, b) in blocks.iter().enumerate() {
+        let h = from + i as u64;
+        if h >= pq_from && !CompactBlock::carries_pq(b) {
+            return Err(format!("block {h}: this server cannot read its post-quantum outputs"));
+        }
+    }
+    Ok(())
 }
 
 /// A cached block in the encoding the request asked for: `ZYNCB2` with the
@@ -565,8 +585,15 @@ fn fetch_compact(s: &Server, height: u64) -> Result<Vec<u8>, String> {
                     Ok(id)
                 })
                 .collect::<Result<Vec<_>, String>>()?;
-            CompactBlock::from_raw(height, &raw, &s.network, &txids)
-                .map(|b| b.encode_pq())
+            CompactBlock::from_raw_checked(height, &raw, &s.network, &txids)
+                .map(|(b, pq_error)| match pq_error {
+                    // Shielded sync goes on; the PQ side is refused (`as_asked`).
+                    Some(e) => {
+                        eprintln!("zyn-lightd: post-quantum side unreadable, serving it without: {e}");
+                        b.encode()
+                    }
+                    None => b.encode_pq(),
+                })
                 .map_err(|e| format!("block {height} does not parse ({first}); read as v7: {e}"))
         }
     }
@@ -869,5 +896,15 @@ mod tests {
             assert!(!CompactBlock::carries_pq(&as_asked(b, false)));
             assert_eq!(CompactBlock::decode(&as_asked(b, false)), CompactBlock::decode(&as_asked(b, true)));
         }
+    }
+
+    #[test]
+    fn a_block_without_its_pq_side_is_refused_to_a_pq_request_only() {
+        let v1 = CompactBlock { height: 20, hash: [1; 32], txs: vec![], pq: vec![] }.encode();
+        let v2 = CompactBlock { height: 21, hash: [1; 32], txs: vec![], pq: vec![] }.encode_pq();
+        assert!(pq_whole(&[v1.clone(), v2.clone()], 20, false, 15).is_ok());
+        assert!(pq_whole(&[v1.clone(), v2.clone()], 20, true, 15).is_err());
+        // Before NU8 there is nothing to miss.
+        assert!(pq_whole(&[v1, v2], 20, true, 25).is_ok());
     }
 }

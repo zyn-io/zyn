@@ -155,9 +155,10 @@ export function rememberShield(network, outpoints) {
 /// One network's Zcash wallet. `open` resumes or seeds; `sync` and `send`
 /// report progress through `onStep` and keep the state as they go.
 export class ZecAccount {
-  constructor({ sk, tsk = null, network, url, birthday }) {
+  constructor({ sk, tsk = null, bsk = null, network, url, birthday }) {
     this.sk = sk;
     this.tsk = tsk;
+    this.bsk = bsk;
     this.network = network;
     this.url = url;
     this.birthday = birthday;
@@ -177,7 +178,7 @@ export class ZecAccount {
   async peek() {
     await ask('endpoint', [this.url]);
     const state = await loadState(this.sk, this.network);
-    this.view = await ask('open', [this.sk, this.network, state, this.tsk]);
+    this.view = await ask('open', [this.sk, this.network, state, this.tsk, this.bsk]);
     return this.view;
   }
 
@@ -217,6 +218,14 @@ export class ZecAccount {
     this.view = await ask('shield', [pendingOutpoints(this.network)], (s) => { if (s.state) this.keep(s.state); onStep?.(s); });
     this.keep(this.view.state);
     rememberShield(this.network, this.view.shielded.utxos.map((u) => u.outpoint));
+    return this.view;
+  }
+
+  /// Shield the post-quantum address into the shielded balance. `onStep`
+  /// hears the catch-up, then `{proving: true}`.
+  async pqShield(onStep) {
+    this.view = await ask('pqShield', [], (s) => { if (s.state) this.keep(s.state); onStep?.(s); });
+    this.keep(this.view.state);
     return this.view;
   }
 

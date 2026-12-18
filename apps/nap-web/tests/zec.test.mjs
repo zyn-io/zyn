@@ -143,3 +143,84 @@ test('the sealed record carries the transparent keys, and opens without them', (
   const old = importKeys(older, 0).identity;
   assert.ok(old.zec && !old.zec.transparent, 'a record kept before transparent keys still opens its shielded wallet');
 });
+
+// ---- Post-quantum (Bonsai) address ----------------------------------------
+
+test('the Bonsai key is derived per network, sealed with the rest, and opens a tu address', () => {
+  const t0 = Date.now();
+  const keys = engine(zec, async () => { throw new Error('no network'); }).derive(WORDS, '', 0);
+  assert.equal(keys.bonsai.mainnet.length, 60);
+  assert.equal(keys.bonsai.testnet.length, 60);
+  assert.notEqual(hex(keys.bonsai.mainnet), hex(keys.bonsai.testnet));
+  assert.equal(hex(keys.bonsai.testnet), hex(zec.bonsaiKeyFromPhrase(WORDS, '', 'testnet', 0)));
+  const w = new ZecWallet(keys.mainnet, 'mainnet');
+  assert.equal(w.bonsaiAddress(), undefined);
+  const s0 = Date.now();
+  w.setBonsai(keys.bonsai.mainnet);
+  const setup = Date.now() - s0;
+  assert.match(w.bonsaiAddress(), /^tu1[a-z0-9]+$/);
+  const t = new ZecWallet(keys.testnet, 'testnet');
+  t.setBonsai(keys.bonsai.testnet);
+  assert.match(t.bonsaiAddress(), /^tutest1[a-z0-9]+$/);
+  assert.ok(setup < 10_000, `key setup took ${setup} ms`);
+  console.log(`# Bonsai key setup in wasm: ${setup} ms (derive all keys: ${s0 - t0} ms)`);
+
+  const id = deriveIdentity(WORDS, '', 0);
+  id.zec = { ...keys };
+  const blob = exportKeys(id, []);
+  assert.equal(blob.bm, hex(keys.bonsai.mainnet));
+  const back = importKeys(blob, 0).identity;
+  assert.equal(hex(back.zec.bonsai.testnet), hex(keys.bonsai.testnet));
+  const { bm, bt, ...older } = blob;
+  assert.ok(!importKeys(older, 0).identity.zec.bonsai, 'a record kept before Bonsai keys still opens');
+});
+
+/// A block server with empty blocks: `pq` says whether it answers BLOCKS_PQ.
+function blockServer({ pq, tip }) {
+  const le = (n, bytes) => { const b = Buffer.alloc(bytes); if (bytes === 8) b.writeBigUInt64LE(BigInt(n)); else b.writeUInt32LE(n); return b; };
+  const seen = [];
+  const block = (h, v2) => Buffer.concat([Buffer.from(v2 ? 'ZYNCB2' : 'ZYNCB1'), le(h, 8), Buffer.alloc(32), le(0, 4), ...(v2 ? [le(0, 4)] : [])]);
+  return {
+    seen,
+    post: async (frame) => {
+      const op = frame[0];
+      seen.push(op);
+      const ok = (body) => new Uint8Array([0, ...body]);
+      if (op === 1) return ok(Buffer.concat([Buffer.from([2]), le(tip, 8), le(0x42e13092, 4), le(tip, 8)]));
+      if (op === 5) return ok(Buffer.concat([Buffer.alloc(32), le(0, 4)]));
+      if (op === 2 || (op === 7 && pq)) {
+        const from = Number(Buffer.from(frame.slice(1, 9)).readBigUInt64LE());
+        const count = Buffer.from(frame.slice(9, 13)).readUInt32LE();
+        const hs = [];
+        for (let h = from; h < from + count && h <= tip; h++) hs.push(h);
+        const parts = [le(hs.length, 4)];
+        for (const h of hs) { const b = block(h, op === 7); parts.push(le(b.length, 4), b); }
+        return ok(Buffer.concat(parts));
+      }
+      return new Uint8Array([1, 10, 0, ...Buffer.from('unknown op')]);
+    },
+  };
+}
+
+test('the sync scans the post-quantum side with BLOCKS_PQ, and goes on without it on an older server', async () => {
+  const keys = engine(zec, async () => { throw new Error('no network'); }).derive(WORDS, '', 0);
+  for (const pq of [true, false]) {
+    const server = blockServer({ pq, tip: 4_800_020 });
+    const e = engine(zec, server.post);
+    e.open(keys.testnet, 'testnet', null, null, keys.bonsai.testnet);
+    await e.seed(4_800_000);
+    const view = await e.sync();
+    assert.ok(view.syncedTo >= 4_800_000, `synced to ${view.syncedTo}`);
+    assert.match(view.bonsai, /^tutest1/);
+    assert.equal(view.pq.served, pq);
+    assert.equal(view.pq.total, 0);
+    if (pq) {
+      assert.equal(view.pq.scannedTo, view.syncedTo, 'in step with the notes');
+      assert.ok(!server.seen.includes(2), 'plain BLOCKS was not needed');
+    } else {
+      assert.equal(view.pq.scannedTo, null);
+      assert.deepEqual(server.seen.filter((o) => o === 7).length, 1, 'asked once, then plain');
+      assert.ok(server.seen.includes(2));
+    }
+  }
+});

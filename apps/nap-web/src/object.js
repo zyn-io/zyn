@@ -239,6 +239,11 @@ const ACCOUNT_DOMAIN = te.encode('zyn.account.v1');
 const FRAME_MAGIC = te.encode('ZYNAUTH1');
 const FRAME_SIGNED = 1;
 const SCHEME_ED25519 = 1;
+/// Bonsai (ZIP 274), the post-quantum account scheme: 40-byte keys,
+/// 7,812-byte signatures. A chain accepts it only from its activation epoch.
+export const SCHEME_BONSAI = 4;
+export const BONSAI_KEY_BYTES = 40;
+export const BONSAI_SIGNATURE_BYTES = 7812;
 
 function u64be(n) {
   const b = new Uint8Array(8);
@@ -256,8 +261,8 @@ export const vmId = (name = 'objectvm', version = 1) => {
 };
 
 /// The account a key controls: `sha256("zyn.account.v1" ‖ scheme ‖ len ‖ key)`.
-export const accountOf = (publicKey) =>
-  sha256(concatBytes(ACCOUNT_DOMAIN, new Uint8Array([SCHEME_ED25519]), u32be(publicKey.length), publicKey));
+export const accountOf = (publicKey, scheme = SCHEME_ED25519) =>
+  sha256(concatBytes(ACCOUNT_DOMAIN, new Uint8Array([scheme]), u32be(publicKey.length), publicKey));
 
 /// Exactly what the key signs: the envelope and the intent together, so a
 /// signature cannot be lifted onto another chain, another program, or past
@@ -288,6 +293,27 @@ export async function signedFrame(secretKey, chain, validUntilEpoch, intentBytes
     vmId(),
     u64be(validUntilEpoch),
     new Uint8Array([1, SCHEME_ED25519]),
+    publicKey,
+    signature,
+    u32be(intentBytes.length),
+    intentBytes,
+  );
+}
+
+/// The same frame for a post-quantum (Bonsai) account. Bonsai signs the same
+/// payload, under its own context; `sign(payload)` returns the 7,812-byte
+/// signature (the Zcash core's `zynBonsaiSign`, which holds the key).
+export async function bonsaiSignedFrame(publicKey, sign, chain, validUntilEpoch, intentBytes) {
+  if (!(publicKey instanceof Uint8Array) || publicKey.length !== BONSAI_KEY_BYTES) throw new Error('A Bonsai key is 40 bytes');
+  const signature = await sign(signingPayload(chain, validUntilEpoch, intentBytes));
+  if (!(signature instanceof Uint8Array) || signature.length !== BONSAI_SIGNATURE_BYTES) throw new Error('A Bonsai signature is 7,812 bytes');
+  return concatBytes(
+    FRAME_MAGIC,
+    new Uint8Array([FRAME_SIGNED]),
+    u32be(chain),
+    vmId(),
+    u64be(validUntilEpoch),
+    new Uint8Array([1, SCHEME_BONSAI]),
     publicKey,
     signature,
     u32be(intentBytes.length),

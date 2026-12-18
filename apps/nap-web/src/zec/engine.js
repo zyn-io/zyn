@@ -19,6 +19,10 @@ const CONFIRMATIONS = 3;
 export function engine(zec, post) {
   let wallet = null;
   let network = null;
+  // The block server predates BLOCKS_PQ: sync without the post-quantum side
+  // and say so, rather than stop syncing.
+  let pqOff = false;
+  const unknownOp = (e) => /unknown op/.test(String(e?.message || e));
 
   const call = async (frame) => zec.replyBody(await post(frame));
   const info = async () => {
@@ -42,6 +46,8 @@ export function engine(zec, post) {
       balance: JSON.parse(w.balance()),
       notes: JSON.parse(w.notes()),
       transparent: w.transparentAddress() ?? null,
+      bonsai: w.bonsaiAddress() ?? null,
+      pq: w.bonsaiAddress() ? { ...JSON.parse(w.pqView()), served: !pqOff } : null,
     };
   }
 
@@ -64,6 +70,11 @@ export function engine(zec, post) {
           mainnet: zec.transparentKeyFromPhrase(phrase, passphrase, 'mainnet', account),
           testnet: zec.transparentKeyFromPhrase(phrase, passphrase, 'testnet', account),
         },
+        // The post-quantum (Bonsai) key secrets, ZIP 333's path: 60 bytes each.
+        bonsai: {
+          mainnet: zec.bonsaiKeyFromPhrase(phrase, passphrase, 'mainnet', account),
+          testnet: zec.bonsaiKeyFromPhrase(phrase, passphrase, 'testnet', account),
+        },
       };
     },
 
@@ -72,11 +83,13 @@ export function engine(zec, post) {
     /// dropped: it costs a rescan, never the money.
     /// `tsk`, the transparent key, is optional: a wallet kept before Nap
     /// had one opens without it, and shows no transparent address.
-    open(sk, net, state, tsk) {
+    /// `bsk`, the Bonsai key secret, is optional in the same way.
+    open(sk, net, state, tsk, bsk) {
       wallet?.free();
       network = net;
       wallet = new zec.ZecWallet(sk, net);
       if (tsk) wallet.setTransparent(tsk);
+      if (bsk) wallet.setBonsai(bsk);
       let resumed = false;
       if (state) {
         try { wallet.loadState(state); resumed = true; } catch { /* rescan */ }
@@ -101,10 +114,25 @@ export function engine(zec, post) {
       const w = need();
       const i = await info();
       const to = i.tip - CONFIRMATIONS * (i.blocksPerOldBlock || 1);
+      // A Bonsai key added to a wallet already synced: its post-quantum scan
+      // catches up first (from NU8), then runs in step with the notes.
+      let req;
+      while (!pqOff && (req = w.pqCatchUpRequest(BATCH))) {
+        let body;
+        try { body = await call(req); } catch (e) { if (unknownOp(e)) { pqOff = true; break; } throw e; }
+        const events = JSON.parse(w.takePqBlocks(body));
+        onStep({ at: w.syncedTo(), to, events, state: w.state() });
+      }
       while (w.nextHeight() <= to) {
         const from = w.nextHeight();
         const count = Math.min(BATCH, to - from + 1);
-        const wanted = w.takeBlocks(await call(zec.blocksRequest(from, count)), to);
+        let body;
+        try { body = await call(w.blocksRequest(from, count, !pqOff)); } catch (e) {
+          if (pqOff || !unknownOp(e)) throw e;
+          pqOff = true;
+          body = await call(w.blocksRequest(from, count, false));
+        }
+        const wanted = w.takeBlocks(body, to);
         for (let k = 0; k < wanted; k++) {
           w.giveTransaction(k, await call(w.transactionRequest(k)));
         }
@@ -149,6 +177,22 @@ export function engine(zec, post) {
       onStep({ proving: true });
       const raw = w.buildShield(i.tip, i.branch);
       const txid = zec.decodeSent(await call(zec.sendRequest(raw)));
+      return { ...summary(i.tip), txid, shielded: plan, state: w.state() };
+    },
+
+    /// Shield every post-quantum coin into one Ironwood note of this
+    /// wallet. Syncs first: the coins are found by the scan.
+    async pqShield(onStep = () => {}) {
+      const w = need();
+      await this.sync(onStep);
+      const plan = JSON.parse(w.pqView());
+      if (!plan.count) throw new Error('Nothing on the post-quantum address to shield');
+      if (!plan.net) throw new Error(`${plan.total} zatoshi does not cover the ${plan.fee} zatoshi fee`);
+      const i = await info();
+      onStep({ proving: true });
+      const raw = w.buildPqShield(i.tip, i.branch);
+      const txid = zec.decodeSent(await call(zec.sendRequest(raw)));
+      w.confirmSent();
       return { ...summary(i.tip), txid, shielded: plan, state: w.state() };
     },
 

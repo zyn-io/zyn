@@ -174,6 +174,21 @@ impl CompactBlock {
         params: &P,
         txids: &[[u8; 32]],
     ) -> Result<CompactBlock, String> {
+        Self::from_raw_checked(height, raw, params, txids).map(|(b, _)| b)
+    }
+
+    /// [`Self::from_raw`], and whether the PQ side is whole: `Some(why)` when
+    /// a v7 transaction's transparent bundle could not be read (the full
+    /// reader is stricter than the actions reader). The shielded side is
+    /// unaffected — a wallet still syncs — but the block's PQ side must not
+    /// be served as if it were complete.
+    pub fn from_raw_checked<P: zcash_protocol::consensus::Parameters>(
+        height: u64,
+        raw: &[u8],
+        params: &P,
+        txids: &[[u8; 32]],
+    ) -> Result<(CompactBlock, Option<String>), String> {
+        let mut pq_error = None;
         let mut r = raw;
         let header = zcash_primitives::block::BlockHeader::read(&mut r)
             .map_err(|e| format!("block {height} header: {e}"))?;
@@ -192,9 +207,15 @@ impl CompactBlock {
             let (orchard, ironwood) = if crate::txread::is_v7(r) {
                 let t = crate::txread::read_v7(r).map_err(|e| format!("block {height} tx {i} (v7): {e}"))?;
                 // The transparent bundle's PQ lists: v7 only.
-                let (whole, _) = crate::v7::Tx::read(r).map_err(|e| format!("block {height} tx {i} (v7): {e}"))?;
-                if let Some(p) = whole.transparent.as_ref().and_then(|tb| PqTx::of(i as u32, *txid, tb)) {
-                    pq.push(p);
+                match crate::v7::Tx::read(r) {
+                    Ok((whole, _)) => {
+                        if let Some(p) = whole.transparent.as_ref().and_then(|tb| PqTx::of(i as u32, *txid, tb)) {
+                            pq.push(p);
+                        }
+                    }
+                    Err(e) => {
+                        pq_error.get_or_insert(format!("block {height} tx {i}: {e}"));
+                    }
                 }
                 r = &r[t.len..];
                 (outputs_v7(&t.orchard), outputs_v7(&t.ironwood))
@@ -214,7 +235,7 @@ impl CompactBlock {
         if !r.is_empty() {
             return Err(format!("block {height}: {} bytes after its last transaction", r.len()));
         }
-        Ok(CompactBlock { height, hash: header.hash().0, txs, pq })
+        Ok((CompactBlock { height, hash: header.hash().0, txs, pq }, pq_error))
     }
 
     /// Every shielded transaction in the block; the rest are left out — a

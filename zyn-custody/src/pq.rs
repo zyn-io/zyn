@@ -153,6 +153,15 @@ impl BonsaiKey {
         encode_address(&self.commitment(), network)
     }
 
+    /// Sign `message` under `context` (FIPS 205's context string): "ZcashT"
+    /// for a Zcash input, Zyn's own for a Zyn account. One key never signs
+    /// both, but the context would keep them apart if it did.
+    pub fn sign(&self, message: &[u8], context: &[u8]) -> Result<[u8; zpq_blake2_160::SIGNATURE_BYTES], PqError> {
+        self.key
+            .sign(message, context)
+            .map_err(|e| PqError(format!("Bonsai signing failed: {e:?}")))
+    }
+
     /// Sign a PQ input's digest; the input script that carries it.
     pub fn input_script(&self, digest: &[u8; 32]) -> Result<Vec<u8>, PqError> {
         let sig = self

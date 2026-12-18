@@ -70,6 +70,36 @@ export class ZecWallet {
         return ret;
     }
     /**
+     * A BLOCKS request for the sync, with the PQ side when the PQ scan is
+     * in step at `from` and `pq` (the server serves it).
+     * @param {number} from
+     * @param {number} count
+     * @param {boolean} pq
+     * @returns {Uint8Array}
+     */
+    blocksRequest(from, count, pq) {
+        const ret = wasm.zecwallet_blocksRequest(this.__wbg_ptr, from, count, pq);
+        if (ret[3]) {
+            throw takeFromExternrefTable0(ret[2]);
+        }
+        var v1 = getArrayU8FromWasm0(ret[0], ret[1]).slice();
+        wasm.__wbindgen_free(ret[0], ret[1] * 1, 1);
+        return v1;
+    }
+    /**
+     * The post-quantum address, or undefined without a key.
+     * @returns {string | undefined}
+     */
+    bonsaiAddress() {
+        const ret = wasm.zecwallet_bonsaiAddress(this.__wbg_ptr);
+        let v1;
+        if (ret[0] !== 0) {
+            v1 = getStringFromWasm0(ret[0], ret[1]);
+            wasm.__wbindgen_free(ret[0], ret[1] * 1, 1);
+        }
+        return v1;
+    }
+    /**
      * Build, prove and sign a payment. Slow: proving runs here, on one
      * thread, so call it from a worker.
      * @param {string} to
@@ -91,6 +121,21 @@ export class ZecWallet {
         var v3 = getArrayU8FromWasm0(ret[0], ret[1]).slice();
         wasm.__wbindgen_free(ret[0], ret[1] * 1, 1);
         return v3;
+    }
+    /**
+     * Build, prove and sign the shield of the post-quantum coins. Slow.
+     * @param {number} tip
+     * @param {number} branch
+     * @returns {Uint8Array}
+     */
+    buildPqShield(tip, branch) {
+        const ret = wasm.zecwallet_buildPqShield(this.__wbg_ptr, tip, branch);
+        if (ret[3]) {
+            throw takeFromExternrefTable0(ret[2]);
+        }
+        var v1 = getArrayU8FromWasm0(ret[0], ret[1]).slice();
+        wasm.__wbindgen_free(ret[0], ret[1] * 1, 1);
+        return v1;
     }
     /**
      * Build, prove and sign the sweep of the outputs last read. Slow.
@@ -184,6 +229,36 @@ export class ZecWallet {
         }
     }
     /**
+     * A BLOCKS_PQ request for the PQ scan to catch up, or undefined.
+     * @param {number} count
+     * @returns {Uint8Array | undefined}
+     */
+    pqCatchUpRequest(count) {
+        const ret = wasm.zecwallet_pqCatchUpRequest(this.__wbg_ptr, count);
+        let v1;
+        if (ret[0] !== 0) {
+            v1 = getArrayU8FromWasm0(ret[0], ret[1]).slice();
+            wasm.__wbindgen_free(ret[0], ret[1] * 1, 1);
+        }
+        return v1;
+    }
+    /**
+     * `{address, total, count, pending, fee, net, scannedTo, coins}` as JSON.
+     * @returns {string}
+     */
+    pqView() {
+        let deferred1_0;
+        let deferred1_1;
+        try {
+            const ret = wasm.zecwallet_pqView(this.__wbg_ptr);
+            deferred1_0 = ret[0];
+            deferred1_1 = ret[1];
+            return getStringFromWasm0(ret[0], ret[1]);
+        } finally {
+            wasm.__wbindgen_free(deferred1_0, deferred1_1, 1);
+        }
+    }
+    /**
      * Seed fresh trees from two TREESTATE bodies at `birthday - 1`.
      * @param {number} birthday
      * @param {Uint8Array} orchard
@@ -195,6 +270,18 @@ export class ZecWallet {
         const ptr1 = passArray8ToWasm0(ironwood, wasm.__wbindgen_malloc);
         const len1 = WASM_VECTOR_LEN;
         const ret = wasm.zecwallet_seed(this.__wbg_ptr, birthday, ptr0, len0, ptr1, len1);
+        if (ret[1]) {
+            throw takeFromExternrefTable0(ret[0]);
+        }
+    }
+    /**
+     * Give the wallet its Bonsai key, 60 bytes.
+     * @param {Uint8Array} secret
+     */
+    setBonsai(secret) {
+        const ptr0 = passArray8ToWasm0(secret, wasm.__wbindgen_malloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.zecwallet_setBonsai(this.__wbg_ptr, ptr0, len0);
         if (ret[1]) {
             throw takeFromExternrefTable0(ret[0]);
         }
@@ -246,6 +333,31 @@ export class ZecWallet {
             throw takeFromExternrefTable0(ret[1]);
         }
         return ret[0] >>> 0;
+    }
+    /**
+     * Read a catch-up reply; returns what happened, as a JSON array.
+     * @param {Uint8Array} body
+     * @returns {string}
+     */
+    takePqBlocks(body) {
+        let deferred3_0;
+        let deferred3_1;
+        try {
+            const ptr0 = passArray8ToWasm0(body, wasm.__wbindgen_malloc);
+            const len0 = WASM_VECTOR_LEN;
+            const ret = wasm.zecwallet_takePqBlocks(this.__wbg_ptr, ptr0, len0);
+            var ptr2 = ret[0];
+            var len2 = ret[1];
+            if (ret[3]) {
+                ptr2 = 0; len2 = 0;
+                throw takeFromExternrefTable0(ret[2]);
+            }
+            deferred3_0 = ptr2;
+            deferred3_1 = len2;
+            return getStringFromWasm0(ptr2, len2);
+        } finally {
+            wasm.__wbindgen_free(deferred3_0, deferred3_1, 1);
+        }
     }
     /**
      * Read a UTXOS body, leaving out the outpoints in `exclude` (a JSON
@@ -331,6 +443,31 @@ export function blocksRequest(from, count) {
     var v1 = getArrayU8FromWasm0(ret[0], ret[1]).slice();
     wasm.__wbindgen_free(ret[0], ret[1] * 1, 1);
     return v1;
+}
+
+/**
+ * The post-quantum (Bonsai) key secret for a recovery phrase, 60 bytes, to
+ * seal. See [`crate::bonsai_key_from_phrase`].
+ * @param {string} phrase
+ * @param {string} passphrase
+ * @param {string} network
+ * @param {number} account
+ * @returns {Uint8Array}
+ */
+export function bonsaiKeyFromPhrase(phrase, passphrase, network, account) {
+    const ptr0 = passStringToWasm0(phrase, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len0 = WASM_VECTOR_LEN;
+    const ptr1 = passStringToWasm0(passphrase, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len1 = WASM_VECTOR_LEN;
+    const ptr2 = passStringToWasm0(network, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len2 = WASM_VECTOR_LEN;
+    const ret = wasm.bonsaiKeyFromPhrase(ptr0, len0, ptr1, len1, ptr2, len2, account);
+    if (ret[3]) {
+        throw takeFromExternrefTable0(ret[2]);
+    }
+    var v4 = getArrayU8FromWasm0(ret[0], ret[1]).slice();
+    wasm.__wbindgen_free(ret[0], ret[1] * 1, 1);
+    return v4;
 }
 
 /**
@@ -491,6 +628,43 @@ export function treeStateRequest(height, pool) {
     var v1 = getArrayU8FromWasm0(ret[0], ret[1]).slice();
     wasm.__wbindgen_free(ret[0], ret[1] * 1, 1);
     return v1;
+}
+
+/**
+ * The 40-byte public key of a post-quantum Zyn account key (60-byte secret).
+ * @param {Uint8Array} secret
+ * @returns {Uint8Array}
+ */
+export function zynBonsaiPublicKey(secret) {
+    const ptr0 = passArray8ToWasm0(secret, wasm.__wbindgen_malloc);
+    const len0 = WASM_VECTOR_LEN;
+    const ret = wasm.zynBonsaiPublicKey(ptr0, len0);
+    if (ret[3]) {
+        throw takeFromExternrefTable0(ret[2]);
+    }
+    var v2 = getArrayU8FromWasm0(ret[0], ret[1]).slice();
+    wasm.__wbindgen_free(ret[0], ret[1] * 1, 1);
+    return v2;
+}
+
+/**
+ * Sign a Zyn signing payload with a post-quantum Zyn account key: 7,812 bytes.
+ * @param {Uint8Array} secret
+ * @param {Uint8Array} payload
+ * @returns {Uint8Array}
+ */
+export function zynBonsaiSign(secret, payload) {
+    const ptr0 = passArray8ToWasm0(secret, wasm.__wbindgen_malloc);
+    const len0 = WASM_VECTOR_LEN;
+    const ptr1 = passArray8ToWasm0(payload, wasm.__wbindgen_malloc);
+    const len1 = WASM_VECTOR_LEN;
+    const ret = wasm.zynBonsaiSign(ptr0, len0, ptr1, len1);
+    if (ret[3]) {
+        throw takeFromExternrefTable0(ret[2]);
+    }
+    var v3 = getArrayU8FromWasm0(ret[0], ret[1]).slice();
+    wasm.__wbindgen_free(ret[0], ret[1] * 1, 1);
+    return v3;
 }
 function __wbg_get_imports() {
     const import0 = {
