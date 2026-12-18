@@ -4,3 +4,4 @@
 # the gateway's address is not in the repo.
 name = "nap-web"
 pages_build_output_dir = "dist"
+compatibility_date = "2026-11-14"
