@@ -3870,6 +3870,17 @@ something real before they are exercised against money.
   that was quietly dropped is an exit that waits forever for a reason nobody
   can see. `zyn_status` reports `owed_zatoshi`, counting exits nobody has
   revealed — an unrevealed exit is still a debt.
+  - **The node must be able to write the file.** Since audit N2 (d075586)
+    `zyn_exitReveal` appends before it answers, and a unit with
+    `ProtectSystem=strict` leaves `/etc/zyn` read-only: every reveal is then
+    refused ("the node could not record that reveal") and every ZEC exit waits.
+    Testnet hit this on 18 Dec 2026. Fix: `install -m600 /dev/null
+    /etc/zyn/zcash-exit-reveals` and a drop-in `exit-reveals.conf` with
+    `[Service]` / `ReadWritePaths=/etc/zyn/zcash-exit-reveals`, then restart.
+    Done on Hetzner (zyn-object-node); **mainnet's zyn-object-mainnet needs the
+    same before it runs an integrate build** (its current build files reveals
+    in memory and only tries the file). The node now warns at startup when it
+    cannot write the file.
 - **A replica** (22 Sep, A135). `zyn-object-replica.service` on **Contabo**,
   verifying chain 212 from the mirror on a box that does not sequence it. It
   refetches the published intents, replays them through `ObjectVm` from

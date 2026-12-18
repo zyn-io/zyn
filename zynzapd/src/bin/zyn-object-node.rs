@@ -5490,6 +5490,16 @@ fn build_anchoring(chain: u32, dir: &str) -> Option<Anchoring> {
         } else {
             Vec::new()
         };
+        // `zyn_exitReveal` must append here before it answers (audit N2). A
+        // unit with ProtectSystem=strict and no ReadWritePaths for this file
+        // refuses every holder's reveal, and their exits wait unpaid (testnet,
+        // 18 Dec 2026): say so now rather than at the first withdrawal.
+        if let Err(e) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+            eprintln!(
+                "zyn-object-node: WARNING cannot write {} ({e}): every exit reveal will be refused until it is writable (create it and add it to the unit's ReadWritePaths, or set ZYN_EXIT_REVEALS inside the data directory)",
+                path.display()
+            );
+        }
         eprintln!(
             "zyn-object-node: exit payments ON — {} reveal(s) filed at {}",
             reveals.len(),
