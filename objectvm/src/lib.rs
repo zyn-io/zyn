@@ -1467,7 +1467,9 @@ pub fn register_once_from(chain_id: u32) -> u64 {
 /// [`NEW_RULES_FROM_GENESIS`] from genesis, the live chains once a constant
 /// names an epoch, every other chain never (C-8).
 pub const MAINNET_BONSAI_FROM: u64 = u64::MAX;
-pub const TESTNET_BONSAI_FROM: u64 = u64::MAX;
+/// Testnet 212 from epoch 359,200 (18 Dec 2026, DECISIONS §200.9): the
+/// replica, ZynScan and the node run this build before it.
+pub const TESTNET_BONSAI_FROM: u64 = 359_200;
 
 pub fn bonsai_from(chain_id: u32) -> u64 {
     match chain_id {

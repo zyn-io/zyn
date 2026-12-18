@@ -226,7 +226,11 @@ fn the_consts_this_build_carries_are_listed() {
     assert_eq!(c.len(), 12);
     for (k, v) in c {
         assert!(k.ends_with("_FROM"));
-        if k.starts_with("MAINNET") || k.starts_with("TESTNET") {
+        if k == "TESTNET_BONSAI_FROM" {
+            // Opened on testnet on its own (§200.9): no record before it can
+            // hold a Bonsai credential, so nothing replays differently.
+            assert_eq!(v, 359_200, "{k}");
+        } else if k.starts_with("MAINNET") || k.starts_with("TESTNET") {
             // Until the rollout sets them, every one of them is "never".
             assert_eq!(v, u64::MAX, "{k}");
         }

@@ -65,7 +65,7 @@ fn a_bonsai_key_signs_for_its_account_on_a_chain_that_accepts_it() {
 #[test]
 fn the_live_chains_refuse_it_until_activation() {
     assert_eq!(objectvm::bonsai_from(26460), u64::MAX);
-    assert_eq!(objectvm::bonsai_from(212), u64::MAX);
+    assert_eq!(objectvm::bonsai_from(212), 359_200, "testnet from epoch 359,200 (§200.9)");
     assert_eq!(objectvm::bonsai_from(DEVNET), 0);
     assert_eq!(objectvm::bonsai_from(11), u64::MAX, "an unnamed chain keeps it off");
 
@@ -82,8 +82,10 @@ fn the_live_chains_refuse_it_until_activation() {
             "chain {chain}"
         );
         assert!(ObjectVm::accepts_scheme(chain, u64::MAX - 1, Scheme::Ed25519));
-        assert!(!ObjectVm::accepts_scheme(chain, u64::MAX - 1, Scheme::Bonsai));
     }
+    assert!(!ObjectVm::accepts_scheme(26460, u64::MAX - 1, Scheme::Bonsai));
+    assert!(!ObjectVm::accepts_scheme(212, 359_199, Scheme::Bonsai));
+    assert!(ObjectVm::accepts_scheme(212, 359_200, Scheme::Bonsai));
 }
 
 #[test]
