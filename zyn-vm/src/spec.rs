@@ -236,6 +236,16 @@ pub trait MicrochainVm: Clone + Sized {
         }
     }
 
+    /// Whether `chain_id` accepts signatures under `scheme` at `epoch`.
+    ///
+    /// Every scheme a chain has always accepted stays accepted. A new one —
+    /// Bonsai, the post-quantum account scheme — is refused unless the VM
+    /// turns it on at an activation epoch, because replicas and proof guests
+    /// that predate it could not verify a journal holding one.
+    fn accepts_scheme(_chain_id: u32, _epoch: u64, scheme: crate::auth::Scheme) -> bool {
+        scheme != crate::auth::Scheme::Bonsai
+    }
+
     /// Canonical bytes for one intent, for the epoch's intent commitment.
     fn encode_intent(intent: &Self::Intent) -> Vec<u8>;
 

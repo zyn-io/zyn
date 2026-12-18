@@ -1459,6 +1459,25 @@ pub fn register_once_from(chain_id: u32) -> u64 {
     }
 }
 
+/// The first epoch `chain_id` accepts Bonsai-signed intents and delegations
+/// (ZIP 274; `zyn_vm::auth::Scheme::Bonsai`), the post-quantum account
+/// scheme. No journal can hold one from before (the tag did not decode), so
+/// nothing replays differently; the epoch only waits until every replica and
+/// proof guest runs a build that can verify one. Devnet chains of
+/// [`NEW_RULES_FROM_GENESIS`] from genesis, the live chains once a constant
+/// names an epoch, every other chain never (C-8).
+pub const MAINNET_BONSAI_FROM: u64 = u64::MAX;
+pub const TESTNET_BONSAI_FROM: u64 = u64::MAX;
+
+pub fn bonsai_from(chain_id: u32) -> u64 {
+    match chain_id {
+        26460 => MAINNET_BONSAI_FROM,
+        212 => TESTNET_BONSAI_FROM,
+        c if new_rules_from_genesis(c) => 0,
+        _ => u64::MAX,
+    }
+}
+
 /// The chains that take the rules added after the 31 Oct 2026 audit
 /// (witnessed notes, `witness::witness_from`; the typed EVM rendering,
 /// `typed::typed_from`) from genesis: the devnet chain the test suites run
@@ -3450,6 +3469,10 @@ impl MicrochainVm for ObjectVm {
             // operator-only: no user signs them.
             _ => Vec::new(),
         }
+    }
+
+    fn accepts_scheme(chain_id: u32, epoch: u64, scheme: zyn_vm::auth::Scheme) -> bool {
+        scheme != zyn_vm::auth::Scheme::Bonsai || epoch >= bonsai_from(chain_id)
     }
 
     fn encode_intent(intent: &Op) -> Vec<u8> {

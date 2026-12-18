@@ -491,6 +491,8 @@ pub fn compiled_consts() -> Vec<(&'static str, u64)> {
         ("TESTNET_WITNESS_FROM", objectvm::witness::TESTNET_WITNESS_FROM),
         ("MAINNET_TYPED_FROM", objectvm::typed::MAINNET_TYPED_FROM),
         ("TESTNET_TYPED_FROM", objectvm::typed::TESTNET_TYPED_FROM),
+        ("MAINNET_BONSAI_FROM", objectvm::MAINNET_BONSAI_FROM),
+        ("TESTNET_BONSAI_FROM", objectvm::TESTNET_BONSAI_FROM),
         ("MAINNET_OUTPUT_REFS_FROM", crate::object_ingress::MAINNET_OUTPUT_REFS_FROM),
         ("TESTNET_OUTPUT_REFS_FROM", crate::object_ingress::TESTNET_OUTPUT_REFS_FROM),
     ]
@@ -561,6 +563,9 @@ pub fn proposal_file(scan: &Scan, input: &ProposalInput, p: &Proposal, generated
     s.push_str("# EVM signatures are checked against the typed rendering from this epoch. Every\n");
     s.push_str("# replica must run the build first: an old one would refuse a new EVM signature.\n");
     s.push_str(&format!("{net}_TYPED_FROM={}\n", p.epoch));
+    s.push_str("# Post-quantum (Bonsai) accounts stay off unless you decide to open them. Every replica\n");
+    s.push_str(&format!("# and proof guest must run the build first. To open them, set {net}_BONSAI_FROM to {}.\n", p.epoch));
+    s.push_str(&format!("{net}_BONSAI_FROM={}\n", u64::MAX));
     match p.output_refs_height {
         Some(h) => s.push_str(&format!(
             "# A Zcash height, not an epoch: above the bridge cursor ({}) and the tip ({}).\n{net}_OUTPUT_REFS_FROM={h}\n",

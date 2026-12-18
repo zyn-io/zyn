@@ -268,6 +268,9 @@ pub fn frame_delegated(auth: &Authorization, delegated: &Delegated, intent: &Int
         Credential::Evm { signature } => {
             e.bytes(signature);
         }
+        Credential::Bonsai { key, signature } => {
+            e.bytes(key).bytes(signature);
+        }
     }
     e.bytes(&delegated.session_signature);
     wire::encode_intent(&mut e, intent);

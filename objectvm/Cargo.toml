@@ -21,3 +21,7 @@ sha2 = { version = "0.10", default-features = false }
 zyn-rv = { path = "../zyn-rv" }
 sha3 = { version = "0.10", default-features = false }
 k256 = { version = "0.13", default-features = false, features = ["ecdsa", "alloc"] }
+
+[dev-dependencies]
+# Signing Bonsai test intents (tests/bonsai.rs); the chain itself only verifies.
+zpq-blake2-160 = "0.4"

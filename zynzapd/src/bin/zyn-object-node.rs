@@ -2781,6 +2781,7 @@ fn activation_hold_epoch(text: &str, chain: u32) -> Option<u64> {
         ("EXIT_RULES_FROM", objectvm::exit_rules_from(chain)),
         ("WITNESS_FROM", objectvm::witness::witness_from(chain)),
         ("TYPED_FROM", objectvm::typed::typed_from(chain)),
+        ("BONSAI_FROM", objectvm::bonsai_from(chain)),
     ];
     let mut hold: Option<u64> = None;
     for (name, here) in compiled {

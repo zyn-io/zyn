@@ -153,6 +153,15 @@ fn read_credential(d: &mut Decoder) -> Result<(Authorization, Credential), HostE
                 .array::<65>()
                 .map_err(|_| HostError::Malformed("signature"))?,
         },
+        Scheme::Bonsai => Credential::Bonsai {
+            key: d
+                .array::<{ zyn_vm::auth::BONSAI_KEY_BYTES }>()
+                .map_err(|_| HostError::Malformed("key"))?,
+            signature: d
+                .array::<{ zyn_vm::auth::BONSAI_SIGNATURE_BYTES }>()
+                .map_err(|_| HostError::Malformed("signature"))?
+                .to_vec(),
+        },
         Scheme::Ed25519 | Scheme::Ed25519Solana => {
             let key = d.array::<32>().map_err(|_| HostError::Malformed("key"))?;
             let signature = d
@@ -270,6 +279,14 @@ impl<V: MicrochainVm + Send> Hosted for Node<V> {
             if required.is_empty() {
                 prepared.push(Prepared::Failed(HostError::Unauthorised(
                     VerifyError::Authority(AuthorityError::OperatorOnly),
+                )));
+                continue;
+            }
+            // A scheme this chain does not accept yet (Bonsai before its
+            // activation) fails here, before any signature work.
+            if !V::accepts_scheme(chain_id, self.state().epoch(), credential.scheme()) {
+                prepared.push(Prepared::Failed(HostError::Unauthorised(
+                    VerifyError::SchemeNotActive,
                 )));
                 continue;
             }

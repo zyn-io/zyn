@@ -3611,6 +3611,7 @@ dependencies = [
  "k256",
  "sha2 0.10.9",
  "sha3",
+ "zpq-blake2-160",
  "zyn",
  "zyn-lend",
  "zyn-rv",
@@ -6986,6 +6987,7 @@ dependencies = [
  "sha2 0.10.9",
  "sha3",
  "x25519-dalek",
+ "zpq-blake2-160",
 ]
 
 [[package]]

@@ -44,6 +44,15 @@ use sha2::{Digest, Sha256};
 use crate::commit::{Encoder, Hash};
 use crate::spec::{AccountId, MicrochainVm};
 
+/// A Bonsai public key: the public seed and the hypertree root (ZIP 274).
+pub const BONSAI_KEY_BYTES: usize = zpq_blake2_160::PUBLIC_KEY_BYTES;
+/// A Bonsai signature.
+pub const BONSAI_SIGNATURE_BYTES: usize = zpq_blake2_160::SIGNATURE_BYTES;
+/// The context a Bonsai key signs Zyn intents under (FIPS 205's context
+/// string): the same key signing a Zcash spend uses "ZcashT", so neither
+/// signature can be passed off as the other.
+pub const BONSAI_CONTEXT: &[u8] = b"zyn.auth.v1";
+
 /// Domain tag. Distinct from every other hash in the crate, so a signing
 /// payload can never be confused with a commitment leaf or an internal node.
 const AUTH_DOMAIN: &[u8] = b"zyn.auth.v1";
@@ -164,6 +173,11 @@ pub enum Scheme {
     /// Ed25519 over a human-readable message, as Solana wallets sign with
     /// `signMessage`. Phantom, Solflare, Backpack.
     Ed25519Solana,
+    /// Bonsai (ZIP 274) over the canonical payload: a hash-based signature
+    /// a quantum computer cannot forge. 40-byte keys, 7,812-byte signatures.
+    /// Opt-in, and accepted on a chain only from its activation epoch
+    /// ([`crate::spec::MicrochainVm::accepts_scheme`]).
+    Bonsai,
 }
 
 impl Scheme {
@@ -172,6 +186,7 @@ impl Scheme {
             Scheme::Ed25519 => 1,
             Scheme::Secp256k1Eip712 => 2,
             Scheme::Ed25519Solana => 3,
+            Scheme::Bonsai => 4,
         }
     }
 
@@ -180,6 +195,7 @@ impl Scheme {
             1 => Some(Scheme::Ed25519),
             2 => Some(Scheme::Secp256k1Eip712),
             3 => Some(Scheme::Ed25519Solana),
+            4 => Some(Scheme::Bonsai),
             _ => None,
         }
     }
@@ -193,6 +209,7 @@ impl Scheme {
         match self {
             Scheme::Ed25519 | Scheme::Ed25519Solana => 32,
             Scheme::Secp256k1Eip712 => 20,
+            Scheme::Bonsai => BONSAI_KEY_BYTES,
         }
     }
 }
@@ -264,7 +281,8 @@ pub fn signed_bytes_at<V: MicrochainVm>(
     intent: &V::Intent,
 ) -> Signed {
     match scheme {
-        Scheme::Ed25519 => Signed::Message(signing_payload::<V>(auth, intent)),
+        // Bonsai signs the same canonical payload, under its own context.
+        Scheme::Ed25519 | Scheme::Bonsai => Signed::Message(signing_payload::<V>(auth, intent)),
         Scheme::Secp256k1Eip712 => Signed::Prehash(eip712_digest_at::<V>(auth, epoch, intent)),
         // Solana wallets sign the bytes they display, so the message is the
         // payload — hashing it first would verify something the user never saw.
@@ -409,7 +427,7 @@ pub fn delegation_bytes_as<V: MicrochainVm>(
 ) -> Signed {
     let vm_id = crate::zvm::vm_id::<V>();
     match scheme {
-        Scheme::Ed25519 => Signed::Message(delegation.payload(chain_id, &vm_id)),
+        Scheme::Ed25519 | Scheme::Bonsai => Signed::Message(delegation.payload(chain_id, &vm_id)),
         Scheme::Secp256k1Eip712 => {
             use alloc::string::ToString;
             let domain = crate::eip712::Domain {

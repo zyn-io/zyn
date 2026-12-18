@@ -312,3 +312,29 @@ fn entitlement_is_checked_in_the_batch_path_too() {
         "a signature over another account was accepted in a batch"
     );
 }
+
+/// A Bonsai credential (the post-quantum account scheme) is refused by a VM
+/// that has not turned it on, by the single and the batch path alike, before
+/// any signature work. ZynZap never turns it on.
+#[test]
+fn a_scheme_the_chain_has_not_turned_on_is_refused() {
+    let intent = Intent::Transfer { from: [5; 32], to: [6; 32], asset: XZEC, amount: Fixed::whole(1) };
+    let auth = Authorization {
+        chain_id: ZAP,
+        vm_id: zyn_vm::zvm::vm_id::<SwapState>(),
+        valid_until_epoch: u64::MAX,
+    };
+    let mut cred = vec![0x11u8; zyn_vm::auth::BONSAI_KEY_BYTES];
+    cred.extend(std::iter::repeat(0x22).take(zyn_vm::auth::BONSAI_SIGNATURE_BYTES));
+    let frame = encode_submission(&auth, Scheme::Bonsai, &cred, &wire::encode_intent_bytes(&intent));
+    let not_active = |r: &Result<zyn::host::Applied, HostError>| {
+        matches!(r, Err(HostError::Unauthorised(zyn_vm::verify::VerifyError::SchemeNotActive)))
+    };
+
+    let mut r = registry();
+    assert!(not_active(&r.submit_signed(ZAP, &frame, 0)));
+    let good = signed_swap([1; 32], 1);
+    let out = r.get_mut(ZAP).unwrap().submit_signed_batch(&[&frame, &good], 0);
+    assert!(not_active(&out[0]), "{:?}", out[0]);
+    assert!(out[1].is_ok(), "the frame beside it still applies");
+}

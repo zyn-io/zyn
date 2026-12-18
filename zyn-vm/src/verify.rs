@@ -49,6 +49,9 @@ pub enum Credential {
     Solana { key: [u8; 32], signature: [u8; 64] },
     /// An EVM wallet's `eth_signTypedData_v4`: 65 bytes of `r || s || v`.
     Evm { signature: [u8; 65] },
+    /// A post-quantum Zyn account: Bonsai over the canonical payload.
+    /// `signature` is exactly [`crate::auth::BONSAI_SIGNATURE_BYTES`] long.
+    Bonsai { key: [u8; crate::auth::BONSAI_KEY_BYTES], signature: Vec<u8> },
 }
 
 impl Credential {
@@ -57,6 +60,7 @@ impl Credential {
             Credential::Ed25519 { .. } => Scheme::Ed25519,
             Credential::Solana { .. } => Scheme::Ed25519Solana,
             Credential::Evm { .. } => Scheme::Secp256k1Eip712,
+            Credential::Bonsai { .. } => Scheme::Bonsai,
         }
     }
 }
@@ -93,6 +97,9 @@ pub enum VerifyError {
     Policy(DelegationPolicyError),
     /// The signatures were valid but do not entitle this intent.
     Authority(AuthorityError),
+    /// The chain does not accept this signature scheme at this epoch (a
+    /// Bonsai account before its activation).
+    SchemeNotActive,
 }
 
 impl From<AuthError> for VerifyError {
@@ -122,6 +129,9 @@ pub fn signer_at<V: MicrochainVm>(
     epoch: u64,
     intent: &V::Intent,
 ) -> Result<AccountId, VerifyError> {
+    if !V::accepts_scheme(auth.chain_id, epoch, cred.scheme()) {
+        return Err(VerifyError::SchemeNotActive);
+    }
     signer_from::<V>(cred, signed_bytes_at::<V>(cred.scheme(), auth, epoch, intent))
 }
 
@@ -142,6 +152,38 @@ fn signer_from<V: MicrochainVm>(cred: &Credential, signed: Signed) -> Result<Acc
             let address = recover_address(&digest, signature)?;
             Ok(account_of(scheme, &address))
         }
+        Credential::Bonsai { key, signature } => {
+            let Signed::Message(msg) = signed else {
+                return Err(VerifyError::BadSignature);
+            };
+            verify_bonsai(key, signature, &msg)?;
+            Ok(account_of(scheme, key))
+        }
+    }
+}
+
+/// A Bonsai credential's body, after its scheme tag: the 40-byte key, then
+/// the 7,812-byte signature. Every frame format reads it this way.
+pub fn read_bonsai_credential(d: &mut crate::read::Decoder) -> Option<Credential> {
+    let key = d.array::<{ crate::auth::BONSAI_KEY_BYTES }>().ok()?;
+    let signature = d.array::<{ crate::auth::BONSAI_SIGNATURE_BYTES }>().ok()?.to_vec();
+    Some(Credential::Bonsai { key, signature })
+}
+
+/// Bonsai verification (ZIP 274) under [`crate::auth::BONSAI_CONTEXT`].
+/// A signature has one fixed length; anything else is refused before any
+/// hashing, so a submitter cannot choose the work.
+pub fn verify_bonsai(key: &[u8], signature: &[u8], msg: &[u8]) -> Result<(), VerifyError> {
+    if key.len() != crate::auth::BONSAI_KEY_BYTES {
+        return Err(VerifyError::BadKey);
+    }
+    if signature.len() != crate::auth::BONSAI_SIGNATURE_BYTES {
+        return Err(VerifyError::BadSignature);
+    }
+    if zpq_blake2_160::verify(key, msg, crate::auth::BONSAI_CONTEXT, signature) {
+        Ok(())
+    } else {
+        Err(VerifyError::BadSignature)
     }
 }
 
@@ -319,6 +361,9 @@ pub fn authorize_delegated<V: MicrochainVm>(
     // 1. The owner really did issue this delegation — and issued it over their
     //    own account, not someone else's.
     let chain = state.chain_id();
+    if !V::accepts_scheme(chain, state.epoch(), d.owner.scheme()) {
+        return Err(VerifyError::SchemeNotActive);
+    }
     let signer = match &d.owner {
         Credential::Ed25519 { key, signature } | Credential::Solana { key, signature } => {
             let scheme = d.owner.scheme();
@@ -339,6 +384,14 @@ pub fn authorize_delegated<V: MicrochainVm>(
                 Scheme::Secp256k1Eip712,
                 &recover_address(&digest, signature)?,
             )
+        }
+        Credential::Bonsai { key, signature } => {
+            let Signed::Message(msg) = delegation_bytes_as::<V>(Scheme::Bonsai, chain, &d.delegation)
+            else {
+                return Err(VerifyError::BadSignature);
+            };
+            verify_bonsai(key, signature, &msg)?;
+            account_of(Scheme::Bonsai, key)
         }
     };
     if signer != d.delegation.account {
@@ -574,6 +627,9 @@ fn encode_credential(e: &mut Encoder, credential: &Credential) {
         Credential::Evm { signature } => {
             e.bytes(signature);
         }
+        Credential::Bonsai { key, signature } => {
+            e.bytes(key).bytes(signature);
+        }
     }
 }
 
@@ -590,6 +646,13 @@ fn decode_credential(d: &mut Decoder) -> Result<Credential, CommittedError> {
         }),
         Scheme::Secp256k1Eip712 => Ok(Credential::Evm {
             signature: d.array::<65>().map_err(|_| CommittedError::Malformed)?,
+        }),
+        Scheme::Bonsai => Ok(Credential::Bonsai {
+            key: d.array::<{ crate::auth::BONSAI_KEY_BYTES }>().map_err(|_| CommittedError::Malformed)?,
+            signature: d
+                .array::<{ crate::auth::BONSAI_SIGNATURE_BYTES }>()
+                .map_err(|_| CommittedError::Malformed)?
+                .to_vec(),
         }),
     }
 }
@@ -909,7 +972,7 @@ pub fn committed_schemes(bytes: &[u8]) -> Result<(Vec<Scheme>, Option<Scheme>), 
             d.array::<32>().map_err(|_| CommittedError::Malformed)?;
             d.u64().map_err(|_| CommittedError::Malformed)?;
             let owner = decode_credential(&mut d)?.scheme();
-            Ok((vec![Scheme::Ed25519], Some(owner)))
+            Ok((alloc::vec![Scheme::Ed25519], Some(owner)))
         }
         _ => Err(CommittedError::Malformed),
     }
@@ -1010,6 +1073,12 @@ impl Pending {
             (Signed::Prehash(digest), Credential::Evm { signature }) => {
                 let address = recover_address(digest, signature)?;
                 Ok(account_of(Scheme::Secp256k1Eip712, &address))
+            }
+            // Whether the chain accepts Bonsai yet is the caller's check
+            // (`MicrochainVm::accepts_scheme`): `Pending` holds only bytes.
+            (Signed::Message(msg), Credential::Bonsai { key, signature }) => {
+                verify_bonsai(key, signature, msg)?;
+                Ok(account_of(Scheme::Bonsai, key))
             }
             // A message credential against a prehash, or the reverse. The
             // scheme decides both, so this is unreachable through `Pending::of`

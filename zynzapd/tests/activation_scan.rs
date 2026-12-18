@@ -223,7 +223,7 @@ fn the_proposal_is_never_too_soon() {
 #[test]
 fn the_consts_this_build_carries_are_listed() {
     let c = zynzapd::activation_scan::compiled_consts();
-    assert_eq!(c.len(), 10);
+    assert_eq!(c.len(), 12);
     for (k, v) in c {
         assert!(k.ends_with("_FROM"));
         if k.starts_with("MAINNET") || k.starts_with("TESTNET") {

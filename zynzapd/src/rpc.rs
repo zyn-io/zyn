@@ -251,6 +251,7 @@ pub fn replay_key_of(c: &Credential) -> [u8; 32] {
             replay::key(c.scheme().tag(), signature)
         }
         Credential::Evm { signature } => replay::key(c.scheme().tag(), signature),
+        Credential::Bonsai { signature, .. } => replay::key(c.scheme().tag(), signature),
     }
 }
 
@@ -267,6 +268,7 @@ pub fn decode_frame(
     let tag = d.u8().map_err(|_| "missing scheme")?;
     let scheme = Scheme::from_tag(tag).ok_or("unknown scheme")?;
     let cred = match scheme {
+        Scheme::Bonsai => zyn_vm::verify::read_bonsai_credential(&mut d).ok_or("malformed credential")?,
         Scheme::Secp256k1Eip712 => Credential::Evm {
             signature: d.array::<65>().map_err(|_| "malformed signature")?,
         },
@@ -941,6 +943,10 @@ fn submit(server: &Server, d: &mut Decoder) -> Vec<u8> {
     };
 
     let cred = match scheme {
+        Scheme::Bonsai => match zyn_vm::verify::read_bonsai_credential(d) {
+            Some(c) => c,
+            None => return error_frame("malformed credential"),
+        },
         Scheme::Secp256k1Eip712 => match d.array::<65>() {
             Ok(sig) => Credential::Evm { signature: sig },
             Err(_) => return error_frame("malformed signature"),
@@ -1059,6 +1065,10 @@ fn submit_multi(server: &Server, d: &mut Decoder) -> Vec<u8> {
             return error_frame("unknown scheme");
         };
         creds.push(match scheme {
+            Scheme::Bonsai => match zyn_vm::verify::read_bonsai_credential(d) {
+                Some(c) => c,
+                None => return error_frame("malformed credential"),
+            },
             Scheme::Secp256k1Eip712 => match d.array::<65>() {
                 Ok(sig) => Credential::Evm { signature: sig },
                 Err(_) => return error_frame("malformed signature"),
@@ -1160,6 +1170,10 @@ fn submit_delegated(server: &Server, d: &mut Decoder) -> Vec<u8> {
         return error_frame("unknown owner scheme");
     };
     let owner = match owner_scheme {
+        Scheme::Bonsai => match zyn_vm::verify::read_bonsai_credential(d) {
+            Some(c) => c,
+            None => return error_frame("malformed owner credential"),
+        },
         Scheme::Secp256k1Eip712 => match d.array::<65>() {
             Ok(signature) => Credential::Evm { signature },
             Err(_) => return error_frame("malformed owner signature"),
