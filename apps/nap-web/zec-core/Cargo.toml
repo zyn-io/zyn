@@ -46,5 +46,7 @@ zcash_transparent = "0.10.0"
 
 # NU7 on testnet (DECISIONS §165): zcash_protocol 0.10.5 with NU7's branch id and
 # testnet height, until 0.11 is final.
+# NU8 (DECISIONS §199.4): both vendored crates carry NU8's arms, as at the root.
 [patch.crates-io]
 zcash_protocol = { path = "../../../vendor/zcash_protocol" }
+zcash_primitives = { path = "../../../vendor/zcash_primitives" }
