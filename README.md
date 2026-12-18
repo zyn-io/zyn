@@ -51,8 +51,9 @@ Present-tense facts, not a roadmap. Where this is heading is `DECISIONS.md`
 - **Nap Wallet** ([nap.zyn-network.com](https://nap.zyn-network.com), source in
   [`zyn-io/nap-wallet`](https://github.com/zyn-io/nap-wallet)) holds shielded
   ZEC and Zyn assets.
-- On the ledger: the private market, the Jade launchpad, Zyn Lend, and bridged
-  ETH, SOL and BOLD (Liquity's BOLD, chosen because no issuer can freeze it).
+- On the ledger: the private market, the Jade launchpad, Zyn Lend, and bridges
+  for ETH, SOL and BOLD (Liquity's BOLD, chosen because no issuer can freeze
+  it). Mainnet is live but holds little so far.
 - **ZynScan** ([scan.zyn-network.com](https://scan.zyn-network.com)) replays the
   public journal and checks each root against the node.
 - The threshold custody underneath is open source on its own:
