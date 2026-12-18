@@ -1,5 +1,6 @@
 [package]
 name = "nap"
+license = "MIT OR Apache-2.0"
 version = "0.1.0"
 description = "Nap Wallet — a shielded Zcash wallet with Zyn built in"
 edition = "2021"

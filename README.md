@@ -132,3 +132,9 @@ own copy rather than taking a git dependency — a public wallet that needs a pr
 repo to build cannot be audited or reproduced by anyone outside the org. The
 copy must be kept current: a wallet built from a stale one cannot talk to the
 chain at all.
+
+## License
+
+MIT or Apache-2.0, at your option (`LICENSE-MIT`, `LICENSE-APACHE`). The
+lending engine the ledger runs is [`zyn-io/zyn-lend`](https://github.com/zyn-io/zyn-lend),
+under the same terms.
