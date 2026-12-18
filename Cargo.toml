@@ -12,6 +12,21 @@ members = [
     "zyn-pool",
     "zyn-rv",
 ]
+# What `cargo build` and `cargo test` cover from the root. The Nap desktop shell
+# (apps/nap/src-tauri) is left out: it embeds the built web app and does not
+# compile until `apps/nap` has been built (see BUILDING.md).
+default-members = [
+    "cave-randomness",
+    "zyn-vm",
+    "zyn-bridge",
+    "zyn-custody",
+    "swapvm",
+    "zyn",
+    "zynzapd",
+    "objectvm",
+    "zyn-pool",
+    "zyn-rv",
+]
 # Zyn programs are built for riscv32im, not for the host: their own workspace.
 exclude = ["programs"]
 resolver = "2"

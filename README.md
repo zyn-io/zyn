@@ -43,6 +43,32 @@ Read this before the rest. It decides whether anything else matters to you.
 Present-tense facts, not a roadmap. Where this is heading is `DECISIONS.md`
 §84 and §103.
 
+## Live today
+
+- **Mainnet** (chain 26460, since 23 Sep 2026) and **testnet** (chain 212) run
+  the object ledger. Both read Zcash NU8 since it activated (17 Dec 2026), and
+  both anchor to Zcash when ZEC moves in or out.
+- **Nap Wallet** ([nap.zyn-network.com](https://nap.zyn-network.com), source in
+  [`zyn-io/nap-wallet`](https://github.com/zyn-io/nap-wallet)) holds shielded
+  ZEC and Zyn assets.
+- On the ledger: the private market, the Jade launchpad, Zyn Lend, and bridged
+  ETH, SOL and BOLD (Liquity's BOLD, chosen because no issuer can freeze it).
+- **ZynScan** ([scan.zyn-network.com](https://scan.zyn-network.com)) replays the
+  public journal and checks each root against the node.
+- The threshold custody underneath is open source on its own:
+  [`zyn-io/zec-multisig`](https://github.com/zyn-io/zec-multisig).
+
+## Running the tests
+
+```sh
+cargo test            # every crate except the Nap desktop shell
+```
+
+Tested with Rust 1.93. About 2,170 tests run; two Collection Z tests say
+"skipped" unless the collection's built manifest is present
+(`ZYN_REQUIRE_MANIFEST=1` makes them fail instead). The desktop shell
+(`apps/nap/src-tauri`) needs the web app built first: see `BUILDING.md`.
+
 ## What is actually strong
 
 Not adjectives — things a custodian cannot produce:
@@ -91,8 +117,8 @@ Web*). `zynzapd/src/restore.rs` and the recovery changes in `wallet.rs` and
 
 Treat the one-phrase recovery and legacy-key migration path as unfinished until
 that PR is completed and reviewed. Everything else — the VM, addressing,
-manifests, anchors, replica and signer — is the tested baseline: **748 tests
-pass** in this tree standalone.
+manifests, anchors, replica and signer — is the tested baseline (see
+"Running the tests").
 
 ## Known duplication
 
@@ -100,8 +126,8 @@ pass** in this tree standalone.
 crate here, at an older revision (its `derive.rs` predates the version fix in
 §66 and it has no `manifest.rs`). Two sources of truth for a chain's state
 encoding is how two builds of the same sequencer come to disagree about a root.
-Settled on 14 Sep (§76): this repo stays private, so `nap-wallet` keeps its own
-copy rather than taking a git dependency — a public wallet that needs a private
+Settled on 14 Sep (§76), while this repo was private: `nap-wallet` keeps its
+own copy rather than taking a git dependency — a public wallet that needs a private
 repo to build cannot be audited or reproduced by anyone outside the org. The
 copy must be kept current: a wallet built from a stale one cannot talk to the
 chain at all.
