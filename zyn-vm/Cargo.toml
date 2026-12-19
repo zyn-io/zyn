@@ -29,3 +29,6 @@ k256 = { version = "0.13", default-features = false, features = ["ecdsa", "alloc
 # Bonsai (ZIP 274), the post-quantum account scheme: verification only, which
 # needs no allocator and no standard library.
 zpq-blake2-160 = { version = "0.4", default-features = false }
+
+[dev-dependencies]
+zpq-blake2-160 = { version = "0.4", features = ["sign"] }

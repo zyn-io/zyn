@@ -340,6 +340,86 @@ pub fn authorize_delegated<V: MicrochainVm>(
     intent: &V::Intent,
     state: &V,
 ) -> Result<AccountId, VerifyError> {
+    check_grant::<V>(&d.delegation, &d.owner, auth, intent, state)?;
+
+    // 2. The session key really did sign this intent, under this delegation.
+    let id = d.delegation.id(state.chain_id(), &auth.vm_id);
+    let payload = session_payload::<V>(&id, auth, intent);
+    verify_ed25519(&d.delegation.session_key, &d.session_signature, &payload)?;
+
+    Ok(d.delegation.account)
+}
+
+/// An intent signed by a post-quantum session key: a Bonsai key the owner
+/// delegated to. The delegation names it by [`bonsai_session_key`], so the
+/// certificate the owner signs keeps its 32-byte shape whatever the session's
+/// scheme, and the 40-byte key travels with each intent.
+///
+/// Accepted where the chain accepts Bonsai at all
+/// ([`MicrochainVm::accepts_scheme`]), and nowhere a Bonsai account is not.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct PqDelegated {
+    pub delegation: Delegation,
+    pub owner: Credential,
+    /// The session's Bonsai public key; its [`bonsai_session_key`] is the
+    /// delegation's `session_key`.
+    pub session_key: [u8; crate::auth::BONSAI_KEY_BYTES],
+    /// Its signature over [`session_payload`], under
+    /// [`crate::auth::BONSAI_CONTEXT`].
+    pub session_signature: Vec<u8>,
+}
+
+/// The 32 bytes a delegation names a Bonsai session key by.
+///
+/// A hash, under its own domain: an Ed25519 session key is the key itself, so
+/// a delegation to one can never be exercised as a Bonsai session (nobody
+/// knows a preimage), nor one to a Bonsai key as an Ed25519 session (nobody
+/// knows the discrete log of a hash).
+pub fn bonsai_session_key(key: &[u8; crate::auth::BONSAI_KEY_BYTES]) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(b"zyn.session.bonsai.v1");
+    h.update(key);
+    h.finalize().into()
+}
+
+/// [`authorize_delegated`] for a Bonsai session key.
+pub fn authorize_pq_delegated<V: MicrochainVm>(
+    d: &PqDelegated,
+    auth: &Authorization,
+    intent: &V::Intent,
+    state: &V,
+) -> Result<AccountId, VerifyError> {
+    // Before anything else: a chain that takes no Bonsai takes no Bonsai
+    // session, and a submitter must not buy hashing where it is not wanted.
+    if !V::accepts_scheme(state.chain_id(), state.epoch(), Scheme::Bonsai) {
+        return Err(VerifyError::SchemeNotActive);
+    }
+    if bonsai_session_key(&d.session_key) != d.delegation.session_key {
+        return Err(VerifyError::BadKey);
+    }
+    check_grant::<V>(&d.delegation, &d.owner, auth, intent, state)?;
+    let id = d.delegation.id(state.chain_id(), &auth.vm_id);
+    let payload = session_payload::<V>(&id, auth, intent);
+    verify_bonsai(&d.session_key, &d.session_signature, &payload)?;
+    Ok(d.delegation.account)
+}
+
+/// Everything about a delegated intent but the session's own signature: the
+/// envelope, the window, the scope and policy, and that the owner issued the
+/// delegation over their own account.
+fn check_grant<V: MicrochainVm>(
+    delegation: &Delegation,
+    owner: &Credential,
+    auth: &Authorization,
+    intent: &V::Intent,
+    state: &V,
+) -> Result<(), VerifyError> {
+    struct D<'a> {
+        delegation: &'a Delegation,
+        owner: &'a Credential,
+    }
+    let d = D { delegation, owner };
     auth.is_live(state)?;
 
     if !d.delegation.policy_is_well_formed() {
@@ -397,13 +477,7 @@ pub fn authorize_delegated<V: MicrochainVm>(
     if signer != d.delegation.account {
         return Err(VerifyError::NotTheOwner);
     }
-
-    // 2. The session key really did sign this intent, under this delegation.
-    let id = d.delegation.id(chain, &auth.vm_id);
-    let payload = session_payload::<V>(&id, auth, intent);
-    verify_ed25519(&d.delegation.session_key, &d.session_signature, &payload)?;
-
-    Ok(d.delegation.account)
+    Ok(())
 }
 
 // --- Making the check impossible to skip ---
@@ -451,6 +525,10 @@ enum Evidence {
     Delegated {
         authorization: Authorization,
         delegated: Delegated,
+    },
+    PqDelegated {
+        authorization: Authorization,
+        delegated: PqDelegated,
     },
 }
 
@@ -589,12 +667,45 @@ pub fn authorize_delegated_intent<V: MicrochainVm>(
     })
 }
 
+/// [`authorize_delegated_intent`] for a Bonsai session key.
+pub fn authorize_pq_delegated_intent<V: MicrochainVm>(
+    d: &PqDelegated,
+    auth: &Authorization,
+    intent: V::Intent,
+    state: &V,
+) -> Result<Authorized<V::Intent>, VerifyError> {
+    let required = V::intent_authorities(&intent);
+    if required.is_empty() {
+        return Err(VerifyError::Authority(AuthorityError::OperatorOnly));
+    }
+    if required.len() != 1 {
+        return Err(VerifyError::Authority(AuthorityError::MissingSignature));
+    }
+    let account = authorize_pq_delegated::<V>(d, auth, &intent, state)?;
+    if account != required[0] {
+        return Err(VerifyError::Authority(AuthorityError::NotEntitled));
+    }
+    Ok(Authorized {
+        intent,
+        by: Authority::Accounts(required),
+        evidence: Evidence::PqDelegated {
+            authorization: *auth,
+            delegated: d.clone(),
+        },
+    })
+}
+
 // --- Canonical committed authorization ---
 
 const COMMITTED_MAGIC: &[u8; 8] = b"ZYNAUTH1";
 const COMMITTED_OPERATOR: u8 = 0;
 const COMMITTED_SIGNED: u8 = 1;
 const COMMITTED_DELEGATED: u8 = 2;
+/// A delegated record whose session key is Bonsai. Builds before this one do
+/// not read it (an unknown kind is malformed), which is why it is accepted
+/// only where Bonsai is active: a chain activates Bonsai once every replica
+/// runs a build that reads both.
+const COMMITTED_DELEGATED_PQ: u8 = 3;
 const MAX_CREDENTIALS: usize = 4;
 
 /// A failure while reconstructing an authorized action from committed bytes.
@@ -655,6 +766,40 @@ fn decode_credential(d: &mut Decoder) -> Result<Credential, CommittedError> {
                 .to_vec(),
         }),
     }
+}
+
+/// A delegation as every delegated record carries it.
+fn encode_delegation(e: &mut Encoder, delegation: &Delegation) {
+    e.bytes(&delegation.account)
+        .bytes(&delegation.session_key)
+        .u32(delegation.capabilities);
+    encode_delegation_policy(e, delegation);
+    e.u64(delegation.valid_until_epoch);
+}
+
+fn decode_delegation(d: &mut Decoder) -> Result<Delegation, CommittedError> {
+    Ok(Delegation {
+        account: d.array::<32>().map_err(|_| CommittedError::Malformed)?,
+        session_key: d.array::<32>().map_err(|_| CommittedError::Malformed)?,
+        capabilities: d.u32().map_err(|_| CommittedError::Malformed)?,
+        allowed_assets: decode_ids(d)?,
+        allowed_pools: decode_ids(d)?,
+        max_per_action: decode_limits(d)?,
+        max_slippage_bps: d.u16().map_err(|_| CommittedError::Malformed)?,
+        valid_from_epoch: d.u64().map_err(|_| CommittedError::Malformed)?,
+        salt: d.array::<32>().map_err(|_| CommittedError::Malformed)?,
+        valid_until_epoch: d.u64().map_err(|_| CommittedError::Malformed)?,
+    })
+}
+
+/// A Bonsai session's key and signature, after the owner's credential.
+fn decode_pq_session(d: &mut Decoder) -> Result<([u8; crate::auth::BONSAI_KEY_BYTES], Vec<u8>), CommittedError> {
+    let key = d.array::<{ crate::auth::BONSAI_KEY_BYTES }>().map_err(|_| CommittedError::Malformed)?;
+    let sig = d
+        .array::<{ crate::auth::BONSAI_SIGNATURE_BYTES }>()
+        .map_err(|_| CommittedError::Malformed)?
+        .to_vec();
+    Ok((key, sig))
 }
 
 fn encode_delegation_policy(e: &mut Encoder, delegation: &Delegation) {
@@ -748,6 +893,13 @@ pub fn encode_authorized<V: MicrochainVm>(authorized: &Authorized<V::Intent>) ->
             encode_credential(&mut e, &delegated.owner);
             e.bytes(&delegated.session_signature);
         }
+        Evidence::PqDelegated { authorization, delegated } => {
+            e.u8(COMMITTED_DELEGATED_PQ);
+            encode_authorization(&mut e, authorization);
+            encode_delegation(&mut e, &delegated.delegation);
+            encode_credential(&mut e, &delegated.owner);
+            e.bytes(&delegated.session_key).bytes(&delegated.session_signature);
+        }
     }
     let intent = V::encode_intent(&authorized.intent);
     e.u32(intent.len() as u32).bytes(&intent);
@@ -782,6 +934,11 @@ pub fn replay_key<V: MicrochainVm>(authorized: &Authorized<V::Intent>) -> crate:
                 .u32(delegated.delegation.capabilities);
             encode_delegation_policy(&mut e, &delegated.delegation);
             e.u64(delegated.delegation.valid_until_epoch);
+        }
+        Evidence::PqDelegated { authorization, delegated } => {
+            e.u8(COMMITTED_DELEGATED_PQ);
+            encode_authorization(&mut e, authorization);
+            encode_delegation(&mut e, &delegated.delegation);
         }
     }
     let intent = V::encode_intent(&authorized.intent);
@@ -841,13 +998,23 @@ pub fn committed_replay_key<V: MicrochainVm>(
                 delegated: Delegated { delegation, owner, session_signature },
             }
         }
+        COMMITTED_DELEGATED_PQ => {
+            let authorization = decode_authorization(&mut d)?;
+            let delegation = decode_delegation(&mut d)?;
+            let owner = decode_credential(&mut d)?;
+            let (session_key, session_signature) = decode_pq_session(&mut d)?;
+            Evidence::PqDelegated {
+                authorization,
+                delegated: PqDelegated { delegation, owner, session_key, session_signature },
+            }
+        }
         _ => return Err(CommittedError::Malformed),
     };
     let intent = decode_intent::<V>(&mut d)?;
     let until = match &evidence {
-        Evidence::Signed { authorization, .. } | Evidence::Delegated { authorization, .. } => {
-            authorization.valid_until_epoch
-        }
+        Evidence::Signed { authorization, .. }
+        | Evidence::Delegated { authorization, .. }
+        | Evidence::PqDelegated { authorization, .. } => authorization.valid_until_epoch,
         Evidence::Operator => return Ok(None),
     };
     let unverified = Authorized { intent, by: Authority::Operator, evidence };
@@ -926,6 +1093,16 @@ pub fn decode_authorized<V: MicrochainVm>(
             authorize_delegated_intent::<V>(&delegated, &authorization, intent, state)
                 .map_err(CommittedError::Unauthorised)?
         }
+        COMMITTED_DELEGATED_PQ => {
+            let authorization = decode_authorization(&mut d)?;
+            let delegation = decode_delegation(&mut d)?;
+            let owner = decode_credential(&mut d)?;
+            let (session_key, session_signature) = decode_pq_session(&mut d)?;
+            let intent = decode_intent::<V>(&mut d)?;
+            let delegated = PqDelegated { delegation, owner, session_key, session_signature };
+            authorize_pq_delegated_intent::<V>(&delegated, &authorization, intent, state)
+                .map_err(CommittedError::Unauthorised)?
+        }
         _ => return Err(CommittedError::Malformed),
     };
     if d.remaining() != 0 {
@@ -974,6 +1151,12 @@ pub fn committed_schemes(bytes: &[u8]) -> Result<(Vec<Scheme>, Option<Scheme>), 
             let owner = decode_credential(&mut d)?.scheme();
             Ok((alloc::vec![Scheme::Ed25519], Some(owner)))
         }
+        COMMITTED_DELEGATED_PQ => {
+            decode_authorization(&mut d)?;
+            decode_delegation(&mut d)?;
+            let owner = decode_credential(&mut d)?.scheme();
+            Ok((alloc::vec![Scheme::Bonsai], Some(owner)))
+        }
         _ => Err(CommittedError::Malformed),
     }
 }
@@ -1012,6 +1195,12 @@ pub fn decode_committed_intent<V: MicrochainVm>(bytes: &[u8]) -> Result<V::Inten
                 .map_err(|_| CommittedError::Malformed)?;
             let _ = decode_credential(&mut d)?;
             d.take_bytes(64).map_err(|_| CommittedError::Malformed)?;
+        }
+        COMMITTED_DELEGATED_PQ => {
+            let _ = decode_authorization(&mut d)?;
+            let _ = decode_delegation(&mut d)?;
+            let _ = decode_credential(&mut d)?;
+            let _ = decode_pq_session(&mut d)?;
         }
         _ => return Err(CommittedError::Malformed),
     }
@@ -1232,5 +1421,260 @@ mod batch_tests {
             vm_id: [0u8; 32],
             valid_until_epoch: 0,
         };
+    }
+}
+
+#[cfg(test)]
+mod pq_session_tests {
+    //! A Bonsai session key: an owner (any scheme) delegates to a Bonsai key,
+    //! which then signs intents. Run on a toy VM that, unlike ObjectVm today,
+    //! classifies its intents for sessions, and accepts Bonsai from epoch 10.
+    use super::*;
+    use crate::auth::{delegation_bytes_as, Authorization, BONSAI_CONTEXT};
+    use crate::checkpoint::Checkpoint;
+    use crate::commit::Hash as H;
+    use crate::fixed::Fixed;
+    use crate::session::{session_payload, CAP_SWAP, CAP_WITHDRAW};
+    use alloc::vec;
+    use ed25519_dalek::{Signer, SigningKey as EdKey};
+    use zpq_blake2_160::{KeyMode, SigningKey};
+
+    const CHAIN: u32 = 7;
+    const ACTIVE_FROM: u64 = 10;
+
+    #[derive(Clone, PartialEq, Eq, Debug)]
+    struct Vm {
+        epoch: u64,
+    }
+
+    /// An intent: (account, withdraw?).
+    type Intent = ([u8; 32], bool);
+
+    impl MicrochainVm for Vm {
+        type Intent = Intent;
+        type Receipt = ();
+        type Params = ();
+        const VM_NAME: &'static str = "pq-session-toy";
+        const VM_VERSION: u16 = 1;
+        fn genesis(_: u32, _: ()) -> Self {
+            Vm { epoch: 0 }
+        }
+        fn chain_id(&self) -> u32 {
+            CHAIN
+        }
+        fn seq(&self) -> u64 {
+            0
+        }
+        fn epoch(&self) -> u64 {
+            self.epoch
+        }
+        fn apply(&mut self, _: u64, _: &Intent) -> Vec<()> {
+            vec![()]
+        }
+        fn sections(&self) -> Vec<H> {
+            vec![[0u8; 32], [0u8; 32]]
+        }
+        fn is_seal(_: &Intent) -> bool {
+            false
+        }
+        fn seal_intent() -> Intent {
+            ([0u8; 32], false)
+        }
+        fn sealed(_: &[()]) -> Option<Checkpoint> {
+            None
+        }
+        fn as_sealed(&self, _: &Checkpoint) -> Option<Self> {
+            None
+        }
+        fn rejected(_: &()) -> bool {
+            false
+        }
+        fn unprovable(_: &()) -> bool {
+            false
+        }
+        fn intent_authorities(i: &Intent) -> Vec<AccountId> {
+            vec![i.0]
+        }
+        fn intent_capability(i: &Intent) -> u32 {
+            if i.1 { CAP_WITHDRAW } else { CAP_SWAP }
+        }
+        fn accepts_scheme(chain: u32, epoch: u64, scheme: Scheme) -> bool {
+            scheme != Scheme::Bonsai || (chain == CHAIN && epoch >= ACTIVE_FROM)
+        }
+        fn encode_intent(i: &Intent) -> Vec<u8> {
+            let mut v = i.0.to_vec();
+            v.push(u8::from(i.1));
+            v
+        }
+        fn decode_intent(d: &mut crate::read::Decoder) -> Option<Intent> {
+            let a = d.array::<32>().ok()?;
+            let w = d.u8().ok()?;
+            Some((a, w == 1))
+        }
+        fn encode(&self) -> Vec<u8> {
+            Vec::new()
+        }
+        fn decode(_: &[u8]) -> Option<Self> {
+            None
+        }
+        fn account_ids(&self) -> Vec<AccountId> {
+            Vec::new()
+        }
+        fn account_leaves(&self) -> Vec<H> {
+            Vec::new()
+        }
+        fn account_record(&self, _: &AccountId) -> Option<Vec<u8>> {
+            None
+        }
+        fn leaf_of_record(r: &[u8]) -> H {
+            crate::commit::hash_leaf(r)
+        }
+        fn gross_volume(&self) -> Fixed {
+            Fixed::ZERO
+        }
+        fn conserved(&self) -> Result<(), &'static str> {
+            Ok(())
+        }
+    }
+
+    fn bonsai(seed: u8) -> (SigningKey, [u8; 40]) {
+        let k = SigningKey::from_seed(KeyMode::Regular, &mut [seed; 40], [seed ^ 0x55; 20]);
+        let pk = k.public_key();
+        (k, pk)
+    }
+
+    struct Setup {
+        vm: Vm,
+        auth: Authorization,
+        session: SigningKey,
+        delegated: PqDelegated,
+        account: AccountId,
+    }
+
+    /// An Ed25519 owner opens a session for a Bonsai key; the session signs a
+    /// swap.
+    fn setup(epoch: u64, intent: &Intent) -> Setup {
+        let owner = EdKey::from_bytes(&[3u8; 32]);
+        let account = account_of(Scheme::Ed25519, &owner.verifying_key().to_bytes());
+        let (session, spk) = bonsai(9);
+        let vm = Vm { epoch };
+        let auth = Authorization::for_vm::<Vm>(CHAIN, epoch, 100);
+        let mut d = Delegation::session(account, bonsai_session_key(&spk), epoch, 50);
+        d.salt = [1u8; 32];
+        let Signed::Message(cert) = delegation_bytes_as::<Vm>(Scheme::Ed25519, CHAIN, &d) else { unreachable!() };
+        let owner_cred = Credential::Ed25519 {
+            key: owner.verifying_key().to_bytes(),
+            signature: owner.sign(&cert).to_bytes(),
+        };
+        let intent = (account, intent.1);
+        let id = d.id(CHAIN, &auth.vm_id);
+        let sig = session.sign(&session_payload::<Vm>(&id, &auth, &intent), BONSAI_CONTEXT).unwrap().to_vec();
+        Setup {
+            vm,
+            auth,
+            session,
+            delegated: PqDelegated { delegation: d, owner: owner_cred, session_key: spk, session_signature: sig },
+            account,
+        }
+    }
+
+    #[test]
+    fn a_bonsai_session_trades_for_its_owner_and_replays() {
+        let s = setup(ACTIVE_FROM, &([0; 32], false));
+        let intent = (s.account, false);
+        assert_eq!(authorize_pq_delegated::<Vm>(&s.delegated, &s.auth, &intent, &s.vm), Ok(s.account));
+        let a = authorize_pq_delegated_intent::<Vm>(&s.delegated, &s.auth, intent, &s.vm).unwrap();
+        let bytes = encode_authorized::<Vm>(&a);
+        assert_eq!(bytes[COMMITTED_MAGIC.len()], COMMITTED_DELEGATED_PQ);
+        assert!(bytes.len() > crate::auth::BONSAI_SIGNATURE_BYTES);
+        let back = decode_authorized::<Vm>(&bytes, &s.vm).expect("replays");
+        assert_eq!(back, a);
+        assert_eq!(encode_authorized::<Vm>(&back), bytes);
+        assert_eq!(decode_committed_intent::<Vm>(&bytes).unwrap(), intent);
+        assert_eq!(committed_schemes(&bytes).unwrap(), (vec![Scheme::Bonsai], Some(Scheme::Ed25519)));
+        let (key, until) = committed_replay_key::<Vm>(&bytes).unwrap().unwrap();
+        assert_eq!(key, replay_key::<Vm>(&a));
+        assert_eq!(until, s.auth.valid_until_epoch);
+        // A trailing byte, or a cut signature, is malformed.
+        let mut long = bytes.clone();
+        long.push(0);
+        assert!(decode_authorized::<Vm>(&long, &s.vm).is_err());
+        assert!(decode_authorized::<Vm>(&bytes[..bytes.len() - 100], &s.vm).is_err());
+    }
+
+    #[test]
+    fn a_bonsai_session_is_refused_before_activation() {
+        let s = setup(ACTIVE_FROM - 1, &([0; 32], false));
+        let intent = (s.account, false);
+        assert_eq!(
+            authorize_pq_delegated::<Vm>(&s.delegated, &s.auth, &intent, &s.vm),
+            Err(VerifyError::SchemeNotActive)
+        );
+    }
+
+    #[test]
+    fn a_bonsai_session_keeps_a_sessions_limits() {
+        // The delegation is trade-only: a withdrawal it signed is out of scope.
+        let s = setup(ACTIVE_FROM, &([0; 32], true));
+        let w = (s.account, true);
+        assert_eq!(authorize_pq_delegated::<Vm>(&s.delegated, &s.auth, &w, &s.vm), Err(VerifyError::OutOfScope));
+        // Expired.
+        let late = Vm { epoch: ACTIVE_FROM + 51 };
+        let auth = Authorization::for_vm::<Vm>(CHAIN, late.epoch, 100);
+        let s2 = setup(ACTIVE_FROM, &([0; 32], false));
+        assert_eq!(
+            authorize_pq_delegated::<Vm>(&s2.delegated, &auth, &(s2.account, false), &late),
+            Err(VerifyError::SessionExpired)
+        );
+    }
+
+    #[test]
+    fn a_bonsai_session_must_be_the_key_delegated() {
+        let s = setup(ACTIVE_FROM, &([0; 32], false));
+        let intent = (s.account, false);
+        // Another Bonsai key signing under this delegation.
+        let (other, opk) = bonsai(10);
+        let id = s.delegated.delegation.id(CHAIN, &s.auth.vm_id);
+        let mut d = s.delegated.clone();
+        d.session_key = opk;
+        d.session_signature = other.sign(&session_payload::<Vm>(&id, &s.auth, &intent), BONSAI_CONTEXT).unwrap().to_vec();
+        assert_eq!(authorize_pq_delegated::<Vm>(&d, &s.auth, &intent, &s.vm), Err(VerifyError::BadKey));
+        // The delegated key, a corrupted signature.
+        let mut d = s.delegated.clone();
+        d.session_signature[7] ^= 1;
+        assert_eq!(authorize_pq_delegated::<Vm>(&d, &s.auth, &intent, &s.vm), Err(VerifyError::BadSignature));
+        // A signature for another intent.
+        let mut d = s.delegated.clone();
+        d.session_signature =
+            s.session.sign(&session_payload::<Vm>(&id, &s.auth, &([5; 32], false)), BONSAI_CONTEXT).unwrap().to_vec();
+        assert_eq!(authorize_pq_delegated::<Vm>(&d, &s.auth, &intent, &s.vm), Err(VerifyError::BadSignature));
+        // A Bonsai-named delegation exercised as an Ed25519 session: the 32
+        // bytes are a hash, not a key anyone holds.
+        let ed = Delegated {
+            delegation: s.delegated.delegation.clone(),
+            owner: s.delegated.owner.clone(),
+            session_signature: [0u8; 64],
+        };
+        assert!(authorize_delegated::<Vm>(&ed, &s.auth, &intent, &s.vm).is_err());
+    }
+
+    #[test]
+    fn a_bonsai_owner_may_open_a_bonsai_session() {
+        let (owner, opk) = bonsai(4);
+        let account = account_of(Scheme::Bonsai, &opk);
+        let (session, spk) = bonsai(5);
+        let vm = Vm { epoch: ACTIVE_FROM };
+        let auth = Authorization::for_vm::<Vm>(CHAIN, vm.epoch, 100);
+        let d = Delegation::session(account, bonsai_session_key(&spk), vm.epoch, 50);
+        let Signed::Message(cert) = delegation_bytes_as::<Vm>(Scheme::Bonsai, CHAIN, &d) else { unreachable!() };
+        let owner_cred = Credential::Bonsai { key: opk, signature: owner.sign(&cert, BONSAI_CONTEXT).unwrap().to_vec() };
+        let intent = (account, false);
+        let id = d.id(CHAIN, &auth.vm_id);
+        let sig = session.sign(&session_payload::<Vm>(&id, &auth, &intent), BONSAI_CONTEXT).unwrap().to_vec();
+        let pd = PqDelegated { delegation: d, owner: owner_cred, session_key: spk, session_signature: sig };
+        let a = authorize_pq_delegated_intent::<Vm>(&pd, &auth, intent, &vm).unwrap();
+        let bytes = encode_authorized::<Vm>(&a);
+        assert_eq!(decode_authorized::<Vm>(&bytes, &vm).unwrap(), a);
+        assert_eq!(committed_schemes(&bytes).unwrap(), (vec![Scheme::Bonsai], Some(Scheme::Bonsai)));
     }
 }
