@@ -245,6 +245,12 @@ export const SCHEME_BONSAI = 4;
 export const BONSAI_KEY_BYTES = 40;
 export const BONSAI_SIGNATURE_BYTES = 7812;
 
+/// From which epoch a chain takes Bonsai accounts, as `objectvm::bonsai_from`:
+/// testnet 212 from 359,200, devnet 7 from genesis. Mainnet 26460 and any
+/// other chain: null, not offered (`u64::MAX` there).
+const BONSAI_FROM = new Map([[212, 359_200], [7, 0]]);
+export const bonsaiFrom = (chain) => BONSAI_FROM.get(chain) ?? null;
+
 function u64be(n) {
   const b = new Uint8Array(8);
   new DataView(b.buffer).setBigUint64(0, BigInt(n), false);

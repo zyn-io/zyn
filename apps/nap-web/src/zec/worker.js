@@ -31,8 +31,17 @@ let wallet = null;
 // and writing the same trees.
 let queue = Promise.resolve();
 
+/// The post-quantum Zyn account's key and signatures: no wallet state, so
+/// they do not wait behind a sync or a send (a Bonsai signature is ~70 ms).
+const BONSAI = { zynBonsaiPublicKey: (secret) => zec.zynBonsaiPublicKey(secret), zynBonsaiSign: (secret, payload) => zec.zynBonsaiSign(secret, payload) };
+
 self.onmessage = ({ data }) => {
   const { id, op, args = [] } = data || {};
+  if (Object.hasOwn(BONSAI, op)) {
+    ready.then(() => BONSAI[op](...args))
+      .then((result) => self.postMessage({ id, ok: true, result }), (e) => self.postMessage({ id, ok: false, error: String(e?.message || e) }));
+    return;
+  }
   queue = queue.then(async () => {
     try {
       await ready;

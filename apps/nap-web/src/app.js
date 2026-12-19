@@ -8,7 +8,8 @@ import { activity, bridgesOf, claimDeposits, collectOwed, depositAddress, loadPo
 import { artOn, caveLink, fillArt, forgetArt, setArtOn } from './items.js';
 import { appsFor } from './apps.js';
 import { checkedEpoch, clockedEpoch, deriveCollectionAccount, deriveIdentity, forgetIdentity, hex, newMnemonic, openSealedWallet, parseAmount, rpc, sealWallet, unhex, WAD } from './core.js';
-import { deriveZecKeys, stopZec, ZecAccount } from './zec/client.js';
+import { bonsaiCore, deriveZecKeys, stopZec, ZecAccount } from './zec/client.js';
+import { loadPqHeld, openPq, pqCoins, pqIdentity, pqOffered, pqRegistered } from './pq-account.js';
 import { parsePaymentRequest } from './zip321.js';
 import { endpoint, IN_APP, IN_EXTENSION, IN_POPUP } from './origin.js';
 import { endSession, hasSession, loadSession, peekSession, saveSession, touchSession } from './session.js';
@@ -42,6 +43,11 @@ let onboardMode = null;
 /// purpose — a Zcash address gets a Zcash transaction, a Zyn account gets Zyn
 /// tokens and items, and neither is dressed up as the other.
 let zecAccount = null;
+/// The post-quantum account (testnet) once derived, its unspent notes, and
+/// whether it is open: see "The post-quantum account" below.
+let pq = null;
+let pqHeld = null;
+let pqOpen = false;
 let zecTimer = 0;
 /// A wallet made in this session has no history to scan back through.
 let zecFresh = false;
@@ -89,6 +95,7 @@ function clearSession() {
   for (const r of receiving) forgetIdentity(r);
   receiving = []; pocket = null; usdOf = () => null; generatedWords = '';
   paySchedules = null;
+  pq = null; pqHeld = null; pqOpen = false;
   forgetArt();
 }
 
@@ -179,6 +186,7 @@ function switchNetwork(id) {
   // Deliberately NOT clearSession(): that forgets the phrase, and the phrase is
   // not what changed. Only the chain's answers are stale.
   pocket = null; usdOf = () => null; paySchedules = null; payFailed = false;
+  pqHeld = null; pqOpen = false;
   clearTimeout(zecTimer); stopZec(); zecAccount = null;
   generation++; refreshId++;
   if (identity) { wallet(); refresh(); } else onboarding(onboardMode || undefined);
@@ -475,6 +483,7 @@ function wallet(message = '') {
         <section class="activity"><div class="section-title"><h2>Bring ZEC into apps</h2></div><div class="account-card" id="deposit-card"><div><span>Your deposit address</span><code id="deposit-address">Asking the node…</code><p class="muted" id="deposit-note">Arrives as ZEC you can use in apps.${tip('Send shielded ZEC here from any wallet. No memo needed; this address is yours alone.')}</p><button class="quiet" id="copy-deposit" hidden>Copy address</button> <button class="quiet" id="deposit-from-zec">Pay it from my ZEC →</button></div><canvas id="deposit-qr" width="164" height="164"></canvas></div></section>
         <section class="activity"><div class="section-title"><h2>Take ZEC out of apps</h2></div><form class="account-card" id="withdraw-form"><div><span>Back to a Zcash address</span><label class="visually-hidden" for="withdraw-to">Zcash address</label><input id="withdraw-to" class="withdraw-input" autocomplete="off" spellcheck="false" placeholder="${escapeHtml(config.zcashPrefix)}… or t…"><button class="quiet" type="button" id="withdraw-mine">To my Zcash wallet</button><label class="visually-hidden" for="withdraw-amount">Amount</label><input id="withdraw-amount" class="withdraw-input" inputmode="decimal" autocomplete="off" placeholder="0.0 ZEC"><p class="muted">Fees${tip('The chain records only a commitment to the address. The vault pays it once two custodians sign. The Zcash network fee comes out of the amount; any bridge fee is added on top.')}</p></div><div><button class="primary" type="submit" id="withdraw-go">Withdraw <span>→</span></button></div></form></section>
         <section class="activity" id="account"><div class="section-title"><h2>Your account ID</h2></div><div class="account-card"><div><span>For coins and items from another Nap</span><code>${account}</code><p class="muted">Not a Zcash address.${tip('ZEC sent here is lost. To bring ZEC in, use the deposit address above.')}</p></div><canvas id="qr" width="164" height="164"></canvas></div></section>
+        ${pqSection()}
       </div>
       <div data-view="payments" hidden>
         <div id="pay-notices"></div>
@@ -577,6 +586,8 @@ function wallet(message = '') {
   };
   renderActivity();
   renderPay();
+  renderPq();
+  if (pqOpen || pqWasOpened()) void loadPq();
   bindZec();
   offline = bindOffline({
     config, identity, root, storage: localStorage, note, freshHeld, parseAmount, wadText,
@@ -869,13 +880,13 @@ function shieldDialog() {
 }
 
 /// A wallet kept before Nap had transparent (or post-quantum) keys: the
-/// phrase, once, to add them. Both come from the same words, so both are
-/// added whichever was asked for.
+/// phrase, once, to add them. All come from the same words, so all are
+/// added whichever was asked for (`mode`: transparent, bonsai, pq-account).
 function addTransparent(mode = 'transparent') {
   const dialog = root.querySelector('#shield-dialog');
   const kept = !!keptWallet();
-  const what = mode === 'bonsai' ? 'post-quantum' : 'transparent';
-  dialog.innerHTML = `<button class="x">×</button><p class="kicker">${what.toUpperCase()} ADDRESS</p><h2>Add it</h2><p class="muted">Enter your recovery phrase once.${tip(`This device was set up before Nap had a ${what} address, so it does not hold that key${kept ? '. Your device password seals it with the rest' : ''}.`)}</p>
+  const what = mode === 'pq-account' ? 'post-quantum account' : mode === 'bonsai' ? 'post-quantum address' : 'transparent address';
+  dialog.innerHTML = `<button class="x">×</button><p class="kicker">${what.toUpperCase()}</p><h2>Add it</h2><p class="muted">Enter your recovery phrase once.${tip(`This device was set up before Nap had a ${what}, so it does not hold that key${kept ? '. Your device password seals it with the rest' : ''}.`)}</p>
     <form id="t-add"><label>Recovery phrase<textarea id="t-add-words" rows="3" autocomplete="off" autocapitalize="none" spellcheck="false"></textarea></label>
     <label>Passphrase<input id="t-add-pass" type="password" autocomplete="off" placeholder="Blank if unused"></label>
     ${kept ? '<label>This device\'s password<input id="t-add-device" type="password" autocomplete="current-password"></label>' : ''}
@@ -890,16 +901,18 @@ function addTransparent(mode = 'transparent') {
       const passphrase = dialog.querySelector('#t-add-pass').value;
       const check = deriveIdentity(words, passphrase, identity.accountIndex);
       const same = check.accountHex === identity.accountHex;
+      const zynBonsai = new Uint8Array(check.zynBonsai);
       forgetIdentity(check);
       if (!same) throw new Error('That phrase opens a different wallet than this one.');
-      const keys = await deriveZecKeys(words, passphrase, identity.accountIndex);
+      const keys = identity.zec ? await deriveZecKeys(words, passphrase, identity.accountIndex) : null;
       const device = dialog.querySelector('#t-add-device');
       if (device) await openSealedWallet(keptWallet(), device.value);
-      identity.zec.transparent = keys.transparent;
-      identity.zec.bonsai = keys.bonsai;
+      if (keys) { identity.zec.transparent = keys.transparent; identity.zec.bonsai = keys.bonsai; }
+      identity.zynBonsai ??= zynBonsai;
       if (device && !keepWallet(await sealWallet(identity, receiving, device.value, identity.accountIndex))) throw new Error('Could not save to this device; the address works until you lock.');
       if (hasSession) await saveSession(identity, receiving);
       dialog.close();
+      if (mode === 'pq-account') { wallet('Post-quantum account key added.'); refresh(false); return; }
       zecAddressMode = mode;
       wallet(mode === 'bonsai' ? 'Post-quantum address added.' : 'Transparent address added.');
       refresh(false);
@@ -978,9 +991,11 @@ function bindZec() {
         // be the one already open, or these would be someone else's keys.
         const check = deriveIdentity(words, passphrase, identity.accountIndex);
         const same = check.accountHex === identity.accountHex;
+        const zynBonsai = new Uint8Array(check.zynBonsai);
         forgetIdentity(check);
         if (!same) throw new Error('That phrase opens a different wallet than this one.');
         const keys = await deriveZecKeys(words, passphrase, identity.accountIndex);
+        identity.zynBonsai ??= zynBonsai;
         const device = add.querySelector('#zec-add-device');
         if (device) {
           // Opening the current record proves the password before it seals anything new.
@@ -1132,6 +1147,7 @@ async function refresh(announce = true) {
     paySchedules = next.pay?.schedules ?? [];
     payFailed = next.pay?.failed ?? true;
     renderPay();
+    if (pqOpen) void loadPq();
     if (next.old) { note('This wallet was stored before the object ledger existed. Restore it from the recovery phrase to read balances here.', true); return; }
     void revealExits(config, identity);
     void revealBridgeExits(config);
@@ -1399,6 +1415,178 @@ function openObjectSend(coin) {
       error.textContent = e.message;
       button.disabled = false;
     }
+  };
+  dialog.showModal();
+}
+
+// ---------------------------------------------------------------------------
+// The post-quantum account (§200.5–200.9): an account of its own, owned by
+// the wallet's Bonsai key, on networks that take one (testnet; never
+// mainnet, where nothing about it is shown). It is read only once the holder
+// opened it on this device, so a wallet that never uses it never asks the
+// node about it.
+// ---------------------------------------------------------------------------
+
+const pqKey = () => `nap.pq.${config.chain}.${identity.accountHex}`;
+const pqWasOpened = () => { try { return localStorage.getItem(pqKey()) === '1'; } catch { return false; } };
+const rememberPq = () => { try { localStorage.setItem(pqKey(), '1'); } catch { /* asked again next time */ } };
+
+const PQ_TIP = 'An account of its own, owned by a Bonsai key (ZIP 274): a hash-based signature a quantum computer cannot forge. It has its own account ID and balance, made from your recovery phrase like your main account, and nothing on the chain links the two. Move coins in, send from it to any account ID.';
+
+function pqSection() {
+  if (!pqOffered(config)) return '';
+  return `<section class="activity" id="pq-account"><div class="section-title"><h2>Post-quantum account</h2></div><div class="account-card" id="pq-card"></div></section>`;
+}
+
+function renderPq(error = '') {
+  const card = root.querySelector('#pq-card');
+  if (!card) return;
+  const line = `<p class="muted">Testnet only.${tip(PQ_TIP)}</p>`;
+  const failed = error ? `<p class="error" role="alert">${escapeHtml(error)}</p>` : '';
+  if (!identity.zynBonsai) {
+    card.innerHTML = `<div><span>Not on this device yet</span>${line}<button class="quiet" id="pq-add">Add post-quantum account…</button>${failed}</div>`;
+    card.querySelector('#pq-add').onclick = () => addTransparent('pq-account');
+    return;
+  }
+  if (!pqOpen || !pq) {
+    card.innerHTML = `<div><span>Not open</span>${line}<button class="quiet" id="pq-open">Open post-quantum account →</button>${failed}</div>`;
+    card.querySelector('#pq-open').onclick = () => loadPq({ open: true });
+    return;
+  }
+  const coins = pqCoins(pqHeld || [], pocket?.nameOf);
+  const rows = pqHeld === null
+    ? '<li class="pq-empty">Reading…</li>'
+    : coins.length
+      ? coins.map((c, i) => `<li><b title="${escapeHtml(wadText(c.amount))}">${escapeHtml(wadText(c.amount, 6))} ${escapeHtml(shownSymbol(c))}</b><button class="quiet" data-pq-send="${i}">Send →</button></li>`).join('')
+      : '<li class="pq-empty">Nothing here yet.</li>';
+  card.innerHTML = `<div><span>Post-quantum account ID</span><code id="pq-id">${pq.accountHex}</code>${line}<ul class="pq-coins">${rows}</ul><button class="quiet" id="pq-copy">Copy account ID</button> <button class="quiet" id="pq-move">Move coins in →</button>${failed}</div><canvas id="pq-qr" width="164" height="164"></canvas>`;
+  QRCode.toCanvas(card.querySelector('#pq-qr'), pq.accountHex, { width: 164, margin: 1, color: { dark: '#1f2428', light: '#f8f2e4' } });
+  card.querySelector('#pq-copy').onclick = () => copyText(pq.accountHex, 'Post-quantum account ID copied.');
+  card.querySelector('#pq-move').onclick = openPqMove;
+  card.querySelectorAll('[data-pq-send]').forEach((b) => { b.onclick = () => openPqSend(coins[Number(b.dataset.pqSend)]); });
+}
+
+/// Derive the account, open it when `open` (its first, Bonsai-signed
+/// intent publishes where it is paid), and read what it holds.
+async function loadPq({ open = false } = {}) {
+  if (!pqOffered(config) || !identity?.zynBonsai) return;
+  const current = generation;
+  const button = root.querySelector('#pq-open');
+  if (button) { button.disabled = true; button.textContent = open ? 'Opening…' : 'Reading…'; }
+  try {
+    pq ??= await pqIdentity(identity.zynBonsai, bonsaiCore);
+    if (generation !== current) return;
+    if (open) {
+      const made = await openPq(config, pq);
+      if (generation !== current) return;
+      rememberPq();
+      if (made) {
+        logActivity(config, identity, { kind: 'pq', title: 'Opened post-quantum account', to: pq.accountHex });
+        renderActivity();
+        note('Post-quantum account open.');
+      }
+    } else if (!(await pqRegistered(config, pq))) {
+      if (generation !== current) return;
+      pqOpen = false; renderPq();
+      return;
+    }
+    if (generation !== current) return;
+    pqOpen = true;
+    if (pqHeld === null) renderPq();
+    const held = await loadPqHeld(config, pq);
+    if (generation !== current) return;
+    pqHeld = held;
+    renderPq();
+  } catch (e) {
+    if (generation === current) renderPq(e.message === 'Failed to fetch' ? 'The chain is not answering. Try again in a moment.' : e.message);
+  }
+}
+
+/// Main account → post-quantum account: an ordinary private send, signed by
+/// the main account's key, reviewed before it goes.
+function openPqMove() {
+  const current = generation;
+  const dialog = root.querySelector('#send-dialog');
+  const coins = (pocket?.coins || []).filter((c) => c.amount > 0n);
+  if (!coins.length) { note(pocket ? 'Your main account holds no coins to move.' : 'Still reading your balances; try again in a moment.', true); return; }
+  let reviewed = null;
+  dialog.innerHTML = `<button class="x">×</button><p class="kicker">POST-QUANTUM ACCOUNT</p><h2>Move coins in</h2><p class="muted">From your main account.</p><form><label>Coin<select id="pq-move-coin">${coins.map((c, i) => `<option value="${i}">${escapeHtml(shownSymbol(c))} · ${escapeHtml(wadText(c.amount, 6))}</option>`).join('')}</select></label><label>Amount<input id="pq-move-amount" inputmode="decimal" autocomplete="off" placeholder="0.0"></label><div class="review"><span>To</span><b>${escapeHtml(short(pq.accountHex))}</b><span>Network</span><b>${escapeHtml(config.network)} · ${config.chain}</b></div><button class="primary" type="submit">Review →</button><p class="error" role="alert"></p></form>`;
+  dialog.querySelector('.x').onclick = () => dialog.close();
+  const reset = () => { reviewed = null; dialog.querySelector('.primary').textContent = 'Review →'; dialog.querySelector('.error').textContent = ''; };
+  dialog.querySelectorAll('select, input').forEach((el) => el.addEventListener('input', reset));
+  dialog.querySelector('form').onsubmit = async (event) => {
+    event.preventDefault();
+    const button = dialog.querySelector('.primary'), error = dialog.querySelector('.error');
+    button.disabled = true;
+    try {
+      const coin = coins[Number(dialog.querySelector('#pq-move-coin').value)];
+      const amount = parseAmount(dialog.querySelector('#pq-move-amount').value.trim().replace(/,/g, ''));
+      if (amount > coin.amount) throw new Error('More than your main account holds');
+      const key = `${coin.asset}:${amount}`;
+      if (reviewed !== key) {
+        reviewed = key;
+        button.textContent = `Confirm: move ${wadText(amount)} ${shownSymbol(coin)}`;
+        error.textContent = '';
+        return;
+      }
+      await payOnZyn(config, identity, await freshHeld(), coin.asset, amount, pq.accountHex);
+      pocketStale = true;
+      logActivity(config, identity, { kind: 'out', title: `Moved ${shownSymbol(coin)} to post-quantum account`, symbol: coin.symbol, amount: `−${wadText(amount)}`, to: pq.accountHex });
+      renderActivity();
+      if (generation !== current) return;
+      dialog.close();
+      note(`Moved ${wadText(amount)} ${shownSymbol(coin)} to your post-quantum account.`);
+      refresh(false);
+    } catch (e) {
+      if (generation !== current) return;
+      error.textContent = e.message;
+    } finally { button.disabled = false; }
+  };
+  dialog.showModal();
+}
+
+/// Post-quantum account → any Zyn account: the same private send, signed
+/// with the account's Bonsai key.
+function openPqSend(coin) {
+  const current = generation;
+  const dialog = root.querySelector('#send-dialog');
+  let reviewed = null;
+  dialog.innerHTML = `<button class="x">×</button><p class="kicker">POST-QUANTUM ACCOUNT · SEND ${escapeHtml(shownSymbol(coin))}</p><h2>Send</h2><p class="muted">To an account ID. Cannot be undone.</p><form><label>Recipient<input id="pq-send-to" autocomplete="off" autocapitalize="none" spellcheck="false" placeholder="Account ID (64 hex)"></label><button class="quiet" type="button" id="pq-send-main">To my main account</button><label>Amount<input id="pq-send-amount" inputmode="decimal" autocomplete="off" placeholder="0.0"></label><div class="review"><span>Asset</span><b>${escapeHtml(shownSymbol(coin))}</b><span>You hold</span><b>${escapeHtml(wadText(coin.amount))}</b><span>Signed with</span><b>Bonsai (post-quantum)</b></div><button class="primary" type="submit">Review →</button><p class="error" role="alert"></p></form>`;
+  dialog.querySelector('.x').onclick = () => dialog.close();
+  const reset = () => { reviewed = null; dialog.querySelector('.primary').textContent = 'Review →'; dialog.querySelector('.error').textContent = ''; };
+  dialog.querySelectorAll('input').forEach((el) => el.addEventListener('input', reset));
+  dialog.querySelector('#pq-send-main').onclick = () => { dialog.querySelector('#pq-send-to').value = identity.accountHex; reset(); };
+  dialog.querySelector('form').onsubmit = async (event) => {
+    event.preventDefault();
+    const button = dialog.querySelector('.primary'), error = dialog.querySelector('.error');
+    button.disabled = true;
+    try {
+      const to = dialog.querySelector('#pq-send-to').value.trim().toLowerCase();
+      if (!/^[0-9a-f]{64}$/.test(to) || /^0{64}$/.test(to)) throw new Error('Enter an account ID: 64 hex characters');
+      if (to === pq.accountHex) throw new Error('Choose a different recipient');
+      const amount = parseAmount(dialog.querySelector('#pq-send-amount').value.trim().replace(/,/g, ''));
+      if (amount > coin.amount) throw new Error('More than this account holds');
+      const key = `${to}:${amount}`;
+      if (reviewed !== key) {
+        reviewed = key;
+        button.textContent = `Confirm: send ${wadText(amount)} ${shownSymbol(coin)}`;
+        error.textContent = to === identity.accountHex ? 'To your main account.' : `Paying account ${to.slice(0, 10)}…${to.slice(-6)} privately.`;
+        return;
+      }
+      const held = await loadPqHeld(config, pq);
+      if (generation !== current) return;
+      await payOnZyn(config, pq, held, coin.asset, amount, to);
+      logActivity(config, identity, { kind: 'out', title: `Sent ${shownSymbol(coin)} from post-quantum account`, symbol: coin.symbol, amount: `−${wadText(amount)}`, to });
+      renderActivity();
+      if (generation !== current) return;
+      dialog.close();
+      note(`Sent ${wadText(amount)} ${shownSymbol(coin)} from your post-quantum account.`);
+      if (to === identity.accountHex) pocketStale = true;
+      refresh(false);
+    } catch (e) {
+      if (generation !== current) return;
+      error.textContent = e.message;
+    } finally { button.disabled = false; }
   };
   dialog.showModal();
 }

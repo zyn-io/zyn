@@ -283,3 +283,9 @@ dialog a { color: #e8a916; }
 .off-card > div:last-child { display: flex; gap: 16px; align-items: center; flex-wrap: wrap; }
 .off-card > div:last-child .primary { width: auto; margin-top: 0; }
 @media (max-width: 800px) { .off-card .rows { grid-template-columns: 1fr; gap: 2px; } .off-card .rows dd { margin-bottom: 8px; } }
+.pq-coins { list-style: none; margin: 16px 0 6px; padding: 0; display: grid; gap: 1px; }
+.pq-coins li { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; padding: 8px 0; border-bottom: 1px solid #ffffff1f; font-size: 13px; }
+.pq-coins li.pq-empty { color: #ffffff9c; }
+.pq-coins .quiet { padding: 0; }
+dialog select { width: 100%; margin-top: 9px; border: 1px solid #ffffff2d; background: #121618; color: #fff; padding: 14px; border-radius: 8px; font: 14px/1.5 Mono; outline: none; }
+#pq-card .error { color: #ff8f83; }

@@ -50,6 +50,13 @@ export async function deriveZecKeys(words, passphrase, account) {
   return ask('derive', [words, passphrase, account]);
 }
 
+/// The post-quantum Zyn account's signer, in the worker's copy of the core:
+/// `publicKey(secret)` (40 bytes) and `sign(secret, payload)` (7,812 bytes).
+export const bonsaiCore = {
+  publicKey: (secret) => ask('zynBonsaiPublicKey', [secret]),
+  sign: (secret, payload) => ask('zynBonsaiSign', [secret, payload]),
+};
+
 /// Stop the worker and everything in it. The keys it held go with it.
 export function stopZec() {
   if (!worker) return;

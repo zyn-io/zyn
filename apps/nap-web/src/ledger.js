@@ -6,7 +6,7 @@
 // wallet can no longer find — so there is one.
 
 import { clockedEpoch } from './core.js';
-import { hex, rpcPost, scan, signedFrame, submitSigned, unhex } from './object.js';
+import { bonsaiFrom, bonsaiSignedFrame, hex, rpcPost, scan, signedFrame, submitSigned, unhex } from './object.js';
 import * as mk from './market.js';
 import { officialSet, unverifiedBridged } from './official.js';
 import { lockedCommitmentsOf } from './offline.js';
@@ -633,6 +633,16 @@ export function refusalOf(result) {
   return m ? m[1] : null;
 }
 
+/// The signed frame for `intent`: Ed25519 for the wallet's account, Bonsai
+/// for its post-quantum one (`scheme: 'bonsai'`, pq-account.js), which a
+/// chain takes only from its activation epoch.
+async function frameFor(config, identity, epoch, intent) {
+  if (identity.scheme !== 'bonsai') return signedFrame(identity.secretKey, config.chain, epoch + VALIDITY, intent);
+  const from = bonsaiFrom(config.chain);
+  if (from === null || epoch < BigInt(from)) throw new Error(`${config.network || 'This network'} does not take post-quantum accounts.`);
+  return bonsaiSignedFrame(identity.publicKey, identity.sign, config.chain, epoch + VALIDITY, intent);
+}
+
 /// Sign an intent and hand it to the holders' door. A refusal inside the
 /// receipts is an error too — the frame was accepted, the intent was not.
 export async function submitIntent(config, identity, intent) {
@@ -641,7 +651,7 @@ export async function submitIntent(config, identity, intent) {
   // ahead (WAL-8).
   const epoch = clockedEpoch(status, config.chain, config.epochCheckpoint ? { checkpoint: config.epochCheckpoint } : {});
   if (reviewer) await reviewer(intent, epoch + VALIDITY);
-  const frame = await signedFrame(identity.secretKey, config.chain, epoch + VALIDITY, intent);
+  const frame = await frameFor(config, identity, epoch, intent);
   let result;
   try {
     result = await submitSigned(config.rpcUrl, frame);

@@ -436,4 +436,5 @@ export function forgetIdentity(identity) {
   identity?.zec?.testnet?.fill(0);
   identity?.zec?.transparent?.mainnet?.fill(0);
   identity?.zec?.transparent?.testnet?.fill(0);
+  identity?.zynBonsai?.fill(0);
 }
